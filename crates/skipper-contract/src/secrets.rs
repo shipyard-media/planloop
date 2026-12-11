@@ -1,7 +1,7 @@
 //! A cheap tripwire, not a vault: refuse to write things that look like real keys.
 //! Skipper never holds real keys (exeat does), so any hit in a trace, plan or config is a bug.
 //!
-//! One rule set shared with Almanac, tested by the same fixture file
+//! One rule set shared with Musterbook, tested by the same fixture file
 //! (`contract/fixtures/secrets/cases.json`). Allowed on purpose: `exeat-placeholder-…`
 //! tokens, exactly the three exeat egress placeholders (`exeat-egress-{anthropic,openai,xai}-placeholder`)
 //! and 1Password references (`op://vault/item/field`), which name a secret without
@@ -21,21 +21,39 @@ fn rules() -> &'static [Rule] {
     static R: OnceLock<Vec<Rule>> = OnceLock::new();
     R.get_or_init(|| {
         [
-            ("private key block", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----"),
+            (
+                "private key block",
+                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----",
+            ),
             ("AWS access key id", r"\b(AKIA|ASIA)[0-9A-Z]{16}\b"),
             ("Anthropic key", r"\bsk-ant-[A-Za-z0-9_-]{16,}"),
-            ("OpenAI-style key", r"\bsk-(proj-|live-|svcacct-)?[A-Za-z0-9_-]{24,}"),
-            ("GitHub token", r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"),
+            (
+                "OpenAI-style key",
+                r"\bsk-(proj-|live-|svcacct-)?[A-Za-z0-9_-]{24,}",
+            ),
+            (
+                "GitHub token",
+                r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})",
+            ),
             ("Slack token", r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
             ("Google API key", r"\bAIza[0-9A-Za-z_-]{30,}"),
             ("Stripe key", r"\b[rs]k_(live|test)_[0-9A-Za-z]{16,}"),
             ("xAI key", r"\bxai-[A-Za-z0-9]{32,}"),
-            ("JWT", r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+            (
+                "JWT",
+                r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+            ),
             ("bearer token", r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}"),
-            ("credentials in a URL", r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]{4,}@"),
+            (
+                "credentials in a URL",
+                r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]{4,}@",
+            ),
         ]
         .into_iter()
-        .map(|(kind, p)| Rule { kind, re: Regex::new(p).expect("valid secret regex") })
+        .map(|(kind, p)| Rule {
+            kind,
+            re: Regex::new(p).expect("valid secret regex"),
+        })
         .collect()
     })
 }
@@ -65,15 +83,28 @@ fn entropy(s: &str) -> f64 {
         *counts.entry(c).or_insert(0usize) += 1;
     }
     let n = s.chars().count() as f64;
-    counts.values().map(|&c| {
-        let p = c as f64 / n;
-        -p * p.log2()
-    }).sum()
+    counts
+        .values()
+        .map(|&c| {
+            let p = c as f64 / n;
+            -p * p.log2()
+        })
+        .sum()
 }
 
 fn looks_placeholder(v: &str) -> bool {
     let l = v.to_ascii_lowercase();
-    ["placeholder", "example", "your_", "your-", "xxxx", "changeme", "redacted"].iter().any(|w| l.contains(w))
+    [
+        "placeholder",
+        "example",
+        "your_",
+        "your-",
+        "xxxx",
+        "changeme",
+        "redacted",
+    ]
+    .iter()
+    .any(|w| l.contains(w))
         || l.starts_with('<')
         || l.starts_with("${")
         || l.starts_with("$(")
@@ -102,12 +133,15 @@ fn blank_allowed(line: &str) -> String {
 }
 
 /// The exact stand-ins exeat's egress (E1) wants a client to send in place of a provider key.
-const EGRESS_PLACEHOLDERS: [&str; 3] =
-    ["exeat-egress-anthropic-placeholder", "exeat-egress-openai-placeholder", "exeat-egress-xai-placeholder"];
+const EGRESS_PLACEHOLDERS: [&str; 3] = [
+    "exeat-egress-anthropic-placeholder",
+    "exeat-egress-openai-placeholder",
+    "exeat-egress-xai-placeholder",
+];
 
 /// Blank a whole whitespace-delimited token that is one of the three egress placeholders. A
 /// longer token (a suffix, a prefix, `key=placeholder`) is not exempt, and the rest of the line
-/// is still scanned, so a real key beside one is caught. Same rule as Almanac's `redact`.
+/// is still scanned, so a real key beside one is caught. Same rule as Musterbook's `redact`.
 fn blank_egress(line: &str) -> String {
     if !line.contains("exeat-egress-") {
         return line.to_string();
@@ -196,7 +230,9 @@ pub fn scan_value_for_secrets(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => find_secret(s),
         Value::Array(a) => a.iter().find_map(scan_value_for_secrets),
-        Value::Object(m) => m.iter().find_map(|(k, v)| find_secret(k).or_else(|| scan_value_for_secrets(v))),
+        Value::Object(m) => m
+            .iter()
+            .find_map(|(k, v)| find_secret(k).or_else(|| scan_value_for_secrets(v))),
         _ => None,
     }
 }
@@ -214,15 +250,29 @@ mod tests {
         }
         // exact whitespace-delimited tokens only: a longer token is not exempt
         let xai = "exeat-egress-xai-placeholder";
-        assert_eq!(blank_egress(&format!("a {xai} {xai}\tb")), format!("a {sp} {sp}\tb", sp = " ".repeat(xai.len())));
-        assert_eq!(blank_egress("exeat-egress-xai-placeholder."), "exeat-egress-xai-placeholder.");
-        assert_eq!(blank_egress("x-exeat-egress-xai-placeholder"), "x-exeat-egress-xai-placeholder");
+        assert_eq!(
+            blank_egress(&format!("a {xai} {xai}\tb")),
+            format!("a {sp} {sp}\tb", sp = " ".repeat(xai.len()))
+        );
+        assert_eq!(
+            blank_egress("exeat-egress-xai-placeholder."),
+            "exeat-egress-xai-placeholder."
+        );
+        assert_eq!(
+            blank_egress("x-exeat-egress-xai-placeholder"),
+            "x-exeat-egress-xai-placeholder"
+        );
         // look-alikes are not exempt
         assert!(find_secret("Authorization: Bearer exeat-egress-mistral-placeholder").is_some());
-        assert!(find_secret("Authorization: Bearer exeat-egress-openai-placeholderX9k2Lm4Q").is_some());
+        assert!(
+            find_secret("Authorization: Bearer exeat-egress-openai-placeholderX9k2Lm4Q").is_some()
+        );
         // a real key next to a placeholder is still caught
         let real = format!("sk-ant-api03-{}", "ABCDEFGHIJKLMNOPQRSTUVWX");
-        assert!(find_secret(&format!("x-api-key: exeat-egress-anthropic-placeholder {real}")).is_some());
+        assert!(find_secret(&format!(
+            "x-api-key: exeat-egress-anthropic-placeholder {real}"
+        ))
+        .is_some());
     }
 
     use super::*;
@@ -233,7 +283,9 @@ mod tests {
 
     #[test]
     fn flags_keys_not_placeholders() {
-        assert!(find_secret(&k("x-api-key: sk-ant-", "api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ")).is_some());
+        assert!(
+            find_secret(&k("x-api-key: sk-ant-", "api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ")).is_some()
+        );
         assert!(find_secret(&k("Bearer abcdefghijklmnop", "qrstuvwxyz0123")).is_some());
         assert!(find_secret("Bearer exeat-placeholder-anthropic-0001").is_none());
         assert!(find_secret("the task-list skill is fine; sk-short").is_none());
@@ -248,9 +300,15 @@ mod tests {
 
     #[test]
     fn redacts_in_place() {
-        let r = redact_secrets(&k("key sk-ant-api03-ABCDEFGHIJKLMNOP", "QRSTUVWXYZ and Bearer abcdefghijklmnopqrstuvwxyz0123 ok"));
+        let r = redact_secrets(&k(
+            "key sk-ant-api03-ABCDEFGHIJKLMNOP",
+            "QRSTUVWXYZ and Bearer abcdefghijklmnopqrstuvwxyz0123 ok",
+        ));
         assert_eq!(r, "key [redacted] and Bearer [redacted] ok");
-        let r = redact_secrets(&k("see op://Personal/x/y and API_", "KEY=a8Fk29xQzLm4Rt7Vb3Nc\nnext"));
+        let r = redact_secrets(&k(
+            "see op://Personal/x/y and API_",
+            "KEY=a8Fk29xQzLm4Rt7Vb3Nc\nnext",
+        ));
         assert_eq!(r, "see op://Personal/x/y and API_KEY=[redacted]\nnext");
         let r = redact_secrets(&k("postgres://app:", "hunter2hunter2@db.example.com/x"));
         assert!(find_secret(&r).is_none(), "{r}");

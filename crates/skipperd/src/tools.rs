@@ -1,7 +1,7 @@
-//! The tools one run can use: `trust: host` MCP servers from `config.yaml` (Almanac,
+//! The tools one run can use: `trust: host` MCP servers from `config.yaml` (Musterbook,
 //! `hashmark mcp`, …) started for the run, plus `exeat.run` when `exeat.projects` is set.
 //!
-//! The model sees OpenAI function names (`almanac__memory__search`, because many servers only
+//! The model sees OpenAI function names (`musterbook__memory__search`, because many servers only
 //! accept `[A-Za-z0-9_-]`); traces, policies and the API use the dotted `server.tool` name.
 
 use std::collections::{BTreeMap, HashMap};
@@ -40,8 +40,10 @@ fn valid_dotted(name: &str) -> bool {
     let (a, b) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     !a.is_empty()
         && !b.is_empty()
-        && a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        && b.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        && a.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && b.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
 }
 
 impl Toolbox {
@@ -67,10 +69,13 @@ impl Toolbox {
             match mcp::Session::start(name, srv).await {
                 Ok(s) => {
                     for t in &s.tools {
-                        let Some(tool) = t["name"].as_str() else { continue };
+                        let Some(tool) = t["name"].as_str() else {
+                            continue;
+                        };
                         let dotted = format!("{name}.{tool}");
                         let func = function_name(&dotted);
-                        if !valid_dotted(&dotted) || func.len() > 64 || tb.names.contains_key(&func) {
+                        if !valid_dotted(&dotted) || func.len() > 64 || tb.names.contains_key(&func)
+                        {
                             continue;
                         }
                         if cfg.tools.policy(&dotted) == Policy::Deny {
@@ -88,11 +93,15 @@ impl Toolbox {
                         tb.names.insert(func, dotted);
                     }
                     if let Some(i) = &s.instructions {
-                        tb.instructions.insert(name.clone(), i.chars().take(2000).collect());
+                        tb.instructions
+                            .insert(name.clone(), i.chars().take(2000).collect());
                     }
                     tb.sessions.insert(name.clone(), s);
                 }
-                Err(e) => tb.problems.push(format!("MCP server `{name}` did not start: {}", redact_secrets(&e))),
+                Err(e) => tb.problems.push(format!(
+                    "MCP server `{name}` did not start: {}",
+                    redact_secrets(&e)
+                )),
             }
         }
         if !cfg.exeat.projects.is_empty() && cfg.tools.policy(EXEAT_RUN) != Policy::Deny {
@@ -145,7 +154,11 @@ pub fn redact_value(v: &Value) -> Value {
     match v {
         Value::String(s) => Value::String(redact_secrets(s)),
         Value::Array(a) => Value::Array(a.iter().map(redact_value).collect()),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), redact_value(v))).collect()),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), redact_value(v)))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -165,18 +178,35 @@ fn canon(p: &str) -> Option<PathBuf> {
 
 /// Check `exeat.run` arguments before anything reaches exeat. `projects` is the allow-list
 /// from config.yaml; the project must be one of them (or inside one), after resolving links.
-pub fn check_exeat_args(args: &Value, projects: &[String], home: Option<&Path>) -> Result<ExeatArgs, String> {
+pub fn check_exeat_args(
+    args: &Value,
+    projects: &[String],
+    home: Option<&Path>,
+) -> Result<ExeatArgs, String> {
     let s = |k: &str| args[k].as_str().map(str::to_string);
     let agent = s("agent").ok_or("`agent` is required")?;
-    if agent.is_empty() || agent.len() > 32 || !agent.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
-        return Err(format!("`agent` must be one of {}", EXEAT_AGENTS.join(", ")));
+    if agent.is_empty()
+        || agent.len() > 32
+        || !agent
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "`agent` must be one of {}",
+            EXEAT_AGENTS.join(", ")
+        ));
     }
-    let task = s("task").or_else(|| s("prompt")).ok_or("`task` is required")?;
+    let task = s("task")
+        .or_else(|| s("prompt"))
+        .ok_or("`task` is required")?;
     if task.trim().is_empty() {
         return Err("`task` is empty".into());
     }
     if task.len() > MAX_TASK_BYTES {
-        return Err(format!("`task` is {} bytes; exeat takes at most {MAX_TASK_BYTES}", task.len()));
+        return Err(format!(
+            "`task` is {} bytes; exeat takes at most {MAX_TASK_BYTES}",
+            task.len()
+        ));
     }
     if task.contains('\0') {
         return Err("`task` contains a NUL byte".into());
@@ -189,7 +219,11 @@ pub fn check_exeat_args(args: &Value, projects: &[String], home: Option<&Path>) 
     }
     let model = s("model").filter(|m| !m.is_empty());
     if let Some(m) = &model {
-        if m.len() > 128 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c)) {
+        if m.len() > 128
+            || !m
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c))
+        {
             return Err("`model` must be letters, digits and ._:/@- (at most 128)".into());
         }
     }
@@ -204,14 +238,26 @@ pub fn check_exeat_args(args: &Value, projects: &[String], home: Option<&Path>) 
             return Err("that folder can never be a project".into());
         }
     }
-    let allowed = projects.iter().filter_map(|p| canon(p)).any(|a| real == a || real.starts_with(&a));
+    let allowed = projects
+        .iter()
+        .filter_map(|p| canon(p))
+        .any(|a| real == a || real.starts_with(&a));
     if !allowed {
         return Err(format!(
             "project {project} is not in exeat.projects in config.yaml (allowed: {})",
-            if projects.is_empty() { "none".to_string() } else { projects.join(", ") }
+            if projects.is_empty() {
+                "none".to_string()
+            } else {
+                projects.join(", ")
+            }
         ));
     }
-    Ok(ExeatArgs { agent, task, project: real.to_string_lossy().into_owned(), model })
+    Ok(ExeatArgs {
+        agent,
+        task,
+        project: real.to_string_lossy().into_owned(),
+        model,
+    })
 }
 
 #[cfg(test)]
@@ -229,28 +275,58 @@ mod tests {
         let ok = |a: Value| check_exeat_args(&a, &allow, None);
         let p = proj.to_string_lossy().into_owned();
         assert!(ok(json!({"agent":"claude","task":"fix tests","project":p})).is_ok());
-        assert!(ok(json!({"agent":"claude","task":"fix tests","project":proj.join("sub")})).is_ok());
-        assert!(ok(json!({"agent":"claude","task":"fix","project":other})).unwrap_err().contains("not in exeat.projects"));
-        assert!(ok(json!({"agent":"claude","task":"fix","project":proj.join("../other")})).is_err());
-        assert!(ok(json!({"agent":"claude","task":"-rf","project":p})).unwrap_err().contains("start with"));
-        assert!(ok(json!({"agent":"claude","task":"a\u{0}b","project":p})).unwrap_err().contains("NUL"));
-        assert!(ok(json!({"agent":"claude","task":"x".repeat(8193),"project":p})).unwrap_err().contains("8192"));
+        assert!(
+            ok(json!({"agent":"claude","task":"fix tests","project":proj.join("sub")})).is_ok()
+        );
+        assert!(ok(json!({"agent":"claude","task":"fix","project":other}))
+            .unwrap_err()
+            .contains("not in exeat.projects"));
+        assert!(
+            ok(json!({"agent":"claude","task":"fix","project":proj.join("../other")})).is_err()
+        );
+        assert!(ok(json!({"agent":"claude","task":"-rf","project":p}))
+            .unwrap_err()
+            .contains("start with"));
+        assert!(ok(json!({"agent":"claude","task":"a\u{0}b","project":p}))
+            .unwrap_err()
+            .contains("NUL"));
+        assert!(
+            ok(json!({"agent":"claude","task":"x".repeat(8193),"project":p}))
+                .unwrap_err()
+                .contains("8192")
+        );
         assert!(ok(json!({"agent":"Claude; rm","task":"x","project":p})).is_err());
-        assert!(ok(json!({"agent":"ollama","task":"x","project":p,"model":"llama3.1 --x"})).is_err());
+        assert!(
+            ok(json!({"agent":"ollama","task":"x","project":p,"model":"llama3.1 --x"})).is_err()
+        );
         assert!(ok(json!({"agent":"claude","task":"x","project":"app"})).is_err());
-        assert!(check_exeat_args(&json!({"agent":"claude","task":"x","project":p}), &[], None).unwrap_err().contains("allowed: none"));
+        assert!(
+            check_exeat_args(&json!({"agent":"claude","task":"x","project":p}), &[], None)
+                .unwrap_err()
+                .contains("allowed: none")
+        );
         let key = format!("use sk-ant-api03-{}", "ABCDEFGHIJKLMNOPQRSTUVWX");
-        assert!(ok(json!({"agent":"claude","task":key,"project":p})).unwrap_err().contains("key"));
+        assert!(ok(json!({"agent":"claude","task":key,"project":p}))
+            .unwrap_err()
+            .contains("key"));
         // home itself is refused even if listed
         let home_allow = vec![d.path().to_string_lossy().into_owned()];
-        assert!(check_exeat_args(&json!({"agent":"claude","task":"x","project":d.path()}), &home_allow, Some(d.path())).is_err());
+        assert!(check_exeat_args(
+            &json!({"agent":"claude","task":"x","project":d.path()}),
+            &home_allow,
+            Some(d.path())
+        )
+        .is_err());
     }
 
     #[test]
     fn function_names_are_openai_safe() {
-        assert_eq!(function_name("almanac.memory.search"), "almanac__memory__search");
-        assert!(valid_dotted("almanac.memory.search"));
-        assert!(!valid_dotted("almanac"));
+        assert_eq!(
+            function_name("musterbook.memory.search"),
+            "musterbook__memory__search"
+        );
+        assert!(valid_dotted("musterbook.memory.search"));
+        assert!(!valid_dotted("musterbook"));
         assert!(!valid_dotted("a b.c"));
     }
 }

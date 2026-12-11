@@ -41,7 +41,8 @@ fn parse_body(body: &Bytes) -> Result<Value, ApiError> {
     if body.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(json!({}));
     }
-    let v: Value = serde_json::from_slice(body).map_err(|e| ApiError(400, format!("invalid JSON body: {e}")))?;
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|e| ApiError(400, format!("invalid JSON body: {e}")))?;
     if !v.is_object() {
         return Err(ApiError(400, "JSON body must be an object".into()));
     }
@@ -51,7 +52,10 @@ fn parse_body(body: &Bytes) -> Result<Value, ApiError> {
 fn query(raw: Option<String>) -> HashMap<String, String> {
     raw.unwrap_or_default()
         .split('&')
-        .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .filter_map(|kv| {
+            kv.split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        })
         .collect()
 }
 
@@ -70,13 +74,18 @@ async fn list_conversations(State(e): State<Arc<Engine>>) -> Api {
 
 async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, body: Bytes) -> Api {
     let v = parse_body(&body)?;
-    let content = v["content"].as_str().ok_or_else(|| ApiError(400, "`content` (string) is required".into()))?;
+    let content = v["content"]
+        .as_str()
+        .ok_or_else(|| ApiError(400, "`content` (string) is required".into()))?;
     let alias = match &v["alias"] {
         Value::Null => None,
         Value::String(s) => Some(s.as_str()),
         _ => return Err(ApiError(400, "`alias` must be a string".into())),
     };
-    Ok((StatusCode::ACCEPTED, Json(e.post_message(&conv, content, alias).await?)))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(e.post_message(&conv, content, alias).await?),
+    ))
 }
 
 async fn tools(State(e): State<Arc<Engine>>) -> Api {
@@ -100,7 +109,10 @@ async fn deny(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
 }
 
 async fn memory_search(State(e): State<Arc<Engine>>, RawQuery(raw): RawQuery) -> Api {
-    let q = query(raw).get("q").map(|v| percent_decode(v)).unwrap_or_default();
+    let q = query(raw)
+        .get("q")
+        .map(|v| percent_decode(v))
+        .unwrap_or_default();
     ok(e.memory_search(&q).await?)
 }
 
@@ -112,7 +124,10 @@ fn percent_decode(v: &str) -> String {
     while i < b.len() {
         match b[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
                 Some(x) => {
                     out.push(x);
                     i += 2;
@@ -136,7 +151,10 @@ async fn cancel_run(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api
 
 /// `GET /v1/events[?conv=…][&run=…]`. Starts with a `: connected` comment so a client knows
 /// it is subscribed before it posts a message.
-async fn events(State(e): State<Arc<Engine>>, RawQuery(raw): RawQuery) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn events(
+    State(e): State<Arc<Engine>>,
+    RawQuery(raw): RawQuery,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let q = query(raw);
     let (conv, run) = (q.get("conv").cloned(), q.get("run").cloned());
     let rx = e.subscribe();
@@ -152,7 +170,9 @@ async fn events(State(e): State<Arc<Engine>>, RawQuery(raw): RawQuery) -> Sse<im
                 };
                 match got {
                     Ok(ev) => {
-                        if conv.as_ref().is_some_and(|c| *c != ev.conv) || run.as_ref().is_some_and(|r| *r != ev.run) {
+                        if conv.as_ref().is_some_and(|c| *c != ev.conv)
+                            || run.as_ref().is_some_and(|r| *r != ev.run)
+                        {
                             continue;
                         }
                         let data = serde_json::to_string(&ev.json).unwrap_or_default();
@@ -167,7 +187,11 @@ async fn events(State(e): State<Arc<Engine>>, RawQuery(raw): RawQuery) -> Sse<im
             }
         }
     });
-    Sse::new(hello.chain(live)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
+    Sse::new(hello.chain(live)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
 }
 
 async fn not_found() -> ApiError {
@@ -181,7 +205,10 @@ async fn method_not_allowed() -> ApiError {
 pub fn router(engine: Arc<Engine>) -> Router {
     Router::new()
         .route("/v1/health", get(health))
-        .route("/v1/conversations", get(list_conversations).post(create_conversation))
+        .route(
+            "/v1/conversations",
+            get(list_conversations).post(create_conversation),
+        )
         .route("/v1/conversations/{id}/messages", post(post_message))
         .route("/v1/tools", get(tools))
         .route("/v1/models", get(models))
@@ -204,40 +231,67 @@ pub struct ServeOptions {
 }
 
 /// Bind the socket and serve until `shutdown` resolves. Removes the socket on exit.
-pub async fn serve(opts: ServeOptions, shutdown: impl Future<Output = ()> + Send + 'static) -> Result<(), String> {
+pub async fn serve(
+    opts: ServeOptions,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), String> {
     let paths = opts.paths;
     if let Some(home) = &opts.home {
         let exeat = home.join(".exeat");
-        let root = paths.home.canonicalize().unwrap_or_else(|_| paths.home.clone());
-        if root.starts_with(&exeat) || root.starts_with(exeat.canonicalize().unwrap_or(exeat.clone())) {
-            return Err(format!("refusing to use {} as SKIPPER_HOME: it is inside ~/.exeat", paths.home.display()));
+        let root = paths
+            .home
+            .canonicalize()
+            .unwrap_or_else(|_| paths.home.clone());
+        if root.starts_with(&exeat)
+            || root.starts_with(exeat.canonicalize().unwrap_or(exeat.clone()))
+        {
+            return Err(format!(
+                "refusing to use {} as SKIPPER_HOME: it is inside ~/.exeat",
+                paths.home.display()
+            ));
         }
     }
     let sock = paths.socket.clone();
     if sock.as_os_str().len() >= 104 {
-        return Err(format!("socket path is too long for a Unix socket ({} bytes): {}; set SKIPPER_SOCKET", sock.as_os_str().len(), sock.display()));
+        return Err(format!(
+            "socket path is too long for a Unix socket ({} bytes): {}; set SKIPPER_SOCKET",
+            sock.as_os_str().len(),
+            sock.display()
+        ));
     }
     let run_dir = paths.socket_dir();
     let created = !run_dir.exists();
     std::fs::create_dir_all(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
     let ours = created
-        || matches!(run_dir.file_name().and_then(|n| n.to_str()), Some("Skipper" | "skipper" | ".run"));
+        || matches!(
+            run_dir.file_name().and_then(|n| n.to_str()),
+            Some("Skipper" | "skipper" | ".run")
+        );
     if ours {
-        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", run_dir.display()))?;
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("{}: {e}", run_dir.display()))?;
     } else if let Ok(m) = std::fs::metadata(&run_dir) {
         if m.permissions().mode() & 0o077 != 0 {
-            eprintln!("skipperd: warning: {} is readable by others; the socket itself is 0600", run_dir.display());
+            eprintln!(
+                "skipperd: warning: {} is readable by others; the socket itself is 0600",
+                run_dir.display()
+            );
         }
     }
     if sock.exists() {
         if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
-            return Err(format!("another skipperd is already listening on {}", sock.display()));
+            return Err(format!(
+                "another skipperd is already listening on {}",
+                sock.display()
+            ));
         }
         std::fs::remove_file(&sock).map_err(|e| format!("remove stale {}: {e}", sock.display()))?;
     }
     let engine = Engine::open(paths.clone())?;
-    let listener = UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
-    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {e}", sock.display()))?;
+    let listener =
+        UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("{}: {e}", sock.display()))?;
     let _ = std::fs::write(paths.pid_file(), format!("{}\n", std::process::id()));
     eprintln!("skipperd: listening on {}", sock.display());
 

@@ -74,7 +74,11 @@ fn read_head(r: &mut impl BufRead) -> Result<Head, String> {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("bad response from skipperd: {line:?}"))?;
-    let mut head = Head { status, chunked: false, length: None };
+    let mut head = Head {
+        status,
+        chunked: false,
+        length: None,
+    };
     loop {
         line.clear();
         if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 || line.trim().is_empty() {
@@ -137,37 +141,62 @@ pub struct ChatResult {
 
 impl Client {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
-        Self { socket: socket.into() }
+        Self {
+            socket: socket.into(),
+        }
     }
 
     fn connect(&self) -> Result<UnixStream, String> {
         UnixStream::connect(&self.socket).map_err(|e| {
-            format!("cannot connect to skipperd at {} ({e}). Is skipperd running?", self.socket.display())
+            format!(
+                "cannot connect to skipperd at {} ({e}). Is skipperd running?",
+                self.socket.display()
+            )
         })
     }
 
     /// One JSON request. Returns the status and the JSON body (non-2xx bodies are `{"error":…}`).
-    pub fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
+    pub fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value), String> {
         let mut s = self.connect()?;
         let payload = body.map(|b| b.to_string()).unwrap_or_default();
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: skipper\r\nConnection: close\r\nAccept: application/json\r\n");
         if body.is_some() {
-            req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()));
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            ));
         }
         req.push_str("\r\n");
-        s.write_all(req.as_bytes()).and_then(|_| s.write_all(payload.as_bytes())).map_err(|e| e.to_string())?;
+        s.write_all(req.as_bytes())
+            .and_then(|_| s.write_all(payload.as_bytes()))
+            .map_err(|e| e.to_string())?;
         let mut r = BufReader::new(s);
         let head = read_head(&mut r)?;
         let mut bytes = Vec::new();
         if head.chunked {
-            Chunked { inner: r, left: 0, done: false }.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            Chunked {
+                inner: r,
+                left: 0,
+                done: false,
+            }
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
         } else if let Some(n) = head.length {
             bytes.resize(n, 0);
             r.read_exact(&mut bytes).map_err(|e| e.to_string())?;
         } else {
             r.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         }
-        let v = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).map_err(|e| format!("bad JSON from skipperd: {e}"))? };
+        let v = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).map_err(|e| format!("bad JSON from skipperd: {e}"))?
+        };
         Ok((head.status, v))
     }
 
@@ -177,14 +206,21 @@ impl Client {
         if (200..300).contains(&status) {
             Ok(v)
         } else {
-            Err(v["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("skipperd answered {status}")))
+            Err(v["error"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("skipperd answered {status}")))
         }
     }
 
     /// Subscribe to `GET /v1/events?<query>`. Returns once the server confirms the subscription.
     pub fn events(&self, query: &str) -> Result<Events, String> {
         let mut s = self.connect()?;
-        let path = if query.is_empty() { "/v1/events".to_string() } else { format!("/v1/events?{query}") };
+        let path = if query.is_empty() {
+            "/v1/events".to_string()
+        } else {
+            format!("/v1/events?{query}")
+        };
         let req = format!("GET {path} HTTP/1.1\r\nHost: skipper\r\nConnection: close\r\nAccept: text/event-stream\r\n\r\n");
         s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
         let mut r = BufReader::new(s);
@@ -192,8 +228,15 @@ impl Client {
         if head.status != 200 {
             return Err(format!("events: skipperd answered {}", head.status));
         }
-        let mut reader: Box<dyn BufRead + Send> =
-            if head.chunked { Box::new(BufReader::new(Chunked { inner: r, left: 0, done: false })) } else { Box::new(r) };
+        let mut reader: Box<dyn BufRead + Send> = if head.chunked {
+            Box::new(BufReader::new(Chunked {
+                inner: r,
+                left: 0,
+                done: false,
+            }))
+        } else {
+            Box::new(r)
+        };
         // Wait for the `: connected` comment so nothing posted after this call is missed.
         let mut line = String::new();
         loop {
@@ -210,11 +253,20 @@ impl Client {
 
     pub fn create_conversation(&self) -> Result<String, String> {
         let v = self.call("POST", "/v1/conversations", Some(&json!({})))?;
-        v["id"].as_str().map(str::to_string).ok_or_else(|| "no id in response".into())
+        v["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "no id in response".into())
     }
 
     /// Send one message and stream the reply. `on_token` gets each fragment as it arrives.
-    pub fn chat(&self, conv: Option<&str>, alias: Option<&str>, content: &str, on_token: impl FnMut(&str)) -> Result<ChatResult, String> {
+    pub fn chat(
+        &self,
+        conv: Option<&str>,
+        alias: Option<&str>,
+        content: &str,
+        on_token: impl FnMut(&str),
+    ) -> Result<ChatResult, String> {
         self.chat_with_events(conv, alias, content, on_token, |_| {})
     }
 
@@ -237,7 +289,11 @@ impl Client {
         if let Some(a) = alias {
             body["alias"] = json!(a);
         }
-        let started = self.call("POST", &format!("/v1/conversations/{conv}/messages"), Some(&body))?;
+        let started = self.call(
+            "POST",
+            &format!("/v1/conversations/{conv}/messages"),
+            Some(&body),
+        )?;
         let run = started["run"].as_str().unwrap_or_default().to_string();
         let plan = started["plan"].as_str().unwrap_or_default().to_string();
         let mut content_out = String::new();

@@ -23,7 +23,7 @@ impl fmt::Display for FrontMatterError {
 
 impl std::error::Error for FrontMatterError {}
 
-/// Readers look for the closing line within this many lines (agreed with Almanac).
+/// Readers look for the closing line within this many lines (agreed with Musterbook).
 pub const MAX_FRONT_MATTER_LINES: usize = 1000;
 
 /// Split `---\n<yaml>\n---\n<body>` into the YAML (as JSON) and the body.
@@ -43,7 +43,8 @@ pub fn parse_front_matter(markdown: &str) -> Result<(Value, &str), FrontMatterEr
             let value: Value = if yaml.trim().is_empty() {
                 Value::Object(Default::default())
             } else {
-                serde_yaml_ng::from_str(yaml).map_err(|e| FrontMatterError::BadYaml(e.to_string()))?
+                serde_yaml_ng::from_str(yaml)
+                    .map_err(|e| FrontMatterError::BadYaml(e.to_string()))?
             };
             if !value.is_object() {
                 return Err(FrontMatterError::NotAMapping);
@@ -153,9 +154,15 @@ mod tests {
         let (fm, body) = parse_front_matter_lenient("# just a note\n").unwrap();
         assert!(fm.as_object().unwrap().is_empty());
         assert_eq!(body, "# just a note\n");
-        assert_eq!(parse_front_matter_lenient("---\na: 1\n").unwrap_err(), FrontMatterError::Unterminated);
+        assert_eq!(
+            parse_front_matter_lenient("---\na: 1\n").unwrap_err(),
+            FrontMatterError::Unterminated
+        );
         let long = format!("---\n{}---\n", "a: 1\n".repeat(MAX_FRONT_MATTER_LINES));
-        assert_eq!(parse_front_matter(&long).unwrap_err(), FrontMatterError::Unterminated);
+        assert_eq!(
+            parse_front_matter(&long).unwrap_err(),
+            FrontMatterError::Unterminated
+        );
     }
 
     #[test]

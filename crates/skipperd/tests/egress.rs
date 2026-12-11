@@ -37,7 +37,13 @@ fn allowed(provider: &str, path: &str) -> bool {
     match provider {
         "anthropic" => ["v1/messages", "v1/messages/count_tokens", "v1/models"].contains(&path),
         "openai" => ["v1/chat/completions", "v1/responses", "v1/models"].contains(&path),
-        "xai" => ["v1/chat/completions", "v1/responses", "v1/messages", "v1/models"].contains(&path),
+        "xai" => [
+            "v1/chat/completions",
+            "v1/responses",
+            "v1/messages",
+            "v1/models",
+        ]
+        .contains(&path),
         _ => false,
     }
 }
@@ -48,7 +54,12 @@ fn denied(code: &str) -> Response {
 
 /// The checks exeat makes on every egress request.
 fn check(st: &Exeat, provider: &str, path: &str, h: &HeaderMap) -> Option<Response> {
-    let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let get = |k: &str| {
+        h.get(k)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
     if !st.providers.lock().unwrap().iter().any(|p| p == provider) {
         return Some(denied("unknown_provider"));
     }
@@ -56,8 +67,14 @@ fn check(st: &Exeat, provider: &str, path: &str, h: &HeaderMap) -> Option<Respon
         return Some(denied("client_not_allowed"));
     }
     let cred_ok = match provider {
-        "anthropic" => get("x-api-key") == "exeat-egress-anthropic-placeholder" && get("authorization").is_empty(),
-        p => get("authorization") == format!("Bearer exeat-egress-{p}-placeholder") && get("x-api-key").is_empty(),
+        "anthropic" => {
+            get("x-api-key") == "exeat-egress-anthropic-placeholder"
+                && get("authorization").is_empty()
+        }
+        p => {
+            get("authorization") == format!("Bearer exeat-egress-{p}-placeholder")
+                && get("x-api-key").is_empty()
+        }
     };
     if !cred_ok {
         return Some(denied("bad_credential"));
@@ -69,17 +86,34 @@ fn check(st: &Exeat, provider: &str, path: &str, h: &HeaderMap) -> Option<Respon
 }
 
 fn sse(events: Vec<Value>, done: bool) -> Response {
-    let mut chunks: Vec<Result<Bytes, Infallible>> = events.into_iter().map(|e| Ok(Bytes::from(format!("data: {e}\n\n")))).collect();
+    let mut chunks: Vec<Result<Bytes, Infallible>> = events
+        .into_iter()
+        .map(|e| Ok(Bytes::from(format!("data: {e}\n\n"))))
+        .collect();
     if done {
         chunks.push(Ok(Bytes::from("data: [DONE]\n\n")));
     }
-    Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(stream::iter(chunks))).unwrap()
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(stream::iter(chunks)))
+        .unwrap()
 }
 
-async fn egress(State(st): State<Exeat>, AxPath((provider, path)): AxPath<(String, String)>, h: HeaderMap, body: Bytes) -> Response {
+async fn egress(
+    State(st): State<Exeat>,
+    AxPath((provider, path)): AxPath<(String, String)>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let headers: HashMap<String, String> = h.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
-    st.calls.lock().unwrap().push((provider.clone(), path.clone(), headers, v.clone()));
+    let headers: HashMap<String, String> = h
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    st.calls
+        .lock()
+        .unwrap()
+        .push((provider.clone(), path.clone(), headers, v.clone()));
     if let Some(r) = check(&st, &provider, &path, &h) {
         return r;
     }
@@ -98,12 +132,14 @@ async fn egress(State(st): State<Exeat>, AxPath((provider, path)): AxPath<(Strin
     }
     let wants_tool = v["tools"].is_array() && !body_has_tool_result(&v);
     if provider == "anthropic" {
-        let mut ev = vec![json!({"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":21,"output_tokens":1}}})];
+        let mut ev = vec![
+            json!({"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":21,"output_tokens":1}}}),
+        ];
         if wants_tool {
             ev.push(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}));
             ev.push(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Let me look."}}));
             ev.push(json!({"type":"content_block_stop","index":0}));
-            ev.push(json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"almanac__memory__search","input":{}}}));
+            ev.push(json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"musterbook__memory__search","input":{}}}));
             ev.push(json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}));
             ev.push(json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"surf\"}"}}));
             ev.push(json!({"type":"content_block_stop","index":1}));
@@ -128,14 +164,27 @@ async fn egress(State(st): State<Exeat>, AxPath((provider, path)): AxPath<(Strin
 }
 
 fn body_has_tool_result(v: &Value) -> bool {
-    v["messages"].as_array().into_iter().flatten().any(|m| m["content"].as_array().into_iter().flatten().any(|b| b["type"] == "tool_result"))
+    v["messages"].as_array().into_iter().flatten().any(|m| {
+        m["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|b| b["type"] == "tool_result")
+    })
 }
 
-async fn models(State(st): State<Exeat>, AxPath(provider): AxPath<String>, h: HeaderMap) -> Response {
+async fn models(
+    State(st): State<Exeat>,
+    AxPath(provider): AxPath<String>,
+    h: HeaderMap,
+) -> Response {
     if let Some(r) = check(&st, &provider, "v1/models", &h) {
         return r;
     }
-    axum::Json(json!({"data":[{"id":format!("{provider}-model-a")},{"id":format!("{provider}-model-b")}]})).into_response()
+    axum::Json(
+        json!({"data":[{"id":format!("{provider}-model-a")},{"id":format!("{provider}-model-b")}]}),
+    )
+    .into_response()
 }
 
 async fn health(State(st): State<Exeat>) -> Response {
@@ -189,27 +238,44 @@ impl Daemon {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        Daemon { socket: sock, stop: Some(tx), handle }
+        Daemon {
+            socket: sock,
+            stop: Some(tx),
+            handle,
+        }
     }
     fn client(&self) -> Client {
         Client::new(self.socket.clone())
     }
     async fn stop(mut self) {
         let _ = self.stop.take().unwrap().send(());
-        tokio::time::timeout(Duration::from_secs(10), &mut self.handle).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), &mut self.handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }
 
-async fn chat(d: &Daemon, alias: &'static str, text: &'static str) -> Result<skipper_client::ChatResult, String> {
+async fn chat(
+    d: &Daemon,
+    alias: &'static str,
+    text: &'static str,
+) -> Result<skipper_client::ChatResult, String> {
     let c = d.client();
-    tokio::task::spawn_blocking(move || c.chat(None, Some(alias), text, |_| {})).await.unwrap()
+    tokio::task::spawn_blocking(move || c.chat(None, Some(alias), text, |_| {}))
+        .await
+        .unwrap()
 }
 
 fn trace(root: &Path, conv: &str) -> Vec<Value> {
-    let text = std::fs::read_to_string(root.join("sessions").join(conv).join("trace.jsonl")).unwrap();
+    let text =
+        std::fs::read_to_string(root.join("sessions").join(conv).join("trace.jsonl")).unwrap();
     let v = validate_trace_replay(&text);
     assert!(v.is_empty(), "{v:?}\n{text}");
-    text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }
 
 /// One test: EXEAT_SOCKET is process-wide.
@@ -240,7 +306,10 @@ async fn frontier_aliases_through_exeat_egress() {
     *ex.providers.lock().unwrap() = vec!["xai".into()];
     let e = chat(&d, "frontier/gpt", "hi").await.unwrap_err();
     assert!(e.contains("E1") && e.contains("openai"), "{e}");
-    assert!(ex.calls.lock().unwrap().is_empty(), "discovery never probes egress routes");
+    assert!(
+        ex.calls.lock().unwrap().is_empty(),
+        "discovery never probes egress routes"
+    );
     *ex.providers.lock().unwrap() = vec!["openai".into(), "xai".into(), "anthropic".into()];
 
     // 2. openai and xai through chat/completions with their exact placeholders
@@ -249,8 +318,14 @@ async fn frontier_aliases_through_exeat_egress() {
         assert_eq!(r.state, "success", "{:?}", r.error);
         assert_eq!(r.content, format!("Hello from {provider}."));
         let (p, path, h, body) = ex.calls.lock().unwrap().last().unwrap().clone();
-        assert_eq!((p.as_str(), path.as_str()), (provider, "v1/chat/completions"));
-        assert_eq!(h["authorization"], format!("Bearer exeat-egress-{provider}-placeholder"));
+        assert_eq!(
+            (p.as_str(), path.as_str()),
+            (provider, "v1/chat/completions")
+        );
+        assert_eq!(
+            h["authorization"],
+            format!("Bearer exeat-egress-{provider}-placeholder")
+        );
         assert_eq!(h["x-exeat-client"], "skipperd");
         assert_eq!(body["stream"], true);
         let evs = trace(&root, &r.conv);
@@ -259,30 +334,55 @@ async fn frontier_aliases_through_exeat_egress() {
         assert_eq!(req["provider"], provider);
         let resp = evs.iter().find(|e| e["type"] == "model.response").unwrap();
         assert_eq!(resp["input_tokens"], 30);
-        let raw = std::fs::read_to_string(root.join("sessions").join(&r.conv).join("trace.jsonl")).unwrap();
-        assert!(!raw.contains("placeholder"), "credentials never reach the trace");
+        let raw = std::fs::read_to_string(root.join("sessions").join(&r.conv).join("trace.jsonl"))
+            .unwrap();
+        assert!(
+            !raw.contains("placeholder"),
+            "credentials never reach the trace"
+        );
     }
 
     // 3. anthropic through the Messages adapter, with a tool round trip
     let mut cfg2 = cfg.clone();
-    cfg2.push_str(&format!("tools:\n  mcp_servers:\n    almanac: {{ command: \"{}\", trust: host }}\n", mcp.display()));
+    cfg2.push_str(&format!(
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", trust: host }}\n",
+        mcp.display()
+    ));
     std::fs::write(root.join("config.yaml"), &cfg2).unwrap();
-    let r = chat(&d, "frontier/claude", "where do I surf?").await.unwrap();
+    let r = chat(&d, "frontier/claude", "where do I surf?")
+        .await
+        .unwrap();
     assert_eq!(r.state, "success", "{:?}", r.error);
     assert_eq!(r.content, "Hello from Claude.");
-    let calls: Vec<_> = ex.calls.lock().unwrap().iter().filter(|c| c.0 == "anthropic").cloned().collect();
+    let calls: Vec<_> = ex
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.0 == "anthropic")
+        .cloned()
+        .collect();
     assert_eq!(calls.len(), 2);
     let (_, path, h, first) = &calls[0];
     assert_eq!(path, "v1/messages");
     assert_eq!(h["x-api-key"], "exeat-egress-anthropic-placeholder");
     assert_eq!(h["anthropic-version"], "2023-06-01");
     assert!(!h.contains_key("authorization"));
-    assert!(first["system"].as_str().unwrap().contains("You are Skipper"));
+    assert!(first["system"]
+        .as_str()
+        .unwrap()
+        .contains("You are Skipper"));
     assert_eq!(first["messages"][0]["role"], "user");
-    assert_eq!(first["tools"][0]["name"], "almanac__memory__search");
+    assert_eq!(first["tools"][0]["name"], "musterbook__memory__search");
     let second = &calls[1].3;
     let msgs = second["messages"].as_array().unwrap();
-    let tu = &msgs[1]["content"].as_array().unwrap().iter().find(|b| b["type"] == "tool_use").unwrap().clone();
+    let tu = &msgs[1]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "tool_use")
+        .unwrap()
+        .clone();
     assert_eq!(tu["input"], json!({"query": "surf"}));
     let tr = &msgs[2]["content"][0];
     assert_eq!(tr["type"], "tool_result");
@@ -290,15 +390,29 @@ async fn frontier_aliases_through_exeat_egress() {
     assert_eq!(tr["content"], "Goldenwest at 6 AM");
     let evs = trace(&root, &r.conv);
     let resp = evs.iter().find(|e| e["type"] == "model.response").unwrap();
-    assert_eq!((resp["input_tokens"].as_u64(), resp["output_tokens"].as_u64()), (Some(21), Some(17)));
+    assert_eq!(
+        (
+            resp["input_tokens"].as_u64(),
+            resp["output_tokens"].as_u64()
+        ),
+        (Some(21), Some(17))
+    );
     std::fs::write(root.join("config.yaml"), &cfg).unwrap();
 
     // 4. 403 model_not_allowed: an error with a reason, never retried
     let before = ex.calls.lock().unwrap().len();
     let r = chat(&d, "frontier/denied", "hi").await.unwrap();
     assert_eq!(r.state, "error");
-    assert!(r.error.as_deref().unwrap().contains("model_not_allowed"), "{:?}", r.error);
-    assert_eq!(ex.calls.lock().unwrap().len(), before + 1, "no retry after a 403");
+    assert!(
+        r.error.as_deref().unwrap().contains("model_not_allowed"),
+        "{:?}",
+        r.error
+    );
+    assert_eq!(
+        ex.calls.lock().unwrap().len(),
+        before + 1,
+        "no retry after a 403"
+    );
     let evs = trace(&root, &r.conv);
     let end = evs.iter().find(|e| e["type"] == "run.end").unwrap();
     assert_eq!(end["reason"], "egress_denied:model_not_allowed");
@@ -308,10 +422,18 @@ async fn frontier_aliases_through_exeat_egress() {
     let r = chat(&d, "frontier/capped", "hi").await.unwrap();
     assert_eq!(r.state, "error");
     let err = r.error.unwrap();
-    assert!(err.contains("2026-12-12T08:00:00Z") && err.contains("daily_tokens") && err.contains("3600"), "{err}");
+    assert!(
+        err.contains("2026-12-12T08:00:00Z")
+            && err.contains("daily_tokens")
+            && err.contains("3600"),
+        "{err}"
+    );
     assert_eq!(ex.calls.lock().unwrap().len(), before + 1);
     let evs = trace(&root, &r.conv);
-    let note = evs.iter().find(|e| e["type"] == "message" && e["role"] == "system").unwrap();
+    let note = evs
+        .iter()
+        .find(|e| e["type"] == "message" && e["role"] == "system")
+        .unwrap();
     assert_eq!(note["reason"], "egress_cap_exceeded:daily_tokens");
     assert_eq!(note["resets_at"], "2026-12-12T08:00:00Z");
 
@@ -321,10 +443,24 @@ async fn frontier_aliases_through_exeat_egress() {
 
     // 7. model listing through GET /v1/egress/{provider}/v1/models
     let c = d.client();
-    let m = tokio::task::spawn_blocking(move || c.call("GET", "/v1/models", None).unwrap()).await.unwrap();
-    assert_eq!(m["egress"]["models"]["openai"]["models"], json!(["openai-model-a", "openai-model-b"]));
-    assert_eq!(m["egress"]["models"]["anthropic"]["models"][0], "anthropic-model-a");
-    let claude = m["aliases"].as_array().unwrap().iter().find(|a| a["alias"] == "frontier/claude").unwrap().clone();
+    let m = tokio::task::spawn_blocking(move || c.call("GET", "/v1/models", None).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        m["egress"]["models"]["openai"]["models"],
+        json!(["openai-model-a", "openai-model-b"])
+    );
+    assert_eq!(
+        m["egress"]["models"]["anthropic"]["models"][0],
+        "anthropic-model-a"
+    );
+    let claude = m["aliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["alias"] == "frontier/claude")
+        .unwrap()
+        .clone();
     assert_eq!(claude["available"], true);
     d.stop().await;
 }

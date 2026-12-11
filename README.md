@@ -1,8 +1,8 @@
 # Skipper
 
-A small agent loop and its local daemon, `skipperd`, for a Mac mini or Mac Studio. It runs on local models (Ollama, mlx_lm.server or LM Studio) and writes everything it does to plain files under `~/Skipper`. It stands alone: exeat (risky work), Hashmark (reading the files) and Almanac (memory) are optional neighbours, never requirements.
+A small agent loop and its local daemon, `skipperd`, for a Mac mini or Mac Studio. It runs on local models (Ollama, mlx_lm.server or LM Studio) and writes everything it does to plain files under `~/Skipper`. It stands alone: exeat (risky work), Hashmark (reading the files) and Musterbook (memory) are optional neighbours, never requirements.
 
-Status: v0.1 (milestones 1 to 4). Chat, plans and traces work end to end; the model can call MCP tools such as Almanac's memory, with memory writes waiting for your approval; and it can hand coding work to exeat, which runs it in a sandbox. Frontier models (Anthropic, OpenAI, xAI) work through exeat's egress, which holds the keys (M5; tested against a mock until exeat ships it). See [SPEC.md](SPEC.md).
+Status: v0.1 (milestones 1 to 4). Chat, plans and traces work end to end; the model can call MCP tools such as Musterbook's memory, with memory writes waiting for your approval; and it can hand coding work to exeat, which runs it in a sandbox. Frontier models (Anthropic, OpenAI, xAI) work through exeat's egress, which holds the keys (M5; tested against the real exeat egress code, pinned to `shipyard-media/exeat` main `bf6de4d`). See [SPEC.md](SPEC.md).
 
 "Skipper" is a working name. Nothing here is published.
 
@@ -25,7 +25,7 @@ Status: v0.1 (milestones 1 to 4). Chat, plans and traces work end to end; the mo
 ```sh
 cargo build --release      # Rust 1.85+; produces target/release/skipperd and target/release/skipper
 cargo test --workspace     # contract fixtures plus end-to-end tests against mock model, MCP and exeat servers,
-                           # and the real Almanac when ../almanac is built (or ALMANAC_BIN is set)
+                           # and the real Musterbook when ../musterbook is built (or MUSTERBOOK_BIN is set)
 ```
 
 ## Run it on your Mac
@@ -79,10 +79,10 @@ models:
   fallback: [local/coder]   # tried in order when the chosen alias can't be reached
 tools:
   mcp_servers:             # optional; started by skipperd over stdio for each run
-    almanac:  { command: "almanac", args: ["mcp"], trust: host }
+    musterbook:  { command: "musterbook", args: ["mcp"], trust: host }
     hashmark: { command: "hashmark", args: ["mcp"], trust: host }   # DMG/Homebrew Hashmark 1.0.2+
   approvals:               # optional; server.tool, server.* or * → allow | ask | deny
-    almanac.memory.write: ask        # memory writes and appends are always at least ask
+    musterbook.memory.write: ask        # memory writes and appends are always at least ask
     exeat.run: ask                   # ask before every sandbox run (default: allow)
   max_steps: 25            # model calls per run
   approval_timeout_secs: 300   # an unanswered ask is refused
@@ -105,23 +105,23 @@ models:
 
 An alias is usable only when exeat's `/v1/health` lists the `egress.v1` capability and the provider under `egress.providers` (checked on each message). Otherwise it is refused with the E1 error. If exeat refuses a call (403 `egress_denied`, for example `model_not_allowed`) or a daily cap is reached (429 `egress_cap_exceeded`, with the reset time), the run ends with that reason in the trace and is not retried. `skipper models` lists the aliases, which ones are usable now, and each provider's models.
 
-### Almanac (optional memory)
+### Musterbook (optional memory)
 
-skipperd finds Almanac only through `tools.mcp_servers` in `config.yaml`; it never looks for it on disk. Leave it out and everything works the same, with no tools offered to the model. `skipper tools` starts each `trust: host` server, lists its tools and stops it:
+skipperd finds Musterbook only through `tools.mcp_servers` in `config.yaml`; it never looks for it on disk. Leave it out and everything works the same, with no tools offered to the model. `skipper tools` starts each `trust: host` server, lists its tools and stops it:
 ```
 $ skipper tools
-{ "servers": [ { "name": "almanac", "status": "ok", "tools": ["almanac.memory.search", …] } ],
-  "memory_server": "almanac",
-  "approvals": { "almanac.memory.write": "ask", "almanac.memory.append": "ask" } }
+{ "servers": [ { "name": "musterbook", "status": "ok", "tools": ["musterbook.memory.search", …] } ],
+  "memory_server": "musterbook",
+  "approvals": { "musterbook.memory.write": "ask", "musterbook.memory.append": "ask" } }
 ```
-In a run the model sees `almanac__memory__search` and friends (OpenAI function names can't contain dots); the trace records `almanac.memory.search`. Reads go straight through. A write or append pauses the run until you answer it:
+In a run the model sees `musterbook__memory__search` and friends (OpenAI function names can't contain dots); the trace records `musterbook.memory.search`. Reads go straight through. A write or append pauses the run until you answer it:
 ```
 $ skipper chat "remember that I surf Goldenwest at 6"
-[tool] almanac.memory.search …
-[approval needed] almanac.memory.write: Surf spots
+[tool] musterbook.memory.search …
+[approval needed] musterbook.memory.write: Surf spots
   in another terminal: skipper approve tc_01…   or   skipper deny tc_01…
 ```
-Nobody answering within `approval_timeout_secs` counts as no. Skipper never approves anything itself. Every memory call is traced as `memory.read` or `memory.write` (`op: append` for appends) with Almanac's path, `mem_` id and hash, and writes carry the run id as their `source`. `skipper memory surf spots` searches memory directly.
+Nobody answering within `approval_timeout_secs` counts as no. Skipper never approves anything itself. Every memory call is traced as `memory.read` or `memory.write` (`op: append` for appends) with Musterbook's path, `mem_` id and hash, and writes carry the run id as their `source`. `skipper memory surf spots` searches memory directly.
 
 A server that is missing or broken is reported as a system message and never stops a chat.
 
@@ -152,7 +152,7 @@ curl --unix-socket "$S" http://skipper/v1/tools                                 
 curl --unix-socket "$S" http://skipper/v1/models                                        # aliases and exeat egress model lists
 curl --unix-socket "$S" http://skipper/v1/approvals                                     # waiting for you (Skipper and exeat)
 curl --unix-socket "$S" -X POST http://skipper/v1/approvals/tc_…/approve                # or /deny; ap_… goes to exeat
-curl --unix-socket "$S" "http://skipper/v1/memory/search?q=surf"                        # Almanac's memory.search
+curl --unix-socket "$S" "http://skipper/v1/memory/search?q=surf"                        # Musterbook's memory.search
 ```
 
 Events on `GET /v1/events` (filter with `?conv=` or `?run=`). The stream opens with a `: connected` comment:
@@ -160,10 +160,10 @@ Events on `GET /v1/events` (filter with `?conv=` or `?run=`). The stream opens w
 data: {"type":"run","run":{"id":"run_…","conv":"conv_…","state":"running","alias":"local/coder","plan":"plans/…md",…}}
 data: {"type":"message","conv":"conv_…","run":"run_…","role":"assistant","delta":"Hel"}
 data: {"type":"message","conv":"conv_…","run":"run_…","role":"assistant","content":"Hello."}
-data: {"type":"tool","conv":"conv_…","run":"run_…","tc":"tc_…","tool":"almanac.memory.write","state":"started"}
-data: {"type":"approval","conv":"conv_…","run":"run_…","approval":{"id":"tc_…","kind":"tool","tool":"almanac.memory.write","label":"…","state":"pending",…}}
+data: {"type":"tool","conv":"conv_…","run":"run_…","tc":"tc_…","tool":"musterbook.memory.write","state":"started"}
+data: {"type":"approval","conv":"conv_…","run":"run_…","approval":{"id":"tc_…","kind":"tool","tool":"musterbook.memory.write","label":"…","state":"pending",…}}
 data: {"type":"approval","conv":"conv_…","run":"run_…","approval":{…exeat's record, verbatim…}}
-data: {"type":"tool","conv":"conv_…","run":"run_…","tc":"tc_…","tool":"almanac.memory.write","state":"finished","ok":true,"summary":"…"}
+data: {"type":"tool","conv":"conv_…","run":"run_…","tc":"tc_…","tool":"musterbook.memory.write","state":"finished","ok":true,"summary":"…"}
 data: {"type":"run","run":{"id":"run_…","state":"success",…}}
 ```
 
@@ -184,7 +184,7 @@ data: {"type":"run","run":{"id":"run_…","state":"success",…}}
 
 ## Layout
 
-- `contract/`: JSON Schemas (`urn:skipper:schema:1:{common,trace-event,plan,session-summary,config}`) and fixtures. `common` and `plan` are copied verbatim into Almanac. `cargo test` checks that the copies, the shared definitions and the key-tripwire cases still match when an Almanac checkout is next to this repo (or at `$ALMANAC_DIR`).
+- `contract/`: JSON Schemas (`urn:skipper:schema:1:{common,trace-event,plan,session-summary,config}`) and fixtures. `common` and `plan` are copied verbatim into Musterbook. `cargo test` checks that the copies, the shared definitions and the key-tripwire cases still match when an Musterbook checkout is next to this repo (or at `$MUSTERBOOK_DIR`).
 - `crates/skipper-contract`: validators, a front matter parser, the key tripwire and `paths` (every location, in one place).
 - `crates/skipperd`: the daemon.
 - `crates/skipper-cli`: the `skipper` binary and its socket client library.

@@ -22,7 +22,7 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Session {
     pub name: String,
     pub tools: Vec<Value>,
-    /// The server's `instructions` from `initialize`, if any (Almanac sends usage rules).
+    /// The server's `instructions` from `initialize`, if any (Musterbook sends usage rules).
     pub instructions: Option<String>,
     child: Child,
     stdin: ChildStdin,
@@ -49,7 +49,15 @@ impl Session {
             .map_err(|e| format!("cannot start `{}`: {e}", server.command))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let lines = BufReader::new(child.stdout.take().ok_or("no stdout")?).lines();
-        let mut s = Self { name: name.to_string(), tools: vec![], instructions: None, child, stdin, lines, next_id: 0 };
+        let mut s = Self {
+            name: name.to_string(),
+            tools: vec![],
+            instructions: None,
+            child,
+            stdin,
+            lines,
+            next_id: 0,
+        };
         let init = s
             .request(
                 "initialize",
@@ -64,7 +72,8 @@ impl Session {
             return Err("initialize returned no protocolVersion".into());
         }
         s.instructions = init["instructions"].as_str().map(str::to_string);
-        s.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
+        s.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .await?;
         let tools = s.request("tools/list", json!({})).await?;
         s.tools = tools["tools"].as_array().cloned().unwrap_or_default();
         Ok(s)
@@ -73,14 +82,18 @@ impl Session {
     async fn send(&mut self, v: Value) -> Result<(), String> {
         let mut line = v.to_string();
         line.push('\n');
-        self.stdin.write_all(line.as_bytes()).await.map_err(|e| format!("write: {e}"))?;
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("write: {e}"))?;
         self.stdin.flush().await.map_err(|e| format!("write: {e}"))
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next_id += 1;
         let id = self.next_id;
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await?;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
         loop {
             let line = self
                 .lines
@@ -88,12 +101,17 @@ impl Session {
                 .await
                 .map_err(|e| format!("read: {e}"))?
                 .ok_or("server closed its output")?;
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
             if v["id"] != json!(id) {
                 continue; // notifications, logs, stray lines
             }
             if let Some(err) = v.get("error") {
-                return Err(format!("error: {}", err["message"].as_str().unwrap_or("unknown")));
+                return Err(format!(
+                    "error: {}",
+                    err["message"].as_str().unwrap_or("unknown")
+                ));
             }
             return Ok(v["result"].clone());
         }
@@ -101,9 +119,18 @@ impl Session {
 
     /// `tools/call`. Returns the raw MCP result (`content`, `isError`, `structuredContent?`).
     pub async fn call(&mut self, tool: &str, args: Value) -> Result<Value, String> {
-        match tokio::time::timeout(CALL_TIMEOUT, self.request("tools/call", json!({"name": tool, "arguments": args}))).await {
+        match tokio::time::timeout(
+            CALL_TIMEOUT,
+            self.request("tools/call", json!({"name": tool, "arguments": args})),
+        )
+        .await
+        {
             Ok(r) => r,
-            Err(_) => Err(format!("{}.{tool} gave no answer within {}s", self.name, CALL_TIMEOUT.as_secs())),
+            Err(_) => Err(format!(
+                "{}.{tool} gave no answer within {}s",
+                self.name,
+                CALL_TIMEOUT.as_secs()
+            )),
         }
     }
 
@@ -117,7 +144,12 @@ impl Session {
 pub fn result_text(result: &Value) -> String {
     let parts: Vec<&str> = result["content"]
         .as_array()
-        .map(|a| a.iter().filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).collect())
+        .map(|a| {
+            a.iter()
+                .filter(|c| c["type"] == "text")
+                .filter_map(|c| c["text"].as_str())
+                .collect()
+        })
         .unwrap_or_default();
     if !parts.is_empty() {
         return parts.join("\n");

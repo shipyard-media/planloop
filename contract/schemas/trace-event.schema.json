@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:skipper:schema:1:trace-event",
   "title": "Wake trace event (one line of sessions/<conv_id>/trace.jsonl)",
-  "description": "Envelope fields v, ts, conv, run, seq, type and the event type list are from the contract page. Per-type required fields are PROPOSED where the page only lists topics. Readers ignore unknown fields and treat unknown types as opaque, so unknown types validate against the envelope alone. Memory events carry the root-relative path, the mem_ id and Almanac's sha256 hash (agreed with Almanac, Dec 11).",
+  "description": "Envelope fields v, ts, conv, run, seq, type and the event type list are from the contract page. Per-type required fields are PROPOSED where the page only lists topics. Readers ignore unknown fields and treat unknown types as opaque, so unknown types validate against the envelope alone. Memory events carry the root-relative path, the mem_ id and Musterbook's sha256 hash (agreed with Musterbook, Dec 11).",
   "type": "object",
   "required": [
     "v",
@@ -453,7 +453,7 @@
               "write",
               "append"
             ],
-            "description": "Almanac's memory.append maps to memory.write with op: append."
+            "description": "Musterbook's memory.append maps to memory.write with op: append."
           },
           "source": {
             "$ref": "urn:skipper:schema:1:common#/$defs/source"

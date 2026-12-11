@@ -1,5 +1,5 @@
 //! M3/M4 end-to-end tests: tool calls in the loop, approvals a person resolves, memory events,
-//! a mock MCP server (a small sh script), the real Almanac binary when it is built next door,
+//! a mock MCP server (a small sh script), the real Musterbook binary when it is built next door,
 //! and `exeat.run` against a mock exeat daemon on a temp Unix socket.
 //! Every trace written is replayed through the contract validator.
 
@@ -94,19 +94,31 @@ async fn completions(State(st): State<ModelState>, body: Bytes) -> Response {
             "tool_calls"
         }
     };
-    chunks.push(data(json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]})));
-    chunks.push(data(json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}})));
+    chunks.push(data(
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]}),
+    ));
+    chunks.push(data(
+        json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+    ));
     chunks.push(Ok(Bytes::from("data: [DONE]\n\n")));
-    Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(stream::iter(chunks))).unwrap()
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(stream::iter(chunks)))
+        .unwrap()
 }
 
 async fn start_model() -> Model {
     let state = ModelState::default();
-    let app = Router::new().route("/v1/chat/completions", post(completions)).with_state(state.clone());
+    let app = Router::new()
+        .route("/v1/chat/completions", post(completions))
+        .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Model { base_url: format!("http://127.0.0.1:{port}/v1"), state }
+    Model {
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        state,
+    }
 }
 
 // ---------- daemon harness ----------
@@ -131,14 +143,22 @@ impl Daemon {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        Daemon { socket: sock, stop: Some(tx), handle }
+        Daemon {
+            socket: sock,
+            stop: Some(tx),
+            handle,
+        }
     }
     fn client(&self) -> Client {
         Client::new(self.socket.clone())
     }
     async fn stop(mut self) {
         let _ = self.stop.take().unwrap().send(());
-        tokio::time::timeout(Duration::from_secs(10), &mut self.handle).await.expect("shutdown hung").unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), &mut self.handle)
+            .await
+            .expect("shutdown hung")
+            .unwrap()
+            .unwrap();
     }
 }
 
@@ -151,15 +171,21 @@ fn write_config(root: &Path, model: &Model, extra: &str) {
         "schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"{}\", model: \"mock-coder\" }}\n{extra}",
         model.base_url
     );
-    assert!(skipper_contract::validate_config_yaml(&text).is_empty(), "{text}");
+    assert!(
+        skipper_contract::validate_config_yaml(&text).is_empty(),
+        "{text}"
+    );
     std::fs::write(root.join("config.yaml"), text).unwrap();
 }
 
 fn trace(root: &Path, conv: &str) -> Vec<Value> {
-    let text = std::fs::read_to_string(root.join("sessions").join(conv).join("trace.jsonl")).unwrap();
+    let text =
+        std::fs::read_to_string(root.join("sessions").join(conv).join("trace.jsonl")).unwrap();
     let v = validate_trace_replay(&text);
     assert!(v.is_empty(), "invalid trace: {v:?}\n{text}");
-    text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }
 
 fn of_type<'a>(evs: &'a [Value], ty: &str) -> Vec<&'a Value> {
@@ -180,7 +206,8 @@ fn approver(c: Client, decisions: Vec<bool>) -> std::thread::JoinHandle<Vec<Valu
             };
             let id = pending["id"].as_str().unwrap().to_string();
             let verb = if d { "approve" } else { "deny" };
-            c.call("POST", &format!("/v1/approvals/{id}/{verb}"), None).unwrap();
+            c.call("POST", &format!("/v1/approvals/{id}/{verb}"), None)
+                .unwrap();
             seen.push(pending);
         }
         seen
@@ -189,7 +216,7 @@ fn approver(c: Client, decisions: Vec<bool>) -> std::thread::JoinHandle<Vec<Valu
 
 // ---------- mock MCP server (sh) ----------
 
-/// Answers initialize, tools/list and tools/call for four Almanac-shaped tools, and logs
+/// Answers initialize, tools/list and tools/call for four Musterbook-shaped tools, and logs
 /// every tool name it is asked to run to $1.
 const MOCK_MCP: &str = r#"#!/bin/sh
 log="$1"
@@ -218,7 +245,11 @@ fn mock_mcp(root: &Path) -> (PathBuf, PathBuf) {
 }
 
 fn mcp_log(log: &Path) -> Vec<String> {
-    std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_string).collect()
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 // ---------- M4 tests ----------
@@ -230,7 +261,7 @@ async fn tools_run_in_the_loop_with_approvals_and_memory_events() {
     let model = start_model().await;
     let (script, log) = mock_mcp(&root);
     write_config(&root, &model, &format!(
-        "tools:\n  mcp_servers:\n    almanac: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
         script.display(), log.display()
     ));
     let d = Daemon::start(&root).await;
@@ -238,24 +269,47 @@ async fn tools_run_in_the_loop_with_approvals_and_memory_events() {
     // discovery shows live tools and which ones need a person
     let c = d.client();
     let t = blocking(move || c.call("GET", "/v1/tools", None).unwrap()).await;
-    assert_eq!(t["memory_server"], "almanac");
-    assert_eq!(t["servers"][0]["tools"], json!(["almanac.memory.search", "almanac.memory.read", "almanac.memory.write", "almanac.memory.append"]));
-    assert_eq!(t["approvals"], json!({"almanac.memory.write": "ask", "almanac.memory.append": "ask"}));
+    assert_eq!(t["memory_server"], "musterbook");
+    assert_eq!(
+        t["servers"][0]["tools"],
+        json!([
+            "musterbook.memory.search",
+            "musterbook.memory.read",
+            "musterbook.memory.write",
+            "musterbook.memory.append"
+        ])
+    );
+    assert_eq!(
+        t["approvals"],
+        json!({"musterbook.memory.write": "ask", "musterbook.memory.append": "ask"})
+    );
 
-    model.push(call("almanac__memory__search", json!({"query": "surf"})));
-    model.push(call("almanac__memory__write", json!({"title": "Surf", "body": "Goldenwest at 6 AM"})));
-    model.push(call("almanac__memory__append", json!({"path": "memory/surf.md", "text": "Also Bolsa Chica"})));
-    model.push(Turn::Text("Saved one note; the second change was declined."));
+    model.push(call("musterbook__memory__search", json!({"query": "surf"})));
+    model.push(call(
+        "musterbook__memory__write",
+        json!({"title": "Surf", "body": "Goldenwest at 6 AM"}),
+    ));
+    model.push(call(
+        "musterbook__memory__append",
+        json!({"path": "memory/surf.md", "text": "Also Bolsa Chica"}),
+    ));
+    model.push(Turn::Text(
+        "Saved one note; the second change was declined.",
+    ));
 
     let person = approver(d.client(), vec![true, false]);
     let c = d.client();
-    let r = blocking(move || c.chat(None, None, "remember my surf spots", |_| {}).unwrap()).await;
+    let r = blocking(move || {
+        c.chat(None, None, "remember my surf spots", |_| {})
+            .unwrap()
+    })
+    .await;
     let asked = person.join().unwrap();
     assert_eq!(r.state, "success", "{:?}", r.error);
     assert_eq!(r.content, "Saved one note; the second change was declined.");
-    assert_eq!(asked[0]["tool"], "almanac.memory.write");
-    assert_eq!(asked[0]["label"], "almanac.memory.write: Surf");
-    assert_eq!(asked[1]["tool"], "almanac.memory.append");
+    assert_eq!(asked[0]["tool"], "musterbook.memory.write");
+    assert_eq!(asked[0]["label"], "musterbook.memory.write: Surf");
+    assert_eq!(asked[1]["tool"], "musterbook.memory.append");
 
     // the denied append never reached the server
     // the write's result carried its id, so no extra read; the denied append never ran
@@ -264,13 +318,36 @@ async fn tools_run_in_the_loop_with_approvals_and_memory_events() {
     let evs = trace(&root, &r.conv);
     let calls = of_type(&evs, "tool.call");
     assert_eq!(calls.len(), 3);
-    assert_eq!(calls[1]["args"]["source"], json!(r.run), "memory writes carry the run as source");
+    assert_eq!(
+        calls[1]["args"]["source"],
+        json!(r.run),
+        "memory writes carry the run as source"
+    );
     let results = of_type(&evs, "tool.result");
-    assert_eq!(results.iter().map(|e| e["ok"].as_bool().unwrap()).collect::<Vec<_>>(), [true, true, false]);
-    assert!(results[2]["summary"].as_str().unwrap().contains("denied"), "{}", results[2]);
+    assert_eq!(
+        results
+            .iter()
+            .map(|e| e["ok"].as_bool().unwrap())
+            .collect::<Vec<_>>(),
+        [true, true, false]
+    );
+    assert!(
+        results[2]["summary"].as_str().unwrap().contains("denied"),
+        "{}",
+        results[2]
+    );
     let resolved = of_type(&evs, "approval.resolved");
-    assert_eq!(resolved.iter().map(|e| e["state"].as_str().unwrap()).collect::<Vec<_>>(), ["approved", "denied"]);
-    assert_eq!(of_type(&evs, "approval.requested")[0]["approval"], calls[1]["tc"]);
+    assert_eq!(
+        resolved
+            .iter()
+            .map(|e| e["state"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["approved", "denied"]
+    );
+    assert_eq!(
+        of_type(&evs, "approval.requested")[0]["approval"],
+        calls[1]["tc"]
+    );
     let writes = of_type(&evs, "memory.write");
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0]["mem"], "mem_01JF8Q2K7Z3N4P5Q6R7S8T9V0W");
@@ -283,24 +360,49 @@ async fn tools_run_in_the_loop_with_approvals_and_memory_events() {
     let reqs = model.requests();
     assert_eq!(reqs.len(), 4);
     assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 4);
-    assert!(reqs[0]["messages"][0]["content"].as_str().unwrap().contains("MOCK-INSTRUCTIONS"));
+    assert!(reqs[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("MOCK-INSTRUCTIONS"));
     let msgs = reqs[1]["messages"].as_array().unwrap();
     let tool_msg = msgs.iter().find(|m| m["role"] == "tool").unwrap();
     assert!(tool_msg["content"].as_str().unwrap().contains("Goldenwest"));
-    let asst = msgs.iter().find(|m| m["role"] == "assistant" && m.get("tool_calls").is_some()).unwrap();
+    let asst = msgs
+        .iter()
+        .find(|m| m["role"] == "assistant" && m.get("tool_calls").is_some())
+        .unwrap();
     assert_eq!(asst["tool_calls"][0]["id"], tool_msg["tool_call_id"]);
-    assert_eq!(asst["tool_calls"][0]["function"]["name"], "almanac__memory__search");
-    let last = reqs[3]["messages"].as_array().unwrap().last().unwrap().clone();
-    assert!(last["content"].as_str().unwrap().contains("did not approve"), "{last}");
+    assert_eq!(
+        asst["tool_calls"][0]["function"]["name"],
+        "musterbook__memory__search"
+    );
+    let last = reqs[3]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert!(
+        last["content"]
+            .as_str()
+            .unwrap()
+            .contains("did not approve"),
+        "{last}"
+    );
 
     // summary counts the tools
-    let summary = std::fs::read_to_string(root.join("sessions").join(&r.conv).join("summary.md")).unwrap();
+    let summary =
+        std::fs::read_to_string(root.join("sessions").join(&r.conv).join("summary.md")).unwrap();
     assert!(summary.contains("tool_calls: 3"), "{summary}");
 
     // memory search pass-through
     let c = d.client();
-    let s = blocking(move || c.call("GET", "/v1/memory/search?q=surf+spots", None).unwrap()).await;
-    assert_eq!(s["server"], "almanac");
+    let s = blocking(move || {
+        c.call("GET", "/v1/memory/search?q=surf+spots", None)
+            .unwrap()
+    })
+    .await;
+    assert_eq!(s["server"], "musterbook");
     d.stop().await;
 }
 
@@ -311,12 +413,18 @@ async fn append_without_id_is_traced_as_memory_write_op_append() {
     let model = start_model().await;
     let (script, log) = mock_mcp(&root);
     write_config(&root, &model, &format!(
-        "tools:\n  mcp_servers:\n    almanac: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
         script.display(), log.display()
     ));
     let d = Daemon::start(&root).await;
-    model.push(call("almanac__memory__append", json!({"path": "memory/surf.md", "text": "Bolsa"})));
-    model.push(call("almanac__memory__read", json!({"path": "memory/surf.md"})));
+    model.push(call(
+        "musterbook__memory__append",
+        json!({"path": "memory/surf.md", "text": "Bolsa"}),
+    ));
+    model.push(call(
+        "musterbook__memory__read",
+        json!({"path": "memory/surf.md"}),
+    ));
     let person = approver(d.client(), vec![true]);
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "add Bolsa", |_| {}).unwrap()).await;
@@ -342,20 +450,33 @@ async fn unanswered_ask_expires_and_config_can_deny() {
     let model = start_model().await;
     let (script, log) = mock_mcp(&root);
     write_config(&root, &model, &format!(
-        "tools:\n  mcp_servers:\n    almanac: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n  approvals:\n    almanac.memory.write: allow\n    almanac.memory.read: deny\n  approval_timeout_secs: 1\n",
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n  approvals:\n    musterbook.memory.write: allow\n    musterbook.memory.read: deny\n  approval_timeout_secs: 1\n",
         script.display(), log.display()
     ));
     let d = Daemon::start(&root).await;
     // `allow` cannot loosen a built-in ask; nobody answers, so it expires
-    model.push(call("almanac__memory__write", json!({"title": "x", "body": "y"})));
+    model.push(call(
+        "musterbook__memory__write",
+        json!({"title": "x", "body": "y"}),
+    ));
     // a denied tool is not offered; if the model calls it anyway it is refused
-    model.push(call("almanac__memory__read", json!({"path": "memory/x.md"})));
+    model.push(call(
+        "musterbook__memory__read",
+        json!({"path": "memory/x.md"}),
+    ));
     model.push(call("no_such_tool", json!({})));
-    model.push(Turn::Calls(vec![("almanac__memory__search".into(), "{not json".into())]));
+    model.push(Turn::Calls(vec![(
+        "musterbook__memory__search".into(),
+        "{not json".into(),
+    )]));
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "try things", |_| {}).unwrap()).await;
     assert_eq!(r.state, "success");
-    assert!(mcp_log(&log).is_empty(), "nothing reached the server: {:?}", mcp_log(&log));
+    assert!(
+        mcp_log(&log).is_empty(),
+        "nothing reached the server: {:?}",
+        mcp_log(&log)
+    );
     let evs = trace(&root, &r.conv);
     let res = of_type(&evs, "approval.resolved");
     assert_eq!(res[0]["state"], "expired");
@@ -364,8 +485,16 @@ async fn unanswered_ask_expires_and_config_can_deny() {
     // tool are refused before a tool.call (they are not tools the model was given)
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|r| r["ok"] == false));
-    let tools_offered: Vec<String> = model.requests()[0]["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
-    assert!(!tools_offered.contains(&"almanac__memory__read".to_string()), "{tools_offered:?}");
+    let tools_offered: Vec<String> = model.requests()[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !tools_offered.contains(&"musterbook__memory__read".to_string()),
+        "{tools_offered:?}"
+    );
     d.stop().await;
 }
 
@@ -376,10 +505,13 @@ async fn max_steps_stops_a_tool_loop() {
     let model = start_model().await;
     let (script, log) = mock_mcp(&root);
     write_config(&root, &model, &format!(
-        "tools:\n  mcp_servers:\n    almanac: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n  max_steps: 3\n",
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n  max_steps: 3\n",
         script.display(), log.display()
     ));
-    *model.state.forever.lock().unwrap() = Some(("almanac__memory__search".into(), json!({"query":"again"}).to_string()));
+    *model.state.forever.lock().unwrap() = Some((
+        "musterbook__memory__search".into(),
+        json!({"query":"again"}).to_string(),
+    ));
     let d = Daemon::start(&root).await;
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "loop forever", |_| {}).unwrap()).await;
@@ -404,39 +536,53 @@ async fn no_tools_configured_sends_no_tools() {
     d.stop().await;
 }
 
-/// The real Almanac (`almanac mcp`, 7 tools) built in a sibling checkout. Skips when absent.
+/// The real Musterbook (`musterbook mcp`, 7 tools) built in a sibling checkout. Skips when absent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn real_almanac_write_search_read() {
+async fn real_musterbook_write_search_read() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let candidates = [
-        std::env::var_os("ALMANAC_BIN").map(PathBuf::from),
-        Some(manifest.join("../../../almanac/target/release/almanac")),
-        Some(manifest.join("../../../almanac/target/debug/almanac")),
+        std::env::var_os("MUSTERBOOK_BIN").map(PathBuf::from),
+        Some(manifest.join("../../../musterbook/target/release/musterbook")),
+        Some(manifest.join("../../../musterbook/target/debug/musterbook")),
     ];
     let Some(bin) = candidates.into_iter().flatten().find(|p| p.exists()) else {
-        eprintln!("skipping: no almanac binary (set ALMANAC_BIN or build ../almanac)");
+        eprintln!("skipping: no musterbook binary (set MUSTERBOOK_BIN or build ../musterbook)");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("skipper");
-    let alm = dir.path().join("almanac");
+    let alm = dir.path().join("musterbook");
     std::fs::create_dir_all(&root).unwrap();
-    let ok = std::process::Command::new(&bin).arg("--root").arg(&alm).arg("init").output().unwrap();
+    let ok = std::process::Command::new(&bin)
+        .arg("--root")
+        .arg(&alm)
+        .arg("init")
+        .output()
+        .unwrap();
     assert!(ok.status.success(), "{ok:?}");
     let model = start_model().await;
     write_config(&root, &model, &format!(
-        "tools:\n  mcp_servers:\n    almanac: {{ command: \"{}\", args: [\"--root\", \"{}\", \"mcp\"], trust: host }}\n",
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"--root\", \"{}\", \"mcp\"], trust: host }}\n",
         bin.display(), alm.display()
     ));
     let d = Daemon::start(&root).await;
     let c = d.client();
     let t = blocking(move || c.call("GET", "/v1/tools", None).unwrap()).await;
     assert_eq!(t["servers"][0]["tools"].as_array().unwrap().len(), 7, "{t}");
-    assert_eq!(t["memory_server"], "almanac");
+    assert_eq!(t["memory_server"], "musterbook");
 
-    model.push(call("almanac__memory__write", json!({"title": "Surf spots", "body": "Todd surfs Goldenwest at 6 AM.", "tags": ["surf"]})));
-    model.push(call("almanac__memory__search", json!({"query": "Goldenwest"})));
-    model.push(call("almanac__memory__read", json!({"path": "surf-spots.md"})));
+    model.push(call(
+        "musterbook__memory__write",
+        json!({"title": "Surf spots", "body": "Todd surfs Goldenwest at 6 AM.", "tags": ["surf"]}),
+    ));
+    model.push(call(
+        "musterbook__memory__search",
+        json!({"query": "Goldenwest"}),
+    ));
+    model.push(call(
+        "musterbook__memory__read",
+        json!({"path": "surf-spots.md"}),
+    ));
     model.push(Turn::Text("Noted."));
     let person = approver(d.client(), vec![true]);
     let c = d.client();
@@ -445,16 +591,33 @@ async fn real_almanac_write_search_read() {
     assert_eq!(r.state, "success");
     let evs = trace(&root, &r.conv);
     let results = of_type(&evs, "tool.result");
-    assert!(results.iter().take(2).all(|e| e["ok"] == true), "{results:?}");
+    assert!(
+        results.iter().take(2).all(|e| e["ok"] == true),
+        "{results:?}"
+    );
     let w = of_type(&evs, "memory.write");
     assert_eq!(w.len(), 1, "{evs:#?}");
     assert!(w[0]["mem"].as_str().unwrap().starts_with("mem_"));
     assert_eq!(w[0]["source"], json!(r.run));
     let reqs = model.requests();
-    let search = reqs[2]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap().clone();
-    assert!(search["content"].as_str().unwrap().contains("Goldenwest"), "{search}");
-    // the note is on disk in Almanac's root, with the run as its source
-    let note = std::fs::read_dir(alm.join("memory")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "md")).unwrap();
+    let search = reqs[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()
+        .clone();
+    assert!(
+        search["content"].as_str().unwrap().contains("Goldenwest"),
+        "{search}"
+    );
+    // the note is on disk in Musterbook's root, with the run as its source
+    let note = std::fs::read_dir(alm.join("memory"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().is_some_and(|x| x == "md"))
+        .unwrap();
     let text = std::fs::read_to_string(note.path()).unwrap();
     assert!(text.contains(&r.run), "{text}");
     assert_eq!(results[2]["ok"], true, "{:?}", results[2]);
@@ -462,9 +625,17 @@ async fn real_almanac_write_search_read() {
     assert_eq!(rd.len(), 1);
     assert_eq!(rd[0]["mem"], w[0]["mem"]);
     assert_eq!(rd[0]["hash"], w[0]["hash"]);
-    assert!(rd[0]["path"].as_str().unwrap().starts_with("memory/"), "root-relative: {}", rd[0]);
+    assert!(
+        rd[0]["path"].as_str().unwrap().starts_with("memory/"),
+        "root-relative: {}",
+        rd[0]
+    );
     let c = d.client();
-    let s = blocking(move || c.call("GET", "/v1/memory/search?q=Goldenwest", None).unwrap()).await;
+    let s = blocking(move || {
+        c.call("GET", "/v1/memory/search?q=Goldenwest", None)
+            .unwrap()
+    })
+    .await;
     assert!(s["result"]["count"].as_u64().unwrap() >= 1, "{s}");
     d.stop().await;
 }
@@ -488,7 +659,9 @@ async fn x_runs(State(st): State<ExeatState>, body: Bytes) -> Response {
     let v: Value = serde_json::from_slice(&body).unwrap();
     st.runs.lock().unwrap().push(v.clone());
     let id = format!("sbx_t{}", st.runs.lock().unwrap().len());
-    st.sessions.lock().unwrap().push(json!({"id": id, "status": "running", "agent": v["agent"], "log_path": "/never/read.log"}));
+    st.sessions.lock().unwrap().push(
+        json!({"id": id, "status": "running", "agent": v["agent"], "log_path": "/never/read.log"}),
+    );
     let mode = *st.mode.lock().unwrap();
     let with_sbx = *st.send_sandbox.lock().unwrap();
     let st2 = st.clone();
@@ -500,9 +673,15 @@ async fn x_runs(State(st): State<ExeatState>, body: Bytes) -> Response {
         if with_sbx {
             ap["sandbox"] = json!(id2);
         }
-        let _ = st2.tx.send(json!({"type":"audit","event":{"decision":"allow","host":"github.com"}}));
-        let _ = st2.tx.send(json!({"type":"approval","approval": other.clone()}));
-        let _ = st2.tx.send(json!({"type":"approval","approval": ap.clone()}));
+        let _ = st2
+            .tx
+            .send(json!({"type":"audit","event":{"decision":"allow","host":"github.com"}}));
+        let _ = st2
+            .tx
+            .send(json!({"type":"approval","approval": other.clone()}));
+        let _ = st2
+            .tx
+            .send(json!({"type":"approval","approval": ap.clone()}));
         if mode == "hang" {
             return;
         }
@@ -527,12 +706,18 @@ async fn x_events(State(st): State<ExeatState>) -> Response {
     let rx = st.tx.subscribe();
     let s = stream::unfold(rx, |mut rx| async move {
         match rx.recv().await {
-            Ok(v) => Some((Ok::<_, Infallible>(Bytes::from(format!("data: {v}\n\n"))), rx)),
+            Ok(v) => Some((
+                Ok::<_, Infallible>(Bytes::from(format!("data: {v}\n\n"))),
+                rx,
+            )),
             Err(_) => None,
         }
     });
     let hello = stream::once(async { Ok::<_, Infallible>(Bytes::from(": keepalive\n\n")) });
-    Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(futures_util::StreamExt::chain(hello, s))).unwrap()
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(futures_util::StreamExt::chain(hello, s)))
+        .unwrap()
 }
 
 async fn x_sessions(State(st): State<ExeatState>) -> Response {
@@ -550,11 +735,22 @@ async fn x_stop(State(st): State<ExeatState>, AxPath(id): AxPath<String>) -> Res
     axum::Json(json!({"ok": true})).into_response()
 }
 
-async fn x_log(State(st): State<ExeatState>, AxPath(_id): AxPath<String>, RawQuery(q): RawQuery) -> Response {
+async fn x_log(
+    State(st): State<ExeatState>,
+    AxPath(_id): AxPath<String>,
+    RawQuery(q): RawQuery,
+) -> Response {
     if !*st.log_route.lock().unwrap() {
-        return (StatusCode::NOT_FOUND, axum::Json(json!({"error":"no such route"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error":"no such route"})),
+        )
+            .into_response();
     }
-    assert!(q.unwrap_or_default().starts_with("tail_bytes="), "always asks for a tail");
+    assert!(
+        q.unwrap_or_default().starts_with("tail_bytes="),
+        "always asks for a tail"
+    );
     Response::builder()
         .header("content-type", "text/plain; charset=utf-8")
         .header("x-exeat-truncated", "true")
@@ -566,9 +762,13 @@ async fn x_approvals() -> Response {
     axum::Json(json!({"approvals": [{"id":"ap_aa11","session_id":"ses_123","label":"git push","state":"pending"}]})).into_response()
 }
 
-async fn x_decide(State(st): State<ExeatState>, AxPath((id, verb)): AxPath<(String, String)>) -> Response {
+async fn x_decide(
+    State(st): State<ExeatState>,
+    AxPath((id, verb)): AxPath<(String, String)>,
+) -> Response {
     st.approved.lock().unwrap().push(format!("{id}/{verb}"));
-    axum::Json(json!({"id": id, "state": if verb == "approve" { "approved" } else { "denied" }})).into_response()
+    axum::Json(json!({"id": id, "state": if verb == "approve" { "approved" } else { "denied" }}))
+        .into_response()
 }
 
 async fn start_exeat(sock: &Path) -> ExeatState {
@@ -611,7 +811,11 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     let ex = start_exeat(&sock).await;
     std::env::set_var("EXEAT_SOCKET", &sock);
     let model = start_model().await;
-    write_config(&root, &model, &format!("exeat:\n  projects: [\"{}\"]\n", project.display()));
+    write_config(
+        &root,
+        &model,
+        &format!("exeat:\n  projects: [\"{}\"]\n", project.display()),
+    );
     let d = Daemon::start(&root).await;
 
     let c = d.client();
@@ -621,7 +825,10 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     assert_eq!(t["servers"][0]["tools"], json!(["exeat.run"]));
 
     // 1. a run with an exeat approval (no sandbox field yet) and the log route
-    model.push(call("exeat__run", json!({"agent": "claude", "task": "Fix the failing tests", "project": project})));
+    model.push(call(
+        "exeat__run",
+        json!({"agent": "claude", "task": "Fix the failing tests", "project": project}),
+    ));
     model.push(Turn::Text("Tests pass."));
     let c = d.client();
     let seen: Arc<Mutex<Vec<Value>>> = Default::default();
@@ -641,7 +848,8 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
             }
         });
         std::thread::sleep(Duration::from_millis(100));
-        c.chat(Some(&conv), None, "fix the tests in app", |_| {}).unwrap()
+        c.chat(Some(&conv), None, "fix the tests in app", |_| {})
+            .unwrap()
     })
     .await;
     assert_eq!(r.state, "success", "{:?}", r.error);
@@ -653,7 +861,11 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     assert_eq!(runs[0]["project"], json!(project.canonicalize().unwrap()));
     let evs = trace(&root, &r.conv);
     let req = of_type(&evs, "approval.requested");
-    assert_eq!(req.len(), 1, "the approval for another sandbox is ignored: {req:?}");
+    assert_eq!(
+        req.len(),
+        1,
+        "the approval for another sandbox is ignored: {req:?}"
+    );
     assert_eq!(req[0]["approval"], "ap_b55ede4be63b");
     assert_eq!(req[0]["sandbox"], "sbx_t1");
     assert_eq!(of_type(&evs, "approval.resolved")[0]["state"], "approved");
@@ -661,60 +873,140 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     assert_eq!(res["ok"], true);
     assert_eq!(res["sandbox"], "sbx_t1");
     assert_eq!(res["exit_code"], 0);
-    assert!(res["summary"].as_str().unwrap().contains("LOG-TAIL: all tests pass"), "{res}");
-    let fed = model.requests()[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
-    assert!(fed.contains("untrusted") && fed.contains("Only the end") && fed.contains("compiling\n") && !fed.contains('\u{1b}'), "{fed}");
+    assert!(
+        res["summary"]
+            .as_str()
+            .unwrap()
+            .contains("LOG-TAIL: all tests pass"),
+        "{res}"
+    );
+    let fed = model.requests()[1]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        fed.contains("untrusted")
+            && fed.contains("Only the end")
+            && fed.contains("compiling\n")
+            && !fed.contains('\u{1b}'),
+        "{fed}"
+    );
     std::thread::sleep(Duration::from_millis(200));
-    let forwarded: Vec<Value> = seen.lock().unwrap().iter().filter(|e| e["type"] == "approval").cloned().collect();
-    assert!(forwarded.iter().any(|e| e["approval"]["id"] == "ap_b55ede4be63b" && e["approval"]["push"]["branch"] == "main"), "verbatim: {forwarded:?}");
-    assert!(!forwarded.iter().any(|e| e["approval"]["id"] == "ap_00ff00ff"));
+    let forwarded: Vec<Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "approval")
+        .cloned()
+        .collect();
+    assert!(
+        forwarded
+            .iter()
+            .any(|e| e["approval"]["id"] == "ap_b55ede4be63b"
+                && e["approval"]["push"]["branch"] == "main"),
+        "verbatim: {forwarded:?}"
+    );
+    assert!(!forwarded
+        .iter()
+        .any(|e| e["approval"]["id"] == "ap_00ff00ff"));
 
     // 2. a project outside the allow-list never reaches exeat; neither does a bad task
-    model.push(call("exeat__run", json!({"agent": "claude", "task": "rm it", "project": elsewhere})));
-    model.push(call("exeat__run", json!({"agent": "claude", "task": "--help", "project": project})));
+    model.push(call(
+        "exeat__run",
+        json!({"agent": "claude", "task": "rm it", "project": elsewhere}),
+    ));
+    model.push(call(
+        "exeat__run",
+        json!({"agent": "claude", "task": "--help", "project": project}),
+    ));
     let c = d.client();
-    let r = blocking(move || c.chat(None, None, "do something elsewhere", |_| {}).unwrap()).await;
+    let r = blocking(move || {
+        c.chat(None, None, "do something elsewhere", |_| {})
+            .unwrap()
+    })
+    .await;
     assert_eq!(r.state, "success");
     assert_eq!(ex.runs.lock().unwrap().len(), 1);
     let evs = trace(&root, &r.conv);
     let res = of_type(&evs, "tool.result");
-    assert!(res[0]["summary"].as_str().unwrap().contains("not in exeat.projects"), "{:?}", res[0]);
-    assert!(res[1]["summary"].as_str().unwrap().contains("start with"), "{:?}", res[1]);
+    assert!(
+        res[0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("not in exeat.projects"),
+        "{:?}",
+        res[0]
+    );
+    assert!(
+        res[1]["summary"].as_str().unwrap().contains("start with"),
+        "{:?}",
+        res[1]
+    );
 
     // 3. no log route: fall back to last_line; sandbox field present links the approval
     *ex.log_route.lock().unwrap() = false;
     *ex.send_sandbox.lock().unwrap() = true;
-    model.push(call("exeat__run", json!({"agent": "codex", "task": "Run the tests", "project": project})));
+    model.push(call(
+        "exeat__run",
+        json!({"agent": "codex", "task": "Run the tests", "project": project}),
+    ));
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "run tests", |_| {}).unwrap()).await;
     assert_eq!(r.state, "success");
     let evs = trace(&root, &r.conv);
     let res = of_type(&evs, "tool.result")[0];
-    assert!(res["summary"].as_str().unwrap().contains("LAST-LINE: 42 passed"), "{res}");
+    assert!(
+        res["summary"]
+            .as_str()
+            .unwrap()
+            .contains("LAST-LINE: 42 passed"),
+        "{res}"
+    );
     assert_eq!(of_type(&evs, "approval.requested")[0]["sandbox"], "sbx_t2");
 
     // 4. cancelling the Skipper run stops the sandbox; the open approval is closed
     *ex.mode.lock().unwrap() = "hang";
-    model.push(call("exeat__run", json!({"agent": "claude", "task": "Long job", "project": project})));
+    model.push(call(
+        "exeat__run",
+        json!({"agent": "claude", "task": "Long job", "project": project}),
+    ));
     let c = d.client();
     let conv = blocking(move || c.create_conversation().unwrap()).await;
     let c = d.client();
     let conv2 = conv.clone();
-    let chat = tokio::task::spawn_blocking(move || c.chat(Some(&conv2), None, "long job", |_| {}).unwrap());
+    let chat = tokio::task::spawn_blocking(move || {
+        c.chat(Some(&conv2), None, "long job", |_| {}).unwrap()
+    });
     let mut run_id = String::new();
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if ex.runs.lock().unwrap().len() == 3 {
             let c = d.client();
             let v = blocking(move || c.call("GET", "/v1/conversations", None).unwrap()).await;
-            run_id = v["conversations"].as_array().unwrap().iter().find(|x| x["id"] == json!(conv)).unwrap()["active_run"].as_str().unwrap().to_string();
+            run_id = v["conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == json!(conv))
+                .unwrap()["active_run"]
+                .as_str()
+                .unwrap()
+                .to_string();
             break;
         }
     }
     tokio::time::sleep(Duration::from_millis(400)).await; // let the approval arrive
     let c = d.client();
     let rid = run_id.clone();
-    blocking(move || c.call("POST", &format!("/v1/runs/{rid}/cancel"), None).unwrap()).await;
+    blocking(move || {
+        c.call("POST", &format!("/v1/runs/{rid}/cancel"), None)
+            .unwrap()
+    })
+    .await;
     let r = chat.await.unwrap();
     assert_eq!(r.state, "cancelled");
     assert_eq!(ex.stops.lock().unwrap().as_slice(), ["sbx_t3"]);
@@ -722,7 +1014,10 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     assert_eq!(of_type(&evs, "approval.resolved")[0]["state"], "expired");
     let res = of_type(&evs, "tool.result")[0];
     assert_eq!(res["ok"], false);
-    assert!(res["summary"].as_str().unwrap().contains("cancelled"), "{res}");
+    assert!(
+        res["summary"].as_str().unwrap().contains("cancelled"),
+        "{res}"
+    );
 
     // 5. approvals: list includes exeat's; a person's decision on ap_ goes to exeat's route
     let c = d.client();
@@ -732,7 +1027,11 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     blocking(move || c.call("POST", "/v1/approvals/ap_aa11/deny", None).unwrap()).await;
     assert_eq!(ex.approved.lock().unwrap().as_slice(), ["ap_aa11/deny"]);
     let c = d.client();
-    let e = blocking(move || c.call("POST", "/v1/approvals/tc_nothing/approve", None).unwrap_err()).await;
+    let e = blocking(move || {
+        c.call("POST", "/v1/approvals/tc_nothing/approve", None)
+            .unwrap_err()
+    })
+    .await;
     assert!(e.contains("no pending approval"), "{e}");
     d.stop().await;
 }
@@ -746,8 +1045,8 @@ async fn restart_closes_open_tool_calls_and_approvals() {
     let h = format!(r#""v":1,"conv":"{conv}","run":"run_01JF8QBBBB""#);
     let text = format!(
         "{{{h},\"ts\":\"2026-12-11T14:00:00.000-08:00\",\"seq\":1,\"type\":\"run.start\",\"alias\":\"local/coder\",\"plan\":\"plans/x.md\"}}\n\
-         {{{h},\"ts\":\"2026-12-11T14:00:01.000-08:00\",\"seq\":2,\"type\":\"tool.call\",\"tc\":\"tc_01JF8QCCCC\",\"tool\":\"almanac.memory.write\",\"args\":{{}}}}\n\
-         {{{h},\"ts\":\"2026-12-11T14:00:01.100-08:00\",\"seq\":3,\"type\":\"approval.requested\",\"approval\":\"tc_01JF8QCCCC\",\"tc\":\"tc_01JF8QCCCC\",\"label\":\"almanac.memory.write\"}}\n"
+         {{{h},\"ts\":\"2026-12-11T14:00:01.000-08:00\",\"seq\":2,\"type\":\"tool.call\",\"tc\":\"tc_01JF8QCCCC\",\"tool\":\"musterbook.memory.write\",\"args\":{{}}}}\n\
+         {{{h},\"ts\":\"2026-12-11T14:00:01.100-08:00\",\"seq\":3,\"type\":\"approval.requested\",\"approval\":\"tc_01JF8QCCCC\",\"tc\":\"tc_01JF8QCCCC\",\"label\":\"musterbook.memory.write\"}}\n"
     );
     std::fs::write(root.join("sessions").join(conv).join("trace.jsonl"), text).unwrap();
     let model = start_model().await;
@@ -755,6 +1054,17 @@ async fn restart_closes_open_tool_calls_and_approvals() {
     let d = Daemon::start(root).await;
     let evs = trace(root, conv);
     let tys: Vec<&str> = evs.iter().map(|e| e["type"].as_str().unwrap()).collect();
-    assert_eq!(tys, ["run.start", "tool.call", "approval.requested", "approval.resolved", "tool.result", "message", "run.end"]);
+    assert_eq!(
+        tys,
+        [
+            "run.start",
+            "tool.call",
+            "approval.requested",
+            "approval.resolved",
+            "tool.result",
+            "message",
+            "run.end"
+        ]
+    );
     d.stop().await;
 }

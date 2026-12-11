@@ -41,7 +41,10 @@ pub enum Policy {
 /// Tools that always need a person, whatever config.yaml says (config can only tighten these).
 pub fn builtin_ask(tool: &str) -> bool {
     let t = tool.split_once('.').map(|(_, t)| t).unwrap_or(tool);
-    matches!(t, "memory.write" | "memory.append" | "export_html" | "export_pdf" | "open_in_hashmark")
+    matches!(
+        t,
+        "memory.write" | "memory.append" | "export_html" | "export_pdf" | "open_in_hashmark"
+    )
 }
 
 fn parse_policy(s: &str) -> Option<Policy> {
@@ -56,7 +59,7 @@ fn parse_policy(s: &str) -> Option<Policy> {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Tools {
     /// MCP servers by name. The name is the server part of `server.tool` (for example
-    /// `almanac` in `almanac.memory.search`). This is the only way skipperd finds Almanac.
+    /// `musterbook` in `musterbook.memory.search`). This is the only way skipperd finds Musterbook.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServer>,
     /// `server.tool`, `server.*` or `*` to `allow | ask | deny`. The most specific key wins.
@@ -90,7 +93,11 @@ impl Tools {
         self.max_steps.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 200)
     }
     pub fn approval_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.approval_timeout_secs.unwrap_or(DEFAULT_APPROVAL_TIMEOUT_SECS).clamp(1, 86_400))
+        std::time::Duration::from_secs(
+            self.approval_timeout_secs
+                .unwrap_or(DEFAULT_APPROVAL_TIMEOUT_SECS)
+                .clamp(1, 86_400),
+        )
     }
 }
 
@@ -168,14 +175,21 @@ impl Alias {
 pub fn load(path: &Path) -> Result<Config, String> {
     let text = std::fs::read_to_string(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            format!("no config.yaml at {}; run `skipper init` to write one", path.display())
+            format!(
+                "no config.yaml at {}; run `skipper init` to write one",
+                path.display()
+            )
         } else {
             format!("cannot read {}: {e}", path.display())
         }
     })?;
     let problems = skipper_contract::validate_config_yaml(&text);
     if !problems.is_empty() {
-        return Err(format!("{} is invalid: {}", path.display(), problems.join("; ")));
+        return Err(format!(
+            "{} is invalid: {}",
+            path.display(),
+            problems.join("; ")
+        ));
     }
     serde_yaml_ng::from_str(&text).map_err(|e| format!("{} is invalid: {e}", path.display()))
 }
@@ -184,11 +198,18 @@ impl Config {
     /// The alias to use (requested or default) followed by its fallbacks. `egress` lists the
     /// providers exeat's health reports under `egress.providers` (with the `egress.v1`
     /// capability); a `via: exeat` alias is usable only when its provider is listed.
-    pub fn resolve(&self, requested: Option<&str>, egress: &[String]) -> Result<Vec<Resolved>, String> {
+    pub fn resolve(
+        &self,
+        requested: Option<&str>,
+        egress: &[String],
+    ) -> Result<Vec<Resolved>, String> {
         let name = requested.unwrap_or(&self.models.default);
         let primary = self.models.aliases.get(name).ok_or_else(|| {
             let known: Vec<_> = self.models.aliases.keys().cloned().collect();
-            format!("unknown model alias `{name}`; config.yaml has: {}", known.join(", "))
+            format!(
+                "unknown model alias `{name}`; config.yaml has: {}",
+                known.join(", ")
+            )
         })?;
         let usable = |a: &Alias| match a.egress_provider() {
             Some(p) => egress.iter().any(|e| e == p),
@@ -233,26 +254,34 @@ mod tests {
     use super::*;
 
     fn alias(u: &str) -> Alias {
-        Alias { base_url: u.into(), model: "m".into(), secret: None, via: None, provider: None }
+        Alias {
+            base_url: u.into(),
+            model: "m".into(),
+            secret: None,
+            via: None,
+            provider: None,
+        }
     }
 
     #[test]
     fn approval_policy_only_tightens_builtins() {
         let mut t = Tools::default();
-        assert_eq!(t.policy("almanac.memory.search"), Policy::Allow);
-        assert_eq!(t.policy("almanac.memory.write"), Policy::Ask);
-        assert_eq!(t.policy("almanac.memory.append"), Policy::Ask);
+        assert_eq!(t.policy("musterbook.memory.search"), Policy::Allow);
+        assert_eq!(t.policy("musterbook.memory.write"), Policy::Ask);
+        assert_eq!(t.policy("musterbook.memory.append"), Policy::Ask);
         assert_eq!(t.policy("hashmark.export_pdf"), Policy::Ask);
-        t.approvals.insert("almanac.memory.write".into(), "allow".into());
-        t.approvals.insert("almanac.memory.append".into(), "deny".into());
+        t.approvals
+            .insert("musterbook.memory.write".into(), "allow".into());
+        t.approvals
+            .insert("musterbook.memory.append".into(), "deny".into());
         t.approvals.insert("hashmark.*".into(), "ask".into());
         t.approvals.insert("exeat.run".into(), "ask".into());
-        assert_eq!(t.policy("almanac.memory.write"), Policy::Ask);
-        assert_eq!(t.policy("almanac.memory.append"), Policy::Deny);
+        assert_eq!(t.policy("musterbook.memory.write"), Policy::Ask);
+        assert_eq!(t.policy("musterbook.memory.append"), Policy::Deny);
         assert_eq!(t.policy("hashmark.outline"), Policy::Ask);
         assert_eq!(t.policy("exeat.run"), Policy::Ask);
         t.approvals.insert("*".into(), "deny".into());
-        assert_eq!(t.policy("almanac.memory.search"), Policy::Deny);
+        assert_eq!(t.policy("musterbook.memory.search"), Policy::Deny);
     }
 
     #[test]
@@ -264,10 +293,15 @@ mod tests {
         let e = cfg.resolve(None, &[]).unwrap_err();
         assert!(e.contains("E1") && e.contains("anthropic"), "{e}");
         let chain = cfg.resolve(None, &["anthropic".into()]).unwrap();
-        assert_eq!(chain.iter().map(|r| r.alias.as_str()).collect::<Vec<_>>(), ["f/claude", "local/coder"]);
+        assert_eq!(
+            chain.iter().map(|r| r.alias.as_str()).collect::<Vec<_>>(),
+            ["f/claude", "local/coder"]
+        );
         assert_eq!(chain[0].egress.as_deref(), Some("anthropic"));
         assert_eq!(chain[1].egress, None);
-        let chain = cfg.resolve(Some("f/gpt"), &["openai".into(), "anthropic".into()]).unwrap();
+        let chain = cfg
+            .resolve(Some("f/gpt"), &["openai".into(), "anthropic".into()])
+            .unwrap();
         assert_eq!(chain.len(), 2);
     }
 

@@ -6,5 +6,5 @@
  "seq": 5,
  "type": "approval.requested",
  "approval": "run_8fa2",
- "label": "almanac.memory.write"
+ "label": "musterbook.memory.write"
 }

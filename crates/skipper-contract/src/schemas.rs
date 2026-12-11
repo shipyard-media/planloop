@@ -9,8 +9,7 @@ use crate::secrets::scan_value_for_secrets;
 const COMMON: &str = include_str!("../../../contract/schemas/common.schema.json");
 const TRACE_EVENT: &str = include_str!("../../../contract/schemas/trace-event.schema.json");
 const PLAN: &str = include_str!("../../../contract/schemas/plan.schema.json");
-const SESSION_SUMMARY: &str =
-    include_str!("../../../contract/schemas/session-summary.schema.json");
+const SESSION_SUMMARY: &str = include_str!("../../../contract/schemas/session-summary.schema.json");
 const CONFIG: &str = include_str!("../../../contract/schemas/config.schema.json");
 
 /// Which Markdown front matter schema to check.
@@ -39,10 +38,7 @@ fn validators() -> &'static Validators {
             ("urn:skipper:schema:1:common", COMMON),
             ("urn:skipper:schema:1:trace-event", TRACE_EVENT),
             ("urn:skipper:schema:1:plan", PLAN),
-            (
-                "urn:skipper:schema:1:session-summary",
-                SESSION_SUMMARY,
-            ),
+            ("urn:skipper:schema:1:session-summary", SESSION_SUMMARY),
             ("urn:skipper:schema:1:config", CONFIG),
         ] {
             reg = reg.add(uri, load(src)).expect("schema registers");

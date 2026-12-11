@@ -53,7 +53,11 @@ impl Paths {
 
     pub fn resolve(env: &Env, macos: bool) -> Self {
         let user_home = PathBuf::from(env.home.clone().unwrap_or_else(|| "/".into()));
-        let home = env.skipper_home.clone().map(PathBuf::from).unwrap_or_else(|| user_home.join("Skipper"));
+        let home = env
+            .skipper_home
+            .clone()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| user_home.join("Skipper"));
         let socket = if let Some(s) = &env.skipper_socket {
             PathBuf::from(s)
         } else if macos {
@@ -72,13 +76,21 @@ impl Paths {
         } else {
             user_home.join(".cache/skipper")
         };
-        Self { home, socket, cache_dir }
+        Self {
+            home,
+            socket,
+            cache_dir,
+        }
     }
 
     /// Everything under one directory (tests and throwaway setups).
     pub fn under(dir: impl Into<PathBuf>) -> Self {
         let home: PathBuf = dir.into();
-        Self { socket: home.join(".run/skipper.sock"), cache_dir: home.join(".cache"), home }
+        Self {
+            socket: home.join(".run/skipper.sock"),
+            cache_dir: home.join(".cache"),
+            home,
+        }
     }
 
     pub fn config(&self) -> PathBuf {
@@ -100,7 +112,10 @@ impl Paths {
         self.conv_dir(conv).join("summary.md")
     }
     pub fn socket_dir(&self) -> PathBuf {
-        self.socket.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"))
+        self.socket
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"))
     }
     pub fn pid_file(&self) -> PathBuf {
         self.socket_dir().join("skipperd.pid")
@@ -110,7 +125,10 @@ impl Paths {
     }
     /// Home-relative path, as traces and plans store it.
     pub fn rel(&self, p: &Path) -> String {
-        p.strip_prefix(&self.home).unwrap_or(p).to_string_lossy().into_owned()
+        p.strip_prefix(&self.home)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -119,7 +137,10 @@ mod tests {
     use super::*;
 
     fn env(home: &str) -> Env {
-        Env { home: Some(home.into()), ..Default::default() }
+        Env {
+            home: Some(home.into()),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -127,24 +148,48 @@ mod tests {
         let p = Paths::resolve(&env("/Users/me"), true);
         assert_eq!(p.home, PathBuf::from("/Users/me/Skipper"));
         assert_eq!(p.config(), PathBuf::from("/Users/me/Skipper/config.yaml"));
-        assert_eq!(p.socket, PathBuf::from("/Users/me/Library/Application Support/Skipper/skipper.sock"));
-        assert_eq!(p.index(), PathBuf::from("/Users/me/Library/Caches/Skipper/index.sqlite"));
-        assert_eq!(p.trace("conv_01ABCD"), PathBuf::from("/Users/me/Skipper/sessions/conv_01ABCD/trace.jsonl"));
-        assert_eq!(p.pid_file(), PathBuf::from("/Users/me/Library/Application Support/Skipper/skipperd.pid"));
+        assert_eq!(
+            p.socket,
+            PathBuf::from("/Users/me/Library/Application Support/Skipper/skipper.sock")
+        );
+        assert_eq!(
+            p.index(),
+            PathBuf::from("/Users/me/Library/Caches/Skipper/index.sqlite")
+        );
+        assert_eq!(
+            p.trace("conv_01ABCD"),
+            PathBuf::from("/Users/me/Skipper/sessions/conv_01ABCD/trace.jsonl")
+        );
+        assert_eq!(
+            p.pid_file(),
+            PathBuf::from("/Users/me/Library/Application Support/Skipper/skipperd.pid")
+        );
         assert!(p.socket.as_os_str().len() < 104, "macOS sun_path limit");
     }
 
     #[test]
     fn linux_fallbacks_and_overrides() {
         let p = Paths::resolve(&env("/home/me"), false);
-        assert_eq!(p.socket, PathBuf::from("/home/me/Skipper/.run/skipper.sock"));
-        assert_eq!(p.index(), PathBuf::from("/home/me/.cache/skipper/index.sqlite"));
+        assert_eq!(
+            p.socket,
+            PathBuf::from("/home/me/Skipper/.run/skipper.sock")
+        );
+        assert_eq!(
+            p.index(),
+            PathBuf::from("/home/me/.cache/skipper/index.sqlite")
+        );
         let mut e = env("/home/me");
         e.xdg_runtime_dir = Some("/run/user/1000".into());
         e.xdg_cache_home = Some("/home/me/.xc".into());
         let p = Paths::resolve(&e, false);
-        assert_eq!(p.socket, PathBuf::from("/run/user/1000/skipper/skipper.sock"));
-        assert_eq!(p.index(), PathBuf::from("/home/me/.xc/skipper/index.sqlite"));
+        assert_eq!(
+            p.socket,
+            PathBuf::from("/run/user/1000/skipper/skipper.sock")
+        );
+        assert_eq!(
+            p.index(),
+            PathBuf::from("/home/me/.xc/skipper/index.sqlite")
+        );
         e.skipper_home = Some("/data/sk".into());
         e.skipper_socket = Some("/tmp/s/sk.sock".into());
         e.skipper_cache = Some("/tmp/c".into());

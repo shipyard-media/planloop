@@ -43,7 +43,12 @@ pub struct ConvRow {
 
 fn stat(p: &Path) -> Option<(i64, i64)> {
     let m = fs::metadata(p).ok()?;
-    let mtime = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos() as i64;
+    let mtime = m
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as i64;
     Some((m.len() as i64, mtime))
 }
 
@@ -52,9 +57,15 @@ impl Index {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS skipper_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS skipper_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
         let v: Option<String> = conn
-            .query_row("SELECT value FROM skipper_meta WHERE key='schema_version'", [], |r| r.get(0))
+            .query_row(
+                "SELECT value FROM skipper_meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
             .optional()?;
         if v.as_deref() != Some(&SCHEMA_VERSION.to_string()) {
             conn.execute_batch(
@@ -78,19 +89,25 @@ impl Index {
     /// Reindex every conversation whose trace changed (size or mtime) since last time.
     pub fn sync(&mut self, sessions: &Path, root: &Path) -> rusqlite::Result<usize> {
         let mut n = 0;
-        let Ok(entries) = fs::read_dir(sessions) else { return Ok(0) };
+        let Ok(entries) = fs::read_dir(sessions) else {
+            return Ok(0);
+        };
         for e in entries.flatten() {
             let conv = e.file_name().to_string_lossy().into_owned();
             if !conv.starts_with("conv_") {
                 continue;
             }
             let trace = e.path().join("trace.jsonl");
-            let Some((bytes, mtime)) = stat(&trace) else { continue };
+            let Some((bytes, mtime)) = stat(&trace) else {
+                continue;
+            };
             let known: Option<(i64, i64)> = self
                 .conn
-                .query_row("SELECT bytes, mtime_ns FROM skipper_traces WHERE conv=?1", params![conv], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
+                .query_row(
+                    "SELECT bytes, mtime_ns FROM skipper_traces WHERE conv=?1",
+                    params![conv],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .optional()?;
             if known != Some((bytes, mtime)) {
                 self.reindex_conv(&conv, &trace, root)?;
@@ -103,13 +120,19 @@ impl Index {
     /// Replace everything known about one conversation with what its trace says.
     pub fn reindex_conv(&mut self, conv: &str, trace: &Path, root: &Path) -> rusqlite::Result<()> {
         let text = fs::read_to_string(trace).unwrap_or_default();
-        let rel_trace = trace.strip_prefix(root).unwrap_or(trace).to_string_lossy().into_owned();
+        let rel_trace = trace
+            .strip_prefix(root)
+            .unwrap_or(trace)
+            .to_string_lossy()
+            .into_owned();
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM skipper_events WHERE conv=?1", params![conv])?;
         tx.execute("DELETE FROM skipper_runs WHERE conv=?1", params![conv])?;
         let mut title: Option<String> = None;
         for line in text.lines() {
-            let Ok(ev) = serde_json::from_str::<Value>(line) else { continue };
+            let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
             let s = |k: &str| ev[k].as_str().unwrap_or_default().to_string();
             let (run, ty, ts) = (s("run"), s("type"), s("ts"));
             tx.execute(
@@ -141,7 +164,10 @@ impl Index {
                 _ => {}
             }
         }
-        tx.execute("UPDATE skipper_runs SET title=?2 WHERE conv=?1", params![conv, title])?;
+        tx.execute(
+            "UPDATE skipper_runs SET title=?2 WHERE conv=?1",
+            params![conv, title],
+        )?;
         if let Some((bytes, mtime)) = stat(trace) {
             tx.execute(
                 "INSERT OR REPLACE INTO skipper_traces(conv,bytes,mtime_ns) VALUES(?1,?2,?3)",
@@ -183,6 +209,7 @@ impl Index {
     }
 
     pub fn event_count(&self) -> rusqlite::Result<i64> {
-        self.conn.query_row("SELECT COUNT(*) FROM skipper_events", [], |r| r.get(0))
+        self.conn
+            .query_row("SELECT COUNT(*) FROM skipper_events", [], |r| r.get(0))
     }
 }

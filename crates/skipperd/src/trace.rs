@@ -37,7 +37,12 @@ impl TraceFile {
                 }
             }
         }
-        Ok(Self { path: path.to_path_buf(), conv: conv.to_string(), next_seq, last_ts })
+        Ok(Self {
+            path: path.to_path_buf(),
+            conv: conv.to_string(),
+            next_seq,
+            last_ts,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -67,7 +72,10 @@ impl TraceFile {
         let ev = Value::Object(ev);
         let problems = validate_trace_event(&ev);
         if !problems.is_empty() {
-            return Err(format!("refusing to write invalid {ty} event: {}", problems.join("; ")));
+            return Err(format!(
+                "refusing to write invalid {ty} event: {}",
+                problems.join("; ")
+            ));
         }
         let mut line = serde_json::to_string(&ev).map_err(|e| e.to_string())?;
         line.push('\n');
@@ -102,7 +110,11 @@ pub fn repair_tail(path: &Path) -> io::Result<Option<PathBuf>> {
     if bytes.is_empty() || bytes.ends_with(b"\n") {
         return Ok(None);
     }
-    let keep = bytes.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+    let keep = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -125,11 +137,26 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("conv_01ABCD/trace.jsonl");
         let mut t = TraceFile::open(&p, "conv_01ABCD").unwrap();
-        t.append("run_01ABCD", "run.start", json!({"alias":"local/coder","plan":"plans/x.md"})).unwrap();
-        assert!(t.append("run_01ABCD", "message", json!({"role":"robot","content":"x"})).is_err());
-        t.append("run_01ABCD", "run.end", json!({"status":"success"})).unwrap();
+        t.append(
+            "run_01ABCD",
+            "run.start",
+            json!({"alias":"local/coder","plan":"plans/x.md"}),
+        )
+        .unwrap();
+        assert!(t
+            .append(
+                "run_01ABCD",
+                "message",
+                json!({"role":"robot","content":"x"})
+            )
+            .is_err());
+        t.append("run_01ABCD", "run.end", json!({"status":"success"}))
+            .unwrap();
         let text = fs::read_to_string(&p).unwrap();
-        assert!(skipper_contract::validate_trace_replay(&text).is_empty(), "{text}");
+        assert!(
+            skipper_contract::validate_trace_replay(&text).is_empty(),
+            "{text}"
+        );
         // Reopen continues the sequence.
         let t2 = TraceFile::open(&p, "conv_01ABCD").unwrap();
         assert_eq!(t2.next_seq, 3);

@@ -1,5 +1,5 @@
 {"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:00.000-08:00","seq":1,"type":"run.start","alias":"local/coder","plan":"plans/2026-12-11-x.md"}
-{"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:01.010-08:00","seq":2,"type":"tool.call","tc":"tc_01JF9A","tool":"almanac.memory.write","args":{"title":"x","body":"y"}}
-{"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:01.020-08:00","seq":3,"type":"approval.requested","approval":"tc_01JF9A","tc":"tc_01JF9A","label":"almanac.memory.write"}
+{"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:01.010-08:00","seq":2,"type":"tool.call","tc":"tc_01JF9A","tool":"musterbook.memory.write","args":{"title":"x","body":"y"}}
+{"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:01.020-08:00","seq":3,"type":"approval.requested","approval":"tc_01JF9A","tc":"tc_01JF9A","label":"musterbook.memory.write"}
 {"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:02.000-08:00","seq":4,"type":"tool.result","tc":"tc_01JF9A","ok":false,"ms":980,"summary":"cancelled"}
 {"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:02.010-08:00","seq":5,"type":"run.end","status":"cancelled"}

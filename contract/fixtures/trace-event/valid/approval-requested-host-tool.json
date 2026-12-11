@@ -7,6 +7,6 @@
  "type": "approval.requested",
  "approval": "tc_01JF8Q2K7Z3N",
  "tc": "tc_01JF8Q2K7Z3N",
- "tool": "almanac.memory.write",
- "label": "almanac.memory.write: Surf spots"
+ "tool": "musterbook.memory.write",
+ "label": "musterbook.memory.write: Surf spots"
 }

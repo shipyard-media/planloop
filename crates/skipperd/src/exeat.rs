@@ -136,7 +136,10 @@ impl Response {
     }
     /// exeat's `{"error":"..."}`, or the status.
     pub fn error(&self) -> String {
-        self.json()["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("exeat answered {}", self.status))
+        self.json()["error"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("exeat answered {}", self.status))
     }
 }
 
@@ -205,7 +208,9 @@ pub struct Client {
 /// data into `out`. Returns true at the terminating zero-size chunk.
 fn dechunk(raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<bool, String> {
     loop {
-        let Some(eol) = raw.windows(2).position(|w| w == b"\r\n") else { return Ok(false) };
+        let Some(eol) = raw.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(false);
+        };
         let line = String::from_utf8_lossy(&raw[..eol]).to_string();
         let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)
             .map_err(|_| format!("bad chunk size {line:?}"))?;
@@ -230,7 +235,9 @@ struct Head {
 
 /// Split off the response head once `buf` holds all of it.
 fn parse_head(buf: &mut Vec<u8>) -> Result<Option<Head>, String> {
-    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return Ok(None) };
+    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(None);
+    };
     let text = String::from_utf8_lossy(&buf[..end]).to_string();
     buf.drain(..end + 4);
     let mut lines = text.split("\r\n");
@@ -239,7 +246,12 @@ fn parse_head(buf: &mut Vec<u8>) -> Result<Option<Head>, String> {
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .ok_or("bad response from exeat")?;
-    let mut head = Head { status, chunked: false, truncated: false, content_type: String::new() };
+    let mut head = Head {
+        status,
+        chunked: false,
+        truncated: false,
+        content_type: String::new(),
+    };
     for l in lines {
         let lower = l.to_ascii_lowercase();
         if let Some(v) = lower.strip_prefix("transfer-encoding:") {
@@ -259,30 +271,55 @@ impl Client {
     }
 
     async fn connect(&self) -> Result<UnixStream, String> {
-        UnixStream::connect(&self.socket)
-            .await
-            .map_err(|e| format!("exeat is not reachable at {} ({e}); start the exeat app or `exeat daemon`", self.socket.display()))
+        UnixStream::connect(&self.socket).await.map_err(|e| {
+            format!(
+                "exeat is not reachable at {} ({e}); start the exeat app or `exeat daemon`",
+                self.socket.display()
+            )
+        })
     }
 
-    async fn send_request(&self, method: &str, path: &str, body: Option<&Value>, accept: &str) -> Result<UnixStream, String> {
+    async fn send_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        accept: &str,
+    ) -> Result<UnixStream, String> {
         let mut s = self.connect().await?;
         let payload = body.map(|b| b.to_string()).unwrap_or_default();
-        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nAccept: {accept}\r\n");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nAccept: {accept}\r\n"
+        );
         if body.is_some() || method == "POST" {
-            req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()));
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            ));
         }
         req.push_str("\r\n");
         req.push_str(&payload);
-        s.write_all(req.as_bytes()).await.map_err(|e| format!("exeat: {e}"))?;
+        s.write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("exeat: {e}"))?;
         Ok(s)
     }
 
     /// One request, `Connection: close`, whole body.
-    pub async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Response, String> {
+    pub async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Response, String> {
         let fut = async {
-            let mut s = self.send_request(method, path, body, "application/json").await?;
+            let mut s = self
+                .send_request(method, path, body, "application/json")
+                .await?;
             let mut buf = Vec::new();
-            s.read_to_end(&mut buf).await.map_err(|e| format!("exeat: {e}"))?;
+            s.read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("exeat: {e}"))?;
             let head = parse_head(&mut buf)?.ok_or("exeat closed the connection early")?;
             let body = if head.chunked {
                 let mut out = Vec::new();
@@ -291,15 +328,24 @@ impl Client {
             } else {
                 buf
             };
-            Ok(Response { status: head.status, content_type: head.content_type, truncated: head.truncated, body })
+            Ok(Response {
+                status: head.status,
+                content_type: head.content_type,
+                truncated: head.truncated,
+                body,
+            })
         };
-        tokio::time::timeout(REQUEST_TIMEOUT, fut).await.map_err(|_| format!("exeat gave no answer to {method} {path}"))?
+        tokio::time::timeout(REQUEST_TIMEOUT, fut)
+            .await
+            .map_err(|_| format!("exeat gave no answer to {method} {path}"))?
     }
 
     /// Subscribe to `GET /v1/events`. Each `data:` line arrives as one JSON value. The
     /// receiver closes when exeat closes the stream; dropping it ends the subscription.
     pub async fn events(&self) -> Result<mpsc::Receiver<Value>, String> {
-        let mut s = self.send_request("GET", "/v1/events", None, "text/event-stream").await?;
+        let mut s = self
+            .send_request("GET", "/v1/events", None, "text/event-stream")
+            .await?;
         let mut raw = Vec::new();
         let head = loop {
             let mut chunk = [0u8; 4096];
@@ -337,7 +383,9 @@ impl Client {
                 while let Some(i) = text.iter().position(|b| *b == b'\n') {
                     let line: Vec<u8> = text.drain(..=i).collect();
                     let line = String::from_utf8_lossy(&line);
-                    let Some(data) = line.trim_end().strip_prefix("data:") else { continue };
+                    let Some(data) = line.trim_end().strip_prefix("data:") else {
+                        continue;
+                    };
                     if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
                         if tx.send(v).await.is_err() {
                             return;
@@ -358,24 +406,38 @@ impl Client {
     /// `egress.v1` capability and the provider under `egress.providers`; anything else
     /// (older exeat, no egress, not running) is an empty list. /v1/models is never probed.
     pub async fn egress_providers(&self) -> Vec<String> {
-        let Ok(r) = self.request("GET", "/v1/health", None).await else { return vec![] };
+        let Ok(r) = self.request("GET", "/v1/health", None).await else {
+            return vec![];
+        };
         if !r.ok() {
             return vec![];
         }
         let h = r.json();
-        let cap = h["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == "egress.v1"));
+        let cap = h["capabilities"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| x == "egress.v1"));
         if !cap {
             return vec![];
         }
         h["egress"]["providers"]
             .as_array()
-            .map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| p.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     /// A request whose body is read as it arrives (SSE from the egress). `headers` are extra
     /// request headers. The head is returned once it is in; `Stream::next` yields body bytes.
-    pub async fn stream(&self, method: &str, path: &str, headers: &[(&str, String)], body: &Value) -> Result<Stream, String> {
+    pub async fn stream(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &Value,
+    ) -> Result<Stream, String> {
         let mut s = self.connect().await?;
         let payload = body.to_string();
         let mut req = format!(
@@ -387,12 +449,17 @@ impl Client {
         }
         req.push_str("\r\n");
         req.push_str(&payload);
-        s.write_all(req.as_bytes()).await.map_err(|e| format!("exeat: {e}"))?;
+        s.write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("exeat: {e}"))?;
         let mut raw = Vec::new();
         let mut head_lines = String::new();
         let head = loop {
             let mut chunk = [0u8; 8192];
-            let n = s.read(&mut chunk).await.map_err(|e| format!("exeat: {e}"))?;
+            let n = s
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("exeat: {e}"))?;
             if n == 0 {
                 return Err("exeat closed the connection before answering".into());
             }
@@ -404,10 +471,20 @@ impl Client {
                 break h;
             }
         };
-        let retry_after = head_lines
-            .split("\r\n")
-            .find_map(|l| l.to_ascii_lowercase().strip_prefix("retry-after:").map(|v| v.trim().to_string()));
-        Ok(Stream { status: head.status, content_type: head.content_type, retry_after, chunked: head.chunked, s, raw, done: false })
+        let retry_after = head_lines.split("\r\n").find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("retry-after:")
+                .map(|v| v.trim().to_string())
+        });
+        Ok(Stream {
+            status: head.status,
+            content_type: head.content_type,
+            retry_after,
+            chunked: head.chunked,
+            s,
+            raw,
+            done: false,
+        })
     }
 
     pub async fn sessions(&self) -> Result<Vec<SessionRecord>, String> {
@@ -426,7 +503,14 @@ impl Client {
     /// untrusted sandbox output.
     pub async fn log_tail(&self, id: &str, tail_bytes: usize) -> Option<(String, bool)> {
         let tail = tail_bytes.clamp(1, MAX_LOG_TAIL);
-        let r = self.request("GET", &format!("/v1/sessions/{id}/log?tail_bytes={tail}"), None).await.ok()?;
+        let r = self
+            .request(
+                "GET",
+                &format!("/v1/sessions/{id}/log?tail_bytes={tail}"),
+                None,
+            )
+            .await
+            .ok()?;
         if r.status != 200 || !r.content_type.starts_with("text/plain") {
             return None;
         }
@@ -434,7 +518,9 @@ impl Client {
     }
 
     pub async fn stop(&self, id: &str) -> Result<(), String> {
-        let r = self.request("POST", &format!("/v1/sessions/{id}/stop"), None).await?;
+        let r = self
+            .request("POST", &format!("/v1/sessions/{id}/stop"), None)
+            .await?;
         if r.ok() || r.status == 409 {
             Ok(())
         } else {
@@ -449,7 +535,10 @@ mod tests {
 
     #[test]
     fn strips_ansi_and_keeps_text() {
-        assert_eq!(strip_ansi("\u{1b}[1;32mok\u{1b}[0m 3 tests\n"), "ok 3 tests\n");
+        assert_eq!(
+            strip_ansi("\u{1b}[1;32mok\u{1b}[0m 3 tests\n"),
+            "ok 3 tests\n"
+        );
         assert_eq!(strip_ansi("\u{1b}]0;title\u{7}hi\u{1b}(B!"), "hi!");
         assert_eq!(strip_ansi("10%\r50%\r100%\ndone\r\n"), "100%\ndone\n");
         assert_eq!(strip_ansi("a\u{0}b\tc"), "ab\tc");
@@ -468,9 +557,14 @@ mod tests {
 
     #[test]
     fn approval_ignores_unknown_fields_and_reads_sandbox() {
-        let a: Approval = serde_json::from_str(r#"{"id":"ap_1","state":"pending","sandbox":"sbx_ab12","push":{"x":1},"new":true}"#).unwrap();
+        let a: Approval = serde_json::from_str(
+            r#"{"id":"ap_1","state":"pending","sandbox":"sbx_ab12","push":{"x":1},"new":true}"#,
+        )
+        .unwrap();
         assert_eq!(a.sandbox.as_deref(), Some("sbx_ab12"));
-        let a: Approval = serde_json::from_str(r#"{"id":"ap_1","session_id":"ses_1","state":"approved"}"#).unwrap();
+        let a: Approval =
+            serde_json::from_str(r#"{"id":"ap_1","session_id":"ses_1","state":"approved"}"#)
+                .unwrap();
         assert!(a.sandbox.is_none());
     }
 }

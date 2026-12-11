@@ -25,7 +25,9 @@ pub fn fnv_hex(bytes: &[u8]) -> String {
 /// Write `bytes` to `path` atomically: hidden temp file in the same directory, fsync, rename,
 /// fsync the directory. Hashmark's live reload handles the rename cleanly.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path.parent().ok_or_else(|| io::Error::other("path has no parent"))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("path has no parent"))?;
     fs::create_dir_all(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = dir.join(format!(".{name}.{}.tmp", ulid::Ulid::new()));
@@ -83,7 +85,11 @@ pub fn squash(text: &str, max: usize) -> String {
 }
 
 pub fn one_line(text: &str, max: usize) -> String {
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     if line.chars().count() <= max {
         line.to_string()
     } else {
@@ -99,7 +105,10 @@ mod tests {
 
     #[test]
     fn slugs() {
-        assert_eq!(slugify("Fix the failing billing test!"), "fix-the-failing-billing-test");
+        assert_eq!(
+            slugify("Fix the failing billing test!"),
+            "fix-the-failing-billing-test"
+        );
         assert_eq!(slugify("¿?"), "chat");
         assert_eq!(slugify("a b c d e f g h"), "a-b-c-d-e-f");
     }
@@ -111,6 +120,10 @@ mod tests {
         atomic_write(&p, b"one").unwrap();
         atomic_write(&p, b"two").unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "two");
-        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1, "no temp files left");
+        assert_eq!(
+            fs::read_dir(d.path()).unwrap().count(),
+            1,
+            "no temp files left"
+        );
     }
 }

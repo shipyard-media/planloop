@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use serde_yaml_ng::{Mapping, Value as Yaml};
-use skipper_contract::{parse_front_matter, parse_plan_steps, validate_front_matter, FrontMatterKind, PlanStep};
+use skipper_contract::{
+    parse_front_matter, parse_plan_steps, validate_front_matter, FrontMatterKind, PlanStep,
+};
 
 use crate::paths::Paths;
 use crate::util::{atomic_write, new_id, now_ts, one_line, slugify};
@@ -23,7 +25,9 @@ pub struct PlanDoc {
 }
 
 fn stamp(p: &PathBuf) -> Option<(SystemTime, u64)> {
-    fs::metadata(p).ok().map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
+    fs::metadata(p)
+        .ok()
+        .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
 }
 
 impl PlanDoc {
@@ -39,18 +43,32 @@ impl PlanDoc {
             Yaml::Mapping(m) => m,
             _ => return Err(format!("{rel}: front matter is not a mapping")),
         };
-        Ok(Self { path, rel: rel.to_string(), front, body: body.to_string() })
+        Ok(Self {
+            path,
+            rel: rel.to_string(),
+            front,
+            body: body.to_string(),
+        })
     }
 
     /// Create a new plan for a conversation. The file name is unique under `plans/`.
-    pub fn create(paths: &Paths, conv: &str, run: &str, first_message: &str) -> Result<Self, String> {
+    pub fn create(
+        paths: &Paths,
+        conv: &str,
+        run: &str,
+        first_message: &str,
+    ) -> Result<Self, String> {
         let date = chrono::Local::now().format("%Y-%m-%d").to_string();
         let slug = slugify(first_message);
         let dir = paths.plans();
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut n = 1;
         let path = loop {
-            let name = if n == 1 { format!("{date}-{slug}.md") } else { format!("{date}-{slug}-{n}.md") };
+            let name = if n == 1 {
+                format!("{date}-{slug}.md")
+            } else {
+                format!("{date}-{slug}-{n}.md")
+            };
             let p = dir.join(name);
             if !p.exists() {
                 break p;
@@ -77,7 +95,12 @@ impl PlanDoc {
             "# {}\n\nSkipper keeps this plan. Tick a box, add a step, or reword one; Skipper reads your edits before it answers.\n\n",
             if title.is_empty() { "Chat".to_string() } else { title }
         );
-        let doc = Self { rel: paths.rel(&path), path, front, body };
+        let doc = Self {
+            rel: paths.rel(&path),
+            path,
+            front,
+            body,
+        };
         doc.save()?;
         Ok(doc)
     }
@@ -92,7 +115,11 @@ impl PlanDoc {
         let text = self.render()?;
         let problems = validate_front_matter(FrontMatterKind::Plan, &text);
         if !problems.is_empty() {
-            return Err(format!("refusing to write invalid plan {}: {}", self.rel, problems.join("; ")));
+            return Err(format!(
+                "refusing to write invalid plan {}: {}",
+                self.rel,
+                problems.join("; ")
+            ));
         }
         atomic_write(&self.path, text.as_bytes()).map_err(|e| format!("{}: {e}", self.rel))
     }
@@ -117,7 +144,9 @@ impl PlanDoc {
 
     /// Insert a step after the last task-list item, or at the end.
     pub fn add_step(&mut self, text: &str, id: &str) {
-        let text = one_line(text, 100).replace("<!--", "&lt;!--").replace("-->", "--&gt;");
+        let text = one_line(text, 100)
+            .replace("<!--", "&lt;!--")
+            .replace("-->", "--&gt;");
         let item = format!("- [ ] {text} <!-- step:{id} -->");
         let mut lines: Vec<String> = self.body.lines().map(str::to_string).collect();
         match self.steps().last() {
@@ -171,7 +200,9 @@ pub fn update(paths: &Paths, rel: &str, f: impl Fn(&mut PlanDoc)) -> Result<Plan
         doc.save()?;
         return Ok(doc);
     }
-    Err(format!("{rel} kept changing while Skipper tried to update it"))
+    Err(format!(
+        "{rel} kept changing while Skipper tried to update it"
+    ))
 }
 
 #[cfg(test)]
@@ -182,7 +213,8 @@ mod tests {
     fn create_add_tick_and_keep_human_edits() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::under(d.path());
-        let doc = PlanDoc::create(&paths, "conv_01ABCD", "run_01ABCD", "Fix the billing test").unwrap();
+        let doc =
+            PlanDoc::create(&paths, "conv_01ABCD", "run_01ABCD", "Fix the billing test").unwrap();
         assert!(doc.rel.starts_with("plans/") && doc.rel.ends_with("-fix-the-billing-test.md"));
         let doc = update(&paths, &doc.rel, |p| {
             let id = p.next_step_id();
@@ -199,12 +231,16 @@ mod tests {
         })
         .unwrap();
         let text = fs::read_to_string(&doc.path).unwrap();
-        assert!(text.contains("- [x] Fix the billing test <!-- step:s1 -->"), "{text}");
+        assert!(
+            text.contains("- [x] Fix the billing test <!-- step:s1 -->"),
+            "{text}"
+        );
         assert!(text.contains("- [ ] a human step"), "{text}");
         assert!(text.contains("<!-- step:s2 -->"));
         assert!(validate_front_matter(FrontMatterKind::Plan, &text).is_empty());
         // Second create with the same title gets a new name.
-        let again = PlanDoc::create(&paths, "conv_01ABCE", "run_01ABCE", "Fix the billing test").unwrap();
+        let again =
+            PlanDoc::create(&paths, "conv_01ABCE", "run_01ABCE", "Fix the billing test").unwrap();
         assert!(again.rel.ends_with("-fix-the-billing-test-2.md"));
     }
 }

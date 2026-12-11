@@ -5,7 +5,10 @@ use std::process::ExitCode;
 
 use skipper_client::{default_socket, Client};
 use skipper_contract::paths::Paths;
-use skipper_contract::{validate_config_yaml, validate_front_matter, validate_trace_event, validate_trace_replay, FrontMatterKind};
+use skipper_contract::{
+    validate_config_yaml, validate_front_matter, validate_trace_event, validate_trace_replay,
+    FrontMatterKind,
+};
 
 const USAGE: &str = "usage:
   skipper chat [--conv ID] [--alias NAME] [MESSAGE...]   one message, or a prompt loop without MESSAGE
@@ -13,7 +16,7 @@ const USAGE: &str = "usage:
   skipper models                                          aliases, which are usable now, and exeat egress model lists
   skipper approvals                                       what is waiting for you (Skipper tools and exeat)
   skipper approve ID | deny ID                            answer one: tc_… (a Skipper tool) or ap_… (passed to exeat)
-  skipper memory QUERY...                                 search memory through the configured memory server (Almanac)
+  skipper memory QUERY...                                 search memory through the configured memory server (Musterbook)
   skipper init [--force]                                  write $SKIPPER_HOME/config.yaml for Ollama, mlx_lm.server and LM Studio
   skipper paths                                           where everything lives
   skipper validate <trace|trace-event|plan|session-summary|config> FILE
@@ -39,9 +42,9 @@ models:
 # Memory writes always wait for you: `skipper approve tc_…` or `skipper deny tc_…`.
 # tools:
 #   mcp_servers:
-#     almanac:  { command: "almanac", args: ["mcp"], trust: host }
+#     musterbook:  { command: "musterbook", args: ["mcp"], trust: host }
 #     hashmark: { command: "hashmark", args: ["mcp"], trust: host }   # DMG/Homebrew builds
-#   approvals: { "almanac.memory.write": ask }   # allow | ask | deny; memory writes are always at least ask
+#   approvals: { "musterbook.memory.write": ask }   # allow | ask | deny; memory writes are always at least ask
 #   max_steps: 25
 #   approval_timeout_secs: 300
 # Sandboxed work through exeat (socket ~/.exeat/exeat.sock or $EXEAT_SOCKET). No projects, no exeat.run tool.
@@ -60,7 +63,13 @@ fn main() -> ExitCode {
         ["tools"] => print(client.call("GET", "/v1/tools", None)),
         ["paths"] => {
             let p = Paths::from_env();
-            println!("home    {}\nconfig  {}\nsocket  {}\nindex   {}", p.home.display(), p.config().display(), p.socket.display(), p.index().display());
+            println!(
+                "home    {}\nconfig  {}\nsocket  {}\nindex   {}",
+                p.home.display(),
+                p.config().display(),
+                p.socket.display(),
+                p.index().display()
+            );
             Ok(())
         }
         ["conversations"] => print(client.call("GET", "/v1/conversations", None)),
@@ -70,7 +79,11 @@ fn main() -> ExitCode {
         ["approvals"] => print(client.call("GET", "/v1/approvals", None)),
         ["approve", id] => print(client.call("POST", &format!("/v1/approvals/{id}/approve"), None)),
         ["deny", id] => print(client.call("POST", &format!("/v1/approvals/{id}/deny"), None)),
-        ["memory", q @ ..] if !q.is_empty() => print(client.call("GET", &format!("/v1/memory/search?q={}", encode(&q.join(" "))), None)),
+        ["memory", q @ ..] if !q.is_empty() => print(client.call(
+            "GET",
+            &format!("/v1/memory/search?q={}", encode(&q.join(" "))),
+            None,
+        )),
         ["init", rest @ ..] => init(rest.contains(&"--force")),
         _ => Err(USAGE.to_string()),
     };
@@ -87,7 +100,9 @@ fn main() -> ExitCode {
 fn encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -103,14 +118,23 @@ fn init(force: bool) -> Result<(), String> {
     let root = paths.home.clone();
     let path = paths.config();
     if path.exists() && !force {
-        return Err(format!("{} exists; use --force to replace it", path.display()));
+        return Err(format!(
+            "{} exists; use --force to replace it",
+            path.display()
+        ));
     }
-    assert!(validate_config_yaml(DEFAULT_CONFIG).is_empty(), "default config must validate");
+    assert!(
+        validate_config_yaml(DEFAULT_CONFIG).is_empty(),
+        "default config must validate"
+    );
     for d in ["plans", "sessions"] {
         std::fs::create_dir_all(root.join(d)).map_err(|e| e.to_string())?;
     }
     std::fs::write(&path, DEFAULT_CONFIG).map_err(|e| e.to_string())?;
-    println!("wrote {}. Edit the model names to ones you have pulled.", path.display());
+    println!(
+        "wrote {}. Edit the model names to ones you have pulled.",
+        path.display()
+    );
     Ok(())
 }
 
@@ -156,7 +180,11 @@ fn chat(client: &Client, rest: &[&str]) -> Result<(), String> {
         match r.state.as_str() {
             "success" => {}
             "cancelled" => eprintln!("(cancelled)"),
-            _ => eprintln!("(run {} ended: {})", r.run, r.error.as_deref().unwrap_or(&r.state)),
+            _ => eprintln!(
+                "(run {} ended: {})",
+                r.run,
+                r.error.as_deref().unwrap_or(&r.state)
+            ),
         }
         if conv.is_none() {
             eprintln!("(conversation {}, plan {})", r.conv, r.plan);
@@ -172,7 +200,12 @@ fn chat(client: &Client, rest: &[&str]) -> Result<(), String> {
         eprint!("› ");
         let _ = std::io::stderr().flush();
         let mut line = String::new();
-        if stdin.lock().read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+        if stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
             return Ok(());
         }
         let line = line.trim();
@@ -195,7 +228,10 @@ fn validate(kind: &str, path: &str) -> ExitCode {
         }
     };
     let problems: Vec<String> = match kind {
-        "trace" => validate_trace_replay(&text).iter().map(|v| v.to_string()).collect(),
+        "trace" => validate_trace_replay(&text)
+            .iter()
+            .map(|v| v.to_string())
+            .collect(),
         "trace-event" => match serde_json::from_str(&text) {
             Ok(v) => validate_trace_event(&v),
             Err(e) => vec![format!("not valid JSON: {e}")],

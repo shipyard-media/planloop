@@ -86,7 +86,13 @@ impl Rig {
         std::fs::write(&policy_path, policy(caps)).unwrap();
         // xai is present and empty: an optional empty secret is not loaded, so exeat reports
         // no_upstream_key for it.
-        std::fs::write(&secrets_path, format!("OPENAI_API_KEY={FAKE_OPENAI}\nANTHROPIC_API_KEY={FAKE_ANTHROPIC}\nXAI_API_KEY=\n")).unwrap();
+        std::fs::write(
+            &secrets_path,
+            format!(
+                "OPENAI_API_KEY={FAKE_OPENAI}\nANTHROPIC_API_KEY={FAKE_ANTHROPIC}\nXAI_API_KEY=\n"
+            ),
+        )
+        .unwrap();
         let mut child = Command::new(rig)
             .env_clear()
             .env("HOME", home.join(name))
@@ -99,17 +105,32 @@ impl Rig {
             .spawn()
             .expect("start the exeat rig");
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        let socket = PathBuf::from(line.trim().strip_prefix("READY ").unwrap_or_else(|| panic!("rig said {line:?}")));
-        Rig { child, socket, state }
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let socket = PathBuf::from(
+            line.trim()
+                .strip_prefix("READY ")
+                .unwrap_or_else(|| panic!("rig said {line:?}")),
+        );
+        Rig {
+            child,
+            socket,
+            state,
+        }
     }
     /// One record per request the mock upstream received.
     fn upstream(&self) -> Vec<Value> {
         let text = std::fs::read_to_string(self.state.join("upstream.jsonl")).unwrap_or_default();
-        text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
     }
     fn usage(&self) -> Value {
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(self.state.join("egress-usage.json")).unwrap()).unwrap();
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(self.state.join("egress-usage.json")).unwrap(),
+        )
+        .unwrap();
         v["days"].as_object().unwrap().values().next().unwrap()["skipperd"].clone()
     }
 }
@@ -135,31 +156,53 @@ impl Daemon {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        Daemon { stop: Some(tx), handle, sock, root: root.to_path_buf() }
+        Daemon {
+            stop: Some(tx),
+            handle,
+            sock,
+            root: root.to_path_buf(),
+        }
     }
     fn client(&self) -> Client {
         Client::new(self.sock.clone())
     }
     async fn chat(&self, alias: &'static str, text: &'static str) -> skipper_client::ChatResult {
         let c = self.client();
-        tokio::task::spawn_blocking(move || c.chat(None, Some(alias), text, |_| {})).await.unwrap().unwrap_or_else(|e| panic!("{alias}: {e}"))
+        tokio::task::spawn_blocking(move || c.chat(None, Some(alias), text, |_| {}))
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{alias}: {e}"))
     }
     async fn chat_err(&self, alias: &'static str) -> String {
         let c = self.client();
-        tokio::task::spawn_blocking(move || c.chat(None, Some(alias), "hi", |_| {})).await.unwrap().unwrap_err()
+        tokio::task::spawn_blocking(move || c.chat(None, Some(alias), "hi", |_| {}))
+            .await
+            .unwrap()
+            .unwrap_err()
     }
     fn trace(&self, conv: &str) -> Vec<Value> {
-        let text = std::fs::read_to_string(self.root.join("sessions").join(conv).join("trace.jsonl")).unwrap();
+        let text =
+            std::fs::read_to_string(self.root.join("sessions").join(conv).join("trace.jsonl"))
+                .unwrap();
         let v = validate_trace_replay(&text);
         assert!(v.is_empty(), "{v:?}\n{text}");
         for secret in [FAKE_OPENAI, FAKE_ANTHROPIC, "placeholder"] {
-            assert!(!text.contains(secret), "a credential or placeholder reached the trace");
+            assert!(
+                !text.contains(secret),
+                "a credential or placeholder reached the trace"
+            );
         }
-        text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
     }
     async fn stop(mut self) {
         let _ = self.stop.take().unwrap().send(());
-        tokio::time::timeout(Duration::from_secs(10), &mut self.handle).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), &mut self.handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }
 
@@ -171,12 +214,24 @@ fn config(root: &Path) {
 }
 
 /// A raw egress request as skipperd would make it, with the headers overridden.
-async fn raw(sock: &Path, method: &str, path: &str, headers: &[(&str, String)], body: Value) -> (u16, Value, Option<String>) {
-    let c = Exeat { socket: sock.to_path_buf() };
+async fn raw(
+    sock: &Path,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: Value,
+) -> (u16, Value, Option<String>) {
+    let c = Exeat {
+        socket: sock.to_path_buf(),
+    };
     let s = c.stream(method, path, headers, &body).await.unwrap();
     let (status, retry) = (s.status, s.retry_after.clone());
     let text = s.text().await;
-    (status, serde_json::from_str(&text).unwrap_or(Value::Null), retry)
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::Null),
+        retry,
+    )
 }
 
 fn code(v: &Value) -> String {
@@ -186,7 +241,9 @@ fn code(v: &Value) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn skipperd_against_the_real_exeat_egress() {
     let Ok(rig_bin) = std::env::var("EXEAT_E2E_RIG") else {
-        eprintln!("skipped: set EXEAT_E2E_RIG to the exeat skipper_e2e rig (see this file's header)");
+        eprintln!(
+            "skipped: set EXEAT_E2E_RIG to the exeat skipper_e2e rig (see this file's header)"
+        );
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -195,49 +252,163 @@ async fn skipperd_against_the_real_exeat_egress() {
     config(&root);
 
     // ---- A: generous caps ----
-    let rig = Rig::start(&rig_bin, &home, "a", "    daily_token_cap: 2000000\n    daily_cost_cap_usd: 20", 30);
+    let rig = Rig::start(
+        &rig_bin,
+        &home,
+        "a",
+        "    daily_token_cap: 2000000\n    daily_cost_cap_usd: 20",
+        30,
+    );
     std::env::set_var("EXEAT_SOCKET", &rig.socket);
-    let ex = Exeat { socket: rig.socket.clone() };
+    let ex = Exeat {
+        socket: rig.socket.clone(),
+    };
 
     // The health check advertises egress.v1, and only the providers that have a key.
     let h = ex.request("GET", "/v1/health", None).await.unwrap().json();
-    assert!(h["capabilities"].as_array().unwrap().iter().any(|c| c == "egress.v1"), "{h}");
+    assert!(
+        h["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "egress.v1"),
+        "{h}"
+    );
     let mut providers: Vec<String> = ex.egress_providers().await;
     providers.sort();
-    assert_eq!(providers, ["anthropic", "openai"], "xai has no key, so it is not listed");
+    assert_eq!(
+        providers,
+        ["anthropic", "openai"],
+        "xai has no key, so it is not listed"
+    );
 
     // Contract probes with exact headers.
     let xai = || egress_headers("xai");
-    let (st, body, _) = raw(&rig.socket, "POST", "/v1/egress/xai/v1/chat/completions", &xai(), json!({"model": "grok-4"})).await;
-    assert_eq!((st, code(&body).as_str()), (403, "no_upstream_key"), "{body}");
+    let (st, body, _) = raw(
+        &rig.socket,
+        "POST",
+        "/v1/egress/xai/v1/chat/completions",
+        &xai(),
+        json!({"model": "grok-4"}),
+    )
+    .await;
+    assert_eq!(
+        (st, code(&body).as_str()),
+        (403, "no_upstream_key"),
+        "{body}"
+    );
     let mut wrong = egress_headers("openai");
     wrong.retain(|(k, _)| *k != "Authorization");
-    wrong.push(("Authorization", "Bearer exeat-egress-openai-placeholdeX".into()));
-    let (st, body, _) = raw(&rig.socket, "POST", "/v1/egress/openai/v1/chat/completions", &wrong, json!({"model": "gpt-4o"})).await;
-    assert_eq!((st, code(&body).as_str()), (403, "bad_credential"), "{body}");
-    let (st, body, _) = raw(&rig.socket, "POST", "/v1/egress/openai/v1/chat/completions", &egress_headers("openai"), json!({"model": "o1"})).await;
-    assert_eq!((st, code(&body).as_str()), (403, "model_not_allowed"), "{body}");
+    wrong.push((
+        "Authorization",
+        "Bearer exeat-egress-openai-placeholdeX".into(),
+    ));
+    let (st, body, _) = raw(
+        &rig.socket,
+        "POST",
+        "/v1/egress/openai/v1/chat/completions",
+        &wrong,
+        json!({"model": "gpt-4o"}),
+    )
+    .await;
+    assert_eq!(
+        (st, code(&body).as_str()),
+        (403, "bad_credential"),
+        "{body}"
+    );
+    let (st, body, _) = raw(
+        &rig.socket,
+        "POST",
+        "/v1/egress/openai/v1/chat/completions",
+        &egress_headers("openai"),
+        json!({"model": "o1"}),
+    )
+    .await;
+    assert_eq!(
+        (st, code(&body).as_str()),
+        (403, "model_not_allowed"),
+        "{body}"
+    );
     // GET is only for v1/models; any other method or path is path_not_allowed.
-    let (st, body, _) = raw(&rig.socket, "GET", "/v1/egress/openai/v1/chat/completions", &egress_headers("openai"), json!({})).await;
-    assert_eq!((st, code(&body).as_str()), (403, "path_not_allowed"), "{body}");
-    let (st, body, _) = raw(&rig.socket, "POST", "/v1/egress/openai/v1/files", &egress_headers("openai"), json!({"model": "gpt-4o"})).await;
-    assert_eq!((st, code(&body).as_str()), (403, "path_not_allowed"), "{body}");
+    let (st, body, _) = raw(
+        &rig.socket,
+        "GET",
+        "/v1/egress/openai/v1/chat/completions",
+        &egress_headers("openai"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        (st, code(&body).as_str()),
+        (403, "path_not_allowed"),
+        "{body}"
+    );
+    let (st, body, _) = raw(
+        &rig.socket,
+        "POST",
+        "/v1/egress/openai/v1/files",
+        &egress_headers("openai"),
+        json!({"model": "gpt-4o"}),
+    )
+    .await;
+    assert_eq!(
+        (st, code(&body).as_str()),
+        (403, "path_not_allowed"),
+        "{body}"
+    );
     // The client tag is advisory but must be one token; a bad one is refused, never forwarded.
     let mut odd = egress_headers("openai");
     odd.retain(|(k, _)| *k != "x-exeat-client");
     odd.push(("x-exeat-client", "x".repeat(65)));
-    let (st, body, _) = raw(&rig.socket, "POST", "/v1/egress/openai/v1/chat/completions", &odd, json!({"model": "gpt-4o"})).await;
+    let (st, body, _) = raw(
+        &rig.socket,
+        "POST",
+        "/v1/egress/openai/v1/chat/completions",
+        &odd,
+        json!({"model": "gpt-4o"}),
+    )
+    .await;
     eprintln!("65-char x-exeat-client -> {st} {}", code(&body));
-    assert_eq!(rig.upstream().len(), 0, "denied calls never reach the upstream");
+    assert_eq!(
+        rig.upstream().len(),
+        0,
+        "denied calls never reach the upstream"
+    );
 
     // skipperd: availability follows the health check.
     let d = Daemon::start(&root).await;
     let c = d.client();
-    let m = tokio::task::spawn_blocking(move || c.call("GET", "/v1/models", None).unwrap()).await.unwrap();
-    let avail = |a: &str| m["aliases"].as_array().unwrap().iter().find(|x| x["alias"] == a).unwrap()["available"].clone();
-    assert_eq!((avail("frontier/gpt"), avail("frontier/claude"), avail("frontier/grok")), (json!(true), json!(true), json!(false)), "{m}");
-    assert_eq!(m["egress"]["models"]["openai"]["models"], json!(["gpt-mock"]), "{m}");
-    assert_eq!(m["egress"]["models"]["anthropic"]["models"], json!(["claude-sonnet-mock"]), "{m}");
+    let m = tokio::task::spawn_blocking(move || c.call("GET", "/v1/models", None).unwrap())
+        .await
+        .unwrap();
+    let avail = |a: &str| {
+        m["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["alias"] == a)
+            .unwrap()["available"]
+            .clone()
+    };
+    assert_eq!(
+        (
+            avail("frontier/gpt"),
+            avail("frontier/claude"),
+            avail("frontier/grok")
+        ),
+        (json!(true), json!(true), json!(false)),
+        "{m}"
+    );
+    assert_eq!(
+        m["egress"]["models"]["openai"]["models"],
+        json!(["gpt-mock"]),
+        "{m}"
+    );
+    assert_eq!(
+        m["egress"]["models"]["anthropic"]["models"],
+        json!(["claude-sonnet-mock"]),
+        "{m}"
+    );
     let e = d.chat_err("frontier/grok").await;
     assert!(e.contains("xai"), "{e}");
 
@@ -245,33 +416,83 @@ async fn skipperd_against_the_real_exeat_egress() {
     let before = rig.upstream().len();
     let r = d.chat("frontier/denied", "hi").await;
     assert_eq!(r.state, "error");
-    assert!(r.error.as_deref().unwrap().contains("model_not_allowed"), "{:?}", r.error);
-    let end = d.trace(&r.conv).into_iter().find(|e| e["type"] == "run.end").unwrap();
+    assert!(
+        r.error.as_deref().unwrap().contains("model_not_allowed"),
+        "{:?}",
+        r.error
+    );
+    let end = d
+        .trace(&r.conv)
+        .into_iter()
+        .find(|e| e["type"] == "run.end")
+        .unwrap();
     assert_eq!(end["reason"], "egress_denied:model_not_allowed");
     assert_eq!(rig.upstream().len(), before);
 
     // Full streamed round trips through the real egress to the mock upstream.
     let r = d.chat("frontier/gpt", "hello").await;
-    assert_eq!((r.state.as_str(), r.content.as_str()), ("success", "Hello from mock gpt."), "{:?}", r.error);
-    let resp = d.trace(&r.conv).into_iter().find(|e| e["type"] == "model.response").unwrap();
-    assert_eq!((resp["input_tokens"].as_u64(), resp["output_tokens"].as_u64()), (Some(15), Some(15)));
+    assert_eq!(
+        (r.state.as_str(), r.content.as_str()),
+        ("success", "Hello from mock gpt."),
+        "{:?}",
+        r.error
+    );
+    let resp = d
+        .trace(&r.conv)
+        .into_iter()
+        .find(|e| e["type"] == "model.response")
+        .unwrap();
+    assert_eq!(
+        (
+            resp["input_tokens"].as_u64(),
+            resp["output_tokens"].as_u64()
+        ),
+        (Some(15), Some(15))
+    );
     let r = d.chat("frontier/claude", "hello").await;
-    assert_eq!((r.state.as_str(), r.content.as_str()), ("success", "Hello from mock claude."), "{:?}", r.error);
+    assert_eq!(
+        (r.state.as_str(), r.content.as_str()),
+        ("success", "Hello from mock claude."),
+        "{:?}",
+        r.error
+    );
     // 13 input + 1 cache creation + 1 cache read: counted as input, like exeat's caps do.
-    let resp = d.trace(&r.conv).into_iter().find(|e| e["type"] == "model.response").unwrap();
-    assert_eq!((resp["input_tokens"].as_u64(), resp["output_tokens"].as_u64()), (Some(15), Some(15)));
+    let resp = d
+        .trace(&r.conv)
+        .into_iter()
+        .find(|e| e["type"] == "model.response")
+        .unwrap();
+    assert_eq!(
+        (
+            resp["input_tokens"].as_u64(),
+            resp["output_tokens"].as_u64()
+        ),
+        (Some(15), Some(15))
+    );
 
     // What the upstream saw: the real (fake) credential injected, nothing of ours forwarded.
     let up = rig.upstream();
     let chats: Vec<&Value> = up.iter().filter(|u| u["method"] == "POST").collect();
     assert_eq!(chats.len(), 2);
-    let allowed = ["accept", "anthropic-version", "authorization", "x-api-key", "connection", "content-length", "content-type", "host"];
+    let allowed = [
+        "accept",
+        "anthropic-version",
+        "authorization",
+        "x-api-key",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+    ];
     for u in &up {
         assert_eq!(u["injected_credential_ok"], true, "{u}");
         assert_eq!(u["client_header_leaked"], false);
         assert_eq!(u["placeholder_leaked"], false);
         for n in u["header_names"].as_array().unwrap() {
-            assert!(allowed.contains(&n.as_str().unwrap()), "unexpected upstream header {n}");
+            assert!(
+                allowed.contains(&n.as_str().unwrap()),
+                "unexpected upstream header {n}"
+            );
         }
     }
     assert_eq!(chats[0]["path"], "/v1/chat/completions");
@@ -279,7 +500,11 @@ async fn skipperd_against_the_real_exeat_egress() {
     assert_eq!(chats[1]["anthropic_version"], "2023-06-01");
     // exeat's own accounting agrees with skipperd's: 30 tokens per call, two calls.
     let u = rig.usage();
-    assert_eq!((u["input_tokens"].as_u64(), u["output_tokens"].as_u64()), (Some(30), Some(30)), "{u}");
+    assert_eq!(
+        (u["input_tokens"].as_u64(), u["output_tokens"].as_u64()),
+        (Some(30), Some(30)),
+        "{u}"
+    );
     d.stop().await;
     drop(rig);
 
@@ -295,13 +520,26 @@ async fn skipperd_against_the_real_exeat_egress() {
     let r = d.chat("frontier/gpt", "hello").await;
     assert_eq!(r.state, "error");
     let err = r.error.unwrap();
-    assert!(err.contains("daily_tokens") && err.contains("100") && err.contains("120"), "{err}");
+    assert!(
+        err.contains("daily_tokens") && err.contains("100") && err.contains("120"),
+        "{err}"
+    );
     let evs = d.trace(&r.conv);
-    let note = evs.iter().find(|e| e["type"] == "message" && e["role"] == "system").unwrap();
+    let note = evs
+        .iter()
+        .find(|e| e["type"] == "message" && e["role"] == "system")
+        .unwrap();
     assert_eq!(note["reason"], "egress_cap_exceeded:daily_tokens");
     let resets = note["resets_at"].as_str().unwrap();
-    assert!(resets.ends_with("T00:00:00Z"), "next UTC midnight: {resets}");
-    assert_eq!(rig.upstream().len(), before, "a capped call is not forwarded, and not retried");
+    assert!(
+        resets.ends_with("T00:00:00Z"),
+        "next UTC midnight: {resets}"
+    );
+    assert_eq!(
+        rig.upstream().len(),
+        before,
+        "a capped call is not forwarded, and not retried"
+    );
     d.stop().await;
     drop(rig);
 
@@ -318,6 +556,10 @@ async fn skipperd_against_the_real_exeat_egress() {
     assert_eq!(r.state, "error");
     assert!(r.error.unwrap().contains("daily_cost"));
     let u = rig.usage();
-    assert_eq!(u["cost_micros"].as_u64(), Some(5400), "unknown model at 15/75: {u}");
+    assert_eq!(
+        u["cost_micros"].as_u64(),
+        Some(5400),
+        "unknown model at 15/75: {u}"
+    );
     d.stop().await;
 }

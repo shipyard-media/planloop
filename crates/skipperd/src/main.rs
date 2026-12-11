@@ -18,7 +18,11 @@ async fn main() {
             return;
         }
         Some("--version") => {
-            println!("skipperd {} (schema {})", env!("CARGO_PKG_VERSION"), skipper_contract::CONTRACT_VERSION);
+            println!(
+                "skipperd {} (schema {})",
+                env!("CARGO_PKG_VERSION"),
+                skipper_contract::CONTRACT_VERSION
+            );
             return;
         }
         None => {}
@@ -28,14 +32,18 @@ async fn main() {
         }
     }
     let shutdown = async {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("signal");
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {}
         }
         eprintln!("skipperd: shutting down");
     };
-    let opts = ServeOptions { paths, home: std::env::var_os("HOME").map(Into::into) };
+    let opts = ServeOptions {
+        paths,
+        home: std::env::var_os("HOME").map(Into::into),
+    };
     if let Err(e) = serve(opts, shutdown).await {
         eprintln!("skipperd: {e}");
         std::process::exit(1);

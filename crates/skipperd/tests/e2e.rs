@@ -41,13 +41,18 @@ impl Mock {
         self.state.requests.lock().unwrap().clone()
     }
     fn last_messages(&self) -> Vec<Value> {
-        self.requests().last().unwrap().1["messages"].as_array().unwrap().clone()
+        self.requests().last().unwrap().1["messages"]
+            .as_array()
+            .unwrap()
+            .clone()
     }
 }
 
 fn sse(chunks: Vec<Value>) -> Vec<Result<Bytes, Infallible>> {
-    let mut out: Vec<Result<Bytes, Infallible>> =
-        chunks.into_iter().map(|c| Ok(Bytes::from(format!("data: {c}\n\n")))).collect();
+    let mut out: Vec<Result<Bytes, Infallible>> = chunks
+        .into_iter()
+        .map(|c| Ok(Bytes::from(format!("data: {c}\n\n"))))
+        .collect();
     out.push(Ok(Bytes::from("data: [DONE]\n\n")));
     out
 }
@@ -58,11 +63,24 @@ fn delta(s: &str) -> Value {
 
 async fn completions(State(st): State<MockState>, headers: HeaderMap, body: Bytes) -> Response {
     let v: Value = serde_json::from_slice(&body).unwrap();
-    st.requests.lock().unwrap().push((headers.contains_key("authorization"), v.clone()));
+    st.requests
+        .lock()
+        .unwrap()
+        .push((headers.contains_key("authorization"), v.clone()));
     if st.strict.load(Ordering::SeqCst) && v.get("stream_options").is_some() {
-        return (StatusCode::BAD_REQUEST, axum::Json(json!({"error":{"message":"unknown field stream_options"}}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":{"message":"unknown field stream_options"}})),
+        )
+            .into_response();
     }
-    let last = v["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap()["content"]
+    let last = v["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap()["content"]
         .as_str()
         .unwrap()
         .to_string();
@@ -73,7 +91,11 @@ async fn completions(State(st): State<MockState>, headers: HeaderMap, body: Byte
             .unwrap()
     };
     if last.contains("FAIL500") {
-        return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error":{"message":"model exploded"}}))).into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":{"message":"model exploded"}})),
+        )
+            .into_response();
     }
     if last.contains("JSONMODE") {
         return axum::Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Plain JSON."},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2}})).into_response();
@@ -84,9 +106,15 @@ async fn completions(State(st): State<MockState>, headers: HeaderMap, body: Byte
                 return None;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
-            Some((Ok::<_, Infallible>(Bytes::from(format!("data: {}\n\n", delta("x")))), i + 1))
+            Some((
+                Ok::<_, Infallible>(Bytes::from(format!("data: {}\n\n", delta("x")))),
+                i + 1,
+            ))
         });
-        return Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(s)).unwrap();
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(s))
+            .unwrap();
     }
     let mut chunks = vec![delta("Hello"), delta(" there"), delta(".")];
     chunks.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
@@ -98,11 +126,16 @@ async fn completions(State(st): State<MockState>, headers: HeaderMap, body: Byte
 
 async fn start_mock() -> Mock {
     let state = MockState::default();
-    let app = Router::new().route("/v1/chat/completions", post(completions)).with_state(state.clone());
+    let app = Router::new()
+        .route("/v1/chat/completions", post(completions))
+        .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Mock { base_url: format!("http://127.0.0.1:{}/v1", addr.port()), state }
+    Mock {
+        base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+        state,
+    }
 }
 
 // ---------- daemon harness ----------
@@ -131,14 +164,22 @@ impl Daemon {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(sock.exists(), "skipperd did not start");
-        Daemon { socket: sock, stop: Some(tx), handle }
+        Daemon {
+            socket: sock,
+            stop: Some(tx),
+            handle,
+        }
     }
     fn client(&self) -> Client {
         Client::new(self.socket.clone())
     }
     async fn stop(mut self) {
         let _ = self.stop.take().unwrap().send(());
-        tokio::time::timeout(Duration::from_secs(10), &mut self.handle).await.expect("shutdown hung").unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), &mut self.handle)
+            .await
+            .expect("shutdown hung")
+            .unwrap()
+            .unwrap();
     }
 }
 
@@ -180,7 +221,9 @@ fn trace_events(root: &Path, conv: &str) -> Vec<Value> {
 }
 
 fn types(evs: &[Value]) -> Vec<String> {
-    evs.iter().map(|e| e["type"].as_str().unwrap().to_string()).collect()
+    evs.iter()
+        .map(|e| e["type"].as_str().unwrap().to_string())
+        .collect()
 }
 
 async fn setup() -> (tempfile::TempDir, Mock, Daemon) {
@@ -204,7 +247,9 @@ async fn chat_roundtrip_writes_valid_trace_plan_summary_and_index() {
     assert_eq!(mode(root.join(".run/skipper.sock")), 0o600);
 
     let c = d.client();
-    let health = blocking(move || c.call("GET", "/v1/health", None)).await.unwrap();
+    let health = blocking(move || c.call("GET", "/v1/health", None))
+        .await
+        .unwrap();
     assert_eq!(health["name"], "skipper");
     assert_eq!(health["api_version"], 1);
     assert_eq!(health["config"]["default_alias"], "local/coder");
@@ -212,11 +257,19 @@ async fn chat_roundtrip_writes_valid_trace_plan_summary_and_index() {
     let c = d.client();
     let (r, tokens) = blocking(move || {
         let mut toks = Vec::new();
-        let r = c.chat(None, None, "Fix the failing billing test", |t| toks.push(t.to_string())).unwrap();
+        let r = c
+            .chat(None, None, "Fix the failing billing test", |t| {
+                toks.push(t.to_string())
+            })
+            .unwrap();
         (r, toks)
     })
     .await;
-    assert_eq!(tokens, vec!["Hello", " there", "."], "streamed token by token");
+    assert_eq!(
+        tokens,
+        vec!["Hello", " there", "."],
+        "streamed token by token"
+    );
     assert_eq!(r.state, "success");
     assert_eq!(r.content, "Hello there.");
 
@@ -224,7 +277,16 @@ async fn chat_roundtrip_writes_valid_trace_plan_summary_and_index() {
     let evs = trace_events(&root, &r.conv);
     assert_eq!(
         types(&evs),
-        ["run.start", "message", "file.change", "model.request", "model.response", "message", "file.change", "run.end"]
+        [
+            "run.start",
+            "message",
+            "file.change",
+            "model.request",
+            "model.response",
+            "message",
+            "file.change",
+            "run.end"
+        ]
     );
     assert_eq!(evs[4]["input_tokens"], 42);
     assert_eq!(evs[5]["content"], "Hello there.");
@@ -233,15 +295,33 @@ async fn chat_roundtrip_writes_valid_trace_plan_summary_and_index() {
 
     // plan
     let plan_text = std::fs::read_to_string(root.join(&r.plan)).unwrap();
-    assert!(r.plan.starts_with("plans/") && r.plan.ends_with("-fix-the-failing-billing-test.md"), "{}", r.plan);
-    assert!(validate_front_matter(FrontMatterKind::Plan, &plan_text).is_empty(), "{plan_text}");
-    assert!(plan_text.contains("- [x] Fix the failing billing test <!-- step:s1 -->"), "{plan_text}");
+    assert!(
+        r.plan.starts_with("plans/") && r.plan.ends_with("-fix-the-failing-billing-test.md"),
+        "{}",
+        r.plan
+    );
+    assert!(
+        validate_front_matter(FrontMatterKind::Plan, &plan_text).is_empty(),
+        "{plan_text}"
+    );
+    assert!(
+        plan_text.contains("- [x] Fix the failing billing test <!-- step:s1 -->"),
+        "{plan_text}"
+    );
     assert!(plan_text.contains("status: done"), "{plan_text}");
-    assert!(!std::fs::read_dir(root.join("plans")).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+    assert!(!std::fs::read_dir(root.join("plans")).unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".tmp")));
 
     // summary
-    let summary = std::fs::read_to_string(root.join("sessions").join(&r.conv).join("summary.md")).unwrap();
-    assert!(validate_front_matter(FrontMatterKind::SessionSummary, &summary).is_empty(), "{summary}");
+    let summary =
+        std::fs::read_to_string(root.join("sessions").join(&r.conv).join("summary.md")).unwrap();
+    assert!(
+        validate_front_matter(FrontMatterKind::SessionSummary, &summary).is_empty(),
+        "{summary}"
+    );
 
     // the model saw the plan and no credentials
     let reqs = mock.requests();
@@ -250,20 +330,33 @@ async fn chat_roundtrip_writes_valid_trace_plan_summary_and_index() {
     assert_eq!(reqs[0].1["model"], "mock-coder");
     assert_eq!(reqs[0].1["stream"], true);
     let sys = reqs[0].1["messages"][0]["content"].as_str().unwrap();
-    assert!(sys.contains("Fix the failing billing test") && sys.contains(&r.plan), "{sys}");
+    assert!(
+        sys.contains("Fix the failing billing test") && sys.contains(&r.plan),
+        "{sys}"
+    );
 
     // run and conversation views
     let c = d.client();
     let run_id = r.run.clone();
-    let run = blocking(move || c.call("GET", &format!("/v1/runs/{run_id}"), None)).await.unwrap();
+    let run = blocking(move || c.call("GET", &format!("/v1/runs/{run_id}"), None))
+        .await
+        .unwrap();
     assert_eq!(run["state"], "success");
     let c = d.client();
-    let convs = blocking(move || c.call("GET", "/v1/conversations", None)).await.unwrap();
+    let convs = blocking(move || c.call("GET", "/v1/conversations", None))
+        .await
+        .unwrap();
     assert_eq!(convs["conversations"][0]["id"], json!(r.conv));
-    assert_eq!(convs["conversations"][0]["title"], "Fix the failing billing test");
+    assert_eq!(
+        convs["conversations"][0]["title"],
+        "Fix the failing billing test"
+    );
     assert_eq!(convs["conversations"][0]["runs"], 1);
     d.stop().await;
-    assert!(!root.join(".run/skipper.sock").exists(), "socket removed on shutdown");
+    assert!(
+        !root.join(".run/skipper.sock").exists(),
+        "socket removed on shutdown"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -275,7 +368,8 @@ async fn second_message_sees_history_and_human_plan_edits() {
 
     // A person edits the plan between runs (as in Hashmark).
     let plan_path = root.join(&r1.plan);
-    let edited = std::fs::read_to_string(&plan_path).unwrap() + "- [ ] Also check the tax rounding\n";
+    let edited =
+        std::fs::read_to_string(&plan_path).unwrap() + "- [ ] Also check the tax rounding\n";
     std::fs::write(&plan_path, edited).unwrap();
 
     let c = d.client();
@@ -285,17 +379,30 @@ async fn second_message_sees_history_and_human_plan_edits() {
     assert_eq!(r2.plan, r1.plan, "one plan per conversation");
 
     let msgs = mock.last_messages();
-    assert!(msgs[0]["content"].as_str().unwrap().contains("Also check the tax rounding"), "plan re-read before the model call");
+    assert!(
+        msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Also check the tax rounding"),
+        "plan re-read before the model call"
+    );
     let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["system", "user", "assistant", "user"]);
     assert_eq!(msgs[1]["content"], "Plan the release");
     assert_eq!(msgs[2]["content"], "Hello there.");
 
     let plan = std::fs::read_to_string(&plan_path).unwrap();
-    assert!(plan.contains("- [x] Plan the release <!-- step:s1 -->"), "{plan}");
+    assert!(
+        plan.contains("- [x] Plan the release <!-- step:s1 -->"),
+        "{plan}"
+    );
     assert!(plan.contains("- [ ] Also check the tax rounding"), "{plan}");
     assert!(plan.contains("- [x] What next? <!-- step:s2 -->"), "{plan}");
-    let order = (plan.find("step:s1").unwrap(), plan.find("tax rounding").unwrap(), plan.find("step:s2").unwrap());
+    let order = (
+        plan.find("step:s1").unwrap(),
+        plan.find("tax rounding").unwrap(),
+        plan.find("step:s2").unwrap(),
+    );
     assert!(order.0 < order.1 && order.1 < order.2, "{plan}");
     assert_eq!(assert_all_traces_valid(&root), 1);
     d.stop().await;
@@ -311,21 +418,37 @@ async fn frontier_and_unknown_aliases_are_refused_and_missing_config_explains_it
     let c = d.client();
     let cv = conv.clone();
     let (status, body) = blocking(move || {
-        c.request("POST", &format!("/v1/conversations/{cv}/messages"), Some(&json!({"content":"hi","alias":"frontier/default"}))).unwrap()
+        c.request(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content":"hi","alias":"frontier/default"})),
+        )
+        .unwrap()
     })
     .await;
     assert_eq!(status, 400);
     let err = body["error"].as_str().unwrap();
-    assert!(err.contains("E1") && err.contains("never holds keys"), "{err}");
+    assert!(
+        err.contains("E1") && err.contains("never holds keys"),
+        "{err}"
+    );
 
     let c = d.client();
     let cv = conv.clone();
     let (status, body) = blocking(move || {
-        c.request("POST", &format!("/v1/conversations/{cv}/messages"), Some(&json!({"content":"hi","alias":"local/nope"}))).unwrap()
+        c.request(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content":"hi","alias":"local/nope"})),
+        )
+        .unwrap()
     })
     .await;
     assert_eq!(status, 400);
-    assert!(body["error"].as_str().unwrap().contains("unknown model alias"));
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("unknown model alias"));
 
     // frontier as the default is refused too
     write_config(&root, &mock, "frontier/default", &[]);
@@ -340,7 +463,14 @@ async fn frontier_and_unknown_aliases_are_refused_and_missing_config_explains_it
     let e = blocking(move || c.chat(Some(&cv), None, "hi", |_| {}).unwrap_err()).await;
     assert!(e.contains("skipper init"), "{e}");
 
-    assert!(!root.join("sessions").join(&conv).join("trace.jsonl").exists(), "refused messages write nothing");
+    assert!(
+        !root
+            .join("sessions")
+            .join(&conv)
+            .join("trace.jsonl")
+            .exists(),
+        "refused messages write nothing"
+    );
     assert!(mock.requests().is_empty(), "no model call was made");
     d.stop().await;
 }
@@ -376,24 +506,42 @@ async fn cancel_mid_stream_and_busy_conversation_is_409() {
 
     let c = d.client();
     let cv = conv.clone();
-    let (status, body) = blocking(move || c.request("POST", &format!("/v1/conversations/{cv}/messages"), Some(&json!({"content":"again"}))).unwrap()).await;
+    let (status, body) = blocking(move || {
+        c.request(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content":"again"})),
+        )
+        .unwrap()
+    })
+    .await;
     assert_eq!(status, 409, "{body}");
 
     let c = d.client();
     let rid = run_id.clone();
-    blocking(move || c.call("POST", &format!("/v1/runs/{rid}/cancel"), None).unwrap()).await;
+    blocking(move || {
+        c.call("POST", &format!("/v1/runs/{rid}/cancel"), None)
+            .unwrap()
+    })
+    .await;
     let (r, n) = chat.await.unwrap();
     assert_eq!(r.state, "cancelled");
     assert!(n > 0, "some tokens streamed before the cancel");
 
     let c = d.client();
     let rid = run_id.clone();
-    let (status, _) = blocking(move || c.request("POST", &format!("/v1/runs/{rid}/cancel"), None).unwrap()).await;
+    let (status, _) = blocking(move || {
+        c.request("POST", &format!("/v1/runs/{rid}/cancel"), None)
+            .unwrap()
+    })
+    .await;
     assert_eq!(status, 409, "second cancel");
 
     let evs = trace_events(&root, &conv);
     assert_eq!(evs.last().unwrap()["status"], "cancelled");
-    assert!(std::fs::read_to_string(root.join(&r.plan)).unwrap().contains("status: cancelled"));
+    assert!(std::fs::read_to_string(root.join(&r.plan))
+        .unwrap()
+        .contains("status: cancelled"));
     assert_eq!(assert_all_traces_valid(&root), 1);
     d.stop().await;
 }
@@ -409,7 +557,9 @@ async fn model_errors_and_fallback() {
     assert!(r.error.as_deref().unwrap().contains("500"), "{:?}", r.error);
     let evs = trace_events(&root, &r.conv);
     assert_eq!(evs.last().unwrap()["status"], "error");
-    assert!(evs.iter().any(|e| e["role"] == "system" && e["content"].as_str().unwrap().contains("model exploded")));
+    assert!(evs.iter().any(
+        |e| e["role"] == "system" && e["content"].as_str().unwrap().contains("model exploded")
+    ));
 
     // default alias is down; the local fallback answers
     write_config(&root, &mock, "local/dead", &["local/coder"]);
@@ -417,9 +567,16 @@ async fn model_errors_and_fallback() {
     let r = blocking(move || c.chat(None, None, "hello", |_| {}).unwrap()).await;
     assert_eq!(r.state, "success", "{:?}", r.error);
     let evs = trace_events(&root, &r.conv);
-    let reqs: Vec<_> = evs.iter().filter(|e| e["type"] == "model.request").map(|e| e["alias"].as_str().unwrap()).collect();
+    let reqs: Vec<_> = evs
+        .iter()
+        .filter(|e| e["type"] == "model.request")
+        .map(|e| e["alias"].as_str().unwrap())
+        .collect();
     assert_eq!(reqs, ["local/dead", "local/coder"]);
-    assert_eq!(evs.iter().find(|e| e["type"] == "model.response").unwrap()["alias"], "local/coder");
+    assert_eq!(
+        evs.iter().find(|e| e["type"] == "model.response").unwrap()["alias"],
+        "local/coder"
+    );
 
     // dead with no fallback: error, not a hang
     write_config(&root, &mock, "local/dead", &[]);
@@ -438,13 +595,24 @@ async fn server_quirks_strict_no_usage_and_json() {
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "hi", |_| {}).unwrap()).await;
     assert_eq!(r.content, "Hello there.");
-    assert!(mock.requests().last().unwrap().1.get("stream_options").is_none(), "retried without stream_options");
+    assert!(
+        mock.requests()
+            .last()
+            .unwrap()
+            .1
+            .get("stream_options")
+            .is_none(),
+        "retried without stream_options"
+    );
     mock.state.strict.store(false, Ordering::SeqCst);
 
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "NOUSAGE", |_| {}).unwrap()).await;
     let evs = trace_events(dir.path(), &r.conv);
-    assert_eq!(evs.iter().find(|e| e["type"] == "model.response").unwrap()["tokens_estimated"], true);
+    assert_eq!(
+        evs.iter().find(|e| e["type"] == "model.response").unwrap()["tokens_estimated"],
+        true
+    );
 
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "JSONMODE", |_| {}).unwrap()).await;
@@ -458,12 +626,34 @@ async fn secrets_are_redacted_before_trace_plan_and_model() {
     let (dir, mock, d) = setup().await;
     let key = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let c = d.client();
-    let r = blocking(move || c.chat(None, None, &format!("my key is {key} please store it"), |_| {}).unwrap()).await;
+    let r = blocking(move || {
+        c.chat(
+            None,
+            None,
+            &format!("my key is {key} please store it"),
+            |_| {},
+        )
+        .unwrap()
+    })
+    .await;
     assert_eq!(r.state, "success");
     let req = serde_json::to_string(&mock.requests()).unwrap();
-    assert!(!req.contains("ABCDEFGHIJ") && req.contains("[redacted]"), "{req}");
-    for p in [dir.path().join("sessions").join(&r.conv).join("trace.jsonl"), dir.path().join(&r.plan)] {
-        assert!(!std::fs::read_to_string(&p).unwrap().contains("ABCDEFGHIJ"), "{}", p.display());
+    assert!(
+        !req.contains("ABCDEFGHIJ") && req.contains("[redacted]"),
+        "{req}"
+    );
+    for p in [
+        dir.path()
+            .join("sessions")
+            .join(&r.conv)
+            .join("trace.jsonl"),
+        dir.path().join(&r.plan),
+    ] {
+        assert!(
+            !std::fs::read_to_string(&p).unwrap().contains("ABCDEFGHIJ"),
+            "{}",
+            p.display()
+        );
     }
     assert_eq!(assert_all_traces_valid(dir.path()), 1);
     d.stop().await;
@@ -476,8 +666,18 @@ async fn api_errors_are_json() {
         ("GET", "/nope", None, 404),
         ("DELETE", "/v1/health", None, 405),
         ("GET", "/v1/runs/run_01NOPE", None, 404),
-        ("POST", "/v1/conversations/conv_01NOPE/messages", Some(json!({"content":"x"})), 404),
-        ("POST", "/v1/conversations/../../etc/messages", Some(json!({"content":"x"})), 404),
+        (
+            "POST",
+            "/v1/conversations/conv_01NOPE/messages",
+            Some(json!({"content":"x"})),
+            404,
+        ),
+        (
+            "POST",
+            "/v1/conversations/../../etc/messages",
+            Some(json!({"content":"x"})),
+            404,
+        ),
     ];
     for (m, p, b, want) in cases {
         let c = d.client();
@@ -487,10 +687,22 @@ async fn api_errors_are_json() {
     }
     let c = d.client();
     let conv = blocking(move || c.create_conversation().unwrap()).await;
-    for body in [json!({}), json!({"content": ""}), json!({"content": "x", "alias": 3})] {
+    for body in [
+        json!({}),
+        json!({"content": ""}),
+        json!({"content": "x", "alias": 3}),
+    ] {
         let c = d.client();
         let cv = conv.clone();
-        let (status, v) = blocking(move || c.request("POST", &format!("/v1/conversations/{cv}/messages"), Some(&body)).unwrap()).await;
+        let (status, v) = blocking(move || {
+            c.request(
+                "POST",
+                &format!("/v1/conversations/{cv}/messages"),
+                Some(&body),
+            )
+            .unwrap()
+        })
+        .await;
         assert_eq!(status, 400, "{v}");
         assert!(v["error"].is_string());
     }
@@ -506,7 +718,10 @@ async fn api_errors_are_json() {
         out
     })
     .await;
-    assert!(resp.starts_with("HTTP/1.1 400") && resp.contains("invalid JSON body"), "{resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 400") && resp.contains("invalid JSON body"),
+        "{resp}"
+    );
     d.stop().await;
 }
 
@@ -532,7 +747,13 @@ async fn restart_recovers_interrupted_runs_and_rebuilds_the_index() {
     let evs = trace_events(&root, conv);
     assert_eq!(types(&evs), ["run.start", "message", "message", "run.end"]);
     assert_eq!(evs[3]["status"], "error");
-    assert!(std::fs::read_dir(root.join("sessions").join(conv)).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("trace.jsonl.partial-")));
+    assert!(std::fs::read_dir(root.join("sessions").join(conv))
+        .unwrap()
+        .any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("trace.jsonl.partial-")));
     let c = d.client();
     let run = blocking(move || c.call("GET", "/v1/runs/run_01JF8QCRASHED", None).unwrap()).await;
     assert_eq!(run["state"], "error");
@@ -562,7 +783,15 @@ async fn restart_recovers_interrupted_runs_and_rebuilds_the_index() {
     assert_eq!(assert_all_traces_valid(&root), 2);
 
     // a second daemon on the same root is refused
-    let e = serve(ServeOptions { paths: Paths::under(&root), home: None }, async {}).await.unwrap_err();
+    let e = serve(
+        ServeOptions {
+            paths: Paths::under(&root),
+            home: None,
+        },
+        async {},
+    )
+    .await
+    .unwrap_err();
     assert!(e.contains("already listening"), "{e}");
     d.stop().await;
 }
@@ -572,7 +801,15 @@ async fn refuses_a_root_inside_dot_exeat() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join(".exeat/skipper");
     std::fs::create_dir_all(&root).unwrap();
-    let e = serve(ServeOptions { paths: Paths::under(&root), home: Some(home.path().to_path_buf()) }, async {}).await.unwrap_err();
+    let e = serve(
+        ServeOptions {
+            paths: Paths::under(&root),
+            home: Some(home.path().to_path_buf()),
+        },
+        async {},
+    )
+    .await
+    .unwrap_err();
     assert!(e.contains("inside ~/.exeat"), "{e}");
 }
 
@@ -592,42 +829,60 @@ async fn socket_and_index_can_live_outside_skipper_home() {
     let d = Daemon::start_with(paths).await;
     let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(elsewhere.path().join("support/Skipper")), 0o700);
-    assert_eq!(mode(elsewhere.path().join("support/Skipper/skipper.sock")), 0o600);
+    assert_eq!(
+        mode(elsewhere.path().join("support/Skipper/skipper.sock")),
+        0o600
+    );
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "hello", |_| {}).unwrap()).await;
     assert_eq!(r.state, "success");
-    assert!(elsewhere.path().join("caches/Skipper/index.sqlite").exists());
-    assert!(elsewhere.path().join("support/Skipper/skipperd.pid").exists());
+    assert!(elsewhere
+        .path()
+        .join("caches/Skipper/index.sqlite")
+        .exists());
+    assert!(elsewhere
+        .path()
+        .join("support/Skipper/skipperd.pid")
+        .exists());
     assert!(!home.path().join(".run").exists() && !home.path().join("index.sqlite").exists());
     assert!(home.path().join(&r.plan).exists());
     let c = d.client();
     let h = blocking(move || c.call("GET", "/v1/health", None).unwrap()).await;
-    assert_eq!(h["index"], json!(elsewhere.path().join("caches/Skipper/index.sqlite")));
+    assert_eq!(
+        h["index"],
+        json!(elsewhere.path().join("caches/Skipper/index.sqlite"))
+    );
     assert_eq!(assert_all_traces_valid(home.path()), 1);
     d.stop().await;
-    assert!(!elsewhere.path().join("support/Skipper/skipper.sock").exists());
+    assert!(!elsewhere
+        .path()
+        .join("support/Skipper/skipper.sock")
+        .exists());
 }
 
-const FAKE_ALMANAC: &str = r#"#!/bin/sh
-# Minimal MCP stdio server standing in for Almanac.
+const FAKE_MUSTERBOOK: &str = r#"#!/bin/sh
+# Minimal MCP stdio server standing in for Musterbook.
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
-    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake-almanac","version":"0"}}}\n' "$id" ;;
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake-musterbook","version":"0"}}}\n' "$id" ;;
     *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"memory.search","inputSchema":{"type":"object"}},{"name":"memory.read","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
   esac
 done
 "#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn runs_fine_without_almanac() {
+async fn runs_fine_without_musterbook() {
     let (dir, _mock, d) = setup().await;
     let c = d.client();
     let h = blocking(move || c.call("GET", "/v1/health", None).unwrap()).await;
     assert_eq!(h["config"]["mcp_servers"], json!([]));
     let c = d.client();
     let t = blocking(move || c.call("GET", "/v1/tools", None).unwrap()).await;
-    assert_eq!(t, json!({"servers": [], "memory_server": null, "approvals": {}}));
+    assert_eq!(
+        t,
+        json!({"servers": [], "memory_server": null, "approvals": {}})
+    );
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "no memory today", |_| {}).unwrap()).await;
     assert_eq!(r.state, "success");
@@ -636,31 +891,44 @@ async fn runs_fine_without_almanac() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finds_almanac_through_mcp_config_only() {
+async fn finds_musterbook_through_mcp_config_only() {
     let (dir, mock, d) = setup().await;
-    let script = dir.path().join("fake-almanac.sh");
-    std::fs::write(&script, FAKE_ALMANAC).unwrap();
+    let script = dir.path().join("fake-musterbook.sh");
+    std::fs::write(&script, FAKE_MUSTERBOOK).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     write_config(dir.path(), &mock, "local/coder", &[]);
     let mut cfg = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
     cfg.push_str(&format!(
-        "tools:\n  mcp_servers:\n    almanac: {{ command: \"{}\", trust: host }}\n    broken: {{ command: \"/nonexistent/mcp-server\", args: [\"mcp\"], trust: host }}\n    web: {{ command: \"web-mcp\", trust: sandbox }}\n",
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", trust: host }}\n    broken: {{ command: \"/nonexistent/mcp-server\", args: [\"mcp\"], trust: host }}\n    web: {{ command: \"web-mcp\", trust: sandbox }}\n",
         script.display()
     ));
     std::fs::write(dir.path().join("config.yaml"), cfg).unwrap();
 
     let c = d.client();
     let h = blocking(move || c.call("GET", "/v1/health", None).unwrap()).await;
-    assert_eq!(h["config"]["mcp_servers"], json!(["almanac", "broken", "web"]));
+    assert_eq!(
+        h["config"]["mcp_servers"],
+        json!(["broken", "musterbook", "web"])
+    );
     let c = d.client();
     let t = blocking(move || c.call("GET", "/v1/tools", None).unwrap()).await;
-    assert_eq!(t["memory_server"], "almanac", "{t}");
+    assert_eq!(t["memory_server"], "musterbook", "{t}");
     let s = t["servers"].as_array().unwrap();
-    assert_eq!(s[0]["status"], "ok");
-    assert_eq!(s[0]["tools"], json!(["almanac.memory.search", "almanac.memory.read"]));
-    assert_eq!(s[1]["status"], "error");
-    assert!(s[1]["error"].as_str().unwrap().contains("cannot start"), "{t}");
-    assert!(s[2]["status"].as_str().unwrap().starts_with("not started"), "{t}");
+    // servers are listed sorted by name: broken, musterbook, web
+    assert_eq!(s[1]["status"], "ok");
+    assert_eq!(
+        s[1]["tools"],
+        json!(["musterbook.memory.search", "musterbook.memory.read"])
+    );
+    assert_eq!(s[0]["status"], "error");
+    assert!(
+        s[0]["error"].as_str().unwrap().contains("cannot start"),
+        "{t}"
+    );
+    assert!(
+        s[2]["status"].as_str().unwrap().starts_with("not started"),
+        "{t}"
+    );
     // a broken server never stops the loop
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "hello", |_| {}).unwrap()).await;

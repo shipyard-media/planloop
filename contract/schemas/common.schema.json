@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:skipper:schema:1:common",
   "title": "Skipper schema 1: shared definitions",
-  "description": "Id formats, timestamps, provenance, tool names and the schema-version rule shared by Skipper and Almanac. source/toolRef/kebabName/tags are verbatim from Almanac's almanac-common.schema.json (drift-tested). Id prefixes come from the interop contract page.",
+  "description": "Id formats, timestamps, provenance, tool names and the schema-version rule shared by Skipper and Musterbook. source/toolRef/kebabName/tags are verbatim from Musterbook's musterbook-common.schema.json (drift-tested). Id prefixes come from the interop contract page.",
   "$defs": {
     "convId": {
       "type": "string",
@@ -22,7 +22,7 @@
     },
     "memId": {
       "type": "string",
-      "description": "Almanac memory id: mem_ + a 26-char ULID (Crockford base32).",
+      "description": "Musterbook memory id: mem_ + a 26-char ULID (Crockford base32).",
       "pattern": "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
     },
     "approvalId": {
@@ -61,7 +61,7 @@
       "minLength": 1,
       "maxLength": 200,
       "pattern": "^(conv_[0-9A-Za-z]{4,32}|run_[0-9A-Za-z]{4,32}|tc_[0-9A-Za-z]{2,32}|user|cli|mcp:[A-Za-z0-9._-]{1,64}|import:.{1,150})$",
-      "description": "Provenance of a write. A conv_/run_/tc_ id lets a Wake trace link to the memory; 'user' for something the person said directly; 'cli' for almanac add; 'mcp:<client>' for an MCP client that passed no id; 'import:<what>' for migrations.",
+      "description": "Provenance of a write. A conv_/run_/tc_ id lets a Wake trace link to the memory; 'user' for something the person said directly; 'cli' for musterbook add; 'mcp:<client>' for an MCP client that passed no id; 'import:<what>' for migrations.",
       "examples": [
         "run_8fa2",
         "conv_01JF8Q",
@@ -73,7 +73,7 @@
     "toolRef": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_*-]+\\.[A-Za-z0-9_.*-]+$",
-      "description": "server.tool, the same dotted form as trace tool.call and exeat policy 'tools' rules. '*' wildcards allowed (almanac.memory.*)."
+      "description": "server.tool, the same dotted form as trace tool.call and exeat policy 'tools' rules. '*' wildcards allowed (musterbook.memory.*)."
     },
     "kebabName": {
       "type": "string",

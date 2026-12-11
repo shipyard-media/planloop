@@ -6,6 +6,6 @@
  "seq": 9,
  "type": "tool.call",
  "tc": "tc_0c9",
- "tool": "almanac.memory.*",
+ "tool": "musterbook.memory.*",
  "args": {}
 }

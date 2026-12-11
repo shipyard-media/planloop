@@ -5,10 +5,10 @@ models:
     local/coder: { base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b" }
 tools:
   mcp_servers:
-    almanac:  { command: "almanac", args: ["mcp"], trust: host }
+    musterbook:  { command: "musterbook", args: ["mcp"], trust: host }
     hashmark: { command: "hashmark", args: ["mcp"], trust: host }
   approvals:
-    almanac.memory.write: ask
+    musterbook.memory.write: ask
     hashmark.*: allow
     exeat.run: ask
   max_steps: 25

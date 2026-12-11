@@ -2,7 +2,7 @@
 //!
 //! Conversations, runs, a plan file per conversation, model calls through a `config.yaml`
 //! alias (loopback OpenAI-compatible endpoints only), Wake traces, a derived SQLite index and
-//! recovery of interrupted runs (M2); host MCP tools such as Almanac with person-resolved
+//! recovery of interrupted runs (M2); host MCP tools such as Musterbook with person-resolved
 //! approvals (M4); and sandboxed work through exeat's socket API (M3).
 
 pub mod config;
