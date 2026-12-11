@@ -64,17 +64,28 @@
   "$defs": {
     "alias": {
       "type": "object",
-      "required": ["base_url", "model"],
-      "propertyNames": { "not": { "enum": ["api_key", "apikey", "key", "token", "authorization", "password"] } },
+      "required": ["model"],
+      "propertyNames": { "not": { "enum": ["api_key", "apikey", "key", "token", "authorization", "password", "headers"] } },
       "properties": {
         "base_url": { "type": "string", "pattern": "^https?://[^\\s]+$" },
         "model":    { "type": "string", "minLength": 1 },
         "secret":   { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$", "description": "Id in the exeat policy. Never a key value." },
-        "tool_calls": { "enum": ["auto", "native", "text"], "description": "PROPOSED: how to do tool calls for this alias." }
+        "tool_calls": { "enum": ["auto", "native", "text"], "description": "PROPOSED: how to do tool calls for this alias." },
+        "via":      { "const": "exeat", "description": "PROPOSED (M5): model calls go over the exeat socket to exeat's egress (E1); exeat holds the key." },
+        "provider": { "enum": ["anthropic", "openai", "xai"], "description": "PROPOSED (M5): the exeat egress provider. Only with via: exeat." }
       },
-      "if": { "properties": { "base_url": { "pattern": "^http://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?(/|$)" } } },
-      "then": {},
-      "else": { "required": ["secret"] }
+      "allOf": [
+        {
+          "if": { "required": ["via"] },
+          "then": { "required": ["provider"], "not": { "anyOf": [{ "required": ["base_url"] }, { "required": ["secret"] }] } },
+          "else": { "required": ["base_url"], "not": { "required": ["provider"] } }
+        },
+        {
+          "if": { "properties": { "base_url": { "pattern": "^http://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?(/|$)" } } },
+          "then": {},
+          "else": { "required": ["secret"] }
+        }
+      ]
     }
   }
 }

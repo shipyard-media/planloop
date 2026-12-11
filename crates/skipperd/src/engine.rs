@@ -281,6 +281,59 @@ impl Engine {
         Ok(json!({"servers": servers, "memory_server": memory, "approvals": approvals}))
     }
 
+    /// Providers exeat's egress serves right now, asked only when config.yaml has a
+    /// `via: exeat` alias (one `GET /v1/health` on the exeat socket per message).
+    async fn egress_providers(&self, cfg: &config::Config) -> Vec<String> {
+        if !cfg.models.aliases.values().any(|a| a.egress_provider().is_some()) {
+            return vec![];
+        }
+        match exeat::Client::from_env() {
+            Some(c) => c.egress_providers().await,
+            None => vec![],
+        }
+    }
+
+    /// `GET /v1/models`: every alias, whether it can be used now, and for usable exeat
+    /// providers the provider's own model list (`GET /v1/egress/{provider}/v1/models`).
+    pub async fn models(&self) -> Result<Value, ApiError> {
+        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let egress = self.egress_providers(&cfg).await;
+        let mut aliases = Vec::new();
+        for (name, a) in &cfg.models.aliases {
+            let mut v = json!({"alias": name, "model": a.model, "default": *name == cfg.models.default});
+            match a.egress_provider() {
+                Some(p) => {
+                    v["via"] = json!("exeat");
+                    v["provider"] = json!(p);
+                    v["available"] = json!(egress.iter().any(|e| e == p));
+                }
+                None => {
+                    v["base_url"] = json!(a.base_url);
+                    v["available"] = json!(a.is_local());
+                }
+            }
+            if v["available"] == false {
+                v["why"] = json!(config::frontier_error(name, a));
+            }
+            aliases.push(v);
+        }
+        let mut providers = serde_json::Map::new();
+        for p in &egress {
+            if !cfg.models.aliases.values().any(|a| a.egress_provider() == Some(p.as_str())) {
+                continue;
+            }
+            let entry = match model::egress_models(p).await {
+                Ok(list) => {
+                    let ids: Vec<Value> = list["data"].as_array().into_iter().flatten().filter_map(|m| m.get("id").cloned()).collect();
+                    json!({"models": ids})
+                }
+                Err(e) => json!({"error": redact_secrets(&e)}),
+            };
+            providers.insert(p.clone(), entry);
+        }
+        Ok(json!({"aliases": aliases, "egress": {"providers": egress, "models": providers}}))
+    }
+
     /// `GET /v1/approvals`: host-tool calls waiting for a person, plus exeat's pending list
     /// when exeat is reachable.
     pub async fn list_approvals(&self) -> Value {
@@ -411,7 +464,7 @@ impl Engine {
 
     /// Start a run for one user message. Returns as soon as the run is recorded; progress
     /// arrives on `GET /v1/events`.
-    pub fn post_message(self: &Arc<Self>, conv: &str, content: &str, alias: Option<&str>) -> Result<Value, ApiError> {
+    pub async fn post_message(self: &Arc<Self>, conv: &str, content: &str, alias: Option<&str>) -> Result<Value, ApiError> {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
         }
@@ -425,7 +478,8 @@ impl Engine {
             return Err(ApiError::new(503, "skipperd is shutting down"));
         }
         let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
-        let chain = cfg.resolve(alias).map_err(|e| ApiError::new(400, e))?;
+        let egress = self.egress_providers(&cfg).await;
+        let chain = cfg.resolve(alias, &egress).map_err(|e| ApiError::new(400, e))?;
         let run = new_id("run_");
         {
             let mut active = lock(&self.active);
@@ -617,8 +671,17 @@ impl Engine {
             }
             Err(e) => {
                 let msg = redact_secrets(&e.to_string());
-                let _ = self.append(&conv, &run, "message", json!({"role": "system", "content": format!("Model error: {msg}")}));
-                let _ = self.append(&conv, &run, "run.end", json!({"status": "error", "totals": totals.json(ms)}));
+                let mut note = json!({"role": "system", "content": format!("Model error: {msg}")});
+                let mut end = json!({"status": "error", "totals": totals.json(ms)});
+                if let Some(r) = e.reason() {
+                    note["reason"] = json!(r);
+                    end["reason"] = json!(r);
+                }
+                if let ModelError::CapReached { resets_at, .. } = &e {
+                    note["resets_at"] = json!(resets_at);
+                }
+                let _ = self.append(&conv, &run, "message", note);
+                let _ = self.append(&conv, &run, "run.end", end);
                 ("error", Some(msg))
             }
         };
@@ -653,7 +716,12 @@ impl Engine {
     ) -> Result<(model::Outcome, Resolved), ModelError> {
         let mut result: Result<(model::Outcome, Resolved), ModelError> = Err(ModelError::Connect("no alias".into()));
         for (i, target) in chain.iter().enumerate() {
-            let _ = self.append(conv, run, "model.request", json!({"alias": target.alias, "model": target.model}));
+            let mut req = json!({"alias": target.alias, "model": target.model});
+            if let Some(p) = &target.egress {
+                req["via"] = json!("exeat");
+                req["provider"] = json!(p);
+            }
+            let _ = self.append(conv, run, "model.request", req);
             let (c, r) = (conv.to_string(), run.to_string());
             let bus = self.bus.clone();
             let out = model::stream_chat(&self.http, target, messages, tools, cancel, |delta| {

@@ -10,6 +10,7 @@ use skipper_contract::{validate_config_yaml, validate_front_matter, validate_tra
 const USAGE: &str = "usage:
   skipper chat [--conv ID] [--alias NAME] [MESSAGE...]   one message, or a prompt loop without MESSAGE
   skipper health | conversations | tools | run RUN_ID | cancel RUN_ID
+  skipper models                                          aliases, which are usable now, and exeat egress model lists
   skipper approvals                                       what is waiting for you (Skipper tools and exeat)
   skipper approve ID | deny ID                            answer one: tc_… (a Skipper tool) or ap_… (passed to exeat)
   skipper memory QUERY...                                 search memory through the configured memory server (Almanac)
@@ -18,7 +19,7 @@ const USAGE: &str = "usage:
   skipper validate <trace|trace-event|plan|session-summary|config> FILE
 env: SKIPPER_HOME (default ~/Skipper), SKIPPER_SOCKET, SKIPPER_CACHE";
 
-pub const DEFAULT_CONFIG: &str = r#"# Skipper model aliases. Never put keys here; frontier models wait for exeat egress.
+pub const DEFAULT_CONFIG: &str = r#"# Skipper model aliases. Never put keys here: frontier models go through exeat's egress, which holds them.
 schema: 1
 models:
   default: local/coder
@@ -29,6 +30,10 @@ models:
     local/fast:  { base_url: "http://127.0.0.1:8080/v1",  model: "mlx-community/Qwen2.5-7B-Instruct-4bit" }
     # LM Studio: Developer tab, Start Server (port 1234); use the model id it shows
     local/chat:  { base_url: "http://127.0.0.1:1234/v1",  model: "qwen2.5-7b-instruct" }
+    # Frontier models through exeat (needs exeat with egress for that provider; see `skipper models`):
+    # frontier/claude: { via: exeat, provider: anthropic, model: "claude-sonnet-4-5" }
+    # frontier/gpt:    { via: exeat, provider: openai,    model: "gpt-5" }
+    # frontier/grok:   { via: exeat, provider: xai,       model: "grok-4" }
   fallback: []
 # Tools (optional). skipperd starts `trust: host` MCP servers itself, per run.
 # Memory writes always wait for you: `skipper approve tc_…` or `skipper deny tc_…`.
@@ -61,6 +66,7 @@ fn main() -> ExitCode {
         ["conversations"] => print(client.call("GET", "/v1/conversations", None)),
         ["run", id] => print(client.call("GET", &format!("/v1/runs/{id}"), None)),
         ["cancel", id] => print(client.call("POST", &format!("/v1/runs/{id}/cancel"), None)),
+        ["models"] => print(client.call("GET", "/v1/models", None)),
         ["approvals"] => print(client.call("GET", "/v1/approvals", None)),
         ["approve", id] => print(client.call("POST", &format!("/v1/approvals/{id}/approve"), None)),
         ["deny", id] => print(client.call("POST", &format!("/v1/approvals/{id}/deny"), None)),

@@ -3,7 +3,8 @@
 //!
 //! One rule set shared with Almanac, tested by the same fixture file
 //! (`contract/fixtures/secrets/cases.json`). Allowed on purpose: `exeat-placeholder-…`
-//! tokens and 1Password references (`op://vault/item/field`), which name a secret without
+//! tokens, exactly the three exeat egress placeholders (`exeat-egress-{anthropic,openai,xai}-placeholder`)
+//! and 1Password references (`op://vault/item/field`), which name a secret without
 //! containing it. A real key on the same line as either is still flagged.
 
 use std::sync::OnceLock;
@@ -42,7 +43,10 @@ fn rules() -> &'static [Rule] {
 fn allowed_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     // op:// references and exeat placeholders: blanked out before the rules run.
-    R.get_or_init(|| Regex::new(r#"op://[^\s)\]`'"]+|exeat-placeholder-[A-Za-z0-9_-]+"#).expect("valid regex"))
+    // The three exeat egress placeholders (E1) are allowed exactly, nothing looser.
+    R.get_or_init(|| {
+        Regex::new(r#"op://[^\s)\]`'"]+|exeat-placeholder-[A-Za-z0-9_-]+|\bexeat-egress-(?:anthropic|openai|xai)-placeholder\b"#).expect("valid regex")
+    })
 }
 
 fn assignment_re() -> &'static Regex {
@@ -168,6 +172,23 @@ pub fn scan_value_for_secrets(v: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn exeat_egress_placeholders_are_allowed_exactly() {
+        for p in ["anthropic", "openai", "xai"] {
+            let v = format!("exeat-egress-{p}-placeholder");
+            assert_eq!(find_secret(&format!("Authorization: Bearer {v}")), None);
+            assert_eq!(find_secret(&format!("x-api-key: {v}")), None);
+            assert_eq!(find_secret(&format!("api_key={v}")), None);
+        }
+        // look-alikes are not exempt
+        assert!(find_secret("Authorization: Bearer exeat-egress-mistral-placeholder").is_some());
+        assert!(find_secret("Authorization: Bearer exeat-egress-openai-placeholderX9k2Lm4Q").is_some());
+        // a real key next to a placeholder is still caught
+        let real = format!("sk-ant-api03-{}", "ABCDEFGHIJKLMNOPQRSTUVWX");
+        assert!(find_secret(&format!("x-api-key: exeat-egress-anthropic-placeholder {real}")).is_some());
+    }
+
     use super::*;
 
     fn k(a: &str, b: &str) -> String {

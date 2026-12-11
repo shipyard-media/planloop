@@ -1,6 +1,6 @@
 # Skipper and skipperd: spec (schema 1)
 
-Status: draft for Todd's review, Dec 11, 2026. M1 to M4 are built (v0.1, local only); M5 is in progress. Nothing here is published. Skipper is a standalone product: its own home folder, socket, cache, schema ids and binaries, with no shared umbrella root (Todd, Dec 11 12:09 PM PST; see §1.3).
+Status: draft for Todd's review, Dec 11, 2026. M1 to M5 are built for v0.1. M3 and M5 are tested against a mock exeat only, because exeat's PR #2 and its E1 egress are not shipped yet. Nothing here is published. Skipper is a standalone product: its own home folder, socket, cache, schema ids and binaries, with no shared umbrella root (Todd, Dec 11 12:09 PM PST; see §1.3).
 
 ## 0. How to read this
 
@@ -33,7 +33,7 @@ Where the page and a later correction disagree, the correction wins and I say so
 | Trace envelope `{v,ts,conv,run,seq,type,...}` and the event type list | P |
 | Real keys only in `~/.exeat/secrets.env`; nothing else reads it | P, X |
 | exeat approvals/audit/event shapes | X `docs/API.md` |
-| Frontier aliases blocked until exeat egress (E1) | B, P |
+| Frontier models only through exeat egress (E1); Todd moved M5 into v0.1 on Dec 11 | B, P, parent 2:17 PM |
 
 ### 1.3 Corrections that override the page
 - **Standalone layout** (T, 12:09 PM PST): no umbrella root, path, schema id or binary name. Skipper owns `~/Skipper`, its socket under Application Support and its index under Caches. Almanac owns `~/Almanac` and indexes Skipper's `plans/` only as an optional extra root. skipperd finds Almanac only through `tools.mcp_servers` in `config.yaml` and runs fine without it. P's single shared `index.sqlite` is gone: each product keeps its own.
@@ -141,7 +141,7 @@ Every trace line is also an event source: the SSE `run`/`tool`/`message` events 
 6. **Termination**: model returns no tool calls → `message{assistant}`, plan steps ticked by Skipper, `run.end{status,totals}`, write `summary.md`. Cancel: stop reading the model stream, close MCP calls, cancel pending approvals if exeat allows, `run.end{cancelled}`. Max model calls per run: `tools.max_steps` (default 25); hitting it ends the run with `run.end{error}` [built].
 7. **Crash safety** [proposed]: trace is the log of record. On start, skipperd finds runs with `run.start` but no `run.end` and appends `run.end{status:error}` plus a `message{system}` note. Index rebuild reads traces; the index is never needed for correctness [contract: P].
 
-**Secrets** [contract]: `config.yaml` holds secret *ids* only (`secret: anthropic`). A frontier alias works only when exeat's egress listener exists (E1); until then skipperd refuses the alias with `{"error":"alias frontier/default needs exeat egress (E1); not available"}` [contract: B "blocked"]. The conformance suite rejects key-like strings in traces, plans, front matter and config, and error output never echoes them [proposed].
+**Secrets** [contract]: `config.yaml` holds secret *ids* only (`secret: anthropic`). A frontier alias works only as `via: exeat` and only while exeat's health advertises egress for its provider (§10.3); otherwise skipperd refuses it with the E1 error [contract: B "blocked"; built]. The conformance suite rejects key-like strings in traces, plans, front matter and config, and error output never echoes them [proposed].
 
 ## 6. Trace and conformance (milestone 1, built)
 
@@ -199,7 +199,7 @@ skipper/                      (repo name and org unchecked; Apache-2.0)
 | **M2** (done, commit `9c9ced2`) | `skipperd` + `skipper chat`, no tools, `trace.jsonl`, plan file updated atomically, derived index, recovery | 13 end-to-end tests against a mock server (including the standalone layout and Almanac present/absent), and a real Ollama 0.40.22 + Qwen2.5-0.5B smoke run on this box. Not yet checked against Hashmark on a Mac |
 | **M3** (done) | Risky work through exeat: an `exeat.run` tool that calls `POST /v1/runs`, approvals from exeat's `/v1/events`, results back to the model | §10.1. Tested against a mock exeat on a temp Unix socket (approval forwarding and linking, log route and `last_line` fallback, allow-list refusal, cancel → stop). Not yet run against the real exeat daemon |
 | **M4** (done) | Host MCP tools in the loop (Almanac, `hashmark mcp`), person-resolved approvals, `memory.read/write` trace events, `/v1/memory/search` | §10.2. Tested against a mock MCP server and the real `almanac mcp` (7 tools): write (approved) → search → read, with valid traces |
-| **M5** | Frontier alias through exeat egress | Needs E1 |
+| **M5** (done, mock only) | Frontier aliases through exeat egress (E1) | §10.3. Tested against a mock exeat that implements the egress contract (discovery, placeholders, path allow-lists, 403, 429, 502, models) |
 
 ### 10.1 M3: driving exeat (built)
 
@@ -219,7 +219,7 @@ Asks, re-scoped:
 - **E2 (host approvals)** is mostly covered: approvals already exist and stream on `/v1/events`. What's left: Skipper-originated approvals for host tools with side effects (`kind: tool`, for example `mail.send`). That waits until such a tool exists.
 - **E5** (`api_version` and `capabilities` in health) is still useful so skipperd can detect features.
 - **E4** (audit fields `actor`, `run`, `tool`) and **E3** (stdio attach) are nice to have, not blockers.
-- **E1 egress** still gates M5. **E6 policy v2** is optional for M3.
+- **E1 egress**: M5 is built to exeat's E1 contract and tested against a mock; it lights up when exeat ships it. **E6 policy v2** is optional for M3.
 - Hashmark asks H1 and H3 are still open (§1.3).
 
 exeat's answers (relayed by the parent, Dec 11 2:03-2:12 PM PST) are folded in above: `prompt` only; `ses_` is the daemon's session and runs are `sbx_`; the `sandbox` field and the log route come in exeat PR #2 (not merged; tested against a mock); no exeat-core dependency.
@@ -231,6 +231,16 @@ exeat's answers (relayed by the parent, Dec 11 2:03-2:12 PM PST) are folded in a
 - **Ask = a pending approval a person resolves.** The simplest safe design: the call's own `tc_` id is the approval id (no new id prefix). skipperd writes `approval.requested{approval: tc_…, tc, tool, label}`, publishes `{"type":"approval","approval":{id,kind:"tool",tool,label,args(redacted),state:"pending",…}}` on `/v1/events`, and waits. The person runs `skipper approve tc_…` or `skipper deny tc_…` (`POST /v1/approvals/{id}/approve|deny`). No answer within `tools.approval_timeout_secs` (default 300), or a cancelled run, resolves it `expired`. Anything but `approved` means the tool is not called, `tool.result{ok:false}`, and the model is told not to retry. Pending asks live in memory only; after a crash, recovery closes them as `expired` and closes open tool calls with `ok:false`. The trace schema accepts `ap_…` or `tc_…` for `approval` (common.schema is unchanged, so Almanac's copy still matches).
 - **Memory events.** After a successful Almanac-shaped call skipperd writes `memory.read{path, mem, hash}` for `memory.read` and `memory.write{path, mem, hash, op, source}` for `memory.write` (`op: write`) and `memory.append` (`op: append`); when the append result has no `id`, skipperd reads the note once to get it. Paths are Almanac's root-relative paths. Writes get `source: run_…` when the model gave none. Almanac never writes `sessions/`.
 - **Replay rule added:** no approval may be open at its run's `run.end`.
+
+### 10.3 M5: frontier models through exeat egress (built against exeat's E1 contract, relayed Dec 11 2:18 PM PST)
+
+- **Config:** `{via: exeat, provider: anthropic|openai|xai, model}`. No `base_url` and no `secret` (the schema rejects both). A `base_url` alias that is not loopback stays refused: Skipper never sends a key anywhere itself.
+- **Transport:** only the exeat Unix socket. `POST /v1/egress/{provider}/{path}`; openai and xai use `v1/chat/completions` (the OpenAI body Skipper already builds, `stream: true`); anthropic uses `v1/messages` through a small adapter: system messages become the top-level `system`, assistant tool calls become `tool_use` blocks, tool messages become `tool_result` blocks in a user turn, adjacent same-role turns merge, tools become `{name, description, input_schema}`, `max_tokens` 4096, `anthropic-version: 2023-06-01`. The stream is parsed from `message_start` (input tokens), `content_block_start`/`content_block_delta` (`text_delta`, `input_json_delta`) and `message_delta` (stop reason, output tokens).
+- **Headers:** anthropic `x-api-key: exeat-egress-anthropic-placeholder`; openai/xai `Authorization: Bearer exeat-egress-{provider}-placeholder`; every request `x-exeat-client: skipperd`. The tripwire allows exactly these three values (plus the older `exeat-placeholder-…`), so a look-alike or a real key on the same line is still caught. They are never traced.
+- **Discovery:** an alias is usable only when exeat's `GET /v1/health` has `egress.v1` in `capabilities` and the provider in `egress.providers`. Asked on every message, only when config has a `via: exeat` alias. `/v1/models` is never probed for discovery. Unusable aliases get the E1 error. Usable `via: exeat` aliases may also be fallbacks; fallback still happens only when the exeat socket can't be reached.
+- **Errors:** 403 `egress_denied` (`code` in bad_credential, unknown_provider, client_not_allowed, provider_not_allowed, model_not_allowed, path_not_allowed, no_upstream_key), 429 `egress_cap_exceeded` (`code`, `limit`, `used`, `resets_at`, `Retry-After`) and 502 `egress_upstream` end the run as a model error and are **never retried**. The trace gets a `message{system}` and `run.end` with `reason: "egress_denied:<code>"` (or `egress_cap_exceeded:<code>`, `egress_upstream:<code>`), and the 429 note carries `resets_at`. Any other status is the provider's own answer, passed through as a model error.
+- **Models:** `GET /v1/models` (skipperd) lists every alias with `available` and, for usable providers that an alias uses, the provider's list from `GET /v1/egress/{provider}/v1/models`. `skipper models` prints it.
+- Not built: `v1/responses`, `count_tokens`, prompt caching, Anthropic extended thinking.
 
 Per the parent, no messages go to other bots yet.
 

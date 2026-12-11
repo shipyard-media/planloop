@@ -113,10 +113,18 @@ pub struct Models {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Alias {
+    /// Empty for `via: exeat` aliases.
+    #[serde(default)]
     pub base_url: String,
     pub model: String,
     #[serde(default)]
     pub secret: Option<String>,
+    /// `exeat`: calls go over the exeat socket to its egress (E1), which holds the key.
+    #[serde(default)]
+    pub via: Option<String>,
+    /// `anthropic | openai | xai`, with `via: exeat`.
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 /// One endpoint to try, in order.
@@ -125,11 +133,24 @@ pub struct Resolved {
     pub alias: String,
     pub base_url: String,
     pub model: String,
+    /// `Some(provider)`: through exeat egress (`POST /v1/egress/{provider}/…` on the socket).
+    pub egress: Option<String>,
 }
 
 impl Alias {
     /// Loopback http only. Anything else needs a key, which only exeat may hold.
+    pub fn egress_provider(&self) -> Option<&str> {
+        if self.via.as_deref() == Some("exeat") {
+            self.provider.as_deref()
+        } else {
+            None
+        }
+    }
+
     pub fn is_local(&self) -> bool {
+        if self.via.is_some() {
+            return false;
+        }
         let rest = match self.base_url.strip_prefix("http://") {
             Some(r) => r,
             None => return false,
@@ -160,27 +181,35 @@ pub fn load(path: &Path) -> Result<Config, String> {
 }
 
 impl Config {
-    /// The alias to use (requested or default) followed by local fallbacks.
-    pub fn resolve(&self, requested: Option<&str>) -> Result<Vec<Resolved>, String> {
+    /// The alias to use (requested or default) followed by its fallbacks. `egress` lists the
+    /// providers exeat's health reports under `egress.providers` (with the `egress.v1`
+    /// capability); a `via: exeat` alias is usable only when its provider is listed.
+    pub fn resolve(&self, requested: Option<&str>, egress: &[String]) -> Result<Vec<Resolved>, String> {
         let name = requested.unwrap_or(&self.models.default);
         let primary = self.models.aliases.get(name).ok_or_else(|| {
             let known: Vec<_> = self.models.aliases.keys().cloned().collect();
             format!("unknown model alias `{name}`; config.yaml has: {}", known.join(", "))
         })?;
-        if !primary.is_local() {
+        let usable = |a: &Alias| match a.egress_provider() {
+            Some(p) => egress.iter().any(|e| e == p),
+            None => a.is_local(),
+        };
+        let resolved = |n: &str, a: &Alias| Resolved {
+            alias: n.to_string(),
+            base_url: a.base_url.clone(),
+            model: a.model.clone(),
+            egress: a.egress_provider().map(str::to_string),
+        };
+        if !usable(primary) {
             return Err(frontier_error(name, primary));
         }
-        let mut out = vec![Resolved {
-            alias: name.to_string(),
-            base_url: primary.base_url.clone(),
-            model: primary.model.clone(),
-        }];
+        let mut out = vec![resolved(name, primary)];
         for fb in &self.models.fallback {
             if out.iter().any(|r| &r.alias == fb) {
                 continue;
             }
-            if let Some(a) = self.models.aliases.get(fb).filter(|a| a.is_local()) {
-                out.push(Resolved { alias: fb.clone(), base_url: a.base_url.clone(), model: a.model.clone() });
+            if let Some(a) = self.models.aliases.get(fb).filter(|a| usable(a)) {
+                out.push(resolved(fb, a));
             }
         }
         Ok(out)
@@ -188,8 +217,13 @@ impl Config {
 }
 
 pub fn frontier_error(name: &str, a: &Alias) -> String {
+    if let Some(p) = a.egress_provider() {
+        return format!(
+            "model alias `{name}` needs exeat egress (E1) for {p}, and exeat does not offer it right now (its /v1/health has no `egress.v1` capability or does not list {p} under egress.providers, or exeat is not running). Skipper never holds keys. Use a local alias, or set up {p} in exeat."
+        );
+    }
     format!(
-        "model alias `{name}` points at {} and needs a key. Frontier models are blocked until exeat ships egress for host clients (exeat ask E1); Skipper never holds keys. Use a local alias (Ollama, mlx_lm.server or LM Studio on 127.0.0.1).",
+        "model alias `{name}` points at {} and needs a key. Skipper never holds keys: use `via: exeat` with a `provider` so exeat's egress (E1) adds it, or a local alias (Ollama, mlx_lm.server or LM Studio on 127.0.0.1).",
         a.base_url
     )
 }
@@ -199,7 +233,7 @@ mod tests {
     use super::*;
 
     fn alias(u: &str) -> Alias {
-        Alias { base_url: u.into(), model: "m".into(), secret: None }
+        Alias { base_url: u.into(), model: "m".into(), secret: None, via: None, provider: None }
     }
 
     #[test]
@@ -219,6 +253,22 @@ mod tests {
         assert_eq!(t.policy("exeat.run"), Policy::Ask);
         t.approvals.insert("*".into(), "deny".into());
         assert_eq!(t.policy("almanac.memory.search"), Policy::Deny);
+    }
+
+    #[test]
+    fn exeat_aliases_need_the_provider_in_exeat_health() {
+        let cfg: Config = serde_yaml_ng::from_str(
+            "models:\n  default: f/claude\n  aliases:\n    f/claude: { via: exeat, provider: anthropic, model: c }\n    f/gpt: { via: exeat, provider: openai, model: g }\n    local/coder: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\n  fallback: [f/gpt, local/coder]\n",
+        )
+        .unwrap();
+        let e = cfg.resolve(None, &[]).unwrap_err();
+        assert!(e.contains("E1") && e.contains("anthropic"), "{e}");
+        let chain = cfg.resolve(None, &["anthropic".into()]).unwrap();
+        assert_eq!(chain.iter().map(|r| r.alias.as_str()).collect::<Vec<_>>(), ["f/claude", "local/coder"]);
+        assert_eq!(chain[0].egress.as_deref(), Some("anthropic"));
+        assert_eq!(chain[1].egress, None);
+        let chain = cfg.resolve(Some("f/gpt"), &["openai".into(), "anthropic".into()]).unwrap();
+        assert_eq!(chain.len(), 2);
     }
 
     #[test]

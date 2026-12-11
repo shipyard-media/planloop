@@ -2,7 +2,7 @@
 
 A small agent loop and its local daemon, `skipperd`, for a Mac mini or Mac Studio. It runs on local models (Ollama, mlx_lm.server or LM Studio) and writes everything it does to plain files under `~/Skipper`. It stands alone: exeat (risky work), Hashmark (reading the files) and Almanac (memory) are optional neighbours, never requirements.
 
-Status: v0.1 (milestones 1 to 4). Chat, plans and traces work end to end; the model can call MCP tools such as Almanac's memory, with memory writes waiting for your approval; and it can hand coding work to exeat, which runs it in a sandbox. Frontier models still wait for exeat egress (M5). See [SPEC.md](SPEC.md).
+Status: v0.1 (milestones 1 to 4). Chat, plans and traces work end to end; the model can call MCP tools such as Almanac's memory, with memory writes waiting for your approval; and it can hand coding work to exeat, which runs it in a sandbox. Frontier models (Anthropic, OpenAI, xAI) work through exeat's egress, which holds the keys (M5; tested against a mock until exeat ships it). See [SPEC.md](SPEC.md).
 
 "Skipper" is a working name. Nothing here is published.
 
@@ -17,7 +17,7 @@ Status: v0.1 (milestones 1 to 4). Chat, plans and traces work end to end; the mo
   5. It appends each step to `sessions/<conv_id>/trace.jsonl`, then ticks the plan step.
 - The index, `~/Library/Caches/Skipper/index.sqlite`, is derived from the traces. You can delete it at any time; it is rebuilt on start. If `skipperd` dies mid-run, the next start closes that run with `run.end` `error`.
 - Skipper never runs code on your Mac itself. Code runs only through `exeat.run`, inside exeat's sandbox, and only on project folders you list.
-- Skipper holds no keys. Under `~/.exeat` it only connects to `exeat.sock`; it never opens `secrets.env` or a session's log file. It sends no `Authorization` header, and its HTTP client has no TLS, so it can only reach `http://127.0.0.1`. Aliases that point anywhere else are refused until exeat ships egress (ask E1).
+- Skipper holds no keys. Under `~/.exeat` it only connects to `exeat.sock`; it never opens `secrets.env` or a session's log file. Local aliases get no `Authorization` header, and the HTTP client has no TLS, so they can only reach `http://127.0.0.1`. Frontier models go only through exeat (below); an alias with a remote `base_url` is always refused.
 - Anything that looks like a key is replaced with `[redacted]` before it reaches the trace, the plan or the model.
 
 ## Build
@@ -92,6 +92,19 @@ exeat:                     # optional; no projects means no exeat.run tool
 ```
 Skipper reads the config again on every message, so you don't need to restart after editing it. `skipper validate config ~/Skipper/config.yaml` checks it against the schema.
 
+### Frontier models through exeat (M5)
+
+```yaml
+models:
+  aliases:
+    frontier/claude: { via: exeat, provider: anthropic, model: "claude-sonnet-4-5" }
+    frontier/gpt:    { via: exeat, provider: openai,    model: "gpt-5" }
+    frontier/grok:   { via: exeat, provider: xai,       model: "grok-4" }
+```
+`skipper chat --alias frontier/claude "…"` sends the call over the exeat socket to `POST /v1/egress/{provider}/…`. OpenAI and xAI use `v1/chat/completions`; Anthropic has no such route at exeat, so skipperd translates to the Messages API (`v1/messages`, `anthropic-version: 2023-06-01`), tools included. skipperd sends only fixed placeholders (`x-api-key: exeat-egress-anthropic-placeholder`, `Authorization: Bearer exeat-egress-openai-placeholder` or `…-xai-placeholder`) plus `x-exeat-client: skipperd`; exeat swaps in the real key. Skipper never sees one, and the placeholders never reach a trace.
+
+An alias is usable only when exeat's `/v1/health` lists the `egress.v1` capability and the provider under `egress.providers` (checked on each message). Otherwise it is refused with the E1 error. If exeat refuses a call (403 `egress_denied`, for example `model_not_allowed`) or a daily cap is reached (429 `egress_cap_exceeded`, with the reset time), the run ends with that reason in the trace and is not retried. `skipper models` lists the aliases, which ones are usable now, and each provider's models.
+
 ### Almanac (optional memory)
 
 skipperd finds Almanac only through `tools.mcp_servers` in `config.yaml`; it never looks for it on disk. Leave it out and everything works the same, with no tools offered to the model. `skipper tools` starts each `trust: host` server, lists its tools and stops it:
@@ -136,6 +149,7 @@ curl --unix-socket "$S" http://skipper/v1/runs/run_…
 curl --unix-socket "$S" -X POST http://skipper/v1/runs/run_…/cancel
 curl --unix-socket "$S" http://skipper/v1/conversations
 curl --unix-socket "$S" http://skipper/v1/tools                                         # MCP servers and exeat.run
+curl --unix-socket "$S" http://skipper/v1/models                                        # aliases and exeat egress model lists
 curl --unix-socket "$S" http://skipper/v1/approvals                                     # waiting for you (Skipper and exeat)
 curl --unix-socket "$S" -X POST http://skipper/v1/approvals/tc_…/approve                # or /deny; ap_… goes to exeat
 curl --unix-socket "$S" "http://skipper/v1/memory/search?q=surf"                        # Almanac's memory.search

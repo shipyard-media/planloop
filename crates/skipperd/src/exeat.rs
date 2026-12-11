@@ -140,6 +140,62 @@ impl Response {
     }
 }
 
+/// A streamed response body from the exeat socket.
+pub struct Stream {
+    pub status: u16,
+    pub content_type: String,
+    pub retry_after: Option<String>,
+    chunked: bool,
+    s: UnixStream,
+    raw: Vec<u8>,
+    done: bool,
+}
+
+impl Stream {
+    /// The next piece of the body, `None` at the end.
+    pub async fn next(&mut self) -> Option<Result<Vec<u8>, String>> {
+        loop {
+            if self.done {
+                return None;
+            }
+            if self.chunked {
+                let mut out = Vec::new();
+                match dechunk(&mut self.raw, &mut out) {
+                    Ok(true) => self.done = true,
+                    Ok(false) => {}
+                    Err(e) => return Some(Err(e)),
+                }
+                if !out.is_empty() {
+                    return Some(Ok(out));
+                }
+                if self.done {
+                    return None;
+                }
+            } else if !self.raw.is_empty() {
+                return Some(Ok(std::mem::take(&mut self.raw)));
+            }
+            let mut chunk = [0u8; 8192];
+            match self.s.read(&mut chunk).await {
+                Ok(0) => {
+                    self.done = true;
+                    return None;
+                }
+                Ok(n) => self.raw.extend_from_slice(&chunk[..n]),
+                Err(e) => return Some(Err(e.to_string())),
+            }
+        }
+    }
+
+    /// The whole remaining body.
+    pub async fn text(mut self) -> String {
+        let mut all = Vec::new();
+        while let Some(Ok(b)) = self.next().await {
+            all.extend_from_slice(&b);
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub socket: PathBuf,
@@ -296,6 +352,62 @@ impl Client {
             }
         });
         Ok(rx)
+    }
+
+    /// E1 discovery: the providers exeat's egress serves. `GET /v1/health` must list the
+    /// `egress.v1` capability and the provider under `egress.providers`; anything else
+    /// (older exeat, no egress, not running) is an empty list. /v1/models is never probed.
+    pub async fn egress_providers(&self) -> Vec<String> {
+        let Ok(r) = self.request("GET", "/v1/health", None).await else { return vec![] };
+        if !r.ok() {
+            return vec![];
+        }
+        let h = r.json();
+        let cap = h["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == "egress.v1"));
+        if !cap {
+            return vec![];
+        }
+        h["egress"]["providers"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    }
+
+    /// A request whose body is read as it arrives (SSE from the egress). `headers` are extra
+    /// request headers. The head is returned once it is in; `Stream::next` yields body bytes.
+    pub async fn stream(&self, method: &str, path: &str, headers: &[(&str, String)], body: &Value) -> Result<Stream, String> {
+        let mut s = self.connect().await?;
+        let payload = body.to_string();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nAccept: text/event-stream, application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        s.write_all(req.as_bytes()).await.map_err(|e| format!("exeat: {e}"))?;
+        let mut raw = Vec::new();
+        let mut head_lines = String::new();
+        let head = loop {
+            let mut chunk = [0u8; 8192];
+            let n = s.read(&mut chunk).await.map_err(|e| format!("exeat: {e}"))?;
+            if n == 0 {
+                return Err("exeat closed the connection before answering".into());
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                head_lines = String::from_utf8_lossy(&raw[..end]).to_string();
+            }
+            if let Some(h) = parse_head(&mut raw)? {
+                break h;
+            }
+        };
+        let retry_after = head_lines
+            .split("\r\n")
+            .find_map(|l| l.to_ascii_lowercase().strip_prefix("retry-after:").map(|v| v.trim().to_string()));
+        Ok(Stream { status: head.status, content_type: head.content_type, retry_after, chunked: head.chunked, s, raw, done: false })
     }
 
     pub async fn sessions(&self) -> Result<Vec<SessionRecord>, String> {

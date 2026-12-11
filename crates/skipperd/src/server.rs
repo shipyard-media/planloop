@@ -76,11 +76,15 @@ async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, bo
         Value::String(s) => Some(s.as_str()),
         _ => return Err(ApiError(400, "`alias` must be a string".into())),
     };
-    Ok((StatusCode::ACCEPTED, Json(e.post_message(&conv, content, alias)?)))
+    Ok((StatusCode::ACCEPTED, Json(e.post_message(&conv, content, alias).await?)))
 }
 
 async fn tools(State(e): State<Arc<Engine>>) -> Api {
     ok(e.tools().await?)
+}
+
+async fn models(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.models().await?)
 }
 
 async fn approvals(State(e): State<Arc<Engine>>) -> Api {
@@ -180,6 +184,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/conversations", get(list_conversations).post(create_conversation))
         .route("/v1/conversations/{id}/messages", post(post_message))
         .route("/v1/tools", get(tools))
+        .route("/v1/models", get(models))
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/deny", post(deny))
