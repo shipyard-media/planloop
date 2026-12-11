@@ -1,0 +1,16 @@
+[package]
+name = "skipper-cli"
+description = "The `skipper` CLI (scaffold: contract validation now, `skipper chat` in M2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "skipper"
+path = "src/main.rs"
+
+[dependencies]
+skipper-contract = { path = "../skipper-contract" }
+serde_json.workspace = true

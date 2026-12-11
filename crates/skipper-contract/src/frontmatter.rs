@@ -1,0 +1,137 @@
+use std::fmt;
+
+use serde_json::Value;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FrontMatterError {
+    Missing,
+    Unterminated,
+    BadYaml(String),
+    NotAMapping,
+}
+
+impl fmt::Display for FrontMatterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => write!(f, "no front matter: file must start with a `---` line"),
+            Self::Unterminated => write!(f, "front matter is not closed with a `---` line"),
+            Self::BadYaml(e) => write!(f, "front matter is not valid YAML: {e}"),
+            Self::NotAMapping => write!(f, "front matter must be a YAML mapping"),
+        }
+    }
+}
+
+impl std::error::Error for FrontMatterError {}
+
+/// Split `---\n<yaml>\n---\n<body>` into the YAML (as JSON) and the body.
+pub fn parse_front_matter(markdown: &str) -> Result<(Value, &str), FrontMatterError> {
+    let text = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    let rest = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+        .ok_or(FrontMatterError::Missing)?;
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            let yaml = &rest[..offset];
+            let body = &rest[offset + line.len()..];
+            let value: Value =
+                serde_yaml::from_str(yaml).map_err(|e| FrontMatterError::BadYaml(e.to_string()))?;
+            if !value.is_object() {
+                return Err(FrontMatterError::NotAMapping);
+            }
+            return Ok((value, body));
+        }
+        offset += line.len();
+    }
+    Err(FrontMatterError::Unterminated)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanStep {
+    /// 1-based line within the body.
+    pub line: usize,
+    pub done: bool,
+    /// From `<!-- step:ID -->`. Humans may add steps without one.
+    pub id: Option<String>,
+    pub text: String,
+}
+
+/// Find task-list items (`- [ ]` / `- [x]`) and their optional `<!-- step:ID -->` markers.
+pub fn parse_plan_steps(body: &str) -> Vec<PlanStep> {
+    let mut out = Vec::new();
+    for (i, raw) in body.lines().enumerate() {
+        let t = raw.trim_start();
+        let rest = match t.strip_prefix("- [").or_else(|| t.strip_prefix("* [")) {
+            Some(r) => r,
+            None => continue,
+        };
+        let mut chars = rest.chars();
+        let mark = chars.next();
+        if chars.next() != Some(']') {
+            continue;
+        }
+        let done = match mark {
+            Some(' ') => false,
+            Some('x') | Some('X') => true,
+            _ => continue,
+        };
+        let after = chars.as_str();
+        let (text, id) = match after.find("<!--") {
+            Some(start) => {
+                let comment = &after[start + 4..];
+                let id = comment.find("-->").and_then(|end| {
+                    comment[..end]
+                        .trim()
+                        .strip_prefix("step:")
+                        .map(|s| s.trim().to_string())
+                });
+                (after[..start].trim().to_string(), id)
+            }
+            None => (after.trim().to_string(), None),
+        };
+        out.push(PlanStep {
+            line: i + 1,
+            done,
+            id,
+            text,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_front_matter() {
+        let (fm, body) = parse_front_matter("---\nschema: 1\n---\nhello\n").unwrap();
+        assert_eq!(fm["schema"], 1);
+        assert_eq!(body, "hello\n");
+    }
+
+    #[test]
+    fn errors() {
+        assert_eq!(
+            parse_front_matter("# x").unwrap_err(),
+            FrontMatterError::Missing
+        );
+        assert_eq!(
+            parse_front_matter("---\na: 1\n").unwrap_err(),
+            FrontMatterError::Unterminated
+        );
+        assert_eq!(
+            parse_front_matter("---\n- a\n---\n").unwrap_err(),
+            FrontMatterError::NotAMapping
+        );
+    }
+
+    #[test]
+    fn steps() {
+        let s = parse_plan_steps("- [x] one <!-- step:s1 -->\n  - [ ] two\n- not a step\n");
+        assert_eq!(s.len(), 2);
+        assert!(s[0].done && s[0].id.as_deref() == Some("s1") && s[0].text == "one");
+        assert!(!s[1].done && s[1].id.is_none() && s[1].line == 2);
+    }
+}

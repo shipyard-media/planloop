@@ -1,0 +1,11 @@
+{
+ "v": 1,
+ "ts": "2026-12-11T09:44:13.402-08:00",
+ "conv": "conv_01JF8Q",
+ "run": "run_8fa2",
+ "seq": 15,
+ "type": "tool.result",
+ "tc": "tc_0c1",
+ "ms": 11284,
+ "summary": "1 test failing: billing::rounds_half_cent"
+}

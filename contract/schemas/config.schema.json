@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:shipyard:contract:0.1:config",
+  "title": "~/Shipyard/config.yaml (models and MCP servers; never key values)",
+  "description": "Shape from the contract page's config.yaml example. The loopback-vs-secret rule and the tool_calls key are PROPOSED.",
+  "type": "object",
+  "required": ["schema", "models"],
+  "properties": {
+    "schema": { "$ref": "urn:shipyard:contract:0.1:common#/$defs/schemaVersion" },
+    "models": {
+      "type": "object",
+      "required": ["default", "aliases"],
+      "properties": {
+        "default": { "$ref": "urn:shipyard:contract:0.1:common#/$defs/modelAlias" },
+        "fallback": { "type": "array", "items": { "$ref": "urn:shipyard:contract:0.1:common#/$defs/modelAlias" } },
+        "aliases": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "urn:shipyard:contract:0.1:common#/$defs/modelAlias" },
+          "additionalProperties": { "$ref": "#/$defs/alias" }
+        }
+      }
+    },
+    "tools": {
+      "type": "object",
+      "properties": {
+        "mcp_servers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["command", "trust"],
+            "properties": {
+              "command": { "type": "string", "minLength": 1 },
+              "args":    { "type": "array", "items": { "type": "string" } },
+              "trust":   { "enum": ["host", "sandbox"] }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "alias": {
+      "type": "object",
+      "required": ["base_url", "model"],
+      "propertyNames": { "not": { "enum": ["api_key", "apikey", "key", "token", "authorization", "password"] } },
+      "properties": {
+        "base_url": { "type": "string", "pattern": "^https?://[^\\s]+$" },
+        "model":    { "type": "string", "minLength": 1 },
+        "secret":   { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$", "description": "Id in the exeat policy. Never a key value." },
+        "tool_calls": { "enum": ["auto", "native", "text"], "description": "PROPOSED: how to do tool calls for this alias." }
+      },
+      "if": { "properties": { "base_url": { "pattern": "^http://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?(/|$)" } } },
+      "then": {},
+      "else": { "required": ["secret"] }
+    }
+  }
+}

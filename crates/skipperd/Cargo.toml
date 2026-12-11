@@ -1,0 +1,12 @@
+[package]
+name = "skipperd"
+description = "Skipper daemon (scaffold; M2 adds the HTTP/SSE server on ~/Shipyard/.run/skipper.sock)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+skipper-contract = { path = "../skipper-contract" }
+serde_json.workspace = true

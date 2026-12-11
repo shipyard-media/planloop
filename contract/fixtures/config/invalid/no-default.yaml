@@ -1,0 +1,4 @@
+schema: 1
+models:
+  aliases:
+    local/coder: { base_url: "http://127.0.0.1:11434/v1", model: "x" }

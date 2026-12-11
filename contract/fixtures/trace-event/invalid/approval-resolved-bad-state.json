@@ -1,0 +1,11 @@
+{
+ "v": 1,
+ "ts": "2026-12-11T09:44:30.001-08:00",
+ "conv": "conv_01JF8Q",
+ "run": "run_8fa2",
+ "seq": 17,
+ "type": "approval.resolved",
+ "approval": "ap_b55ede4be63b",
+ "state": "maybe",
+ "by": "you"
+}

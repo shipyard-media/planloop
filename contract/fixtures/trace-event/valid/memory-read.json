@@ -1,0 +1,10 @@
+{
+ "v": 1,
+ "ts": "2026-12-11T09:44:01.500-08:00",
+ "conv": "conv_01JF8Q",
+ "run": "run_8fa2",
+ "seq": 6,
+ "type": "memory.read",
+ "path": "memory/preferences.md",
+ "mem": "mem_01JF8Q2K"
+}
