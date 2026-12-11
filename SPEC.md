@@ -34,8 +34,14 @@ Where the page and a later correction disagree, the correction wins and I say so
 | Frontier aliases blocked until exeat egress (E1) | B, P |
 
 ### 1.3 Corrections that override the page
-- **Hashmark** (H, parent's correction): shipped is live file watching (any rewrite re-renders with highlights) and a `hashmark file.md` CLI (bundle `com.toddw.Hashmark`). **No URL scheme. `hashmark mcp`, a CLI JSON mode and llms.txt are roadmap, not shipped.** So P's asks H1-H4 and its "use `hashmark mcp validate`" are void for now. Skipper depends only on: plain Markdown, atomic writes, file watching. Front matter is validated by our own schemas (`contract/schemas/`). (The box copy of the Hashmark README describes `hashmark mcp`; I treat it as unshipped per the correction.)
-- Hashmark's repo is `shipyard-media/hashmark` per GitHub search, but the Steve bot wrote `hashmark-app/hashmark`. Probably a rename or redirect; open question.
+- **Hashmark** (H, from the Hashmark developer, Dec 11 11:59 AM PST, which replaces both the page and an earlier correction):
+  - The canonical repo is `shipyard-media/hashmark`.
+  - **Live reload:** the watcher uses kqueue on the file and on its parent folder, re-arms when the inode changes (so temp-then-rename works), debounces over 8 ms, gives an empty file a 0.12 s grace period, and keeps the scroll position.
+  - **Front matter** is hidden by default. "Show Front Matter" renders flat keys as a key/value table, so **plan front matter must stay flat**. `<!-- step:sN -->` comments are dropped by the sanitizer and never show.
+  - **`hashmark mcp` (stdio) has shipped since v1.0.2**, in the DMG and Homebrew builds only (not the App Store). Its tools are render_markdown, render_html, outline, stats, validate, export_html, export_pdf and open_in_hashmark. `hashmark --json` exists too. `validate` checks math, Mermaid, tables, links and anchors, **not front matter**, so our own schemas stay the front matter validator.
+  - **There is still no URL scheme.** The page's asks H1 (URL scheme) and H3 stay open as asks. H2 (front matter `validate`) is not needed because our schemas cover it. H4 (minimal tick writes) is still worth confirming.
+  - Skipper's base stays plain Markdown plus atomic writes plus file watching. `hashmark mcp` is an optional extra: a `trust: host` server in `config.yaml` when installed, not a dependency.
+- The earlier "hashmark not shipped" note in this spec was wrong and is corrected above. Grok Bot's 11:57 AM note calls the exeat repo private, but GitHub showed `toddw/exeat` as public when I checked at 11:45 AM. Either way, build on its interfaces.
 
 ## 2. Responsibilities and non-goals
 
@@ -118,7 +124,7 @@ Every trace line is also an event source: the SSE `run`/`tool`/`message` events 
 2. **Plan**: first turn the model is asked for a short plan; Skipper writes `plans/<yyyy-mm-dd>-<slug>.md` atomically with front matter and `- [ ] … <!-- step:sN -->` items. Before every later model call Skipper re-reads the plan; human edits become context. Status moves draft → active → done/cancelled.
 3. **Model call**: `POST {base_url}/chat/completions` with `stream:true` to the alias's endpoint (OpenAI chat format, tools in OpenAI `tools` form) [contract]. Trace `model.request` / `model.response` (alias, resolved model, tokens, ms; never headers or keys) [contract]. Per-alias `tool_calls: auto|native|text`; `auto` probes once and falls back to a plain-text tool format [contract: P says detect per alias; mechanism proposed].
 4. **Tool call**: model returns a call → name `server.tool`, id `tc_…`, trace `tool.call` (args redacted) → execute through an MCP client (stdio, protocol 2025-06-18) → trace `tool.result` → feed result back. `trust: host` servers (first-party: logbook) run as host child processes; `trust: sandbox` servers run inside an exeat sandbox (needs E3) [contract: P]. **M2 has no tools.**
-5. **Risky actions** [contract: P]: anything not `host`-trusted or marked `ask` goes to exeat: Skipper starts a sandbox through exeat's `POST /v1/runs` (`{project, agent, prompt?, model?}`, what the Mac app's Start button sends) or the lower-level `POST /v1/sessions` (`agent` or `image`+`command`, `mounts`, `project`) [contract: X `docs/API.md`; both exist today and return an `sbx_` record]. Neither gives Skipper an MCP channel into the sandbox or a way to run one command and get its output back; that is ask E3 (stdio attach), so M3 is blocked on it, and for host-initiated approvals uses `POST /v1/approvals` (ask E2, not shipped). Skipper records `approval.requested` / `approval.resolved` from exeat's `approval` events (`ap_` ids) and blocks the tool call until `approved`; `denied` and `expired` (exeat default 600 s) return an error result to the model. It never retries a denied action [proposed].
+5. **Risky actions** (M3). The design follows exeat's socket API, which is the contract; its MCP server is only a thin wrapper [contract: Grok Bot note, 11:57 AM; X `docs/API.md`]. skipperd **drives exeat through `POST /v1/runs` and subscribes to exeat's `GET /v1/events` for approvals**. It does not build its own sandbox channel. Details in §10.1.
 6. **Termination**: model returns no tool calls → `message{assistant}`, plan steps ticked by Skipper, `run.end{status,totals}`, write `summary.md`. Cancel: stop reading the model stream, close MCP calls, cancel pending approvals if exeat allows, `run.end{cancelled}`. Max steps per run (default 25) and a wall-clock cap [proposed].
 7. **Crash safety** [proposed]: trace is the log of record. On start, skipperd finds runs with `run.start` but no `run.end` and appends `run.end{status:error}` plus a `message{system}` note. Index rebuild reads traces; the index is never needed for correctness [contract: P].
 
@@ -153,7 +159,7 @@ tools:
   mcp_servers:
     logbook: { command: "logbook", args: ["mcp"], trust: host }
 ```
-Note: P's example has `frontier/default:{ base_url…` with no space after the colon, which is not valid YAML; fixtures use the corrected form. [proposed] `tool_calls: auto|native|text` per alias; env overrides `SHIPYARD_HOME` only; no hot reload in v0.1 (restart); `hashmark` is not listed as an MCP server until `hashmark mcp` ships (§1.3).
+Note: P's example has `frontier/default:{ base_url…` with no space after the colon, which is not valid YAML; fixtures use the corrected form. [proposed] `tool_calls: auto|native|text` per alias; env overrides `SHIPYARD_HOME` only; no hot reload in v0.1 (restart); `hashmark mcp` (shipped since v1.0.2 in the DMG and Homebrew builds) can be listed as a `trust: host` server; it is optional (§1.3).
 
 ## 9. Crate and repo layout [proposed]
 
@@ -172,13 +178,34 @@ skipper/                      (repo name unchecked; org shipyard-media is the de
 
 | M | Scope | Exit check |
 |---|---|---|
-| **M1** (done locally) | Contract skeleton: 5 schemas, 69 fixtures, conformance + replay tests, workspace that compiles, `skipper validate` | `cargo test --workspace` green (see report) |
-| **M2** | `skipperd` + `skipper chat` against local Ollama, no tools, writes `trace.jsonl`, plan file updates live | Plan changes in Hashmark while `skipper chat` runs; `skipper validate trace` passes on the produced trace; kill -9 mid-run recovers |
-| **M3** | Tools in a sandbox via exeat: start session, MCP to a worker in it, `git push` waits for approval | Needs exeat E2, E3, E4, E6 |
-| **M4** | Memory via Logbook MCP: read before each run, write facts after; `memory.read/write` trace events; `/v1/memory/search` | Needs Logbook M3 |
+| **M1** (done) | Contract skeleton: 5 schemas, 69 fixtures, conformance + replay tests, workspace that compiles, `skipper validate` | `cargo test --workspace` green (see report) |
+| **M2** (done, commit `9c9ced2`) | `skipperd` + `skipper chat`, no tools, `trace.jsonl`, plan file updated atomically, derived index, recovery | 10 end-to-end tests against a mock server, and a real Ollama 0.40.22 + Qwen2.5-0.5B smoke run on this box. Not yet checked against Hashmark on a Mac |
+| **M3** | Risky work through exeat: an `exeat.run` tool that calls `POST /v1/runs`, approvals from exeat's `/v1/events`, results back to the model | §10.1. Uses only shipped exeat routes |
+| **M4** | Memory via Almanac (formerly Logbook) MCP: read before each run, write facts after; `memory.read/write` trace events; `/v1/memory/search` | Needs Logbook M3 |
 | **M5** | Frontier alias through exeat egress | Needs E1 |
 
-Exeat asks this spec needs (numbering from P): E5 health `api_version`/`capabilities` (M1/M2, smallest), E2 host-initiated approvals, E3 stdio attach, E4 audit fields, E6 policy v2 `tools`, E1 egress. All still **asks, not agreed**. Hashmark asks H1-H4 are dropped (§1.3). Per the parent, no messages go to other bots yet.
+### 10.1 M3: driving exeat (design, proposed on top of shipped routes)
+
+exeat surface used [contract: Grok Bot's 11:57 AM note; X `docs/API.md`]:
+- **Socket:** `~/.exeat/exeat.sock`, or `$EXEAT_SOCKET` (0600). skipperd only connects to it and never opens anything else under `~/.exeat`.
+- **Routes:** `GET /v1/health`, `GET`/`POST /v1/sessions`, `POST /v1/runs`, `POST /v1/sessions/{id}/stop`, `GET /v1/stats`, `/v1/setup`, `/v1/ollama`, `GET /v1/approvals`, `POST /v1/approvals/{id}/approve|deny`, `GET /v1/decisions`, `GET /v1/audit`, `GET /v1/events` (SSE).
+- **Approval events:** `{"type":"approval","approval":{id,session_id,label,detail,created,state:"pending"|"approved"|"denied"|"expired",host}}`.
+
+The loop [proposed]:
+1. **`exeat.run` tool.** The model gets one tool, `exeat.run {agent, task, project, model?}`. skipperd checks `project` against an allow-list in `config.yaml` (default: none). It writes `tool.call` (`tool: "exeat.run"`, `tc_…`), then calls `POST /v1/runs`. The response is the session record (`id: sbx_…`, `status`, `command`), and skipperd adds `sandbox: sbx_…` to the trace.
+2. **Approvals.** One long-lived subscription to exeat's `GET /v1/events` per skipperd. On a `pending` approval, skipperd writes `approval.requested` (`approval: ap_…`, `label`, `tc`) and forwards the event on its own `/v1/events` as `{"type":"approval",…}`, verbatim. On `approved`, `denied` or `expired`, it writes `approval.resolved`. Skipper never approves; the person approves in the exeat app or with `skipper approve` through exeat's own route.
+3. **Completion.** skipperd polls `GET /v1/sessions` (or watches `audit` events with `channel: exit`) until the `sbx_` turns `exited`. It writes `tool.result` with `ok: exit_code == 0` and `summary` (`last_line`, which exeat already strips and key-redacts), and gives the model the summary. `POST /v1/runs/{id}/cancel` on Skipper calls exeat's `POST /v1/sessions/{sbx}/stop`.
+4. **Local models in the sandbox:** `model` maps to exeat's optional local model or server fields. Frontier still waits for E1.
+5. **Host MCP tools** (`trust: host`: almanac, hashmark mcp) run as skipperd child processes over stdio. Everything else is reached only through `exeat.run`, so arbitrary MCP servers in a sandbox (the page's ask E3) are deferred, not required for M3.
+
+Asks, re-scoped:
+- **E2 (host approvals)** is mostly covered: approvals already exist and stream on `/v1/events`. What's left: Skipper-originated approvals for host tools with side effects (`kind: tool`, for example `mail.send`). That waits until such a tool exists.
+- **E5** (`api_version` and `capabilities` in health) is still useful so skipperd can detect features.
+- **E4** (audit fields `actor`, `run`, `tool`) and **E3** (stdio attach) are nice to have, not blockers.
+- **E1 egress** still gates M5. **E6 policy v2** is optional for M3.
+- Hashmark asks H1 and H3 are still open (§1.3).
+
+Per the parent, no messages go to other bots yet.
 
 ## 11. Pieces to agree with Logbook
 
@@ -194,9 +221,13 @@ These touch both projects, so changing them unilaterally breaks the other:
 
 ## 12. Open questions (only Todd or other bots can answer)
 
-1. **Names and homes** (Todd): are Skipper/skipperd/Logbook final? Repo `shipyard-media/skipper` vs a monorepo; does the shared contract live in a `stack-contract` repo (P's proposal; it does not exist) or in this one first? Hashmark's repo is `shipyard-media/hashmark` on GitHub but the Steve bot says `hashmark-app/hashmark`.
+1. **Names and homes** (Todd): are Skipper and skipperd final? Repo `shipyard-media/skipper`, or a monorepo? (Decided by Todd for v0.1: shared schemas are verbatim copies, with no `stack-contract` repo. Hashmark's repo is `shipyard-media/hashmark`. Logbook is now Almanac.)
 2. **seq scope and ids** (Todd/Logbook): is `seq` per conversation (what I built) or per run? Are ULIDs required for ids or is the loose 4-32 alphanumeric body fine?
 3. **Single `index.sqlite`** (Logbook): P puts Skipper's `runs/events` and Logbook's `docs/chunks` in one file. Agree to that, or split to `index.sqlite` (Logbook) and `sessions/index.sqlite` (Skipper)?
-4. **exeat API for the loop** (exeat bot): `POST /v1/runs` and `/v1/sessions` start an agent container, not "run this tool call and return output". Which does exeat want Skipper to use for M3, and when do E5, E2, E3 land? May skipperd depend on exeat-core as a crate?
+4. **exeat details for M3** (exeat bot):
+   - **Task field name:** `POST /v1/runs` takes `task` per Grok Bot but `prompt` per `docs/API.md`. Which is it?
+   - **Linking an approval to a run:** approval events carry `session_id`, which is exeat's daemon `ses_`, not the `sbx_`. Can approvals carry `sandbox` so skipperd can link them to a run without guessing?
+   - **Run output:** is there a route for a run's full output, beyond `last_line`?
+   - **Dependency:** may skipperd depend on exeat-core as a crate?
 
-Smaller notes: no Hashmark URL scheme means Skipper cannot deep-link; for now it prints the plan path and may run `hashmark <file>` (shipped CLI) only when the user asks.
+Smaller notes: no Hashmark URL scheme means Skipper cannot deep-link. For now it prints the plan path and may run `hashmark <file>` (the shipped CLI) only when the user asks. M2 keeps aliases loopback-only, so even a key-free model on another machine on the LAN is refused; is that right, or should LAN hosts be allowed?
