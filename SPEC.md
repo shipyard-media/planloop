@@ -1,6 +1,6 @@
 # Skipper and skipperd: spec (schema 1)
 
-Status: draft for Todd's review, Dec 11, 2026. Nothing here is published. Skipper is a standalone product: its own home folder, socket, cache, schema ids and binaries, with no shared umbrella root (Todd, Dec 11 12:09 PM PST; see §1.3).
+Status: draft for Todd's review, Dec 11, 2026. M1 to M4 are built (v0.1, local only); M5 is in progress. Nothing here is published. Skipper is a standalone product: its own home folder, socket, cache, schema ids and binaries, with no shared umbrella root (Todd, Dec 11 12:09 PM PST; see §1.3).
 
 ## 0. How to read this
 
@@ -112,9 +112,10 @@ Routes in **[contract: P, B]** list (request/response bodies are **[proposed]** 
 | `GET /v1/runs/{id}` | `{id,conv,state:"running"|"success"|"error"|"cancelled",alias,plan,trace,started,ended?}` |
 | `POST /v1/runs/{id}/cancel` | `200` run record; `409` if already ended (same convention as exeat's second decision = 409) |
 | `GET /v1/events` | SSE. Each event is one JSON object on a `data:` line, tagged union with `type`, as exeat does |
-| `GET/POST /v1/approvals…` | M3: pass-through to exeat so one client connection suffices [contract: P]. Skipper never approves itself |
+| `GET /v1/approvals` | Built (M3/M4): `{approvals:[Skipper host-tool asks], exeat?:[exeat's pending list], exeat_error?}` |
+| `POST /v1/approvals/{id}/approve\|deny` | Built. `tc_…`: resolves a Skipper host-tool ask (§10.2). `ap_…`: passed to exeat's own `POST /v1/approvals/{id}/approve\|deny` with the person's decision. Only a person calls this (`skipper approve|deny`); the model has no route to it, and Skipper never approves itself [contract: P] |
 | `GET /v1/tools` | Built in M2. Starts each `trust: host` MCP server from `config.yaml`, runs `initialize` + `tools/list`, stops it. Returns `{servers:[{name,trust,command,status:"ok"|"error"|"not started…",tools?:["server.tool"],error?}],memory_server}`. `memory_server` is the first server exposing `memory.search` (Almanac when configured), else `null`. Sandbox servers are listed, not started [proposed] |
-| `GET /v1/memory/search?q=` | M4: pass-through to Almanac's `memory.search` over MCP [contract: P, B] |
+| `GET /v1/memory/search?q=` | Built (M4): starts the first `trust: host` server that offers `memory.search` (Almanac), calls it, returns `{server, result}`; 404 when none is configured [contract: P, B] |
 | `GET /v1/routines`, `POST /v1/routines/{name}/run` | Watch, later; out of v0.1 [contract: P] |
 
 **SSE event types** [proposed, modelled on exeat's `{"type":"audit","event":{…}}` / `{"type":"approval","approval":{…}}`]. P lists the tags `run, message, tool, approval, audit`:
@@ -135,9 +136,9 @@ Every trace line is also an event source: the SSE `run`/`tool`/`message` events 
 1. `POST …/messages`: append `message{role:user}`; create `run_`; emit `run.start` (alias, plan path) [contract: event types].
 2. **Plan**: first turn the model is asked for a short plan; Skipper writes `plans/<yyyy-mm-dd>-<slug>.md` atomically with front matter and `- [ ] … <!-- step:sN -->` items. Before every later model call Skipper re-reads the plan; human edits become context. Status moves draft → active → done/cancelled.
 3. **Model call**: `POST {base_url}/chat/completions` with `stream:true` to the alias's endpoint (OpenAI chat format, tools in OpenAI `tools` form) [contract]. Trace `model.request` / `model.response` (alias, resolved model, tokens, ms; never headers or keys) [contract]. Per-alias `tool_calls: auto|native|text`; `auto` probes once and falls back to a plain-text tool format [contract: P says detect per alias; mechanism proposed].
-4. **Tool call**: model returns a call → name `server.tool`, id `tc_…`, trace `tool.call` (args redacted) → execute through an MCP client (stdio, protocol 2025-06-18) → trace `tool.result` → feed result back. `trust: host` servers (first-party: almanac, `hashmark mcp`) run as host child processes; `trust: sandbox` servers run inside an exeat sandbox (needs E3) [contract: P]. **M2 has no tools.**
+4. **Tool call**: model returns a call → name `server.tool`, id `tc_…`, trace `tool.call` (args redacted) → execute through an MCP client (stdio, protocol 2025-06-18) → trace `tool.result` → feed result back. `trust: host` servers (first-party: almanac, `hashmark mcp`) run as host child processes; `trust: sandbox` servers run inside an exeat sandbox (needs E3) [contract: P]. **Built in M4** (§10.2): host servers are started for each run and killed at run end; the model sees OpenAI-safe function names (`almanac__memory__search`), traces and policy use `server.tool`; arguments are redacted before they are traced *or sent*; results are redacted, capped at 16 KiB for the model, and summarized (300 chars) in `tool.result`. `trust: sandbox` servers are listed, not started, in v0.1.
 5. **Risky actions** (M3). The design follows exeat's socket API, which is the contract; its MCP server is only a thin wrapper [contract: Grok Bot note, 11:57 AM; X `docs/API.md`]. skipperd **drives exeat through `POST /v1/runs` and subscribes to exeat's `GET /v1/events` for approvals**. It does not build its own sandbox channel. Details in §10.1.
-6. **Termination**: model returns no tool calls → `message{assistant}`, plan steps ticked by Skipper, `run.end{status,totals}`, write `summary.md`. Cancel: stop reading the model stream, close MCP calls, cancel pending approvals if exeat allows, `run.end{cancelled}`. Max steps per run (default 25) and a wall-clock cap [proposed].
+6. **Termination**: model returns no tool calls → `message{assistant}`, plan steps ticked by Skipper, `run.end{status,totals}`, write `summary.md`. Cancel: stop reading the model stream, close MCP calls, cancel pending approvals if exeat allows, `run.end{cancelled}`. Max model calls per run: `tools.max_steps` (default 25); hitting it ends the run with `run.end{error}` [built].
 7. **Crash safety** [proposed]: trace is the log of record. On start, skipperd finds runs with `run.start` but no `run.end` and appends `run.end{status:error}` plus a `message{system}` note. Index rebuild reads traces; the index is never needed for correctness [contract: P].
 
 **Secrets** [contract]: `config.yaml` holds secret *ids* only (`secret: anthropic`). A frontier alias works only when exeat's egress listener exists (E1); until then skipperd refuses the alias with `{"error":"alias frontier/default needs exeat egress (E1); not available"}` [contract: B "blocked"]. The conformance suite rejects key-like strings in traces, plans, front matter and config, and error output never echoes them [proposed].
@@ -174,6 +175,8 @@ tools:
 ```
 Note: P's example has `frontier/default:{ base_url…` with no space after the colon, which is not valid YAML; fixtures use the corrected form. `tools.mcp_servers` is a map from server name to `{command, args?, trust: host|sandbox}`. The name is the `server` in `server.tool`, so Almanac is whatever server is named here; there is no hard-coded path or discovery [T]. If it is absent, skipperd runs normally and `/v1/tools` says `memory_server: null`; a server that fails to start is reported, never fatal [built in M2]. [proposed] `tool_calls: auto|native|text` per alias; env overrides `SKIPPER_HOME`, `SKIPPER_SOCKET`, `SKIPPER_CACHE`; config is re-read on every message (no restart needed); `hashmark mcp` (shipped since v1.0.2 in the DMG and Homebrew builds) can be listed as a `trust: host` server; it is optional (§1.3).
 
+Added in M3/M4 [proposed, built]: `tools.approvals` (`server.tool`/`server.*`/`*` → `allow|ask|deny`), `tools.max_steps` (default 25), `tools.approval_timeout_secs` (default 300), and a top-level `exeat: {projects: [absolute paths], max_minutes?}`. A server may not be named `exeat` (reserved for `exeat.run`). The exeat socket is never configured here: `$EXEAT_SOCKET`, else `~/.exeat/exeat.sock`. Only native OpenAI `tool_calls` are supported in v0.1; the `tool_calls: text` fallback for models without native tool calling is not built.
+
 ## 9. Crate and repo layout [proposed]
 
 ```
@@ -194,11 +197,11 @@ skipper/                      (repo name and org unchecked; Apache-2.0)
 |---|---|---|
 | **M1** (done) | Contract skeleton: 5 schemas, fixtures (now 84), conformance + replay tests, workspace that compiles, `skipper validate` | `cargo test --workspace` green (see report) |
 | **M2** (done, commit `9c9ced2`) | `skipperd` + `skipper chat`, no tools, `trace.jsonl`, plan file updated atomically, derived index, recovery | 13 end-to-end tests against a mock server (including the standalone layout and Almanac present/absent), and a real Ollama 0.40.22 + Qwen2.5-0.5B smoke run on this box. Not yet checked against Hashmark on a Mac |
-| **M3** | Risky work through exeat: an `exeat.run` tool that calls `POST /v1/runs`, approvals from exeat's `/v1/events`, results back to the model | §10.1. Uses only shipped exeat routes |
-| **M4** | Memory via Almanac MCP (found through `tools.mcp_servers`; discovery already built): read before each run, write facts after; `memory.read/write` trace events; `/v1/memory/search` | Almanac's MCP server answered `/v1/tools` on this box with 6 tools |
+| **M3** (done) | Risky work through exeat: an `exeat.run` tool that calls `POST /v1/runs`, approvals from exeat's `/v1/events`, results back to the model | §10.1. Tested against a mock exeat on a temp Unix socket (approval forwarding and linking, log route and `last_line` fallback, allow-list refusal, cancel → stop). Not yet run against the real exeat daemon |
+| **M4** (done) | Host MCP tools in the loop (Almanac, `hashmark mcp`), person-resolved approvals, `memory.read/write` trace events, `/v1/memory/search` | §10.2. Tested against a mock MCP server and the real `almanac mcp` (7 tools): write (approved) → search → read, with valid traces |
 | **M5** | Frontier alias through exeat egress | Needs E1 |
 
-### 10.1 M3: driving exeat (design, proposed on top of shipped routes)
+### 10.1 M3: driving exeat (built)
 
 exeat surface used [contract: Grok Bot's 11:57 AM note; X `docs/API.md`]:
 - **Socket:** `~/.exeat/exeat.sock`, or `$EXEAT_SOCKET` (0600). skipperd only connects to it and never opens anything else under `~/.exeat`.
@@ -206,9 +209,9 @@ exeat surface used [contract: Grok Bot's 11:57 AM note; X `docs/API.md`]:
 - **Approval events:** `{"type":"approval","approval":{id,session_id,label,detail,created,state:"pending"|"approved"|"denied"|"expired",host}}`.
 
 The loop [proposed]:
-1. **`exeat.run` tool.** The model gets one tool, `exeat.run {agent, task, project, model?}`. skipperd checks `project` against an allow-list in `config.yaml` (default: none). It writes `tool.call` (`tool: "exeat.run"`, `tc_…`), then calls `POST /v1/runs`. The response is the session record (`id: sbx_…`, `status`, `command`), and skipperd adds `sandbox: sbx_…` to the trace.
-2. **Approvals.** One long-lived subscription to exeat's `GET /v1/events` per skipperd. On a `pending` approval, skipperd writes `approval.requested` (`approval: ap_…`, `label`, `tc`) and forwards the event on its own `/v1/events` as `{"type":"approval",…}`, verbatim. On `approved`, `denied` or `expired`, it writes `approval.resolved`. Skipper never approves; the person approves in the exeat app or with `skipper approve` through exeat's own route.
-3. **Completion.** skipperd polls `GET /v1/sessions` (or watches `audit` events with `channel: exit`) until the `sbx_` turns `exited`. It writes `tool.result` with `ok: exit_code == 0` and `summary` (`last_line`, which exeat already strips and key-redacts), and gives the model the summary. `POST /v1/runs/{id}/cancel` on Skipper calls exeat's `POST /v1/sessions/{sbx}/stop`.
+1. **`exeat.run` tool.** Offered only when `exeat.projects` in `config.yaml` is non-empty (default: empty). `exeat.run {agent, task, project, model?}`; `agent` is offered as claude, codex, grok or ollama (exeat decides what its policy defines). skipperd checks, before anything reaches exeat: the project resolves (symlinks followed) to a listed folder or a folder inside one, and is never `$HOME` or inside `~/.exeat`; the task is at most 8 KiB, has no NUL, does not start with `-`, and trips no key detector; `model` is `[A-Za-z0-9._:/@-]{1,128}`. It writes `tool.call` (`tool: "exeat.run"`, `tc_…`), subscribes to exeat's `GET /v1/events`, then calls `POST /v1/runs` with `{project, agent, prompt, model?}` (**only `prompt`**, confirmed by exeat). The response id is the `sbx_…`; `tool.result` carries `sandbox` and `exit_code`.
+2. **Approvals.** One `GET /v1/events` subscription per exeat run, opened before `POST /v1/runs` so nothing is missed. On a `pending` approval, skipperd writes `approval.requested` (`approval: ap_…`, `label`, `tc`) and forwards the event on its own `/v1/events` as `{"type":"approval",…}`, verbatim. On `approved`, `denied` or `expired`, it writes `approval.resolved` (`by: "exeat"`). Skipper never approves; the person approves in the exeat app or with `skipper approve ap_…`, which skipperd passes to exeat's own route. **Linking:** an approval with `sandbox` (exeat PR #2: optional `sandbox` on approval objects, SSE events and audit lines, set only when exactly one sandbox matches) is ours only if it names our `sbx_`. Without `sandbox`, skipperd relies on running **one exeat run at a time** (a per-daemon lock), so any approval during the run is ours. TODO: drop the lock once every approval carries `sandbox`. Approvals still open when the run ends are closed as `expired` in the trace. Records are parsed with small local serde structs (`#[serde(default)]`, unknown fields ignored); no exeat-core dependency.
+3. **Completion.** skipperd polls `GET /v1/sessions` every second until the `sbx_` leaves `running`. Output: `GET /v1/sessions/{sbx}/log?tail_bytes=8192` (exeat PR #2; text/plain, keys shown as `[redacted]`, ANSI kept, tail always requested, `x-exeat-truncated: true` when cut). skipperd strips ANSI and control codes, redacts again, and wraps it for the model as untrusted `<sandbox_output>`. On 404 (route not shipped) it falls back to `last_line`. It never reads `log_path`. `tool.result` has `ok: exit_code == 0` and the last non-empty output line as `summary`. `POST /v1/runs/{id}/cancel` on Skipper calls exeat's `POST /v1/sessions/{sbx}/stop`; so does `exeat.max_minutes` (default 60). If exeat never reports the exit within 15 s of a stop, skipperd gives up waiting.
 4. **Local models in the sandbox:** `model` maps to exeat's optional local model or server fields. Frontier still waits for E1.
 5. **Host MCP tools** (`trust: host`: almanac, hashmark mcp) run as skipperd child processes over stdio. Everything else is reached only through `exeat.run`, so arbitrary MCP servers in a sandbox (the page's ask E3) are deferred, not required for M3.
 
@@ -218,6 +221,16 @@ Asks, re-scoped:
 - **E4** (audit fields `actor`, `run`, `tool`) and **E3** (stdio attach) are nice to have, not blockers.
 - **E1 egress** still gates M5. **E6 policy v2** is optional for M3.
 - Hashmark asks H1 and H3 are still open (§1.3).
+
+exeat's answers (relayed by the parent, Dec 11 2:03-2:12 PM PST) are folded in above: `prompt` only; `ses_` is the daemon's session and runs are `sbx_`; the `sandbox` field and the log route come in exeat PR #2 (not merged; tested against a mock); no exeat-core dependency.
+
+### 10.2 M4: host tools and approvals (built)
+
+- **Per-run servers.** Each run starts the `trust: host` servers in `config.yaml` (`almanac mcp`, `hashmark mcp`, …), passes their `initialize.instructions` (Almanac's usage rules) into the system prompt, offers their tools, and kills them at run end. A server that fails to start becomes a `message{system}` note; the run goes on. With no servers and no exeat projects, no `tools` field is sent at all (M2 behaviour).
+- **Policy** (`tools.approvals`: `server.tool`, `server.*` or `*` → `allow|ask|deny`, most specific wins; default `allow`). Built-in asks: `*.memory.write`, `*.memory.append`, Hashmark's `export_html`, `export_pdf`, `open_in_hashmark`. Config can tighten these to `deny` but never loosen them to `allow`. `deny` tools are not offered, and are refused if called anyway.
+- **Ask = a pending approval a person resolves.** The simplest safe design: the call's own `tc_` id is the approval id (no new id prefix). skipperd writes `approval.requested{approval: tc_…, tc, tool, label}`, publishes `{"type":"approval","approval":{id,kind:"tool",tool,label,args(redacted),state:"pending",…}}` on `/v1/events`, and waits. The person runs `skipper approve tc_…` or `skipper deny tc_…` (`POST /v1/approvals/{id}/approve|deny`). No answer within `tools.approval_timeout_secs` (default 300), or a cancelled run, resolves it `expired`. Anything but `approved` means the tool is not called, `tool.result{ok:false}`, and the model is told not to retry. Pending asks live in memory only; after a crash, recovery closes them as `expired` and closes open tool calls with `ok:false`. The trace schema accepts `ap_…` or `tc_…` for `approval` (common.schema is unchanged, so Almanac's copy still matches).
+- **Memory events.** After a successful Almanac-shaped call skipperd writes `memory.read{path, mem, hash}` for `memory.read` and `memory.write{path, mem, hash, op, source}` for `memory.write` (`op: write`) and `memory.append` (`op: append`); when the append result has no `id`, skipperd reads the note once to get it. Paths are Almanac's root-relative paths. Writes get `source: run_…` when the model gave none. Almanac never writes `sessions/`.
+- **Replay rule added:** no approval may be open at its run's `run.end`.
 
 Per the parent, no messages go to other bots yet.
 
@@ -238,10 +251,7 @@ Agreed for schema 1 [contract: Almanac via the parent, 12:01-12:09 PM PST]. Shar
 1. **Repo** (Todd): which GitHub org and repo name for Skipper? (Decided: standalone product, names Skipper/skipperd, shared schemas as verbatim copies, Logbook is now Almanac.)
 2. **seq scope and ids** (Todd/Almanac): is `seq` per conversation (what I built) or per run? `mem_` is now a ULID; should `conv_`/`run_`/`tc_` move to ULIDs too, or keep the 4-32 alphanumeric body?
 3. **Linux defaults** (Todd): the macOS paths are decided. The Linux fallbacks (`$XDG_RUNTIME_DIR`, `$XDG_CACHE_HOME`) are my choice. Are they fine for CI and a future Linux build?
-4. **exeat details for M3** (exeat bot):
-   - **Task field name:** `POST /v1/runs` takes `task` per Grok Bot but `prompt` per `docs/API.md`. Which is it?
-   - **Linking an approval to a run:** approval events carry `session_id`, which is exeat's daemon `ses_`, not the `sbx_`. Can approvals carry `sandbox` so skipperd can link them to a run without guessing?
-   - **Run output:** is there a route for a run's full output, beyond `last_line`?
-   - **Dependency:** may skipperd depend on exeat-core as a crate?
+4. **exeat details for M3** (exeat bot), resolved:
+   - Answered (Dec 11): `prompt` only; `sandbox` on approvals and the `log` route come in PR #2; no exeat-core dependency. Built that way (§10.1).
 
 Smaller notes: no Hashmark URL scheme means Skipper cannot deep-link. For now it prints the plan path and may run `hashmark <file>` (the shipped CLI) only when the user asks. M2 keeps aliases loopback-only, so even a key-free model on another machine on the LAN is refused; is that right, or should LAN hosts be allowed?

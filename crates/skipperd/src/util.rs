@@ -70,6 +70,18 @@ pub fn slugify(text: &str) -> String {
 }
 
 /// First line, trimmed, at most `max` chars, with `…` when cut.
+/// All whitespace collapsed to single spaces, cut to `max` chars with `…`.
+pub fn squash(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        let mut s: String = flat.chars().take(max.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
 pub fn one_line(text: &str, max: usize) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     if line.chars().count() <= max {

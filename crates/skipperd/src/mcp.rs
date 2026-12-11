@@ -1,58 +1,96 @@
-//! A minimal MCP client (stdio, JSON-RPC, protocol 2025-06-18): start a `trust: host` server
-//! from `config.yaml`, initialize, list its tools, stop it. M2 uses this for discovery only
-//! (`GET /v1/tools`); calling tools from the loop is M3/M4. A missing or broken server is
-//! reported, never fatal.
+//! A minimal MCP client (stdio, JSON-RPC, protocol 2025-06-18; older servers are accepted).
+//!
+//! skipperd starts each `trust: host` server from `config.yaml` as a child process for the
+//! length of one run (or one `/v1/tools` listing), runs `initialize` and `tools/list`, calls
+//! tools, and kills the child at the end. A missing or broken server is reported, never fatal.
+//! The child gets no extra environment and its stderr is discarded.
 
 use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::config::McpServer;
 
 pub const PROTOCOL: &str = "2025-06-18";
-const TIMEOUT: Duration = Duration::from_secs(10);
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Start the server, run `initialize` + `tools/list`, and return the `tools` array.
-pub async fn list_tools(server: &McpServer) -> Result<Vec<Value>, String> {
-    tokio::time::timeout(TIMEOUT, list_tools_inner(server))
-        .await
-        .map_err(|_| format!("no answer within {}s", TIMEOUT.as_secs()))?
+/// One running MCP server.
+pub struct Session {
+    pub name: String,
+    pub tools: Vec<Value>,
+    /// The server's `instructions` from `initialize`, if any (Almanac sends usage rules).
+    pub instructions: Option<String>,
+    child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    next_id: u64,
 }
 
-async fn list_tools_inner(server: &McpServer) -> Result<Vec<Value>, String> {
-    let mut child = Command::new(&server.command)
-        .args(&server.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("cannot start `{}`: {e}", server.command))?;
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    let mut lines = BufReader::new(child.stdout.take().ok_or("no stdout")?).lines();
-
-    async fn send(w: &mut tokio::process::ChildStdin, v: Value) -> Result<(), String> {
-        let mut s = v.to_string();
-        s.push('\n');
-        w.write_all(s.as_bytes()).await.map_err(|e| format!("write: {e}"))?;
-        w.flush().await.map_err(|e| format!("write: {e}"))
+impl Session {
+    /// Start the server and run `initialize` + `tools/list`.
+    pub async fn start(name: &str, server: &McpServer) -> Result<Self, String> {
+        tokio::time::timeout(START_TIMEOUT, Self::start_inner(name, server))
+            .await
+            .map_err(|_| format!("no answer within {}s", START_TIMEOUT.as_secs()))?
     }
-    async fn reply(
-        lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-        id: u64,
-    ) -> Result<Value, String> {
+
+    async fn start_inner(name: &str, server: &McpServer) -> Result<Self, String> {
+        let mut child = Command::new(&server.command)
+            .args(&server.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("cannot start `{}`: {e}", server.command))?;
+        let stdin = child.stdin.take().ok_or("no stdin")?;
+        let lines = BufReader::new(child.stdout.take().ok_or("no stdout")?).lines();
+        let mut s = Self { name: name.to_string(), tools: vec![], instructions: None, child, stdin, lines, next_id: 0 };
+        let init = s
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": PROTOCOL,
+                    "capabilities": {},
+                    "clientInfo": {"name": "skipper", "version": env!("CARGO_PKG_VERSION")}
+                }),
+            )
+            .await?;
+        if init["protocolVersion"].as_str().is_none() {
+            return Err("initialize returned no protocolVersion".into());
+        }
+        s.instructions = init["instructions"].as_str().map(str::to_string);
+        s.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
+        let tools = s.request("tools/list", json!({})).await?;
+        s.tools = tools["tools"].as_array().cloned().unwrap_or_default();
+        Ok(s)
+    }
+
+    async fn send(&mut self, v: Value) -> Result<(), String> {
+        let mut line = v.to_string();
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).await.map_err(|e| format!("write: {e}"))?;
+        self.stdin.flush().await.map_err(|e| format!("write: {e}"))
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await?;
         loop {
-            let line = lines
+            let line = self
+                .lines
                 .next_line()
                 .await
                 .map_err(|e| format!("read: {e}"))?
                 .ok_or("server closed its output")?;
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
             if v["id"] != json!(id) {
-                continue; // notifications, logs
+                continue; // notifications, logs, stray lines
             }
             if let Some(err) = v.get("error") {
                 return Err(format!("error: {}", err["message"].as_str().unwrap_or("unknown")));
@@ -61,23 +99,47 @@ async fn list_tools_inner(server: &McpServer) -> Result<Vec<Value>, String> {
         }
     }
 
-    send(
-        &mut stdin,
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "protocolVersion": PROTOCOL,
-            "capabilities": {},
-            "clientInfo": {"name": "skipper", "version": env!("CARGO_PKG_VERSION")}
-        }}),
-    )
-    .await?;
-    let init = reply(&mut lines, 1).await?;
-    if init["protocolVersion"].as_str().is_none() {
-        return Err("initialize returned no protocolVersion".into());
+    /// `tools/call`. Returns the raw MCP result (`content`, `isError`, `structuredContent?`).
+    pub async fn call(&mut self, tool: &str, args: Value) -> Result<Value, String> {
+        match tokio::time::timeout(CALL_TIMEOUT, self.request("tools/call", json!({"name": tool, "arguments": args}))).await {
+            Ok(r) => r,
+            Err(_) => Err(format!("{}.{tool} gave no answer within {}s", self.name, CALL_TIMEOUT.as_secs())),
+        }
     }
-    send(&mut stdin, json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
-    send(&mut stdin, json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})).await?;
-    let tools = reply(&mut lines, 2).await?;
-    drop(stdin);
-    let _ = child.kill().await;
-    Ok(tools["tools"].as_array().cloned().unwrap_or_default())
+
+    pub async fn stop(mut self) {
+        let _ = self.stdin.shutdown().await;
+        let _ = self.child.kill().await;
+    }
+}
+
+/// The text of an MCP tool result: text parts joined, else the structured content.
+pub fn result_text(result: &Value) -> String {
+    let parts: Vec<&str> = result["content"]
+        .as_array()
+        .map(|a| a.iter().filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).collect())
+        .unwrap_or_default();
+    if !parts.is_empty() {
+        return parts.join("\n");
+    }
+    match result.get("structuredContent") {
+        Some(v) if !v.is_null() => v.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The structured result: `structuredContent`, else the text parsed as JSON.
+pub fn result_json(result: &Value) -> Option<Value> {
+    if let Some(v) = result.get("structuredContent").filter(|v| v.is_object()) {
+        return Some(v.clone());
+    }
+    serde_json::from_str(&result_text(result)).ok()
+}
+
+/// Start, list and stop: what `GET /v1/tools` needs.
+pub async fn list_tools(name: &str, server: &McpServer) -> Result<Vec<Value>, String> {
+    let s = Session::start(name, server).await?;
+    let tools = s.tools.clone();
+    s.stop().await;
+    Ok(tools)
 }

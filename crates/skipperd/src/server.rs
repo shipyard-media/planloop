@@ -83,6 +83,45 @@ async fn tools(State(e): State<Arc<Engine>>) -> Api {
     ok(e.tools().await?)
 }
 
+async fn approvals(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.list_approvals().await)
+}
+
+async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.decide_approval(&id, true).await?)
+}
+
+async fn deny(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.decide_approval(&id, false).await?)
+}
+
+async fn memory_search(State(e): State<Arc<Engine>>, RawQuery(raw): RawQuery) -> Api {
+    let q = query(raw).get("q").map(|v| percent_decode(v)).unwrap_or_default();
+    ok(e.memory_search(&q).await?)
+}
+
+/// `+` and `%XX` decoding for query values.
+fn percent_decode(v: &str) -> String {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                Some(x) => {
+                    out.push(x);
+                    i += 2;
+                }
+                None => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 async fn get_run(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
     ok(e.get_run(&id)?)
 }
@@ -141,6 +180,10 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/conversations", get(list_conversations).post(create_conversation))
         .route("/v1/conversations/{id}/messages", post(post_message))
         .route("/v1/tools", get(tools))
+        .route("/v1/approvals", get(approvals))
+        .route("/v1/approvals/{id}/approve", post(approve))
+        .route("/v1/approvals/{id}/deny", post(deny))
+        .route("/v1/memory/search", get(memory_search))
         .route("/v1/runs/{id}", get(get_run))
         .route("/v1/runs/{id}/cancel", post(cancel_run))
         .route("/v1/events", get(events))

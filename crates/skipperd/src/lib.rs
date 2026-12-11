@@ -1,17 +1,20 @@
 //! skipperd: the Skipper daemon. HTTP/1.1 + JSON + SSE on a 0600 Unix socket (see `paths`).
 //!
-//! Milestone 2: conversations, runs, a plan file per conversation, a model call through a
-//! `config.yaml` alias (loopback OpenAI-compatible endpoints only), Wake traces, a derived
-//! SQLite index, and recovery of interrupted runs. No tools yet.
+//! Conversations, runs, a plan file per conversation, model calls through a `config.yaml`
+//! alias (loopback OpenAI-compatible endpoints only), Wake traces, a derived SQLite index and
+//! recovery of interrupted runs (M2); host MCP tools such as Almanac with person-resolved
+//! approvals (M4); and sandboxed work through exeat's socket API (M3).
 
 pub mod config;
 pub mod engine;
+pub mod exeat;
 pub mod index;
 pub mod mcp;
 pub mod model;
 pub use skipper_contract::paths;
 pub mod plan;
 pub mod server;
+pub mod tools;
 pub mod trace;
 pub mod util;
 

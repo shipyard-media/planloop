@@ -10,6 +10,9 @@ use skipper_contract::{validate_config_yaml, validate_front_matter, validate_tra
 const USAGE: &str = "usage:
   skipper chat [--conv ID] [--alias NAME] [MESSAGE...]   one message, or a prompt loop without MESSAGE
   skipper health | conversations | tools | run RUN_ID | cancel RUN_ID
+  skipper approvals                                       what is waiting for you (Skipper tools and exeat)
+  skipper approve ID | deny ID                            answer one: tc_… (a Skipper tool) or ap_… (passed to exeat)
+  skipper memory QUERY...                                 search memory through the configured memory server (Almanac)
   skipper init [--force]                                  write $SKIPPER_HOME/config.yaml for Ollama, mlx_lm.server and LM Studio
   skipper paths                                           where everything lives
   skipper validate <trace|trace-event|plan|session-summary|config> FILE
@@ -27,10 +30,18 @@ models:
     # LM Studio: Developer tab, Start Server (port 1234); use the model id it shows
     local/chat:  { base_url: "http://127.0.0.1:1234/v1",  model: "qwen2.5-7b-instruct" }
   fallback: []
-# MCP servers by name. skipperd starts `trust: host` servers itself; Almanac (memory) is optional:
+# Tools (optional). skipperd starts `trust: host` MCP servers itself, per run.
+# Memory writes always wait for you: `skipper approve tc_…` or `skipper deny tc_…`.
 # tools:
 #   mcp_servers:
-#     almanac: { command: "almanac", args: ["mcp"], trust: host }
+#     almanac:  { command: "almanac", args: ["mcp"], trust: host }
+#     hashmark: { command: "hashmark", args: ["mcp"], trust: host }   # DMG/Homebrew builds
+#   approvals: { "almanac.memory.write": ask }   # allow | ask | deny; memory writes are always at least ask
+#   max_steps: 25
+#   approval_timeout_secs: 300
+# Sandboxed work through exeat (socket ~/.exeat/exeat.sock or $EXEAT_SOCKET). No projects, no exeat.run tool.
+# exeat:
+#   projects: ["/Users/you/code/app"]
 "#;
 
 fn main() -> ExitCode {
@@ -50,6 +61,10 @@ fn main() -> ExitCode {
         ["conversations"] => print(client.call("GET", "/v1/conversations", None)),
         ["run", id] => print(client.call("GET", &format!("/v1/runs/{id}"), None)),
         ["cancel", id] => print(client.call("POST", &format!("/v1/runs/{id}/cancel"), None)),
+        ["approvals"] => print(client.call("GET", "/v1/approvals", None)),
+        ["approve", id] => print(client.call("POST", &format!("/v1/approvals/{id}/approve"), None)),
+        ["deny", id] => print(client.call("POST", &format!("/v1/approvals/{id}/deny"), None)),
+        ["memory", q @ ..] if !q.is_empty() => print(client.call("GET", &format!("/v1/memory/search?q={}", encode(&q.join(" "))), None)),
         ["init", rest @ ..] => init(rest.contains(&"--force")),
         _ => Err(USAGE.to_string()),
     };
@@ -60,6 +75,16 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Percent-encode a query value.
+fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn print(v: Result<serde_json::Value, String>) -> Result<(), String> {
@@ -95,10 +120,32 @@ fn chat(client: &Client, rest: &[&str]) -> Result<(), String> {
     }
     let send = |conv: Option<&str>, text: &str| -> Result<String, String> {
         let mut out = std::io::stdout();
-        let r = client.chat(conv, alias.as_deref(), text, |t| {
-            let _ = out.write_all(t.as_bytes());
-            let _ = out.flush();
-        })?;
+        let r = client.chat_with_events(
+            conv,
+            alias.as_deref(),
+            text,
+            |t| {
+                let _ = out.write_all(t.as_bytes());
+                let _ = out.flush();
+            },
+            |ev| match ev["type"].as_str() {
+                Some("tool") if ev["state"] == "started" => eprintln!("\n[tool] {} …", ev["tool"].as_str().unwrap_or("?")),
+                Some("tool") if ev["state"] == "finished" => {
+                    let mark = if ev["ok"] == true { "ok" } else { "failed" };
+                    eprintln!("[tool] {} {mark}: {}", ev["tool"].as_str().unwrap_or("?"), ev["summary"].as_str().unwrap_or(""))
+                }
+                Some("approval") if ev["approval"]["state"] == "pending" => {
+                    let a = &ev["approval"];
+                    let id = a["id"].as_str().unwrap_or("?");
+                    eprintln!(
+                        "[approval needed] {}\n  in another terminal: skipper approve {id}   or   skipper deny {id}",
+                        a["label"].as_str().unwrap_or("?")
+                    );
+                }
+                Some("approval") => eprintln!("[approval] {} {}", ev["approval"]["id"].as_str().unwrap_or("?"), ev["approval"]["state"].as_str().unwrap_or("")),
+                _ => {}
+            },
+        )?;
         println!();
         match r.state.as_str() {
             "success" => {}

@@ -11,6 +11,46 @@ pub struct Config {
     pub models: Models,
     #[serde(default)]
     pub tools: Tools,
+    /// M3: risky work through exeat. Absent or empty `projects` means no `exeat.run` tool.
+    #[serde(default)]
+    pub exeat: Exeat,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Exeat {
+    /// Absolute project folders the model may hand to `exeat.run`. Empty by default.
+    #[serde(default)]
+    pub projects: Vec<String>,
+    /// Wall-clock cap for one exeat run, in minutes (default 60). skipperd stops it after that.
+    #[serde(default)]
+    pub max_minutes: Option<u64>,
+}
+
+pub const DEFAULT_MAX_STEPS: u32 = 25;
+pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
+
+/// What happens when the model calls a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    Allow,
+    /// A pending approval that a person resolves (`skipper approve|deny tc_…`); refused on timeout.
+    Ask,
+    Deny,
+}
+
+/// Tools that always need a person, whatever config.yaml says (config can only tighten these).
+pub fn builtin_ask(tool: &str) -> bool {
+    let t = tool.split_once('.').map(|(_, t)| t).unwrap_or(tool);
+    matches!(t, "memory.write" | "memory.append" | "export_html" | "export_pdf" | "open_in_hashmark")
+}
+
+fn parse_policy(s: &str) -> Option<Policy> {
+    match s {
+        "allow" => Some(Policy::Allow),
+        "ask" => Some(Policy::Ask),
+        "deny" => Some(Policy::Deny),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -19,6 +59,39 @@ pub struct Tools {
     /// `almanac` in `almanac.memory.search`). This is the only way skipperd finds Almanac.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServer>,
+    /// `server.tool`, `server.*` or `*` to `allow | ask | deny`. The most specific key wins.
+    #[serde(default)]
+    pub approvals: BTreeMap<String, String>,
+    #[serde(default)]
+    pub max_steps: Option<u32>,
+    #[serde(default)]
+    pub approval_timeout_secs: Option<u64>,
+}
+
+impl Tools {
+    /// Policy for a dotted tool name. Built-in asks (memory writes, Hashmark exports and
+    /// `open_in_hashmark`) can be tightened to `deny` but never loosened to `allow`.
+    pub fn policy(&self, tool: &str) -> Policy {
+        let server = tool.split('.').next().unwrap_or("");
+        let configured = self
+            .approvals
+            .get(tool)
+            .or_else(|| self.approvals.get(&format!("{server}.*")))
+            .or_else(|| self.approvals.get("*"))
+            .and_then(|s| parse_policy(s));
+        match (builtin_ask(tool), configured) {
+            (true, Some(Policy::Deny)) => Policy::Deny,
+            (true, _) => Policy::Ask,
+            (false, Some(p)) => p,
+            (false, None) => Policy::Allow,
+        }
+    }
+    pub fn max_steps(&self) -> u32 {
+        self.max_steps.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 200)
+    }
+    pub fn approval_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.approval_timeout_secs.unwrap_or(DEFAULT_APPROVAL_TIMEOUT_SECS).clamp(1, 86_400))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -127,6 +200,25 @@ mod tests {
 
     fn alias(u: &str) -> Alias {
         Alias { base_url: u.into(), model: "m".into(), secret: None }
+    }
+
+    #[test]
+    fn approval_policy_only_tightens_builtins() {
+        let mut t = Tools::default();
+        assert_eq!(t.policy("almanac.memory.search"), Policy::Allow);
+        assert_eq!(t.policy("almanac.memory.write"), Policy::Ask);
+        assert_eq!(t.policy("almanac.memory.append"), Policy::Ask);
+        assert_eq!(t.policy("hashmark.export_pdf"), Policy::Ask);
+        t.approvals.insert("almanac.memory.write".into(), "allow".into());
+        t.approvals.insert("almanac.memory.append".into(), "deny".into());
+        t.approvals.insert("hashmark.*".into(), "ask".into());
+        t.approvals.insert("exeat.run".into(), "ask".into());
+        assert_eq!(t.policy("almanac.memory.write"), Policy::Ask);
+        assert_eq!(t.policy("almanac.memory.append"), Policy::Deny);
+        assert_eq!(t.policy("hashmark.outline"), Policy::Ask);
+        assert_eq!(t.policy("exeat.run"), Policy::Ask);
+        t.approvals.insert("*".into(), "deny".into());
+        assert_eq!(t.policy("almanac.memory.search"), Policy::Deny);
     }
 
     #[test]

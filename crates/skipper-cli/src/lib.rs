@@ -214,7 +214,20 @@ impl Client {
     }
 
     /// Send one message and stream the reply. `on_token` gets each fragment as it arrives.
-    pub fn chat(&self, conv: Option<&str>, alias: Option<&str>, content: &str, mut on_token: impl FnMut(&str)) -> Result<ChatResult, String> {
+    pub fn chat(&self, conv: Option<&str>, alias: Option<&str>, content: &str, on_token: impl FnMut(&str)) -> Result<ChatResult, String> {
+        self.chat_with_events(conv, alias, content, on_token, |_| {})
+    }
+
+    /// Like `chat`, and `on_event` also sees this run's `tool` and `approval` events, so a
+    /// terminal can say what is running and what is waiting for the person.
+    pub fn chat_with_events(
+        &self,
+        conv: Option<&str>,
+        alias: Option<&str>,
+        content: &str,
+        mut on_token: impl FnMut(&str),
+        mut on_event: impl FnMut(&Value),
+    ) -> Result<ChatResult, String> {
         let conv = match conv {
             Some(c) => c.to_string(),
             None => self.create_conversation()?,
@@ -242,6 +255,7 @@ impl Client {
                         content_out = c.to_string(); // final, redacted copy as written to the trace
                     }
                 }
+                Some("tool") | Some("approval") => on_event(&ev),
                 Some("run") => {
                     let state = ev["run"]["state"].as_str().unwrap_or("").to_string();
                     if state != "running" {

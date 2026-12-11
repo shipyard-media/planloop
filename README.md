@@ -2,7 +2,7 @@
 
 A small agent loop and its local daemon, `skipperd`, for a Mac mini or Mac Studio. It runs on local models (Ollama, mlx_lm.server or LM Studio) and writes everything it does to plain files under `~/Skipper`. It stands alone: exeat (risky work), Hashmark (reading the files) and Almanac (memory) are optional neighbours, never requirements.
 
-Status: milestone 2. Chat works end to end with no tools. Tools (through exeat), memory (through Almanac) and frontier models (through exeat egress) come next. See [SPEC.md](SPEC.md).
+Status: v0.1 (milestones 1 to 4). Chat, plans and traces work end to end; the model can call MCP tools such as Almanac's memory, with memory writes waiting for your approval; and it can hand coding work to exeat, which runs it in a sandbox. Frontier models still wait for exeat egress (M5). See [SPEC.md](SPEC.md).
 
 "Skipper" is a working name. Nothing here is published.
 
@@ -12,17 +12,20 @@ Status: milestone 2. Chat works end to end with no tools. Tools (through exeat),
 - Every message starts a run:
   1. Skipper adds a step to the conversation's plan, `plans/<date>-<slug>.md`, by writing a temp file and renaming it.
   2. It re-reads the plan just before the model call, so anything you edit in Hashmark counts.
-  3. It streams the reply from the model alias you picked.
-  4. It appends each step to `sessions/<conv_id>/trace.jsonl`, then ticks the plan step.
+  3. It streams the reply from the model alias you picked, offering the run's tools.
+  4. When the model calls a tool, Skipper checks the approval policy, calls it, and feeds the result back, up to `tools.max_steps` model calls (25).
+  5. It appends each step to `sessions/<conv_id>/trace.jsonl`, then ticks the plan step.
 - The index, `~/Library/Caches/Skipper/index.sqlite`, is derived from the traces. You can delete it at any time; it is rebuilt on start. If `skipperd` dies mid-run, the next start closes that run with `run.end` `error`.
-- Skipper holds no keys. It never reads `~/.exeat`, sends no `Authorization` header, and its HTTP client has no TLS, so it can only reach `http://127.0.0.1`. Aliases that point anywhere else are refused until exeat ships egress (ask E1).
+- Skipper never runs code on your Mac itself. Code runs only through `exeat.run`, inside exeat's sandbox, and only on project folders you list.
+- Skipper holds no keys. Under `~/.exeat` it only connects to `exeat.sock`; it never opens `secrets.env` or a session's log file. It sends no `Authorization` header, and its HTTP client has no TLS, so it can only reach `http://127.0.0.1`. Aliases that point anywhere else are refused until exeat ships egress (ask E1).
 - Anything that looks like a key is replaced with `[redacted]` before it reaches the trace, the plan or the model.
 
 ## Build
 
 ```sh
 cargo build --release      # Rust 1.85+; produces target/release/skipperd and target/release/skipper
-cargo test --workspace     # contract fixtures plus end-to-end tests against a mock model server
+cargo test --workspace     # contract fixtures plus end-to-end tests against mock model, MCP and exeat servers,
+                           # and the real Almanac when ../almanac is built (or ALMANAC_BIN is set)
 ```
 
 ## Run it on your Mac
@@ -75,19 +78,50 @@ models:
     local/chat:  { base_url: "http://127.0.0.1:1234/v1",  model: "qwen2.5-7b-instruct" }
   fallback: [local/coder]   # tried in order when the chosen alias can't be reached
 tools:
-  mcp_servers:             # optional; started by skipperd over stdio
-    almanac: { command: "almanac", args: ["mcp"], trust: host }
+  mcp_servers:             # optional; started by skipperd over stdio for each run
+    almanac:  { command: "almanac", args: ["mcp"], trust: host }
+    hashmark: { command: "hashmark", args: ["mcp"], trust: host }   # DMG/Homebrew Hashmark 1.0.2+
+  approvals:               # optional; server.tool, server.* or * → allow | ask | deny
+    almanac.memory.write: ask        # memory writes and appends are always at least ask
+    exeat.run: ask                   # ask before every sandbox run (default: allow)
+  max_steps: 25            # model calls per run
+  approval_timeout_secs: 300   # an unanswered ask is refused
+exeat:                     # optional; no projects means no exeat.run tool
+  projects: ["/Users/you/code/app"]  # absolute folders the model may hand to exeat
+  max_minutes: 60          # skipperd stops a sandbox run after this
 ```
 Skipper reads the config again on every message, so you don't need to restart after editing it. `skipper validate config ~/Skipper/config.yaml` checks it against the schema.
 
 ### Almanac (optional memory)
 
-skipperd finds Almanac only through `tools.mcp_servers` in `config.yaml`; it never looks for it on disk. Leave it out and everything works the same. `skipper tools` starts each `trust: host` server, lists its tools and stops it:
+skipperd finds Almanac only through `tools.mcp_servers` in `config.yaml`; it never looks for it on disk. Leave it out and everything works the same, with no tools offered to the model. `skipper tools` starts each `trust: host` server, lists its tools and stops it:
 ```
 $ skipper tools
-{ "servers": [ { "name": "almanac", "status": "ok", "tools": ["almanac.memory.search", …] } ], "memory_server": "almanac" }
+{ "servers": [ { "name": "almanac", "status": "ok", "tools": ["almanac.memory.search", …] } ],
+  "memory_server": "almanac",
+  "approvals": { "almanac.memory.write": "ask", "almanac.memory.append": "ask" } }
 ```
-A server that is missing or broken shows `"status": "error"` and never stops a chat. The loop starts calling memory tools in M4.
+In a run the model sees `almanac__memory__search` and friends (OpenAI function names can't contain dots); the trace records `almanac.memory.search`. Reads go straight through. A write or append pauses the run until you answer it:
+```
+$ skipper chat "remember that I surf Goldenwest at 6"
+[tool] almanac.memory.search …
+[approval needed] almanac.memory.write: Surf spots
+  in another terminal: skipper approve tc_01…   or   skipper deny tc_01…
+```
+Nobody answering within `approval_timeout_secs` counts as no. Skipper never approves anything itself. Every memory call is traced as `memory.read` or `memory.write` (`op: append` for appends) with Almanac's path, `mem_` id and hash, and writes carry the run id as their `source`. `skipper memory surf spots` searches memory directly.
+
+A server that is missing or broken is reported as a system message and never stops a chat.
+
+### exeat (optional sandboxed work)
+
+List the folders the model may work on under `exeat.projects`. The model then gets one more tool, `exeat.run {agent, task, project, model?}`, with `agent` one of claude, codex, grok or ollama. skipperd:
+
+1. checks the project against the list and the task the way exeat does (8 KiB at most, no NUL, can't start with `-`, no keys);
+2. connects to `~/.exeat/exeat.sock` (or `$EXEAT_SOCKET`), subscribes to exeat's events and calls `POST /v1/runs` with `{project, agent, prompt}`;
+3. forwards exeat's approval events to you as they are, and records them in the trace. You answer in the exeat app or with `skipper approve ap_…` / `skipper deny ap_…`, which goes to exeat's own route;
+4. polls `GET /v1/sessions` until the sandbox exits, then gives the model the exit code and the end of the output, marked as untrusted text. `skipper cancel run_…` stops the sandbox.
+
+Only one exeat run happens at a time, so approvals can be matched to the right run until every approval carries its `sandbox` id.
 
 ## The socket API
 
@@ -101,7 +135,10 @@ curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
 curl --unix-socket "$S" http://skipper/v1/runs/run_…
 curl --unix-socket "$S" -X POST http://skipper/v1/runs/run_…/cancel
 curl --unix-socket "$S" http://skipper/v1/conversations
-curl --unix-socket "$S" http://skipper/v1/tools                                         # MCP servers from config.yaml
+curl --unix-socket "$S" http://skipper/v1/tools                                         # MCP servers and exeat.run
+curl --unix-socket "$S" http://skipper/v1/approvals                                     # waiting for you (Skipper and exeat)
+curl --unix-socket "$S" -X POST http://skipper/v1/approvals/tc_…/approve                # or /deny; ap_… goes to exeat
+curl --unix-socket "$S" "http://skipper/v1/memory/search?q=surf"                        # Almanac's memory.search
 ```
 
 Events on `GET /v1/events` (filter with `?conv=` or `?run=`). The stream opens with a `: connected` comment:
@@ -109,6 +146,10 @@ Events on `GET /v1/events` (filter with `?conv=` or `?run=`). The stream opens w
 data: {"type":"run","run":{"id":"run_…","conv":"conv_…","state":"running","alias":"local/coder","plan":"plans/…md",…}}
 data: {"type":"message","conv":"conv_…","run":"run_…","role":"assistant","delta":"Hel"}
 data: {"type":"message","conv":"conv_…","run":"run_…","role":"assistant","content":"Hello."}
+data: {"type":"tool","conv":"conv_…","run":"run_…","tc":"tc_…","tool":"almanac.memory.write","state":"started"}
+data: {"type":"approval","conv":"conv_…","run":"run_…","approval":{"id":"tc_…","kind":"tool","tool":"almanac.memory.write","label":"…","state":"pending",…}}
+data: {"type":"approval","conv":"conv_…","run":"run_…","approval":{…exeat's record, verbatim…}}
+data: {"type":"tool","conv":"conv_…","run":"run_…","tc":"tc_…","tool":"almanac.memory.write","state":"finished","ok":true,"summary":"…"}
 data: {"type":"run","run":{"id":"run_…","state":"success",…}}
 ```
 

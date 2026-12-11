@@ -627,7 +627,7 @@ async fn runs_fine_without_almanac() {
     assert_eq!(h["config"]["mcp_servers"], json!([]));
     let c = d.client();
     let t = blocking(move || c.call("GET", "/v1/tools", None).unwrap()).await;
-    assert_eq!(t, json!({"servers": [], "memory_server": null}));
+    assert_eq!(t, json!({"servers": [], "memory_server": null, "approvals": {}}));
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "no memory today", |_| {}).unwrap()).await;
     assert_eq!(r.state, "success");

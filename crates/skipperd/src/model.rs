@@ -20,6 +20,16 @@ pub struct Outcome {
     pub estimated: bool,
     pub ms: u64,
     pub finish_reason: Option<String>,
+    /// Native OpenAI-style tool calls, in order. Empty when the model just answered.
+    pub tool_calls: Vec<ToolCall>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolCall {
+    /// The function name as the model sent it (`almanac__memory__search`).
+    pub name: String,
+    /// The arguments as the model sent them: a JSON object as text (may be invalid).
+    pub arguments: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +67,7 @@ pub async fn stream_chat(
     http: &reqwest::Client,
     target: &Resolved,
     messages: &[Value],
+    tools: &[Value],
     cancel: &CancellationToken,
     mut on_delta: impl FnMut(&str),
 ) -> Result<Outcome, ModelError> {
@@ -68,6 +79,9 @@ pub async fn stream_chat(
         "stream": true,
         "stream_options": {"include_usage": true},
     });
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
     let mut resp = send(http, &url, &body, cancel).await?;
     if matches!(resp.status().as_u16(), 400 | 422) {
         // Some servers reject stream_options. Retry once without it.
@@ -93,6 +107,7 @@ pub async fn stream_chat(
         estimated: true,
         ms: 0,
         finish_reason: None,
+        tool_calls: Vec::new(),
     };
     if is_json {
         // A server that ignored stream:true.
@@ -128,6 +143,7 @@ pub async fn stream_chat(
             }
         }
     }
+    out.tool_calls.retain(|c| !c.name.is_empty());
     if out.estimated {
         let prompt_chars: usize = messages.iter().map(|m| m["content"].as_str().map_or(0, str::len)).sum();
         out.input_tokens = (prompt_chars / 4) as u64;
@@ -163,6 +179,23 @@ fn apply_chunk(v: &Value, out: &mut Outcome, on_delta: &mut impl FnMut(&str), wh
             if !s.is_empty() {
                 out.content.push_str(s);
                 on_delta(s);
+            }
+        }
+        let calls = if whole { &choice["message"]["tool_calls"] } else { &choice["delta"]["tool_calls"] };
+        for (n, c) in calls.as_array().into_iter().flatten().enumerate() {
+            // Streamed calls arrive in fragments keyed by `index`; a whole message lists them.
+            let i = if whole { n } else { c["index"].as_u64().unwrap_or(n as u64) as usize };
+            while out.tool_calls.len() <= i {
+                out.tool_calls.push(ToolCall::default());
+            }
+            let slot = &mut out.tool_calls[i];
+            if let Some(name) = c["function"]["name"].as_str() {
+                slot.name.push_str(name);
+            }
+            match &c["function"]["arguments"] {
+                Value::String(a) => slot.arguments.push_str(a),
+                Value::Null => {}
+                other => slot.arguments.push_str(&other.to_string()), // some servers send an object
             }
         }
         if let Some(r) = choice["finish_reason"].as_str() {
