@@ -7,15 +7,14 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
-# Placeholder: repo name/org are unchecked (see SPEC.md open questions). Nothing is published.
-repository = "https://github.com/shipyard-media/skipper"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-serde_yaml = "0.9"
+serde_yaml_ng = "0.10"
+regex = "1"
 jsonschema = { version = "0.65", default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal", "process"] }
 tokio-util = "0.7"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

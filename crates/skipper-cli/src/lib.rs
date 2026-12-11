@@ -11,20 +11,9 @@ pub struct Client {
     pub socket: PathBuf,
 }
 
-/// The default socket: `$SKIPPER_SOCKET`, else `$SHIPYARD_HOME/.run/skipper.sock`, else
-/// `~/Shipyard/.run/skipper.sock`.
+/// The default socket, resolved like skipperd does (`SKIPPER_SOCKET`, then the OS default).
 pub fn default_socket() -> PathBuf {
-    if let Some(s) = std::env::var_os("SKIPPER_SOCKET").filter(|s| !s.is_empty()) {
-        return s.into();
-    }
-    shipyard_home().join(".run/skipper.sock")
-}
-
-pub fn shipyard_home() -> PathBuf {
-    match std::env::var_os("SHIPYARD_HOME").filter(|s| !s.is_empty()) {
-        Some(r) => r.into(),
-        None => PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into())).join("Shipyard"),
-    }
+    skipper_contract::paths::Paths::from_env().socket
 }
 
 /// Reads an HTTP/1.1 chunked body as a plain byte stream.

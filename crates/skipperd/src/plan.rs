@@ -8,7 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use serde_yaml::{Mapping, Value as Yaml};
+use serde_yaml_ng::{Mapping, Value as Yaml};
 use skipper_contract::{parse_front_matter, parse_plan_steps, validate_front_matter, FrontMatterKind, PlanStep};
 
 use crate::paths::Paths;
@@ -28,14 +28,14 @@ fn stamp(p: &PathBuf) -> Option<(SystemTime, u64)> {
 
 impl PlanDoc {
     pub fn load(paths: &Paths, rel: &str) -> Result<Self, String> {
-        let path = paths.root.join(rel);
+        let path = paths.home.join(rel);
         let text = fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
         let problems = validate_front_matter(FrontMatterKind::Plan, &text);
         if !problems.is_empty() {
             return Err(format!("{rel}: {}", problems.join("; ")));
         }
         let (fm, body) = parse_front_matter(&text).map_err(|e| format!("{rel}: {e}"))?;
-        let front = match serde_yaml::to_value(&fm).map_err(|e| e.to_string())? {
+        let front = match serde_yaml_ng::to_value(&fm).map_err(|e| e.to_string())? {
             Yaml::Mapping(m) => m,
             _ => return Err(format!("{rel}: front matter is not a mapping")),
         };
@@ -83,7 +83,7 @@ impl PlanDoc {
     }
 
     pub fn render(&self) -> Result<String, String> {
-        let yaml = serde_yaml::to_string(&self.front).map_err(|e| e.to_string())?;
+        let yaml = serde_yaml_ng::to_string(&self.front).map_err(|e| e.to_string())?;
         Ok(format!("---\n{yaml}---\n{}", self.body))
     }
 
@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn create_add_tick_and_keep_human_edits() {
         let d = tempfile::tempdir().unwrap();
-        let paths = Paths::new(d.path());
+        let paths = Paths::under(d.path());
         let doc = PlanDoc::create(&paths, "conv_01ABCD", "run_01ABCD", "Fix the billing test").unwrap();
         assert!(doc.rel.starts_with("plans/") && doc.rel.ends_with("-fix-the-billing-test.md"));
         let doc = update(&paths, &doc.rel, |p| {

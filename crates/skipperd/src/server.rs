@@ -79,6 +79,10 @@ async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, bo
     Ok((StatusCode::ACCEPTED, Json(e.post_message(&conv, content, alias)?)))
 }
 
+async fn tools(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.tools().await?)
+}
+
 async fn get_run(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
     ok(e.get_run(&id)?)
 }
@@ -136,6 +140,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/conversations", get(list_conversations).post(create_conversation))
         .route("/v1/conversations/{id}/messages", post(post_message))
+        .route("/v1/tools", get(tools))
         .route("/v1/runs/{id}", get(get_run))
         .route("/v1/runs/{id}/cancel", post(cancel_run))
         .route("/v1/events", get(events))
@@ -146,7 +151,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
 
 pub struct ServeOptions {
     pub paths: Paths,
-    /// The user's home, used only to refuse a root inside `~/.exeat`.
+    /// The user's home, used only to refuse a SKIPPER_HOME inside `~/.exeat`.
     pub home: Option<PathBuf>,
 }
 
@@ -155,15 +160,27 @@ pub async fn serve(opts: ServeOptions, shutdown: impl Future<Output = ()> + Send
     let paths = opts.paths;
     if let Some(home) = &opts.home {
         let exeat = home.join(".exeat");
-        let root = paths.root.canonicalize().unwrap_or_else(|_| paths.root.clone());
+        let root = paths.home.canonicalize().unwrap_or_else(|_| paths.home.clone());
         if root.starts_with(&exeat) || root.starts_with(exeat.canonicalize().unwrap_or(exeat.clone())) {
-            return Err(format!("refusing to use {} as the Shipyard root: it is inside ~/.exeat", paths.root.display()));
+            return Err(format!("refusing to use {} as SKIPPER_HOME: it is inside ~/.exeat", paths.home.display()));
         }
     }
-    let run_dir = paths.run_dir();
+    let sock = paths.socket.clone();
+    if sock.as_os_str().len() >= 104 {
+        return Err(format!("socket path is too long for a Unix socket ({} bytes): {}; set SKIPPER_SOCKET", sock.as_os_str().len(), sock.display()));
+    }
+    let run_dir = paths.socket_dir();
+    let created = !run_dir.exists();
     std::fs::create_dir_all(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
-    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", run_dir.display()))?;
-    let sock = paths.socket();
+    let ours = created
+        || matches!(run_dir.file_name().and_then(|n| n.to_str()), Some("Skipper" | "skipper" | ".run"));
+    if ours {
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", run_dir.display()))?;
+    } else if let Ok(m) = std::fs::metadata(&run_dir) {
+        if m.permissions().mode() & 0o077 != 0 {
+            eprintln!("skipperd: warning: {} is readable by others; the socket itself is 0600", run_dir.display());
+        }
+    }
     if sock.exists() {
         if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
             return Err(format!("another skipperd is already listening on {}", sock.display()));

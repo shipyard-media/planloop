@@ -3,15 +3,17 @@
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
 
-use skipper_client::{default_socket, shipyard_home, Client};
+use skipper_client::{default_socket, Client};
+use skipper_contract::paths::Paths;
 use skipper_contract::{validate_config_yaml, validate_front_matter, validate_trace_event, validate_trace_replay, FrontMatterKind};
 
 const USAGE: &str = "usage:
   skipper chat [--conv ID] [--alias NAME] [MESSAGE...]   one message, or a prompt loop without MESSAGE
-  skipper health | conversations | run RUN_ID | cancel RUN_ID
-  skipper init [--force]                                  write $SHIPYARD_HOME/config.yaml for Ollama, mlx_lm.server and LM Studio
+  skipper health | conversations | tools | run RUN_ID | cancel RUN_ID
+  skipper init [--force]                                  write $SKIPPER_HOME/config.yaml for Ollama, mlx_lm.server and LM Studio
+  skipper paths                                           where everything lives
   skipper validate <trace|trace-event|plan|session-summary|config> FILE
-env: SHIPYARD_HOME (default ~/Shipyard), SKIPPER_SOCKET";
+env: SKIPPER_HOME (default ~/Skipper), SKIPPER_SOCKET, SKIPPER_CACHE";
 
 pub const DEFAULT_CONFIG: &str = r#"# Skipper model aliases. Never put keys here; frontier models wait for exeat egress.
 schema: 1
@@ -25,6 +27,10 @@ models:
     # LM Studio: Developer tab, Start Server (port 1234); use the model id it shows
     local/chat:  { base_url: "http://127.0.0.1:1234/v1",  model: "qwen2.5-7b-instruct" }
   fallback: []
+# MCP servers by name. skipperd starts `trust: host` servers itself; Almanac (memory) is optional:
+# tools:
+#   mcp_servers:
+#     almanac: { command: "almanac", args: ["mcp"], trust: host }
 "#;
 
 fn main() -> ExitCode {
@@ -35,6 +41,12 @@ fn main() -> ExitCode {
         ["validate", kind, path] => return validate(kind, path),
         ["chat", rest @ ..] => chat(&client, rest),
         ["health"] => print(client.call("GET", "/v1/health", None)),
+        ["tools"] => print(client.call("GET", "/v1/tools", None)),
+        ["paths"] => {
+            let p = Paths::from_env();
+            println!("home    {}\nconfig  {}\nsocket  {}\nindex   {}", p.home.display(), p.config().display(), p.socket.display(), p.index().display());
+            Ok(())
+        }
         ["conversations"] => print(client.call("GET", "/v1/conversations", None)),
         ["run", id] => print(client.call("GET", &format!("/v1/runs/{id}"), None)),
         ["cancel", id] => print(client.call("POST", &format!("/v1/runs/{id}/cancel"), None)),
@@ -56,8 +68,9 @@ fn print(v: Result<serde_json::Value, String>) -> Result<(), String> {
 }
 
 fn init(force: bool) -> Result<(), String> {
-    let root = shipyard_home();
-    let path = root.join("config.yaml");
+    let paths = Paths::from_env();
+    let root = paths.home.clone();
+    let path = paths.config();
     if path.exists() && !force {
         return Err(format!("{} exists; use --force to replace it", path.display()));
     }

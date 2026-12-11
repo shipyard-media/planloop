@@ -89,7 +89,7 @@ fn read_trace(paths: &Paths, conv: &str) -> Vec<Value> {
 impl Engine {
     /// Prepare the root, recover interrupted runs, and bring the index up to date.
     pub fn open(paths: Paths) -> Result<Arc<Self>, String> {
-        for d in [paths.root.clone(), paths.plans(), paths.sessions()] {
+        for d in [paths.home.clone(), paths.plans(), paths.sessions(), paths.cache_dir.clone()] {
             fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         let recovered = recover(&paths)?;
@@ -106,7 +106,7 @@ impl Engine {
                 Index::open(&paths.index()).map_err(|e| format!("index: {e}"))?
             }
         };
-        let n = index.sync(&paths.sessions(), &paths.root).map_err(|e| format!("index: {e}"))?;
+        let n = index.sync(&paths.sessions(), &paths.home).map_err(|e| format!("index: {e}"))?;
         if n > 0 {
             eprintln!("skipperd: indexed {n} conversation(s)");
         }
@@ -166,14 +166,55 @@ impl Engine {
             "api_version": API_VERSION,
             "contract": skipper_contract::CONTRACT_VERSION,
             "capabilities": CAPABILITIES,
-            "root": self.paths.root,
-            "socket": self.paths.socket(),
+            "home": self.paths.home,
+            "socket": self.paths.socket,
+            "index": self.paths.index(),
             "config": match &cfg {
-                Ok(c) => json!({"ok": true, "default_alias": c.models.default}),
+                Ok(c) => json!({
+                    "ok": true,
+                    "default_alias": c.models.default,
+                    "mcp_servers": c.tools.mcp_servers.keys().collect::<Vec<_>>(),
+                }),
                 Err(e) => json!({"ok": false, "error": e}),
             },
             "exeat": {"reachable": exeat_reachable},
         })
+    }
+
+    /// `GET /v1/tools`: start each `trust: host` MCP server from config.yaml, list its tools,
+    /// and stop it. Sandbox servers are listed but not started (they need exeat, M3).
+    /// Almanac is found only here, by config; if it is absent the result just says so.
+    pub async fn tools(&self) -> Result<Value, ApiError> {
+        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let mut servers = Vec::new();
+        let mut memory: Option<String> = None;
+        for (name, srv) in &cfg.tools.mcp_servers {
+            let mut entry = json!({"name": name, "trust": srv.trust, "command": srv.command});
+            if srv.trust != "host" {
+                entry["status"] = json!("not started: sandbox servers run through exeat (M3)");
+                servers.push(entry);
+                continue;
+            }
+            match crate::mcp::list_tools(srv).await {
+                Ok(tools) => {
+                    let names: Vec<String> = tools
+                        .iter()
+                        .filter_map(|t| t["name"].as_str().map(|n| format!("{name}.{n}")))
+                        .collect();
+                    if memory.is_none() && names.iter().any(|n| n.ends_with(".memory.search")) {
+                        memory = Some(name.clone());
+                    }
+                    entry["status"] = json!("ok");
+                    entry["tools"] = json!(names);
+                }
+                Err(e) => {
+                    entry["status"] = json!("error");
+                    entry["error"] = json!(redact_secrets(&e));
+                }
+            }
+            servers.push(entry);
+        }
+        Ok(json!({"servers": servers, "memory_server": memory}))
     }
 
     pub fn create_conversation(&self) -> Result<Value, ApiError> {
@@ -427,7 +468,7 @@ impl Engine {
         lock(&self.active).remove(&conv);
         {
             let mut idx = lock(&self.index);
-            if let Err(e) = idx.reindex_conv(&conv, &self.paths.trace(&conv), &self.paths.root) {
+            if let Err(e) = idx.reindex_conv(&conv, &self.paths.trace(&conv), &self.paths.home) {
                 eprintln!("skipperd: index {conv}: {e}");
             }
         }
@@ -459,9 +500,9 @@ impl Engine {
             .find(|e| e["run"] == run && e["type"] == "run.start")
             .and_then(|e| e["ts"].as_str().map(str::to_string))
             .unwrap_or_else(now_ts);
-        let mut fm = serde_yaml::Mapping::new();
+        let mut fm = serde_yaml_ng::Mapping::new();
         for (k, v) in [
-            ("schema", serde_yaml::Value::from(1)),
+            ("schema", serde_yaml_ng::Value::from(1)),
             ("conv", conv.into()),
             ("run", run.into()),
             ("status", status.into()),
@@ -478,7 +519,7 @@ impl Engine {
         let preview: String = reply.chars().take(600).collect();
         let text = format!(
             "---\n{}---\n# Last run\n\nPlan: [{plan}](../../{plan})\n\n{preview}\n",
-            serde_yaml::to_string(&fm).unwrap_or_default()
+            serde_yaml_ng::to_string(&fm).unwrap_or_default()
         );
         if validate_front_matter(FrontMatterKind::SessionSummary, &text).is_empty() {
             let _ = crate::util::atomic_write(&self.paths.summary(conv), text.as_bytes());

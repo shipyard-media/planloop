@@ -1,4 +1,4 @@
-//! `config.yaml`: model aliases (Tide-minimal). Re-read on every message, so edits apply
+//! `config.yaml`: model aliases (Tide-minimal) and MCP servers. Re-read on every message, so edits apply
 //! without a restart. Never holds key values; the contract schema rejects them.
 
 use std::collections::BTreeMap;
@@ -9,6 +9,25 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub models: Models,
+    #[serde(default)]
+    pub tools: Tools,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Tools {
+    /// MCP servers by name. The name is the server part of `server.tool` (for example
+    /// `almanac` in `almanac.memory.search`). This is the only way skipperd finds Almanac.
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, McpServer>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct McpServer {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// `host`: first-party, started by skipperd over stdio. `sandbox`: only through exeat (M3).
+    pub trust: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -64,7 +83,7 @@ pub fn load(path: &Path) -> Result<Config, String> {
     if !problems.is_empty() {
         return Err(format!("{} is invalid: {}", path.display(), problems.join("; ")));
     }
-    serde_yaml::from_str(&text).map_err(|e| format!("{} is invalid: {e}", path.display()))
+    serde_yaml_ng::from_str(&text).map_err(|e| format!("{} is invalid: {e}", path.display()))
 }
 
 impl Config {

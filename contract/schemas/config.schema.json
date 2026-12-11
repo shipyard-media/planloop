@@ -1,22 +1,22 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:shipyard:contract:0.1:config",
-  "title": "~/Shipyard/config.yaml (models and MCP servers; never key values)",
+  "$id": "urn:skipper:schema:1:config",
+  "title": "Skipper config.yaml ($SKIPPER_HOME/config.yaml): model aliases and MCP servers; never key values",
   "description": "Shape from the contract page's config.yaml example. The loopback-vs-secret rule and the tool_calls key are PROPOSED.",
   "type": "object",
   "required": ["schema", "models"],
   "properties": {
-    "schema": { "$ref": "urn:shipyard:contract:0.1:common#/$defs/schemaVersion" },
+    "schema": { "$ref": "urn:skipper:schema:1:common#/$defs/schemaVersion" },
     "models": {
       "type": "object",
       "required": ["default", "aliases"],
       "properties": {
-        "default": { "$ref": "urn:shipyard:contract:0.1:common#/$defs/modelAlias" },
-        "fallback": { "type": "array", "items": { "$ref": "urn:shipyard:contract:0.1:common#/$defs/modelAlias" } },
+        "default": { "$ref": "urn:skipper:schema:1:common#/$defs/modelAlias" },
+        "fallback": { "type": "array", "items": { "$ref": "urn:skipper:schema:1:common#/$defs/modelAlias" } },
         "aliases": {
           "type": "object",
           "minProperties": 1,
-          "propertyNames": { "$ref": "urn:shipyard:contract:0.1:common#/$defs/modelAlias" },
+          "propertyNames": { "$ref": "urn:skipper:schema:1:common#/$defs/modelAlias" },
           "additionalProperties": { "$ref": "#/$defs/alias" }
         }
       }

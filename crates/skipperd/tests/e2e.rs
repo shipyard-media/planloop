@@ -108,19 +108,22 @@ async fn start_mock() -> Mock {
 // ---------- daemon harness ----------
 
 struct Daemon {
-    root: PathBuf,
+    socket: PathBuf,
     stop: Option<oneshot::Sender<()>>,
     handle: tokio::task::JoinHandle<Result<(), String>>,
 }
 
 impl Daemon {
     async fn start(root: &Path) -> Daemon {
+        Daemon::start_with(Paths::under(root)).await
+    }
+    async fn start_with(paths: Paths) -> Daemon {
         let (tx, rx) = oneshot::channel::<()>();
-        let opts = ServeOptions { paths: Paths::new(root), home: None };
+        let sock = paths.socket.clone();
+        let opts = ServeOptions { paths, home: None };
         let handle = tokio::spawn(serve(opts, async move {
             let _ = rx.await;
         }));
-        let sock = root.join(".run/skipper.sock");
         for _ in 0..200 {
             if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
                 break;
@@ -128,10 +131,10 @@ impl Daemon {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(sock.exists(), "skipperd did not start");
-        Daemon { root: root.to_path_buf(), stop: Some(tx), handle }
+        Daemon { socket: sock, stop: Some(tx), handle }
     }
     fn client(&self) -> Client {
-        Client::new(self.root.join(".run/skipper.sock"))
+        Client::new(self.socket.clone())
     }
     async fn stop(mut self) {
         let _ = self.stop.take().unwrap().send(());
@@ -492,7 +495,7 @@ async fn api_errors_are_json() {
         assert!(v["error"].is_string());
     }
     // raw invalid JSON
-    let sock = d.root.join(".run/skipper.sock");
+    let sock = d.socket.clone();
     let cv = conv.clone();
     let resp = blocking(move || {
         use std::io::{Read, Write};
@@ -539,7 +542,7 @@ async fn restart_recovers_interrupted_runs_and_rebuilds_the_index() {
     let r = blocking(move || c.chat(None, None, "hello again", |_| {}).unwrap()).await;
     d.stop().await;
     for f in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-        let _ = std::fs::remove_file(root.join(f));
+        let _ = std::fs::remove_file(root.join(".cache").join(f));
     }
     let d = Daemon::start(&root).await;
     let c = d.client();
@@ -559,7 +562,7 @@ async fn restart_recovers_interrupted_runs_and_rebuilds_the_index() {
     assert_eq!(assert_all_traces_valid(&root), 2);
 
     // a second daemon on the same root is refused
-    let e = serve(ServeOptions { paths: Paths::new(&root), home: None }, async {}).await.unwrap_err();
+    let e = serve(ServeOptions { paths: Paths::under(&root), home: None }, async {}).await.unwrap_err();
     assert!(e.contains("already listening"), "{e}");
     d.stop().await;
 }
@@ -567,8 +570,100 @@ async fn restart_recovers_interrupted_runs_and_rebuilds_the_index() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refuses_a_root_inside_dot_exeat() {
     let home = tempfile::tempdir().unwrap();
-    let root = home.path().join(".exeat/shipyard");
+    let root = home.path().join(".exeat/skipper");
     std::fs::create_dir_all(&root).unwrap();
-    let e = serve(ServeOptions { paths: Paths::new(&root), home: Some(home.path().to_path_buf()) }, async {}).await.unwrap_err();
+    let e = serve(ServeOptions { paths: Paths::under(&root), home: Some(home.path().to_path_buf()) }, async {}).await.unwrap_err();
     assert!(e.contains("inside ~/.exeat"), "{e}");
+}
+
+// ---------- standalone layout and MCP discovery ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn socket_and_index_can_live_outside_skipper_home() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mock = start_mock().await;
+    write_config(home.path(), &mock, "local/coder", &[]);
+    let paths = Paths {
+        home: home.path().to_path_buf(),
+        socket: elsewhere.path().join("support/Skipper/skipper.sock"),
+        cache_dir: elsewhere.path().join("caches/Skipper"),
+    };
+    let d = Daemon::start_with(paths).await;
+    let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(elsewhere.path().join("support/Skipper")), 0o700);
+    assert_eq!(mode(elsewhere.path().join("support/Skipper/skipper.sock")), 0o600);
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "hello", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success");
+    assert!(elsewhere.path().join("caches/Skipper/index.sqlite").exists());
+    assert!(elsewhere.path().join("support/Skipper/skipperd.pid").exists());
+    assert!(!home.path().join(".run").exists() && !home.path().join("index.sqlite").exists());
+    assert!(home.path().join(&r.plan).exists());
+    let c = d.client();
+    let h = blocking(move || c.call("GET", "/v1/health", None).unwrap()).await;
+    assert_eq!(h["index"], json!(elsewhere.path().join("caches/Skipper/index.sqlite")));
+    assert_eq!(assert_all_traces_valid(home.path()), 1);
+    d.stop().await;
+    assert!(!elsewhere.path().join("support/Skipper/skipper.sock").exists());
+}
+
+const FAKE_ALMANAC: &str = r#"#!/bin/sh
+# Minimal MCP stdio server standing in for Almanac.
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake-almanac","version":"0"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"memory.search","inputSchema":{"type":"object"}},{"name":"memory.read","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+  esac
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runs_fine_without_almanac() {
+    let (dir, _mock, d) = setup().await;
+    let c = d.client();
+    let h = blocking(move || c.call("GET", "/v1/health", None).unwrap()).await;
+    assert_eq!(h["config"]["mcp_servers"], json!([]));
+    let c = d.client();
+    let t = blocking(move || c.call("GET", "/v1/tools", None).unwrap()).await;
+    assert_eq!(t, json!({"servers": [], "memory_server": null}));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "no memory today", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success");
+    assert_eq!(assert_all_traces_valid(dir.path()), 1);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finds_almanac_through_mcp_config_only() {
+    let (dir, mock, d) = setup().await;
+    let script = dir.path().join("fake-almanac.sh");
+    std::fs::write(&script, FAKE_ALMANAC).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_config(dir.path(), &mock, "local/coder", &[]);
+    let mut cfg = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+    cfg.push_str(&format!(
+        "tools:\n  mcp_servers:\n    almanac: {{ command: \"{}\", trust: host }}\n    broken: {{ command: \"/nonexistent/mcp-server\", args: [\"mcp\"], trust: host }}\n    web: {{ command: \"web-mcp\", trust: sandbox }}\n",
+        script.display()
+    ));
+    std::fs::write(dir.path().join("config.yaml"), cfg).unwrap();
+
+    let c = d.client();
+    let h = blocking(move || c.call("GET", "/v1/health", None).unwrap()).await;
+    assert_eq!(h["config"]["mcp_servers"], json!(["almanac", "broken", "web"]));
+    let c = d.client();
+    let t = blocking(move || c.call("GET", "/v1/tools", None).unwrap()).await;
+    assert_eq!(t["memory_server"], "almanac", "{t}");
+    let s = t["servers"].as_array().unwrap();
+    assert_eq!(s[0]["status"], "ok");
+    assert_eq!(s[0]["tools"], json!(["almanac.memory.search", "almanac.memory.read"]));
+    assert_eq!(s[1]["status"], "error");
+    assert!(s[1]["error"].as_str().unwrap().contains("cannot start"), "{t}");
+    assert!(s[2]["status"].as_str().unwrap().starts_with("not started"), "{t}");
+    // a broken server never stops the loop
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "hello", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success");
+    d.stop().await;
 }

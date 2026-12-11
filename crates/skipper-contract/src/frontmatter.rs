@@ -23,7 +23,11 @@ impl fmt::Display for FrontMatterError {
 
 impl std::error::Error for FrontMatterError {}
 
+/// Readers look for the closing line within this many lines (agreed with Almanac).
+pub const MAX_FRONT_MATTER_LINES: usize = 1000;
+
 /// Split `---\n<yaml>\n---\n<body>` into the YAML (as JSON) and the body.
+/// Readers accept `---` or `...` as the closing line; writers emit `---` only.
 pub fn parse_front_matter(markdown: &str) -> Result<(Value, &str), FrontMatterError> {
     let text = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
     let rest = text
@@ -31,12 +35,16 @@ pub fn parse_front_matter(markdown: &str) -> Result<(Value, &str), FrontMatterEr
         .or_else(|| text.strip_prefix("---\r\n"))
         .ok_or(FrontMatterError::Missing)?;
     let mut offset = 0;
-    for line in rest.split_inclusive('\n') {
-        if line.trim_end() == "---" {
+    for line in rest.split_inclusive('\n').take(MAX_FRONT_MATTER_LINES) {
+        let t = line.trim_end();
+        if t == "---" || t == "..." {
             let yaml = &rest[..offset];
             let body = &rest[offset + line.len()..];
-            let value: Value =
-                serde_yaml::from_str(yaml).map_err(|e| FrontMatterError::BadYaml(e.to_string()))?;
+            let value: Value = if yaml.trim().is_empty() {
+                Value::Object(Default::default())
+            } else {
+                serde_yaml_ng::from_str(yaml).map_err(|e| FrontMatterError::BadYaml(e.to_string()))?
+            };
             if !value.is_object() {
                 return Err(FrontMatterError::NotAMapping);
             }
@@ -45,6 +53,16 @@ pub fn parse_front_matter(markdown: &str) -> Result<(Value, &str), FrontMatterEr
         offset += line.len();
     }
     Err(FrontMatterError::Unterminated)
+}
+
+/// Like `parse_front_matter`, but a file with no front matter at all is fine: it yields an
+/// empty mapping and the whole text as the body (hand-written notes). Malformed front matter
+/// is still an error.
+pub fn parse_front_matter_lenient(markdown: &str) -> Result<(Value, &str), FrontMatterError> {
+    match parse_front_matter(markdown) {
+        Err(FrontMatterError::Missing) => Ok((Value::Object(Default::default()), markdown)),
+        other => other,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -125,6 +143,19 @@ mod tests {
             parse_front_matter("---\n- a\n---\n").unwrap_err(),
             FrontMatterError::NotAMapping
         );
+    }
+
+    #[test]
+    fn dots_terminator_and_lenient() {
+        let (fm, body) = parse_front_matter("---\nschema: 1\n...\nhello\n").unwrap();
+        assert_eq!(fm["schema"], 1);
+        assert_eq!(body, "hello\n");
+        let (fm, body) = parse_front_matter_lenient("# just a note\n").unwrap();
+        assert!(fm.as_object().unwrap().is_empty());
+        assert_eq!(body, "# just a note\n");
+        assert_eq!(parse_front_matter_lenient("---\na: 1\n").unwrap_err(), FrontMatterError::Unterminated);
+        let long = format!("---\n{}---\n", "a: 1\n".repeat(MAX_FRONT_MATTER_LINES));
+        assert_eq!(parse_front_matter(&long).unwrap_err(), FrontMatterError::Unterminated);
     }
 
     #[test]

@@ -8,9 +8,9 @@ use crate::secrets::scan_value_for_secrets;
 
 const COMMON: &str = include_str!("../../../contract/schemas/common.schema.json");
 const TRACE_EVENT: &str = include_str!("../../../contract/schemas/trace-event.schema.json");
-const PLAN: &str = include_str!("../../../contract/schemas/plan.frontmatter.schema.json");
+const PLAN: &str = include_str!("../../../contract/schemas/plan.schema.json");
 const SESSION_SUMMARY: &str =
-    include_str!("../../../contract/schemas/session-summary.frontmatter.schema.json");
+    include_str!("../../../contract/schemas/session-summary.schema.json");
 const CONFIG: &str = include_str!("../../../contract/schemas/config.schema.json");
 
 /// Which Markdown front matter schema to check.
@@ -36,14 +36,14 @@ fn validators() -> &'static Validators {
     V.get_or_init(|| {
         let mut reg = Registry::new();
         for (uri, src) in [
-            ("urn:shipyard:contract:0.1:common", COMMON),
-            ("urn:shipyard:contract:0.1:trace-event", TRACE_EVENT),
-            ("urn:shipyard:contract:0.1:plan-frontmatter", PLAN),
+            ("urn:skipper:schema:1:common", COMMON),
+            ("urn:skipper:schema:1:trace-event", TRACE_EVENT),
+            ("urn:skipper:schema:1:plan", PLAN),
             (
-                "urn:shipyard:contract:0.1:session-summary-frontmatter",
+                "urn:skipper:schema:1:session-summary",
                 SESSION_SUMMARY,
             ),
-            ("urn:shipyard:contract:0.1:config", CONFIG),
+            ("urn:skipper:schema:1:config", CONFIG),
         ] {
             reg = reg.add(uri, load(src)).expect("schema registers");
         }
@@ -121,7 +121,7 @@ pub fn validate_front_matter(kind: FrontMatterKind, markdown: &str) -> Vec<Strin
 
 /// Validate `config.yaml` text. Key values are never allowed in it.
 pub fn validate_config_yaml(yaml: &str) -> Vec<String> {
-    let value: Value = match serde_yaml::from_str(yaml) {
+    let value: Value = match serde_yaml_ng::from_str(yaml) {
         Ok(v) => v,
         Err(e) => return vec![format!("not valid YAML: {e}")],
     };

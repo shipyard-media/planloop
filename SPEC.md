@@ -1,12 +1,12 @@
-# Skipper and skipperd: spec v0.1-draft
+# Skipper and skipperd: spec (schema 1)
 
-Status: draft for Todd's review, Dec 11, 2026. Nothing here is published; "Skipper", "skipperd" and the org/repo names are unchecked placeholders.
+Status: draft for Todd's review, Dec 11, 2026. Nothing here is published. Skipper is a standalone product: its own home folder, socket, cache, schema ids and binaries, with no shared umbrella root (Todd, Dec 11 12:09 PM PST; see §1.3).
 
 ## 0. How to read this
 
 Every point carries a tag.
 
-- **[contract]** is stated in a source I read. The source is cited: **P** is the Grok Bot page "Mac-first open-source agent stack: architecture and interop contract" (canvas `af14bce9-5d2d-48bd-af48-35fd274c69aa`, Dec 11 2026 11:42 AM PST, "Draft v0.1"); **B** is Grok Bot's brief to Skipper (Grok Bot transcript, 11:43 AM); **X** is exeat's repo, `github.com/toddw/exeat` (public, Apache-2.0), read from the box copy in `/workspace/stack-contract/exeat` (`docs/API.md`, `docs/ARCHITECTURE.md`, `crates/exeat-core`); **H** is the Hashmark facts the Steve Jobs bot posted at 11:43 AM (transcript `cb36a693…`, position 2197) and the parent's correction.
+- **[contract]** is stated in a source I read. The source is cited: **P** is the Grok Bot page "Mac-first open-source agent stack: architecture and interop contract" (canvas `af14bce9-5d2d-48bd-af48-35fd274c69aa`, Dec 11 2026 11:42 AM PST, "Draft v0.1"); **B** is Grok Bot's brief to Skipper (Grok Bot transcript, 11:43 AM); **X** is exeat's repo, `github.com/toddw/exeat` (public, Apache-2.0), read from the box copy in `/workspace/stack-contract/exeat` (`docs/API.md`, `docs/ARCHITECTURE.md`, `crates/exeat-core`); **T** is Todd's standalone-layout decision relayed by the parent at 12:09 PM PST, which overrides P's single shared root; **H** is the Hashmark facts the Steve Jobs bot posted at 11:43 AM (transcript `cb36a693…`, position 2197) and the parent's correction.
 - **[proposed]** is my design. Nobody agreed to it. The contract page is itself a draft, so "contract" means "in the current draft", not "signed off".
 
 Where the page and a later correction disagree, the correction wins and I say so (§1.3).
@@ -15,15 +15,17 @@ Where the page and a later correction disagree, the correction wins and I say so
 
 ### 1.1 Read
 - P (full text), B (Grok Bot transcript tail, positions 1223-1239).
-- X: `docs/API.md`, `docs/ARCHITECTURE.md`, `Cargo.toml`, `exeat-core` (policy, audit, redact). GitHub check: `toddw/exeat` exists (public, Rust, Apache-2.0, pushed Dec 11). Org `shipyard-media` has `hashmark` (MIT, Swift), `homebrew-tap`, `shipyard-media.github.io`. **No repo named skipper, shipyard, stack-contract or logbook exists** in either account.
-- Not found anywhere: a file called CONTRACT.md, any `skipperd` or `~/Shipyard` mention on the box outside P and B. The `stack-contract` repo that P proposes does not exist yet. exeat's bot transcript has no mention of Shipyard or skipperd (searched).
+- X: `docs/API.md`, `docs/ARCHITECTURE.md`, `Cargo.toml`, `exeat-core` (policy, audit, redact). GitHub check: `toddw/exeat` exists (public, Rust, Apache-2.0, pushed Dec 11). Hashmark has its own repo (MIT, Swift). **No repo named skipper, stack-contract, logbook or almanac existed** when I checked.
+- Not found anywhere: a file called CONTRACT.md or any `skipperd` mention on the box outside P and B. The `stack-contract` repo that P proposed was dropped: shared schemas are verbatim copies (§11).
 
 ### 1.2 Contract facts I rely on
 | Fact | Source |
 |---|---|
-| Files under one root `~/Shipyard` (`$SHIPYARD_HOME` override) are the source of truth; `index.sqlite` is derived and deletable | P principles, layout |
+| Plain files are the source of truth; the index is derived and deletable | P principles |
+| Skipper's files live under `~/Skipper` (`$SKIPPER_HOME`); each product has its own root (Almanac: `~/Almanac`) | T (overrides P's single root) |
 | Each daemon: Unix socket mode 0600, HTTP/1.1, JSON bodies, SSE; errors are `{"error":"..."}` | P, X `docs/API.md` |
-| skipperd socket `~/Shipyard/.run/skipper.sock`; `.run/` is mode 0700 | P, B |
+| skipperd socket `~/Library/Application Support/Skipper/skipper.sock` (0600, dir 0700), `$SKIPPER_SOCKET` override; index `~/Library/Caches/Skipper/index.sqlite`, `$SKIPPER_CACHE` override | T |
+| Schema ids `urn:skipper:schema:1:<name>` for `common`, `trace-event`, `plan`, `session-summary`, `config` | T |
 | exeat socket `~/.exeat/exeat.sock` (0600) plus `127.0.0.1`, same routes | X |
 | Models only via an OpenAI-compatible `/v1`; tools only via MCP (protocol 2025-06-18, accept older) | P |
 | Ollama `:11434`, mlx_lm.server `:8080`, LM Studio `:1234` | P |
@@ -34,8 +36,8 @@ Where the page and a later correction disagree, the correction wins and I say so
 | Frontier aliases blocked until exeat egress (E1) | B, P |
 
 ### 1.3 Corrections that override the page
+- **Standalone layout** (T, 12:09 PM PST): no umbrella root, path, schema id or binary name. Skipper owns `~/Skipper`, its socket under Application Support and its index under Caches. Almanac owns `~/Almanac` and indexes Skipper's `plans/` only as an optional extra root. skipperd finds Almanac only through `tools.mcp_servers` in `config.yaml` and runs fine without it. P's single shared `index.sqlite` is gone: each product keeps its own.
 - **Hashmark** (H, from the Hashmark developer, Dec 11 11:59 AM PST, which replaces both the page and an earlier correction):
-  - The canonical repo is `shipyard-media/hashmark`.
   - **Live reload:** the watcher uses kqueue on the file and on its parent folder, re-arms when the inode changes (so temp-then-rename works), debounces over 8 ms, gives an empty file a 0.12 s grace period, and keeps the scroll position.
   - **Front matter** is hidden by default. "Show Front Matter" renders flat keys as a key/value table, so **plan front matter must stay flat**. `<!-- step:sN -->` comments are dropped by the sanitizer and never show.
   - **`hashmark mcp` (stdio) has shipped since v1.0.2**, in the DMG and Homebrew builds only (not the App Store). Its tools are render_markdown, render_html, outline, stats, validate, export_html, export_pdf and open_in_hashmark. `hashmark --json` exists too. `validate` checks math, Mermaid, tables, links and anchors, **not front matter**, so our own schemas stay the front matter validator.
@@ -53,23 +55,32 @@ Where the page and a later correction disagree, the correction wins and I say so
 
 **Hashmark owns** [contract: P, H]: showing Markdown, live. It is a reader/editor of the same files, not an API Skipper calls.
 
-**Logbook** (separate bot) owns [contract: P, B]: `memory/`, `skills/`, `routines/` and its MCP server. Skipper reads `plans/` as writer; Logbook treats `plans/` as read-only.
+**Almanac** (formerly Logbook; separate bot) owns [contract: P, B, T]: memory, skills, routines and its MCP server, under its own root `~/Almanac`. Skipper writes `plans/`; Almanac may index them read-only as an optional extra root. Skipper reaches Almanac only as an MCP server named in `config.yaml`.
 
 **Non-goals for v0.1** [contract: B]: Mac app, scheduler, multi-agent, computer use, vector search. [proposed] also: no auth beyond socket permissions, no TCP listener, no remote access (Tailscale is later), no Windows/Linux packaging.
 
 ## 3. Filesystem layout Skipper reads and writes
 
 ```
-~/Shipyard/                          $SHIPYARD_HOME            [contract]
-  config.yaml                        Skipper reads             [contract]
-  plans/<date>-<slug>.md             Skipper writes; humans edit; Hashmark shows live   [contract]
-  sessions/<conv_id>/trace.jsonl     append-only, Skipper writes                        [contract]
+~/Skipper/                           $SKIPPER_HOME                                       [T]
+  config.yaml                        Skipper reads (model aliases, MCP servers)          [contract: P; location T]
+  plans/<date>-<slug>.md             Skipper writes; humans edit; Hashmark shows live    [contract]
+  sessions/<conv_id>/trace.jsonl     append-only, Skipper writes                         [contract]
   sessions/<conv_id>/summary.md      written at run end        [contract: exists; format proposed]
-  index.sqlite                       derived, deletable        [contract]
-  memory/ skills/ routines/          Logbook's; Skipper only through MCP   [contract]
-  .run/skipper.sock                  0600, dir 0700            [contract]
-  .run/skipperd.pid                  [proposed]
+
+~/Library/Application Support/Skipper/   0700                    $SKIPPER_SOCKET overrides the socket path [T]
+  skipper.sock                       0600
+  skipperd.pid                       [proposed]
+
+~/Library/Caches/Skipper/                                        $SKIPPER_CACHE (a directory) [T]
+  index.sqlite                       derived, deletable
+
+~/Almanac/                           Almanac's; Skipper only through MCP [T]
 ```
+Off macOS (Linux, CI) [proposed]: socket `$XDG_RUNTIME_DIR/skipper/skipper.sock`, else `$SKIPPER_HOME/.run/skipper.sock`; cache `$XDG_CACHE_HOME/skipper`, else `~/.cache/skipper`. Every location is resolved in one place, `skipper_contract::paths::Paths`, shared by skipperd and the CLI. `skipperd --print-paths` and `skipper paths` show the result. skipperd refuses a socket path of 104 bytes or more (macOS `sun_path` limit) and a `SKIPPER_HOME` inside `~/.exeat`. It always sets its own socket directories to 0700; if `SKIPPER_SOCKET` points into an existing directory it did not create, it leaves that directory alone and warns when others can read it.
+
+**config.yaml location** (decided): `$SKIPPER_HOME/config.yaml`, next to the files it describes, not under Application Support, so it is a plain file you can edit, diff and back up with the rest.
+
 Rules:
 - All Markdown writes: temp file in the same directory, `fsync`, `rename` [contract: B, P]. Temp names start with `.` and end `.tmp` so file watchers can ignore them [proposed]. Trace appends use `O_APPEND`, one `write` per line, newline-terminated [proposed].
 - Plan: Skipper owns front matter and step ids; a person may tick boxes and add or reword steps; Skipper re-reads the file before each model call and treats edits as instructions [contract: P]. Skipper re-reads and merges before every write; if the file changed since last read, it re-reads first, never overwrites [proposed].
@@ -79,22 +90,22 @@ Rules:
 ### 3.1 Formats (schemas in `contract/schemas/`)
 | File | Schema | Status |
 |---|---|---|
-| plan front matter `schema,id(plan_),status(draft/active/done/cancelled),conv,owner` + task list with `<!-- step:sN -->` | `plan.frontmatter.schema.json` | fields **[contract: P]**; optional `run,title,created,updated` **[proposed]**; unique step ids **[proposed]** |
+| plan front matter `schema,id(plan_),status(draft/active/done/cancelled),conv,owner` + task list with `<!-- step:sN -->` | `plan.schema.json` | fields **[contract: P]**; optional `run,title,created,updated` **[proposed]**; unique step ids **[proposed]** |
 | trace event envelope + 12 event types | `trace-event.schema.json` | envelope and type list **[contract: P]**; per-type required fields **[proposed]** (P lists topics only) |
 | trace cross-line rules (see §6) | `skipper-contract::validate_trace_replay` | **[proposed]** |
-| `summary.md` front matter | `session-summary.frontmatter.schema.json` | **[proposed]** |
+| `summary.md` front matter | `session-summary.schema.json` | **[proposed]** |
 | `config.yaml` | `config.schema.json` | shape **[contract: P]**; remote-alias-needs-`secret` and `tool_calls` **[proposed]** |
-| ids, timestamp, relative path | `common.schema.json` | prefixes **[contract]**; id body 4-32 alphanumerics **[proposed]** |
+| ids, timestamp, relative path, `source`, `toolRef`, `toolCall`, `tags`, `sha256`, flat front matter values | `common.schema.json` | prefixes **[contract]**; id body 4-32 alphanumerics **[proposed]**, except `mem_` = 26-char ULID body and the defs shared with Almanac **[agreed with Almanac, §11]** |
 
 ## 4. Process, socket and HTTP/SSE API
 
-**Process** [contract]: `skipperd`, Rust, one binary. Listens only on `~/Shipyard/.run/skipper.sock`. [proposed] Startup: create `.run/` 0700, remove a stale socket only if nothing answers on it, bind, `chmod 0600` before accepting; refuse to start if `.run/` is not owned by the user; `umask 077` throughout. HTTP/1.1 with JSON and SSE (`text/event-stream`, `: keepalive` comments every 15 s, matching exeat). Errors `{"error":"..."}` with non-2xx. Clients ignore unknown fields.
+**Process** [contract]: `skipperd`, Rust, one binary. Listens only on its Unix socket (§3; default `~/Library/Application Support/Skipper/skipper.sock`) [T]. [proposed] Startup: create the socket directory 0700, remove a stale socket only if nothing answers on it, bind, `chmod 0600` before accepting; `umask 077` throughout. HTTP/1.1 with JSON and SSE (`text/event-stream`, `: keepalive` comments every 15 s, matching exeat). Errors `{"error":"..."}` with non-2xx. Clients ignore unknown fields.
 
 Routes in **[contract: P, B]** list (request/response bodies are **[proposed]** unless noted):
 
 | Route | Body / response |
 |---|---|
-| `GET /v1/health` | `{ok:true,name:"skipper",api_version:1,capabilities:["chat","sse","plans"],root,exeat:{reachable,api_version?}}`. Shape from P; `capabilities` content proposed. exeat's own health lacks `api_version`/`capabilities` until ask E5 lands, so `exeat.reachable` is derived by a successful call [proposed] |
+| `GET /v1/health` | `{ok:true,name:"skipper",api_version:1,capabilities:["chat","sse","plans"],home,socket,index,config:{ok,default_alias,mcp_servers:[names]},exeat:{reachable,api_version?}}`. Shape from P; `capabilities` content proposed. exeat's own health lacks `api_version`/`capabilities` until ask E5 lands, so `exeat.reachable` is derived by a successful call [proposed] |
 | `POST /v1/conversations` | `{}` or `{"title"?}` → `201 {"id":"conv_…","created":ts}` |
 | `GET /v1/conversations` | `{"conversations":[{id,created,title?,last_run?}]}` [proposed; listed only for the CLI] |
 | `POST /v1/conversations/{id}/messages` | `{"content":"…","alias"?}` → `202 {"run":"run_…","plan":"plans/….md"}`. Starts a run; progress arrives on events |
@@ -102,7 +113,8 @@ Routes in **[contract: P, B]** list (request/response bodies are **[proposed]** 
 | `POST /v1/runs/{id}/cancel` | `200` run record; `409` if already ended (same convention as exeat's second decision = 409) |
 | `GET /v1/events` | SSE. Each event is one JSON object on a `data:` line, tagged union with `type`, as exeat does |
 | `GET/POST /v1/approvals…` | M3: pass-through to exeat so one client connection suffices [contract: P]. Skipper never approves itself |
-| `GET /v1/memory/search?q=` | M4: pass-through to Logbook MCP [contract: P, B] |
+| `GET /v1/tools` | Built in M2. Starts each `trust: host` MCP server from `config.yaml`, runs `initialize` + `tools/list`, stops it. Returns `{servers:[{name,trust,command,status:"ok"|"error"|"not started…",tools?:["server.tool"],error?}],memory_server}`. `memory_server` is the first server exposing `memory.search` (Almanac when configured), else `null`. Sandbox servers are listed, not started [proposed] |
+| `GET /v1/memory/search?q=` | M4: pass-through to Almanac's `memory.search` over MCP [contract: P, B] |
 | `GET /v1/routines`, `POST /v1/routines/{name}/run` | Watch, later; out of v0.1 [contract: P] |
 
 **SSE event types** [proposed, modelled on exeat's `{"type":"audit","event":{…}}` / `{"type":"approval","approval":{…}}`]. P lists the tags `run, message, tool, approval, audit`:
@@ -123,7 +135,7 @@ Every trace line is also an event source: the SSE `run`/`tool`/`message` events 
 1. `POST …/messages`: append `message{role:user}`; create `run_`; emit `run.start` (alias, plan path) [contract: event types].
 2. **Plan**: first turn the model is asked for a short plan; Skipper writes `plans/<yyyy-mm-dd>-<slug>.md` atomically with front matter and `- [ ] … <!-- step:sN -->` items. Before every later model call Skipper re-reads the plan; human edits become context. Status moves draft → active → done/cancelled.
 3. **Model call**: `POST {base_url}/chat/completions` with `stream:true` to the alias's endpoint (OpenAI chat format, tools in OpenAI `tools` form) [contract]. Trace `model.request` / `model.response` (alias, resolved model, tokens, ms; never headers or keys) [contract]. Per-alias `tool_calls: auto|native|text`; `auto` probes once and falls back to a plain-text tool format [contract: P says detect per alias; mechanism proposed].
-4. **Tool call**: model returns a call → name `server.tool`, id `tc_…`, trace `tool.call` (args redacted) → execute through an MCP client (stdio, protocol 2025-06-18) → trace `tool.result` → feed result back. `trust: host` servers (first-party: logbook) run as host child processes; `trust: sandbox` servers run inside an exeat sandbox (needs E3) [contract: P]. **M2 has no tools.**
+4. **Tool call**: model returns a call → name `server.tool`, id `tc_…`, trace `tool.call` (args redacted) → execute through an MCP client (stdio, protocol 2025-06-18) → trace `tool.result` → feed result back. `trust: host` servers (first-party: almanac, `hashmark mcp`) run as host child processes; `trust: sandbox` servers run inside an exeat sandbox (needs E3) [contract: P]. **M2 has no tools.**
 5. **Risky actions** (M3). The design follows exeat's socket API, which is the contract; its MCP server is only a thin wrapper [contract: Grok Bot note, 11:57 AM; X `docs/API.md`]. skipperd **drives exeat through `POST /v1/runs` and subscribes to exeat's `GET /v1/events` for approvals**. It does not build its own sandbox channel. Details in §10.1.
 6. **Termination**: model returns no tool calls → `message{assistant}`, plan steps ticked by Skipper, `run.end{status,totals}`, write `summary.md`. Cancel: stop reading the model stream, close MCP calls, cancel pending approvals if exeat allows, `run.end{cancelled}`. Max steps per run (default 25) and a wall-clock cap [proposed].
 7. **Crash safety** [proposed]: trace is the log of record. On start, skipperd finds runs with `run.start` but no `run.end` and appends `run.end{status:error}` plus a `message{system}` note. Index rebuild reads traces; the index is never needed for correctness [contract: P].
@@ -136,13 +148,13 @@ Envelope [contract: P]: `{"v":1,"ts":…,"conv":…,"run":…,"seq":N,"type":…
 
 Cross-line rules **[proposed]**, enforced by `validate_trace_replay`: one `conv` per file; `seq` is 1,2,3… with no gaps (**per conversation file**, not per run; P's example is ambiguous); timestamps never go backwards (compared as instants, so `-08:00` and `Z` mix); each run begins with `run.start` and nothing follows its `run.end`; `tc` ids are unique and each `tool.result` answers an open call; no call left open at `run.end`; each `approval.resolved` answers an open request; no key-like strings anywhere.
 
-`crates/skipper-contract/tests/conformance.rs` runs every fixture under `contract/fixtures/<kind>/{valid,invalid}/` (69 files) and also pins the *reason* for the key invalid replays so a fixture cannot go red for the wrong cause. Other projects can copy `contract/` and run the same loop in CI [contract: P says a shared conformance suite should exist in `stack-contract`; I built Skipper's half there].
+`crates/skipper-contract/tests/conformance.rs` runs every fixture under `contract/fixtures/<kind>/{valid,invalid}/` (84 files) and also pins the *reason* for the key invalid replays so a fixture cannot go red for the wrong cause. Other projects can copy `contract/` and run the same loop in CI [contract: P asked for a shared conformance suite; with no shared repo, each product runs its own on verbatim copies (§11)].
 
 ## 7. SQLite index (derived)
 
-[contract: P] WAL, `PRAGMA user_version` is the schema version, rebuilt from files when version or content hash disagrees, holds nothing that exists nowhere else. Tables Skipper owns: `runs`, `events` (mirror of `trace.jsonl`) and `approvals_cache`. `docs`, `chunks`, `chunks_fts` are Logbook's. [proposed] Skipper and Logbook both write `index.sqlite` per P (one file); to avoid lock contention I propose each project uses its own prefix and WAL with `busy_timeout`; see open question 3. Needs `rusqlite` with bundled SQLite (not in M1).
+[contract: P] WAL, `PRAGMA user_version` is the schema version, rebuilt from files when version or content hash disagrees, holds nothing that exists nowhere else. [T] Skipper's index is its own file, `~/Library/Caches/Skipper/index.sqlite` (`$SKIPPER_CACHE`); Almanac keeps its own. Nothing is shared, so there is no lock contention or table-prefix question. Tables (`skipper_runs`, `skipper_events`, plus `skipper_meta`) are rebuilt from traces when `user_version` or a trace's size/mtime changes [built in M2]. `busy_timeout` 5 s, WAL.
 
-## 8. Config (`~/Shipyard/config.yaml`)
+## 8. Config (`$SKIPPER_HOME/config.yaml`, default `~/Skipper/config.yaml`)
 
 Shape [contract: P]; validated by `config.schema.json`:
 ```yaml
@@ -157,31 +169,33 @@ models:
   fallback: [local/coder]
 tools:
   mcp_servers:
-    logbook: { command: "logbook", args: ["mcp"], trust: host }
+    almanac:  { command: "almanac", args: ["mcp"], trust: host }    # optional
+    hashmark: { command: "hashmark", args: ["mcp"], trust: host }   # optional
 ```
-Note: P's example has `frontier/default:{ base_url…` with no space after the colon, which is not valid YAML; fixtures use the corrected form. [proposed] `tool_calls: auto|native|text` per alias; env overrides `SHIPYARD_HOME` only; no hot reload in v0.1 (restart); `hashmark mcp` (shipped since v1.0.2 in the DMG and Homebrew builds) can be listed as a `trust: host` server; it is optional (§1.3).
+Note: P's example has `frontier/default:{ base_url…` with no space after the colon, which is not valid YAML; fixtures use the corrected form. `tools.mcp_servers` is a map from server name to `{command, args?, trust: host|sandbox}`. The name is the `server` in `server.tool`, so Almanac is whatever server is named here; there is no hard-coded path or discovery [T]. If it is absent, skipperd runs normally and `/v1/tools` says `memory_server: null`; a server that fails to start is reported, never fatal [built in M2]. [proposed] `tool_calls: auto|native|text` per alias; env overrides `SKIPPER_HOME`, `SKIPPER_SOCKET`, `SKIPPER_CACHE`; config is re-read on every message (no restart needed); `hashmark mcp` (shipped since v1.0.2 in the DMG and Homebrew builds) can be listed as a `trust: host` server; it is optional (§1.3).
 
 ## 9. Crate and repo layout [proposed]
 
 ```
-skipper/                      (repo name unchecked; org shipyard-media is the default from B; Apache-2.0)
+skipper/                      (repo name and org unchecked; Apache-2.0)
   Cargo.toml                  workspace
-  contract/schemas/*.schema.json   JSON Schema 2020-12 (urn:shipyard:contract:0.1:*)
+  contract/schemas/{common,trace-event,plan,session-summary,config}.schema.json   JSON Schema 2020-12, $id urn:skipper:schema:1:<name>
   contract/fixtures/<kind>/{valid,invalid}/…
-  crates/skipper-contract     schemas embedded, front matter + plan-step parsing, replay validator, key tripwire, RFC 3339 parse
-  crates/skipperd             daemon: paths now; M2 adds server, loop, model client, MCP client, trace writer
-  crates/skipper-cli          `skipper` binary: `validate` now, `chat` in M2
+  contract/fixtures/secrets/cases.json   verbatim copy of Almanac's tripwire cases
+  crates/skipper-contract     schemas embedded, paths (every location), front matter + plan-step parsing, replay validator, key tripwire, RFC 3339 parse
+  crates/skipperd             daemon: server, loop, model client, MCP discovery client, trace writer, index
+  crates/skipper-cli          `skipper` binary and blocking socket client: validate, chat, health, tools, paths, init
 ```
-[proposed] M2 deps: `tokio`, `hyper` (HTTP/1.1 over `UnixListener`; keeps the SSE code small), `reqwest` (rustls, for model endpoints), `rusqlite` (bundled), `ulid`. Reuse exeat-core only for audit/approval *types* if they can be consumed as a git dependency without pulling the proxy (exeat-core depends on serde, serde_json, serde_yaml, chrono only), and the idea of its `redact()`; otherwise copy the five types and pin to X's `docs/API.md` [contract: B says "reuse exeat-core types where they fit" in P]. Whether to move the contract crate into a shared `stack-contract` repo is open question 2.
+[proposed] M2 deps: `tokio`, `hyper` (HTTP/1.1 over `UnixListener`; keeps the SSE code small), `reqwest` (rustls, for model endpoints), `rusqlite` (bundled), `ulid`. Reuse exeat-core only for audit/approval *types* if they can be consumed as a git dependency without pulling the proxy (exeat-core depends on serde, serde_json, serde_yaml, chrono only), and the idea of its `redact()`; otherwise copy the five types and pin to X's `docs/API.md` [contract: B says "reuse exeat-core types where they fit" in P]. No shared contract repo: shared schemas are verbatim copies (§11).
 
 ## 10. Milestones (from B; detail proposed)
 
 | M | Scope | Exit check |
 |---|---|---|
-| **M1** (done) | Contract skeleton: 5 schemas, 69 fixtures, conformance + replay tests, workspace that compiles, `skipper validate` | `cargo test --workspace` green (see report) |
-| **M2** (done, commit `9c9ced2`) | `skipperd` + `skipper chat`, no tools, `trace.jsonl`, plan file updated atomically, derived index, recovery | 10 end-to-end tests against a mock server, and a real Ollama 0.40.22 + Qwen2.5-0.5B smoke run on this box. Not yet checked against Hashmark on a Mac |
+| **M1** (done) | Contract skeleton: 5 schemas, fixtures (now 84), conformance + replay tests, workspace that compiles, `skipper validate` | `cargo test --workspace` green (see report) |
+| **M2** (done, commit `9c9ced2`) | `skipperd` + `skipper chat`, no tools, `trace.jsonl`, plan file updated atomically, derived index, recovery | 13 end-to-end tests against a mock server (including the standalone layout and Almanac present/absent), and a real Ollama 0.40.22 + Qwen2.5-0.5B smoke run on this box. Not yet checked against Hashmark on a Mac |
 | **M3** | Risky work through exeat: an `exeat.run` tool that calls `POST /v1/runs`, approvals from exeat's `/v1/events`, results back to the model | §10.1. Uses only shipped exeat routes |
-| **M4** | Memory via Almanac (formerly Logbook) MCP: read before each run, write facts after; `memory.read/write` trace events; `/v1/memory/search` | Needs Logbook M3 |
+| **M4** | Memory via Almanac MCP (found through `tools.mcp_servers`; discovery already built): read before each run, write facts after; `memory.read/write` trace events; `/v1/memory/search` | Almanac's MCP server answered `/v1/tools` on this box with 6 tools |
 | **M5** | Frontier alias through exeat egress | Needs E1 |
 
 ### 10.1 M3: driving exeat (design, proposed on top of shipped routes)
@@ -207,23 +221,23 @@ Asks, re-scoped:
 
 Per the parent, no messages go to other bots yet.
 
-## 11. Pieces to agree with Logbook
+## 11. Shared with Almanac
 
-These touch both projects, so changing them unilaterally breaks the other:
-1. **`common.schema.json`**: id prefixes and bodies (`mem_`, `plan_`, `conv_`, `run_`, `tc_`), timestamp format (RFC 3339 with offset), `schema: N` rule (accept ≤ N, refuse higher), relative-path rule. Logbook's `mem_01JF8Q2K` (8 chars) and `plan_01JF8R` fit my 4-32 pattern.
-2. **Plan front matter and step markers**: Logbook treats `plans/` as read-only but may index it; it must tolerate `<!-- step:sN -->` and unknown keys.
-3. **Trace events `memory.read` / `memory.write`**: fields (`path`, `mem`, `hash`) and who emits them (Skipper on MCP call, or Logbook echoing `source: conv_/run_`).
-4. **`source:` front matter** on memories = `conv_` or `run_` id so traces link to memory; confirm the field name and allowed values.
-5. **Secret tripwire**: Logbook's "refuse writes that look like keys" can reuse `find_secret` from `skipper-contract` rather than a second pattern list.
-6. **`index.sqlite` sharing**: one file or one per project; table prefixes; `PRAGMA user_version` ownership.
-7. **Skill/tool name format**: `server.tool` (`logbook.memory.search`) and the skill front matter's `tools:` allow-list (P) use the same dotted names as `tool.call`.
-8. **Front matter validation tool**: since `hashmark mcp validate` is not shipped, decide where the shared validator lives (this crate, `stack-contract`, or Logbook's `doctor`).
+Agreed for schema 1 [contract: Almanac via the parent, 12:01-12:09 PM PST]. Shared schemas are **verbatim copies**, with no separate contract repo. Our ids are `urn:skipper:schema:1:<name>`; Almanac's own are `urn:almanac:schema:1:<name>`.
+
+1. **Copies.** Almanac embeds verbatim copies of our `common.schema.json` and `plan.schema.json` in its `schemas/contract/`. Almanac's own `almanac-common` defines `source`, `tags`, `toolRef` and `kebabName`, and ours carries the same four, byte-identical. `crates/skipper-contract/tests/almanac_shared.rs` checks all of it against an Almanac checkout (`$ALMANAC_DIR`, else a sibling `../almanac`), ignoring `$id` lines: each copied file must match ours, every overlapping `$defs` entry must be equal, and `fixtures/secrets/cases.json` must be byte-identical. On drift it lists the differences. With no checkout it skips and says so. Last run: 2 copied files, 4 overlapping defs and cases.json, all identical.
+2. **Common defs.** `mem_` + 26-char Crockford ULID. `relPath` is relative, uses `/` only, has no `..`, backslash or NUL, and has no leading `/` or `~`. Also `source` (`conv_/run_/tc_` id, `user`, `cli`, `mcp:<client>`, `import:<what>`), `toolRef` (`server.tool`, `*` allowed in policy), `toolCall` (`server.tool` with no wildcards, for trace events), `tags`, `kebabName`, `sha256` (64 hex), `flatScalar` and `flatValue`.
+3. **Flat front matter.** Plan and session-summary front matter must be flat: every value is a scalar or a list of scalars, and nested maps or lists of maps are rejected (Hashmark shows flat keys as a table). Parsing accepts `---` or `...` as the closing line and stops looking after 1000 lines. `parse_front_matter_lenient` treats a file with no front matter as `{}`, which is what Almanac does for extra roots.
+4. **Trace events.** `memory.read {path, mem, hash?}` and `memory.write {path, mem, hash, op?: write|append, source?}`. `memory.append` is `memory.write` with `op: append`. `tool.call.tool` uses `toolCall`. Skipper emits these when it calls Almanac's MCP tools (M4).
+5. **Secret tripwire.** `find_secret` mirrors Almanac's rules: provider key prefixes, PEM blocks, `NAME=value` assignments to key-like names with high-entropy values, and `scheme://user:pass@host` URLs. `op://vault/item/field` 1Password references and `exeat-placeholder-…` values are allowed, but a line that also carries a real key is still refused. All 23 of Almanac's cases pass.
+6. **Roots.** Almanac's root is `~/Almanac`. It indexes Skipper's `plans/` only as an optional extra root, read-only, and validates those files with the copied `plan.schema.json` (warnings only). Neither product hard-codes the other's paths.
+7. **Tool names.** `server.tool` (for example `almanac.memory.search`), where `server` is the `tools.mcp_servers` key. The same names are used in skill `tools:` allow-lists and in `tool.call`.
 
 ## 12. Open questions (only Todd or other bots can answer)
 
-1. **Names and homes** (Todd): are Skipper and skipperd final? Repo `shipyard-media/skipper`, or a monorepo? (Decided by Todd for v0.1: shared schemas are verbatim copies, with no `stack-contract` repo. Hashmark's repo is `shipyard-media/hashmark`. Logbook is now Almanac.)
-2. **seq scope and ids** (Todd/Logbook): is `seq` per conversation (what I built) or per run? Are ULIDs required for ids or is the loose 4-32 alphanumeric body fine?
-3. **Single `index.sqlite`** (Logbook): P puts Skipper's `runs/events` and Logbook's `docs/chunks` in one file. Agree to that, or split to `index.sqlite` (Logbook) and `sessions/index.sqlite` (Skipper)?
+1. **Repo** (Todd): which GitHub org and repo name for Skipper? (Decided: standalone product, names Skipper/skipperd, shared schemas as verbatim copies, Logbook is now Almanac.)
+2. **seq scope and ids** (Todd/Almanac): is `seq` per conversation (what I built) or per run? `mem_` is now a ULID; should `conv_`/`run_`/`tc_` move to ULIDs too, or keep the 4-32 alphanumeric body?
+3. **Linux defaults** (Todd): the macOS paths are decided. The Linux fallbacks (`$XDG_RUNTIME_DIR`, `$XDG_CACHE_HOME`) are my choice. Are they fine for CI and a future Linux build?
 4. **exeat details for M3** (exeat bot):
    - **Task field name:** `POST /v1/runs` takes `task` per Grok Bot but `prompt` per `docs/API.md`. Which is it?
    - **Linking an approval to a run:** approval events carry `session_id`, which is exeat's daemon `ses_`, not the `sbx_`. Can approvals carry `sandbox` so skipperd can link them to a run without guessing?
