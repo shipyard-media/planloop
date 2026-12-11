@@ -1,0 +1,274 @@
+//! A small blocking client for skipperd's Unix socket: JSON requests and the SSE stream.
+//! No HTTP library: one request per connection, `Connection: close`.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+
+pub struct Client {
+    pub socket: PathBuf,
+}
+
+/// The default socket: `$SKIPPER_SOCKET`, else `$SHIPYARD_HOME/.run/skipper.sock`, else
+/// `~/Shipyard/.run/skipper.sock`.
+pub fn default_socket() -> PathBuf {
+    if let Some(s) = std::env::var_os("SKIPPER_SOCKET").filter(|s| !s.is_empty()) {
+        return s.into();
+    }
+    shipyard_home().join(".run/skipper.sock")
+}
+
+pub fn shipyard_home() -> PathBuf {
+    match std::env::var_os("SHIPYARD_HOME").filter(|s| !s.is_empty()) {
+        Some(r) => r.into(),
+        None => PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into())).join("Shipyard"),
+    }
+}
+
+/// Reads an HTTP/1.1 chunked body as a plain byte stream.
+struct Chunked<R: BufRead> {
+    inner: R,
+    left: usize,
+    done: bool,
+}
+
+impl<R: BufRead> Read for Chunked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            let mut line = String::new();
+            if self.inner.read_line(&mut line)? == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            if line.trim().is_empty() {
+                // CRLF after the previous chunk's data
+                line.clear();
+                if self.inner.read_line(&mut line)? == 0 {
+                    self.done = true;
+                    return Ok(0);
+                }
+            }
+            let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or("0"), 16)
+                .map_err(|e| std::io::Error::other(format!("bad chunk size: {e}")))?;
+            if size == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            self.left = size;
+        }
+        let max = buf.len().min(self.left);
+        let n = self.inner.read(&mut buf[..max])?;
+        if n == 0 {
+            self.done = true;
+        }
+        self.left -= n;
+        Ok(n)
+    }
+}
+
+struct Head {
+    status: u16,
+    chunked: bool,
+    length: Option<usize>,
+}
+
+fn read_head(r: &mut impl BufRead) -> Result<Head, String> {
+    let mut line = String::new();
+    r.read_line(&mut line).map_err(|e| e.to_string())?;
+    let status = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("bad response from skipperd: {line:?}"))?;
+    let mut head = Head { status, chunked: false, length: None };
+    loop {
+        line.clear();
+        if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 || line.trim().is_empty() {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("transfer-encoding:") {
+            head.chunked = v.contains("chunked");
+        } else if let Some(v) = lower.strip_prefix("content-length:") {
+            head.length = v.trim().parse().ok();
+        }
+    }
+    Ok(head)
+}
+
+/// Server-sent events from `GET /v1/events`.
+pub struct Events {
+    reader: Box<dyn BufRead + Send>,
+}
+
+impl Iterator for Events {
+    type Item = Result<Value, String>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut data = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => return None,
+                Err(e) => return Some(Err(e.to_string())),
+                Ok(_) => {}
+            }
+            let l = line.trim_end_matches(['\r', '\n']);
+            if l.is_empty() {
+                if data.is_empty() {
+                    continue;
+                }
+                return Some(serde_json::from_str(&data).map_err(|e| format!("bad event: {e}")));
+            }
+            if let Some(d) = l.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(d.strip_prefix(' ').unwrap_or(d));
+            }
+            // comments (`: keepalive`, `: connected`) and other fields are ignored
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatResult {
+    pub conv: String,
+    pub run: String,
+    pub plan: String,
+    pub state: String,
+    pub content: String,
+    pub error: Option<String>,
+}
+
+impl Client {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self { socket: socket.into() }
+    }
+
+    fn connect(&self) -> Result<UnixStream, String> {
+        UnixStream::connect(&self.socket).map_err(|e| {
+            format!("cannot connect to skipperd at {} ({e}). Is skipperd running?", self.socket.display())
+        })
+    }
+
+    /// One JSON request. Returns the status and the JSON body (non-2xx bodies are `{"error":…}`).
+    pub fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
+        let mut s = self.connect()?;
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: skipper\r\nConnection: close\r\nAccept: application/json\r\n");
+        if body.is_some() {
+            req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).and_then(|_| s.write_all(payload.as_bytes())).map_err(|e| e.to_string())?;
+        let mut r = BufReader::new(s);
+        let head = read_head(&mut r)?;
+        let mut bytes = Vec::new();
+        if head.chunked {
+            Chunked { inner: r, left: 0, done: false }.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        } else if let Some(n) = head.length {
+            bytes.resize(n, 0);
+            r.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        } else {
+            r.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        }
+        let v = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).map_err(|e| format!("bad JSON from skipperd: {e}"))? };
+        Ok((head.status, v))
+    }
+
+    /// `request`, but a non-2xx becomes `Err(error message)`.
+    pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let (status, v) = self.request(method, path, body)?;
+        if (200..300).contains(&status) {
+            Ok(v)
+        } else {
+            Err(v["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("skipperd answered {status}")))
+        }
+    }
+
+    /// Subscribe to `GET /v1/events?<query>`. Returns once the server confirms the subscription.
+    pub fn events(&self, query: &str) -> Result<Events, String> {
+        let mut s = self.connect()?;
+        let path = if query.is_empty() { "/v1/events".to_string() } else { format!("/v1/events?{query}") };
+        let req = format!("GET {path} HTTP/1.1\r\nHost: skipper\r\nConnection: close\r\nAccept: text/event-stream\r\n\r\n");
+        s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        let mut r = BufReader::new(s);
+        let head = read_head(&mut r)?;
+        if head.status != 200 {
+            return Err(format!("events: skipperd answered {}", head.status));
+        }
+        let mut reader: Box<dyn BufRead + Send> =
+            if head.chunked { Box::new(BufReader::new(Chunked { inner: r, left: 0, done: false })) } else { Box::new(r) };
+        // Wait for the `: connected` comment so nothing posted after this call is missed.
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                return Err("events stream closed before it started".into());
+            }
+            if line.starts_with(": connected") || line.starts_with(":connected") {
+                break;
+            }
+        }
+        Ok(Events { reader })
+    }
+
+    pub fn create_conversation(&self) -> Result<String, String> {
+        let v = self.call("POST", "/v1/conversations", Some(&json!({})))?;
+        v["id"].as_str().map(str::to_string).ok_or_else(|| "no id in response".into())
+    }
+
+    /// Send one message and stream the reply. `on_token` gets each fragment as it arrives.
+    pub fn chat(&self, conv: Option<&str>, alias: Option<&str>, content: &str, mut on_token: impl FnMut(&str)) -> Result<ChatResult, String> {
+        let conv = match conv {
+            Some(c) => c.to_string(),
+            None => self.create_conversation()?,
+        };
+        let events = self.events(&format!("conv={conv}"))?;
+        let mut body = json!({"content": content});
+        if let Some(a) = alias {
+            body["alias"] = json!(a);
+        }
+        let started = self.call("POST", &format!("/v1/conversations/{conv}/messages"), Some(&body))?;
+        let run = started["run"].as_str().unwrap_or_default().to_string();
+        let plan = started["plan"].as_str().unwrap_or_default().to_string();
+        let mut content_out = String::new();
+        for ev in events {
+            let ev = ev?;
+            if ev["run"] != json!(run) && ev["run"]["id"] != json!(run) {
+                continue;
+            }
+            match ev["type"].as_str() {
+                Some("message") => {
+                    if let Some(d) = ev["delta"].as_str() {
+                        content_out.push_str(d);
+                        on_token(d);
+                    } else if let Some(c) = ev["content"].as_str() {
+                        content_out = c.to_string(); // final, redacted copy as written to the trace
+                    }
+                }
+                Some("run") => {
+                    let state = ev["run"]["state"].as_str().unwrap_or("").to_string();
+                    if state != "running" {
+                        return Ok(ChatResult {
+                            conv,
+                            run,
+                            plan,
+                            state,
+                            content: content_out,
+                            error: ev["run"]["error"].as_str().map(str::to_string),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err("event stream ended before the run finished".into())
+    }
+}

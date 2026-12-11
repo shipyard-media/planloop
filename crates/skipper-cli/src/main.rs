@@ -1,33 +1,122 @@
-//! `skipper` CLI. M1: contract validation only. `skipper chat` arrives in M2.
+//! `skipper`: chat with skipperd, inspect it, write a starter config, validate contract files.
 
+use std::io::{BufRead, Write};
 use std::process::ExitCode;
 
-use skipper_contract::{
-    validate_config_yaml, validate_front_matter, validate_trace_event, validate_trace_replay,
-    FrontMatterKind,
-};
+use skipper_client::{default_socket, shipyard_home, Client};
+use skipper_contract::{validate_config_yaml, validate_front_matter, validate_trace_event, validate_trace_replay, FrontMatterKind};
 
-const USAGE: &str =
-    "usage: skipper validate <trace|trace-event|plan|session-summary|config> <file>\n\
-       skipper chat        (not implemented yet: milestone 2)";
+const USAGE: &str = "usage:
+  skipper chat [--conv ID] [--alias NAME] [MESSAGE...]   one message, or a prompt loop without MESSAGE
+  skipper health | conversations | run RUN_ID | cancel RUN_ID
+  skipper init [--force]                                  write $SHIPYARD_HOME/config.yaml for Ollama, mlx_lm.server and LM Studio
+  skipper validate <trace|trace-event|plan|session-summary|config> FILE
+env: SHIPYARD_HOME (default ~/Shipyard), SKIPPER_SOCKET";
+
+pub const DEFAULT_CONFIG: &str = r#"# Skipper model aliases. Never put keys here; frontier models wait for exeat egress.
+schema: 1
+models:
+  default: local/coder
+  aliases:
+    # Ollama: `ollama serve`, then `ollama pull <model>`
+    local/coder: { base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b" }
+    # mlx_lm.server: `mlx_lm.server --model <repo> --port 8080`
+    local/fast:  { base_url: "http://127.0.0.1:8080/v1",  model: "mlx-community/Qwen2.5-7B-Instruct-4bit" }
+    # LM Studio: Developer tab, Start Server (port 1234); use the model id it shows
+    local/chat:  { base_url: "http://127.0.0.1:1234/v1",  model: "qwen2.5-7b-instruct" }
+  fallback: []
+"#;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["validate", kind, path] => validate(kind, path),
-        ["chat", ..] => {
-            eprintln!("skipper chat is milestone 2; skipperd does not serve yet");
-            ExitCode::from(2)
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let client = Client::new(default_socket());
+    let r = match a.as_slice() {
+        ["validate", kind, path] => return validate(kind, path),
+        ["chat", rest @ ..] => chat(&client, rest),
+        ["health"] => print(client.call("GET", "/v1/health", None)),
+        ["conversations"] => print(client.call("GET", "/v1/conversations", None)),
+        ["run", id] => print(client.call("GET", &format!("/v1/runs/{id}"), None)),
+        ["cancel", id] => print(client.call("POST", &format!("/v1/runs/{id}/cancel"), None)),
+        ["init", rest @ ..] => init(rest.contains(&"--force")),
+        _ => Err(USAGE.to_string()),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("skipper: {e}");
+            ExitCode::FAILURE
         }
-        _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
+    }
+}
+
+fn print(v: Result<serde_json::Value, String>) -> Result<(), String> {
+    println!("{}", serde_json::to_string_pretty(&v?).unwrap());
+    Ok(())
+}
+
+fn init(force: bool) -> Result<(), String> {
+    let root = shipyard_home();
+    let path = root.join("config.yaml");
+    if path.exists() && !force {
+        return Err(format!("{} exists; use --force to replace it", path.display()));
+    }
+    assert!(validate_config_yaml(DEFAULT_CONFIG).is_empty(), "default config must validate");
+    for d in ["plans", "sessions"] {
+        std::fs::create_dir_all(root.join(d)).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, DEFAULT_CONFIG).map_err(|e| e.to_string())?;
+    println!("wrote {}. Edit the model names to ones you have pulled.", path.display());
+    Ok(())
+}
+
+fn chat(client: &Client, rest: &[&str]) -> Result<(), String> {
+    let (mut conv, mut alias, mut words) = (None::<String>, None::<String>, Vec::new());
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--conv" => conv = it.next().map(|s| s.to_string()),
+            "--alias" => alias = it.next().map(|s| s.to_string()),
+            w => words.push(w),
         }
+    }
+    let send = |conv: Option<&str>, text: &str| -> Result<String, String> {
+        let mut out = std::io::stdout();
+        let r = client.chat(conv, alias.as_deref(), text, |t| {
+            let _ = out.write_all(t.as_bytes());
+            let _ = out.flush();
+        })?;
+        println!();
+        match r.state.as_str() {
+            "success" => {}
+            "cancelled" => eprintln!("(cancelled)"),
+            _ => eprintln!("(run {} ended: {})", r.run, r.error.as_deref().unwrap_or(&r.state)),
+        }
+        if conv.is_none() {
+            eprintln!("(conversation {}, plan {})", r.conv, r.plan);
+        }
+        Ok(r.conv)
+    };
+    if !words.is_empty() {
+        send(conv.as_deref(), &words.join(" "))?;
+        return Ok(());
+    }
+    let stdin = std::io::stdin();
+    loop {
+        eprint!("› ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            return Ok(());
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "/exit" || line == "/quit" {
+            return Ok(());
+        }
+        conv = Some(send(conv.as_deref(), line)?);
     }
 }
 
@@ -40,10 +129,7 @@ fn validate(kind: &str, path: &str) -> ExitCode {
         }
     };
     let problems: Vec<String> = match kind {
-        "trace" => validate_trace_replay(&text)
-            .iter()
-            .map(|v| v.to_string())
-            .collect(),
+        "trace" => validate_trace_replay(&text).iter().map(|v| v.to_string()).collect(),
         "trace-event" => match serde_json::from_str(&text) {
             Ok(v) => validate_trace_event(&v),
             Err(e) => vec![format!("not valid JSON: {e}")],

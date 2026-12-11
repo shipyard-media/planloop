@@ -1,11 +1,15 @@
 [package]
 name = "skipper-cli"
-description = "The `skipper` CLI (scaffold: contract validation now, `skipper chat` in M2)"
+description = "The `skipper` CLI (`skipper chat`, `skipper validate`, `skipper init`)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
+
+[lib]
+name = "skipper_client"
+path = "src/lib.rs"
 
 [[bin]]
 name = "skipper"

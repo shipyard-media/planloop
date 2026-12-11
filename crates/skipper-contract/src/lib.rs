@@ -17,7 +17,8 @@ pub use replay::{validate_trace_replay, Violation};
 pub use schemas::{
     validate_config_yaml, validate_front_matter, validate_trace_event, FrontMatterKind,
 };
-pub use secrets::{find_secret, scan_value_for_secrets};
+pub use secrets::{find_secret, redact_secrets, scan_value_for_secrets};
+pub use time::parse_rfc3339_nanos;
 
 /// The contract version these schemas implement.
 pub const CONTRACT_VERSION: &str = "0.1";

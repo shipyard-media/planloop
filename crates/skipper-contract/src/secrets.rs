@@ -42,6 +42,59 @@ pub fn find_secret(s: &str) -> Option<String> {
     None
 }
 
+/// Replace every key-like token in `s` with `[redacted]`. Used before anything a person or a
+/// model typed is written to a trace or sent to a model.
+pub fn redact_secrets(s: &str) -> String {
+    if find_secret(s).is_none() {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    // Private key blocks: drop the whole block.
+    while let (Some(a), Some(b)) = (rest.find("-----BEGIN"), rest.find("PRIVATE KEY-----")) {
+        if b < a {
+            break;
+        }
+        let end = rest[b + 16..]
+            .find("PRIVATE KEY-----")
+            .map(|e| b + 16 + e + 16)
+            .unwrap_or(b + 16);
+        out.push_str(&rest[..a]);
+        out.push_str("[redacted]");
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    let is_tok = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.';
+    let mut result = String::with_capacity(out.len());
+    let mut tok = String::new();
+    let mut prev_bearer = false;
+    let flush = |tok: &mut String, result: &mut String, prev_bearer: &mut bool| {
+        if !tok.is_empty() {
+            let bearer_hit = *prev_bearer && tok.len() >= 20 && !tok.starts_with("exeat-placeholder-");
+            if bearer_hit || find_secret(tok).is_some() {
+                result.push_str("[redacted]");
+            } else {
+                result.push_str(tok);
+            }
+            *prev_bearer = tok == "Bearer";
+            tok.clear();
+        }
+    };
+    for c in out.chars() {
+        if is_tok(c) {
+            tok.push(c);
+        } else {
+            flush(&mut tok, &mut result, &mut prev_bearer);
+            if c != ' ' {
+                prev_bearer = false;
+            }
+            result.push(c);
+        }
+    }
+    flush(&mut tok, &mut result, &mut prev_bearer);
+    result
+}
+
 /// Walk every string value and object key in a JSON value.
 pub fn scan_value_for_secrets(v: &Value) -> Option<String> {
     match v {
@@ -65,6 +118,14 @@ mod tests {
         assert!(find_secret("Bearer exeat-placeholder-anthropic-0001").is_none());
         assert!(find_secret("exeat-placeholder-anthropic-0001").is_none());
         assert!(find_secret("the task-list skill is fine; sk-short").is_none());
+    }
+
+    #[test]
+    fn redacts_in_place() {
+        let r = redact_secrets("key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ and Bearer abcdefghijklmnopqrstuvwxyz0123 ok");
+        assert_eq!(r, "key [redacted] and Bearer [redacted] ok");
+        assert!(find_secret(&r).is_none());
+        assert_eq!(redact_secrets("nothing here"), "nothing here");
     }
 
     #[test]
