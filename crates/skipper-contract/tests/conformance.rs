@@ -100,6 +100,7 @@ fn invalid_replays_fail_for_the_intended_reason() {
         ("mixed-conversations", "one conversation per trace.jsonl"),
         ("unresolved-tool-call-at-run-end", "unanswered tool calls"),
         ("not-json", "not valid JSON"),
+        ("approval-open-at-run-end", "unresolved approvals"),
     ];
     for (name, needle) in expect {
         let p = fixtures("trace-replay", "invalid")

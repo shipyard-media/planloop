@@ -296,6 +296,12 @@
           },
           "summary": {
             "type": "string"
+          },
+          "sandbox": {
+            "$ref": "urn:skipper:schema:1:common#/$defs/sandboxId"
+          },
+          "exit_code": {
+            "type": "integer"
           }
         }
       }
@@ -318,7 +324,15 @@
         ],
         "properties": {
           "approval": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/approvalId"
+            "anyOf": [
+              {
+                "$ref": "urn:skipper:schema:1:common#/$defs/approvalId"
+              },
+              {
+                "$ref": "urn:skipper:schema:1:common#/$defs/tcId"
+              }
+            ],
+            "description": "exeat's ap_ id for approvals exeat raises; for a host tool marked ask in config.yaml, the tc_ id of the call it gates (PROPOSED, M4)."
           },
           "label": {
             "type": "string",
@@ -326,6 +340,12 @@
           },
           "tc": {
             "$ref": "urn:skipper:schema:1:common#/$defs/tcId"
+          },
+          "tool": {
+            "$ref": "urn:skipper:schema:1:common#/$defs/toolCall"
+          },
+          "sandbox": {
+            "$ref": "urn:skipper:schema:1:common#/$defs/sandboxId"
           }
         }
       }
@@ -348,7 +368,15 @@
         ],
         "properties": {
           "approval": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/approvalId"
+            "anyOf": [
+              {
+                "$ref": "urn:skipper:schema:1:common#/$defs/approvalId"
+              },
+              {
+                "$ref": "urn:skipper:schema:1:common#/$defs/tcId"
+              }
+            ],
+            "description": "exeat's ap_ id for approvals exeat raises; for a host tool marked ask in config.yaml, the tc_ id of the call it gates (PROPOSED, M4)."
           },
           "state": {
             "enum": [

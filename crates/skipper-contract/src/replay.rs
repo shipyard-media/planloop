@@ -23,6 +23,7 @@ impl fmt::Display for Violation {
 struct RunState {
     ended: bool,
     open_tools: BTreeSet<String>,
+    open_approvals: BTreeSet<String>,
 }
 
 /// Replay a whole `trace.jsonl` and check the cross-line rules.
@@ -34,7 +35,8 @@ struct RunState {
 /// - every run starts with `run.start`, and nothing follows its `run.end`;
 /// - `tc` ids are unique, each `tool.result` answers an open `tool.call`, and none is left
 ///   open at `run.end`;
-/// - each `approval.resolved` answers an earlier `approval.requested`, once.
+/// - each `approval.resolved` answers an earlier `approval.requested`, once, and no
+///   approval is left open at `run.end`.
 pub fn validate_trace_replay(jsonl: &str) -> Vec<Violation> {
     let mut out = Vec::new();
     let mut conv: Option<String> = None;
@@ -128,11 +130,16 @@ pub fn validate_trace_replay(jsonl: &str) -> Vec<Violation> {
             }
             "approval.requested" => {
                 let ap = s("approval");
+                if open_approvals.contains(&ap) {
+                    bad(format!("approval {ap} requested again while still open"));
+                }
                 seen_approvals.insert(ap.clone());
-                open_approvals.insert(ap);
+                open_approvals.insert(ap.clone());
+                state.open_approvals.insert(ap);
             }
             "approval.resolved" => {
                 let ap = s("approval");
+                state.open_approvals.remove(&ap);
                 if !open_approvals.remove(&ap) {
                     bad(format!(
                         "approval.resolved for {ap} without an open approval.requested"
@@ -144,6 +151,13 @@ pub fn validate_trace_replay(jsonl: &str) -> Vec<Violation> {
                     let ids: Vec<_> = state.open_tools.iter().cloned().collect();
                     bad(format!(
                         "run.end with unanswered tool calls: {}",
+                        ids.join(", ")
+                    ));
+                }
+                if !state.open_approvals.is_empty() {
+                    let ids: Vec<_> = state.open_approvals.iter().cloned().collect();
+                    bad(format!(
+                        "run.end with unresolved approvals: {}",
                         ids.join(", ")
                     ));
                 }

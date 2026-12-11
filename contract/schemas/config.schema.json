@@ -26,6 +26,7 @@
       "properties": {
         "mcp_servers": {
           "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z0-9_-]{1,64}$", "not": { "const": "exeat" } },
           "additionalProperties": {
             "type": "object",
             "required": ["command", "trust"],
@@ -35,7 +36,28 @@
               "trust":   { "enum": ["host", "sandbox"] }
             }
           }
-        }
+        },
+        "approvals": {
+          "description": "PROPOSED (M4): server.tool, server.* or * to allow | ask | deny; the most specific key wins. memory.write, memory.append and Hashmark's export/open tools are always at least ask.",
+          "type": "object",
+          "propertyNames": { "$ref": "urn:skipper:schema:1:common#/$defs/toolRef" },
+          "additionalProperties": { "enum": ["allow", "ask", "deny"] }
+        },
+        "max_steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "PROPOSED: model calls per run (default 25)." },
+        "approval_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "PROPOSED: an unanswered ask is refused after this (default 300)." }
+      }
+    },
+    "exeat": {
+      "description": "PROPOSED (M3): risky work through exeat. No projects means no exeat.run tool. The socket is ~/.exeat/exeat.sock or $EXEAT_SOCKET; it is never configured here.",
+      "type": "object",
+      "properties": {
+        "projects": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^/" },
+          "uniqueItems": true,
+          "description": "Absolute project folders the model may hand to exeat.run. Empty by default."
+        },
+        "max_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 }
       }
     }
   },
