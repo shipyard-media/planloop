@@ -355,7 +355,9 @@ fn apply_anthropic(v: &Value, out: &mut Outcome, blocks: &mut std::collections::
         Some("message_start") => {
             let u = &v["message"]["usage"];
             if let Some(i) = u["input_tokens"].as_u64() {
-                out.input_tokens = i;
+                // exeat counts cache-creation and cache-read tokens as input, so do the same:
+                // the trace totals then agree with exeat's daily caps.
+                out.input_tokens = i + u["cache_creation_input_tokens"].as_u64().unwrap_or(0) + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
                 out.estimated = false;
             }
             if let Some(o) = u["output_tokens"].as_u64() {
@@ -535,6 +537,15 @@ mod tests {
         assert_eq!(b["tools"][0]["input_schema"], json!({"type":"object"}));
         assert_eq!(b["stream"], true);
         assert!(b["max_tokens"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn anthropic_cache_tokens_count_as_input_like_exeat() {
+        let mut out = Outcome { content: String::new(), input_tokens: 0, output_tokens: 0, estimated: true, ms: 0, finish_reason: None, tool_calls: vec![] };
+        let mut blocks = std::collections::HashMap::new();
+        let ev = json!({"type": "message_start", "message": {"usage": {"input_tokens": 10, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 5, "output_tokens": 1}}});
+        apply_anthropic(&ev, &mut out, &mut blocks, &mut |_| {}).unwrap();
+        assert_eq!(out.input_tokens, 18);
     }
 
     #[test]

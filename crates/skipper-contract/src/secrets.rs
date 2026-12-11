@@ -43,9 +43,9 @@ fn rules() -> &'static [Rule] {
 fn allowed_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     // op:// references and exeat placeholders: blanked out before the rules run.
-    // The three exeat egress placeholders (E1) are allowed exactly, nothing looser.
+    // The three exeat egress placeholders (E1) are handled in `blank_egress`, as exact tokens.
     R.get_or_init(|| {
-        Regex::new(r#"op://[^\s)\]`'"]+|exeat-placeholder-[A-Za-z0-9_-]+|\bexeat-egress-(?:anthropic|openai|xai)-placeholder\b"#).expect("valid regex")
+        Regex::new(r#"op://[^\s)\]`'"]+|exeat-placeholder-[A-Za-z0-9_-]+"#).expect("valid regex")
     })
 }
 
@@ -98,7 +98,38 @@ fn assignment_hits(line: &str) -> Vec<std::ops::Range<usize>> {
 
 /// Blank out allowed references, keeping byte offsets.
 fn blank_allowed(line: &str) -> String {
-    allowed_re().replace_all(line, |c: &regex::Captures| " ".repeat(c[0].len())).into_owned()
+    blank_egress(&allowed_re().replace_all(line, |c: &regex::Captures| " ".repeat(c[0].len())))
+}
+
+/// The exact stand-ins exeat's egress (E1) wants a client to send in place of a provider key.
+const EGRESS_PLACEHOLDERS: [&str; 3] =
+    ["exeat-egress-anthropic-placeholder", "exeat-egress-openai-placeholder", "exeat-egress-xai-placeholder"];
+
+/// Blank a whole whitespace-delimited token that is one of the three egress placeholders. A
+/// longer token (a suffix, a prefix, `key=placeholder`) is not exempt, and the rest of the line
+/// is still scanned, so a real key beside one is caught. Same rule as Almanac's `redact`.
+fn blank_egress(line: &str) -> String {
+    if !line.contains("exeat-egress-") {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut start = 0;
+    let flush = |out: &mut String, token: &str| {
+        if EGRESS_PLACEHOLDERS.contains(&token) {
+            out.push_str(&" ".repeat(token.len()));
+        } else {
+            out.push_str(token);
+        }
+    };
+    for (i, c) in line.char_indices() {
+        if c.is_whitespace() {
+            flush(&mut out, &line[start..i]);
+            out.push(c);
+            start = i + c.len_utf8();
+        }
+    }
+    flush(&mut out, &line[start..]);
+    out
 }
 
 /// Returns a short description of the first suspicious thing in `s`, never the text itself.
@@ -181,6 +212,11 @@ mod tests {
             assert_eq!(find_secret(&format!("x-api-key: {v}")), None);
             assert_eq!(find_secret(&format!("api_key={v}")), None);
         }
+        // exact whitespace-delimited tokens only: a longer token is not exempt
+        let xai = "exeat-egress-xai-placeholder";
+        assert_eq!(blank_egress(&format!("a {xai} {xai}\tb")), format!("a {sp} {sp}\tb", sp = " ".repeat(xai.len())));
+        assert_eq!(blank_egress("exeat-egress-xai-placeholder."), "exeat-egress-xai-placeholder.");
+        assert_eq!(blank_egress("x-exeat-egress-xai-placeholder"), "x-exeat-egress-xai-placeholder");
         // look-alikes are not exempt
         assert!(find_secret("Authorization: Bearer exeat-egress-mistral-placeholder").is_some());
         assert!(find_secret("Authorization: Bearer exeat-egress-openai-placeholderX9k2Lm4Q").is_some());
