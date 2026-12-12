@@ -1,33 +1,41 @@
-# Planloop
+# planloop
 
-planloop writes a plan for each task and then works through it one step at a time, checking off each step as it goes. That plan-then-loop discipline is meant to let small local models compete with leading frontier models on real tasks; we have not measured this yet. It is a small agent loop and its local daemon, `planloopd`, for a Mac mini or Mac Studio. It runs on local models (Ollama, mlx_lm.server or LM Studio) and writes everything it does to plain files under `~/Planloop`. It stands alone: exeat (risky work), Hashmark (reading the files) and Musterbook (memory) are optional neighbours, never requirements.
+[![CI](https://github.com/shipyard-media/planloop/actions/workflows/ci.yml/badge.svg)](https://github.com/shipyard-media/planloop/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Status: v0.1 (milestones 1 to 4). Chat, plans and traces work end to end; the model can call MCP tools such as Musterbook's memory, with memory writes waiting for your approval; and it can hand coding work to exeat, which runs it in a sandbox. Frontier models (Anthropic, OpenAI, xAI) work through exeat's egress, which holds the keys (M5; tested against the real exeat egress code, pinned to `shipyard-media/exeat` main `7792e656e0d66a513f7045d794758152909fbedf`). See [SPEC.md](SPEC.md).
+planloop is a thin agent loop and local daemon (`planloopd`) that writes an explicit plan for each task, then works through it one step at a time and checks each step off, so small local models (Ollama/MLX) can hold their own against frontier models through one OpenAI-compatible alias.
 
+## What it does and why
 
-## What it does
+Small models lose track of multi-step work. planloop gives every task a plan file the model has to follow, and re-reads that file before each model call, so progress lives on disk instead of in the model's context.
 
-- `planloopd` listens on `~/Library/Application Support/Planloop/planloop.sock` (directory 0700, socket 0600). It speaks HTTP/1.1 with JSON and Server-Sent Events, following exeat's API conventions: errors are `{"error":"..."}`.
-- Every message starts a run:
-  1. Planloop adds a step to the conversation's plan, `plans/<date>-<slug>.md`, by writing a temp file and renaming it.
-  2. It re-reads the plan just before the model call, so anything you edit in Hashmark counts.
-  3. It streams the reply from the model alias you picked, offering the run's tools.
-  4. When the model calls a tool, Planloop checks the approval policy, calls it, and feeds the result back, up to `tools.max_steps` model calls (25).
-  5. It appends each step to `sessions/<conv_id>/trace.jsonl`, then ticks the plan step.
-- The index, `~/Library/Caches/Planloop/index.sqlite`, is derived from the traces. You can delete it at any time; it is rebuilt on start. If `planloopd` dies mid-run, the next start closes that run with `run.end` `error`.
-- Planloop never runs code on your Mac itself. Code runs only through `exeat.run`, inside exeat's sandbox, and only on project folders you list.
-- Planloop holds no keys. Under `~/.exeat` it only connects to `exeat.sock`; it never opens `secrets.env` or a session's log file. Local aliases get no `Authorization` header, and the HTTP client has no TLS, so they can only reach `http://127.0.0.1`. Frontier models go only through exeat (below); an alias with a remote `base_url` is always refused.
-- Anything that looks like a key is replaced with `[redacted]` before it reaches the trace, the plan or the model.
+- **Plan files on disk are the source of truth.** Each conversation gets `plans/<date>-<slug>.md`, a Markdown task list written atomically (temp file, then rename). Edit it while a run is going; your edits count.
+- **A local Rust daemon.** `planloopd` listens on a Unix socket (directory 0700, socket 0600) and speaks HTTP/1.1 with JSON and Server-Sent Events. There is no TCP listener.
+- **Tools go through MCP.** `planloopd` starts the MCP servers named in `config.yaml` over stdio. Without them it works the same, just with no tools.
+- **Risky execution and approvals go through exeat.** planloop never runs code and never approves anything. Code runs only through `exeat.run`, in exeat's sandbox, on project folders you list. Tool calls that need a yes pause until you answer (`planloop approve tc_…` / `planloop deny tc_…`).
+- **No keys.** Local aliases can only reach `http://127.0.0.1`. Frontier models (Anthropic, OpenAI, xAI) go through exeat's egress, which holds the real keys; planloop sends only fixed placeholders. Anything that looks like a key is replaced with `[redacted]` before it reaches a trace, a plan or the model.
+- **Plain files.** Traces are append-only `sessions/<conv_id>/trace.jsonl`. The SQLite index is derived and can be deleted at any time.
 
-## Build
+Status: v0.1. The design is in [SPEC.md](SPEC.md).
+
+## Install
+
+There is no release tag and no crates.io package yet, so build from source. You need Rust 1.88 or newer.
 
 ```sh
-cargo build --release      # Rust 1.88+; produces target/release/planloopd and target/release/planloop
-cargo test --workspace     # contract fixtures plus end-to-end tests against mock model, MCP and exeat servers,
-                           # and the real Musterbook when ../musterbook is built (or MUSTERBOOK_BIN is set)
+git clone https://github.com/shipyard-media/planloop.git
+cd planloop
+cargo build --release      # produces target/release/planloopd and target/release/planloop
+cargo test --workspace     # optional
 ```
 
-## Run it on your Mac
+The workspace has three crates:
+
+- `planloop-contract`: validators, a front matter parser, the key tripwire and `paths`.
+- `planloopd`: the daemon.
+- `planloop-cli`: the `planloop` binary and its socket client library.
+
+## Quickstart
 
 ```sh
 export PATH="$PWD/target/release:$PATH"
@@ -37,35 +45,50 @@ planloop chat "Plan a Saturday surf session at the pier"
 planloop chat               # prompt loop; /exit to quit
 ```
 
-`planloop chat` prints the conversation id and the plan path. Open the plan in Hashmark (`hashmark ~/Planloop/plans/<file>.md`) and keep it open while you chat. Hashmark watches the file and its folder, so every temp-then-rename write shows up live. The `<!-- step:sN -->` markers never show.
-
-Continue a conversation with `planloop chat --conv conv_…`, pick a model with `--alias local/fast`, and cancel a run with `planloop cancel run_…`.
-
-### Ollama (port 11434)
+`planloop init` points `local/coder` at Ollama (`http://127.0.0.1:11434/v1`), `local/fast` at mlx_lm.server (port 8080) and `local/chat` at LM Studio (port 1234). Set each `model:` to one you have, for example a name from `ollama list`:
 
 ```sh
-ollama serve                         # the menu-bar app already does this
 ollama pull qwen2.5-coder:7b
 ```
-`local/coder` in `config.yaml` points at `http://127.0.0.1:11434/v1`. Set `model:` to any name `ollama list` shows.
 
-### mlx_lm.server (port 8080)
+`planloop chat` prints the conversation id and the plan path. This plan came from that command on a local model:
 
-```sh
-pip install mlx-lm
-mlx_lm.server --model mlx-community/Qwen2.5-7B-Instruct-4bit --port 8080
-planloop chat --alias local/fast "hello"
+```markdown
+---
+schema: 1
+id: plan_01M9MCA4QYVXRJPBBPCSQ2MYMY
+status: done
+conv: conv_01M9MCA4QW0XVYAR49J162B7SE
+owner: planloop
+run: run_01M9MCA4QXYJ9AB4PCMF1ETJNN
+title: Plan a Saturday surf session at the pier
+created: 2026-12-11T21:41:15.646-08:00
+updated: 2026-12-11T21:42:25.218-08:00
+---
+# Plan a Saturday surf session at the pier
+
+Planloop keeps this plan. Tick a box, add a step, or reword one; Planloop reads your edits before it answers.
+
+- [x] Plan a Saturday surf session at the pier <!-- step:s1 -->
 ```
-mlx_lm.server has no authentication and is not meant for production, so keep it on 127.0.0.1, which is its default.
 
-### LM Studio (port 1234)
+Open the plan in Hashmark (`hashmark ~/Planloop/plans/<file>.md`) and keep it open while you chat. Hashmark watches the file, so every write shows up live. The `<!-- step:sN -->` markers never show.
 
-In LM Studio, open the Developer tab, load a model and start the server on port 1234. Put the model id it shows in `local/chat`, then:
-```sh
-planloop chat --alias local/chat "hello"
-```
+Continue a conversation with `planloop chat --conv conv_…`, pick a model with `--alias local/fast`, and cancel a run with `planloop cancel run_…`. `planloop --help` lists every command.
 
-### config.yaml
+### How a run works
+
+1. planloop adds a step to the conversation's plan.
+2. It re-reads the plan just before the model call, so anything you edited counts.
+3. It streams the reply from the model alias you picked, offering the run's tools.
+4. When the model calls a tool, planloop checks the approval policy, calls it, and feeds the result back, up to `tools.max_steps` model calls (25).
+5. It appends each step to `sessions/<conv_id>/trace.jsonl`, then ticks the plan step.
+
+If `planloopd` dies mid-run, the next start closes that run with `run.end` `error`.
+
+## Configuration
+
+`~/Planloop/config.yaml`:
 
 ```yaml
 schema: 1
@@ -89,9 +112,10 @@ exeat:                     # optional; no projects means no exeat.run tool
   projects: ["/Users/you/code/app"]  # absolute folders the model may hand to exeat
   max_minutes: 60          # planloopd stops a sandbox run after this
 ```
-Planloop reads the config again on every message, so you don't need to restart after editing it. `planloop validate config ~/Planloop/config.yaml` checks it against the schema.
 
-### Frontier models through exeat (M5)
+planloop reads the config again on every message, so you don't need to restart after editing it. `planloop validate config ~/Planloop/config.yaml` checks it against the schema. Config can only make tool policy stricter.
+
+### Frontier models through exeat
 
 ```yaml
 models:
@@ -100,40 +124,50 @@ models:
     frontier/gpt:    { via: exeat, provider: openai,    model: "gpt-5" }
     frontier/grok:   { via: exeat, provider: xai,       model: "grok-4" }
 ```
-`planloop chat --alias frontier/claude "…"` sends the call over the exeat socket to `POST /v1/egress/{provider}/…`. OpenAI and xAI use `v1/chat/completions`; Anthropic has no such route at exeat, so planloopd translates to the Messages API (`v1/messages`, `anthropic-version: 2023-06-01`), tools included. planloopd sends only fixed placeholders (`x-api-key: exeat-egress-anthropic-placeholder`, `Authorization: Bearer exeat-egress-openai-placeholder` or `…-xai-placeholder`) plus `x-exeat-client: planloopd`; exeat swaps in the real key. Planloop never sees one, and the placeholders never reach a trace.
 
-An alias is usable only when exeat's `/v1/health` lists the `egress.v1` capability and the provider under `egress.providers` (checked on each message). Otherwise it is refused with the E1 error. If exeat refuses a call (403 `egress_denied`, for example `model_not_allowed`) or a daily cap is reached (429 `egress_cap_exceeded`, with the reset time), the run ends with that reason in the trace and is not retried. `planloop models` lists the aliases, which ones are usable now, and each provider's models.
+`planloop chat --alias frontier/claude "…"` sends the call over the exeat socket to `POST /v1/egress/{provider}/…`. OpenAI and xAI use `v1/chat/completions`; Anthropic has no such route at exeat, so planloopd translates to the Messages API (`v1/messages`, `anthropic-version: 2023-06-01`), tools included. planloopd sends only fixed placeholders plus `x-exeat-client: planloopd`; exeat swaps in the real key.
 
-### Musterbook (optional memory)
+An alias is usable only when exeat's `/v1/health` lists the `egress.v1` capability and the provider under `egress.providers`. If exeat refuses a call (403 `egress_denied`) or a daily cap is reached (429 `egress_cap_exceeded`), the run ends with that reason in the trace and is not retried. `planloop models` lists the aliases, which ones are usable now, and each provider's models.
 
-planloopd finds Musterbook only through `tools.mcp_servers` in `config.yaml`; it never looks for it on disk. Leave it out and everything works the same, with no tools offered to the model. `planloop tools` starts each `trust: host` server, lists its tools and stops it:
-```
+### Memory through Musterbook
+
+`planloop tools` starts each `trust: host` server, lists its tools and stops it. With Musterbook configured:
+
+```console
 $ planloop tools
-{ "servers": [ { "name": "musterbook", "status": "ok", "tools": ["musterbook.memory.search", …] } ],
+{
+  "servers": [
+    {
+      "name": "musterbook",
+      "trust": "host",
+      "command": "musterbook",
+      "status": "ok",
+      "tools": [
+        "musterbook.memory.search",
+        "musterbook.memory.read",
+        "musterbook.memory.write",
+        "musterbook.memory.append",
+        "musterbook.skills.list",
+        "musterbook.skills.read",
+        "musterbook.memory.import_preview"
+      ]
+    }
+  ],
   "memory_server": "musterbook",
-  "approvals": { "musterbook.memory.write": "ask", "musterbook.memory.append": "ask" } }
+  "approvals": {
+    "musterbook.memory.write": "ask",
+    "musterbook.memory.append": "ask"
+  }
+}
 ```
-In a run the model sees `musterbook__memory__search` and friends (OpenAI function names can't contain dots); the trace records `musterbook.memory.search`. Reads go straight through. A write or append pauses the run until you answer it:
-```
-$ planloop chat "remember that I surf Goldenwest at 6"
-[tool] musterbook.memory.search …
-[approval needed] musterbook.memory.write: Surf spots
-  in another terminal: planloop approve tc_01…   or   planloop deny tc_01…
-```
-Nobody answering within `approval_timeout_secs` counts as no. Planloop never approves anything itself. Every memory call is traced as `memory.read` or `memory.write` (`op: append` for appends) with Musterbook's path, `mem_` id and hash, and writes carry the run id as their `source`. `planloop memory surf spots` searches memory directly.
+
+In a run the model sees `musterbook__memory__search` and friends (OpenAI function names can't contain dots); the trace records `musterbook.memory.search`. Reads go straight through. A write or append pauses the run and prints `[approval needed]` with the tool and a `tc_…` id; answer it from another terminal with `planloop approve tc_…` or `planloop deny tc_…`. Nobody answering within `approval_timeout_secs` counts as no. Every memory call is traced as `memory.read` or `memory.write` (`op: append` for appends). `planloop memory surf spots` searches memory directly.
 
 A server that is missing or broken is reported as a system message and never stops a chat.
 
-### exeat (optional sandboxed work)
+### Sandboxed work through exeat
 
-List the folders the model may work on under `exeat.projects`. The model then gets one more tool, `exeat.run {agent, task, project, model?}`, with `agent` one of claude, codex, grok or ollama. planloopd:
-
-1. checks the project against the list and the task the way exeat does (8 KiB at most, no NUL, can't start with `-`, no keys);
-2. connects to `~/.exeat/exeat.sock` (or `$EXEAT_SOCKET`), subscribes to exeat's events and calls `POST /v1/runs` with `{project, agent, prompt}`;
-3. forwards exeat's approval events to you as they are, and records them in the trace. You answer in the exeat app or with `planloop approve ap_…` / `planloop deny ap_…`, which goes to exeat's own route;
-4. polls `GET /v1/sessions` until the sandbox exits, then gives the model the exit code and the end of the output, marked as untrusted text. `planloop cancel run_…` stops the sandbox.
-
-Only one exeat run happens at a time, so approvals can be matched to the right run until every approval carries its `sandbox` id.
+List the folders the model may work on under `exeat.projects`. The model then gets one more tool, `exeat.run {agent, task, project, model?}`, with `agent` one of claude, codex, grok or ollama. planloopd checks the project against the list, calls exeat over `~/.exeat/exeat.sock` (or `$EXEAT_SOCKET`), and forwards exeat's approval events to you as they are. You answer in the exeat app or with `planloop approve ap_…` / `planloop deny ap_…`. When the sandbox exits, the model gets the exit code and the end of the output, marked as untrusted text. Only one exeat run happens at a time.
 
 ## The socket API
 
@@ -149,22 +183,12 @@ curl --unix-socket "$S" -X POST http://planloop/v1/runs/run_…/cancel
 curl --unix-socket "$S" http://planloop/v1/conversations
 curl --unix-socket "$S" http://planloop/v1/tools                                         # MCP servers and exeat.run
 curl --unix-socket "$S" http://planloop/v1/models                                        # aliases and exeat egress model lists
-curl --unix-socket "$S" http://planloop/v1/approvals                                     # waiting for you (Planloop and exeat)
+curl --unix-socket "$S" http://planloop/v1/approvals                                     # waiting for you (planloop and exeat)
 curl --unix-socket "$S" -X POST http://planloop/v1/approvals/tc_…/approve                # or /deny; ap_… goes to exeat
 curl --unix-socket "$S" "http://planloop/v1/memory/search?q=surf"                        # Musterbook's memory.search
 ```
 
-Events on `GET /v1/events` (filter with `?conv=` or `?run=`). The stream opens with a `: connected` comment:
-```
-data: {"type":"run","run":{"id":"run_…","conv":"conv_…","state":"running","alias":"local/coder","plan":"plans/…md",…}}
-data: {"type":"message","conv":"conv_…","run":"run_…","role":"assistant","delta":"Hel"}
-data: {"type":"message","conv":"conv_…","run":"run_…","role":"assistant","content":"Hello."}
-data: {"type":"tool","conv":"conv_…","run":"run_…","tc":"tc_…","tool":"musterbook.memory.write","state":"started"}
-data: {"type":"approval","conv":"conv_…","run":"run_…","approval":{"id":"tc_…","kind":"tool","tool":"musterbook.memory.write","label":"…","state":"pending",…}}
-data: {"type":"approval","conv":"conv_…","run":"run_…","approval":{…exeat's record, verbatim…}}
-data: {"type":"tool","conv":"conv_…","run":"run_…","tc":"tc_…","tool":"musterbook.memory.write","state":"finished","ok":true,"summary":"…"}
-data: {"type":"run","run":{"id":"run_…","state":"success",…}}
-```
+Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool and approval events, and takes `?conv=` or `?run=`.
 
 ## Files
 
@@ -181,15 +205,18 @@ data: {"type":"run","run":{"id":"run_…","state":"success",…}}
 
 `planloop paths` (or `planloopd --print-paths`) shows what's in effect. On Linux the socket falls back to `$XDG_RUNTIME_DIR/planloop/`, or `$PLANLOOP_HOME/.run/` without it, and the cache to `$XDG_CACHE_HOME/planloop` or `~/.cache/planloop`.
 
-## Layout
+`contract/` holds the JSON Schemas (`urn:planloop:schema:1:*`) and fixtures.
 
-- `contract/`: JSON Schemas (`urn:planloop:schema:1:{common,trace-event,plan,session-summary,config}`) and fixtures. `common` and `plan` are copied verbatim into Musterbook. `secret_cases` always checks the key-tripwire cases against the vendored copy in `contract/`. `musterbook_copies_match` checks that the copies, the shared definitions and the key-tripwire cases still match a Musterbook checkout at `$MUSTERBOOK_DIR`; it is an ignored test (`cargo test -p planloop-contract --test musterbook_shared -- --ignored`) and fails loudly if `MUSTERBOOK_DIR` is unset or is not a checkout.
-- `crates/planloop-contract`: validators, a front matter parser, the key tripwire and `paths` (every location, in one place).
-- `crates/planloopd`: the daemon.
-- `crates/planloop-cli`: the `planloop` binary and its socket client library.
+## How it fits the stack
+
+planloop works on its own. These projects are optional neighbours:
+
+- [exeat](https://github.com/shipyard-media/exeat): sandboxed execution, approvals and frontier egress. planloop hands it code to run and reaches frontier models through it.
+- [Musterbook](https://github.com/shipyard-media/musterbook): the memory and skills store, reached as an MCP server.
+- [Hashmark](https://github.com/shipyard-media/hashmark): the readable Markdown surface for plans, traces and memory.
 
 ## Contributing, security, license
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) (private vulnerability reports go through GitHub security advisories). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
-License: Apache-2.0, see [LICENSE](LICENSE).
+License: [Apache-2.0](LICENSE).
