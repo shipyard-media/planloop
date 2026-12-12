@@ -186,7 +186,13 @@ pub fn needs_tool(step: &str) -> bool {
         "get ", "post ", "read ", "fetch ", "call ", "query ", "retry ", "list ", "open ",
         "write ", "send ", "save ", "create ", "update ", "delete ", "run ", "select ",
     ];
-    l.contains('/') || VERBS.iter().any(|v| l.starts_with(v))
+    let slashed = l.split_whitespace().any(|w| {
+        let w = w.trim_matches(|c: char| {
+            matches!(c, ',' | '.' | ')' | '(' | ';' | ':' | '"' | '\'' | '`')
+        });
+        w.contains('/') && !crate::evidence::not_a_path(w)
+    });
+    slashed || VERBS.iter().any(|v| l.starts_with(v))
 }
 
 pub fn planner_prompt() -> String {
@@ -430,6 +436,12 @@ mod tests {
         assert!(needs_tool("Retry with /api/v2/items instead"));
         assert!(needs_tool("Read data/users.csv"));
         assert!(!needs_tool("Sort the SKUs alphabetically"));
+        assert!(!needs_tool(
+            "Convert dates from month/day/year to YYYY-MM-DD"
+        ));
+        assert!(!needs_tool("Answer yes/no"));
+        assert!(needs_tool("Compare with logs/year/2024.txt"));
+        assert!(needs_tool("Look at (data/a.csv)"));
     }
 
     #[test]

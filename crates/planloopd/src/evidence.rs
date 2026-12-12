@@ -660,7 +660,35 @@ const FILE_EXTS: &[&str] = &[
 ];
 
 /// Slashed words that are not paths.
-const NOT_PATHS: &[&str] = &["and/or", "read/write", "n/a", "w/o", "i/o", "either/or"];
+const NOT_PATHS: &[&str] = &[
+    "and/or",
+    "read/write",
+    "n/a",
+    "w/o",
+    "i/o",
+    "either/or",
+    "yes/no",
+    "true/false",
+    "on/off",
+    "he/she",
+    "input/output",
+    "pass/fail",
+    "start/end",
+    "before/after",
+    "old/new",
+    "key/value",
+];
+
+/// The parts of a date format: "month/day/year" and "mm/dd/yyyy" describe a format, not a path.
+const DATE_PARTS: &[&str] = &[
+    "month", "day", "year", "mm", "dd", "yyyy", "yy", "m", "d", "y", "mmm",
+];
+
+/// Is this slashed word something other than a path?
+pub(crate) fn not_a_path(w: &str) -> bool {
+    let w = w.to_lowercase();
+    NOT_PATHS.contains(&w.as_str()) || w.split('/').all(|p| DATE_PARTS.contains(&p))
+}
 
 /// Words that follow "update" or "into" without naming a table: the parts of a program or a
 /// document that a step changes ("update imports, calls and comments", "update the readme").
@@ -747,7 +775,7 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         let file = loc.rsplit_once('.').is_some_and(|(stem, ext)| {
             !stem.is_empty() && FILE_EXTS.contains(&ext.to_lowercase().as_str())
         });
-        let slash = loc.contains('/') && !NOT_PATHS.contains(&loc.as_str());
+        let slash = loc.contains('/') && !not_a_path(&loc);
         let kind = if file {
             TargetKind::File
         } else if slash && loc.starts_with('/') {
@@ -1410,7 +1438,7 @@ fn step_words(step: &str) -> Vec<(String, bool)> {
         let mut start = true;
         for raw in line.split_whitespace() {
             let core = raw.trim_matches(punct);
-            let slashed = core.contains('/') && !NOT_PATHS.contains(&core.to_lowercase().as_str());
+            let slashed = core.contains('/') && !not_a_path(core);
             let dotted = core.contains('.') && core.split('.').all(|p| !p.is_empty());
             if slashed || dotted {
                 start = raw.ends_with(breaks);
@@ -3468,6 +3496,21 @@ mod step_check_fixes {
             tables("Update customers set state = 'CA' in data.db"),
             ["customers"]
         );
+    }
+
+    #[test]
+    fn a_date_format_is_not_a_path() {
+        // d15 s0: "... where the format is month/day/year" named a path no call could touch, so
+        // the step needed a read of "month/day/year" and the run ended unproven.
+        let step = "Rewrite every joined date as YYYY-MM-DD where the format is month/day/year";
+        assert!(step_targets(step).is_empty(), "{:?}", step_targets(step));
+        assert_eq!(kind(step), StepKind::Think);
+        assert!(step_targets("Convert mm/dd/yyyy and dd/mm/yyyy dates").is_empty());
+        assert!(step_targets("Answer yes/no or true/false").is_empty());
+        // Real paths still count, including ones that merely contain those words.
+        assert_eq!(step_targets("Read data/people.csv").len(), 1);
+        assert_eq!(step_targets("Read logs/year/2024.txt").len(), 1);
+        assert_eq!(step_targets("List year/notes").len(), 1);
     }
 
     #[test]

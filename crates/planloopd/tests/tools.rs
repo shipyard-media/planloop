@@ -2583,6 +2583,32 @@ async fn replay_d13_a_list_of_nouns_after_update_is_not_a_table() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d15_a_date_format_in_a_step_is_not_a_path_to_read() {
+    // d15 s0: "... where the format is month/day/year" named a path no call could touch, so the
+    // step was read as a read of "month/day/year", never ticked, and the run ended unproven.
+    let (dir, r) = run_task(
+        "In data/people.csv, rewrite every joined date as YYYY-MM-DD where the format is month/day/year. Save the result to out/data/people_updated.csv.",
+        "1. Read data/people.csv\n2. Rewrite every joined date as YYYY-MM-DD where the format is month/day/year\n3. Write out/data/people_updated.csv with the corrected dates",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "data/people.csv"})),
+            call("task__fs_write", json!({"path": "out/data/people_updated.csv", "content": "x"})),
+        ],
+        2,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    assert_eq!(ticked_steps(root), 3);
+}
+
 const D18_GOAL: &str = "Three friends, Ana, Ben and Cy, each own exactly one board: a longboard, a fish or a shortboard. Ana does not own the longboard. Ben owns neither the fish nor the longboard. Who owns the fish? No tools are needed. End your reply with ANSWER: <name>.";
 const D18_PLAN: &str = "1. Deduce that Ben owns the shortboard because he does not own the fish or the longboard.\n2. Conclude that Ana must own the fish since she cannot own the longboard and Ben owns the shortboard.\n3. Write out/final_answer.txt with the name Ana as the owner of the fish.";
 

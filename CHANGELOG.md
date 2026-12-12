@@ -13,6 +13,9 @@ added when it is tagged.
 - A write or unknown-kind call whose result text begins with `Error:` or `Error from ` no longer
   counts as landed, even when the server reported success (`isError: false`), so it cannot tick a
   write step.
+- A date format such as `month/day/year` or `mm/dd/yyyy`, and a pair such as `yes/no`, in a step is
+  no longer taken for a path. "Rewrite every joined date ... where the format is month/day/year"
+  used to need a read of a file called month/day/year and the run ended with unproven steps.
 - A tool call that succeeded is never retried, whatever its result text says.
 - Step classification no longer turns a lookup into a write. A step that opens with GET, HEAD,
   read, list, look up, find, check and the like is a read unless a later clause asks for a
