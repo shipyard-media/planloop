@@ -3,11 +3,11 @@
 ## Unreleased
 
 - Add the Apache-2.0 `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md` and this changelog.
-- Add a `.gitleaks.toml` that allow-lists only the fake key in the pushed commit `9c5ffc5`, and a `deny.toml` for `cargo deny check licenses`.
-- Split the invented test key in `contract/fixtures/secrets/cases.json` and `secrets.rs` so the working tree has no gitleaks match.
+- Add a `.gitleaks.toml` that allow-lists only the invented test key `a8Fk29xQzLm4Rt7Vb3Nc`, and only in `contract/fixtures/secrets/cases.json`, and a `deny.toml` for `cargo deny check licenses`.
+- Split the invented test key in the `secrets.rs` unit test so it no longer contains a gitleaks match. `contract/fixtures/secrets/cases.json` is unchanged (shared with Musterbook).
 - CI: `permissions: contents: read`; drop the unused placeholder-config step from the exeat-e2e job.
 - README: Rust 1.88 or newer (was 1.85); links to the new docs.
-- Replace the app icon in `assets/icon` with the all-navy, subtle-grain version (SVG, 1024 px PNG, `.icns` and iconset).
+- Replace the app icon in `assets/icon` with a white paper tile with a navy loop and check, subtle grain (SVG, 1024 px PNG, `.icns` and iconset).
 
 ## 0.1.0 (not released)
 
