@@ -4,7 +4,6 @@ planloop writes a plan for each task and then works through it one step at a tim
 
 Status: v0.1 (milestones 1 to 4). Chat, plans and traces work end to end; the model can call MCP tools such as Musterbook's memory, with memory writes waiting for your approval; and it can hand coding work to exeat, which runs it in a sandbox. Frontier models (Anthropic, OpenAI, xAI) work through exeat's egress, which holds the keys (M5; tested against the real exeat egress code, pinned to `shipyard-media/exeat` main `bf6de4d`). See [SPEC.md](SPEC.md).
 
-"Planloop" is a working name. Nothing here is published.
 
 ## What it does
 
