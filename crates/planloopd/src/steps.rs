@@ -211,6 +211,32 @@ pub fn needs_tool(step: &str) -> bool {
     l.contains('/') || VERBS.iter().any(|v| l.starts_with(v))
 }
 
+/// Paths and URLs a step names exactly (no placeholders).
+fn named_targets(step: &str) -> Vec<String> {
+    step.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| ",.;:()\"'".contains(c)))
+        .filter(|w| w.contains('/') && w.len() > 2 && !w.contains('<') && !w.contains('{'))
+        .map(|w| w.to_string())
+        .collect()
+}
+
+/// Did an earlier successful call touch a path or URL this step names? Returns (by a read, by a
+/// write).
+pub fn prior_evidence(step: &str, done: &[(String, bool)]) -> (bool, bool) {
+    let targets = named_targets(step);
+    let mut hit = (false, false);
+    for (args, ro) in done {
+        if targets.iter().any(|t| args.contains(t.as_str())) {
+            if *ro {
+                hit.0 = true;
+            } else {
+                hit.1 = true;
+            }
+        }
+    }
+    hit
+}
+
 pub fn planner_prompt() -> String {
     // Small local models write pseudo-code when they see tool names here, so the planner gets
     // plain English rules and a short example instead.
@@ -406,6 +432,23 @@ mod tests {
         assert!(!step_system("Friday").contains("Current step"));
         assert!(not_processed("Error: ERROR: 429 Too Many Requests"));
         assert!(!not_processed("Error: ERROR: 503 Service Unavailable"));
+    }
+
+    #[test]
+    fn earlier_calls_count_for_the_steps_they_did() {
+        let done = vec![(
+            r#"{"path":"out/low_stock.txt","content":"A1"}"#.to_string(),
+            false,
+        )];
+        assert_eq!(
+            prior_evidence("Write out/low_stock.txt, one SKU per line", &done),
+            (false, true)
+        );
+        assert_eq!(
+            prior_evidence("GET /api/prices?sku=<SKU> for each SKU", &done),
+            (false, false)
+        );
+        assert_eq!(prior_evidence("Sort the SKUs", &done), (false, false));
     }
 
     #[test]

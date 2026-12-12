@@ -746,6 +746,8 @@ impl Engine {
         let mut hinted: Vec<String> = Vec::new();
         let mut seen: std::collections::HashMap<String, steps::Seen> = Default::default();
         let mut changes = 0usize;
+        // Successful calls this run (arguments, read-only), as evidence for later steps.
+        let mut done_calls: Vec<(String, bool)> = Vec::new();
         let mut failed = false;
 
         if use_steps && steps < max_steps {
@@ -791,6 +793,17 @@ impl Engine {
             if now_id != cur_id {
                 cur_id = now_id;
                 work = steps::StepWork::default();
+                // A call made during an earlier step may already have done this one (the
+                // model often writes the file while on the step before).
+                if let Some(i) = current {
+                    let (ro_hit, rw_hit) = steps::prior_evidence(&checklist[i].2, &done_calls);
+                    if ro_hit || rw_hit {
+                        work.ok_calls += 1;
+                    }
+                    if rw_hit {
+                        work.ok_changes += 1;
+                    }
+                }
             }
             let stepping = use_steps && checklist.len() >= 2;
             let mut status: Option<String> = None;
@@ -866,6 +879,17 @@ impl Engine {
                     }
                 } else if use_steps
                     && nudges < steps::MAX_NUDGES
+                    && know_ro
+                    && checklist.len() < 2
+                    && totals.tool_calls == 0
+                    && steps::needs_tool(&goal)
+                {
+                    // 5. One-step plans: a request that names files or URLs needs at least one call.
+                    nudges += 1;
+                    nudge = Some("This request needs your tools. Start now: call a tool to look at the files or URLs it names.".into());
+                } else if use_steps
+                    && nudges < steps::MAX_NUDGES
+                    && !(checklist.len() >= 2 && current.is_none())
                     && steps::announces_action(&content)
                 {
                     nudges += 1;
@@ -990,6 +1014,7 @@ impl Engine {
                         }
                     };
                     if ok {
+                        done_calls.push((call.arguments.clone(), toolbox.is_read_only(&call.name)));
                         work.ok_calls += 1;
                         if !toolbox.is_read_only(&call.name) {
                             work.ok_changes += 1;
