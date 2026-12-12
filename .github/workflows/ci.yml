@@ -11,6 +11,11 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# A new push to a PR cancels its older runs.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     name: check (${{ matrix.os }})
@@ -19,6 +24,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -31,7 +37,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo test
         # The opt-in tests (musterbook_copies_match, exeat_real) are #[ignore]d and show as ignored.
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
+        timeout-minutes: 15
       - name: cargo build --release
         run: cargo build --workspace --release --locked
       - name: binaries report their version
