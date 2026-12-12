@@ -504,8 +504,14 @@ impl Engine {
                 if v.is_null() {
                     v = json!({"id": id, "runs": 0});
                 }
-                if let Some(active) = lock(&self.active).get(id) {
-                    v["active_run"] = json!(active);
+                // `active` is taken before the plan is written and the run is registered, so a
+                // conversation is busy from that moment. Only report the run once it is
+                // registered: from then on its plan file exists and cancel/get find it.
+                let active = lock(&self.active).get(id).cloned();
+                if let Some(active) = active {
+                    if lock(&self.runs).contains_key(&active) {
+                        v["active_run"] = json!(active);
+                    }
                 }
                 v
             })

@@ -482,6 +482,26 @@ async fn cancel_mid_stream_and_busy_conversation_is_409() {
     let c = d.client();
     let conv = blocking(move || c.create_conversation().unwrap()).await;
 
+    // Subscribe to the conversation's events before the message is posted. The daemon emits
+    // its `run` event only after the plan file is written and the run is registered. Waiting
+    // for the first streamed token also means the cancel below lands mid-stream.
+    let c = d.client();
+    let cv = conv.clone();
+    let (subscribed_tx, subscribed_rx) = std::sync::mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        let events = c.events(&format!("conv={cv}")).unwrap();
+        subscribed_tx.send(()).unwrap();
+        for ev in events {
+            let ev = ev.unwrap();
+            // The first streamed token: the run is registered and mid-stream.
+            if ev["type"] == "message" && ev["delta"].is_string() {
+                return ev["run"].as_str().unwrap().to_string();
+            }
+        }
+        panic!("event stream closed before the run started");
+    });
+    subscribed_rx.recv().unwrap();
+
     let c = d.client();
     let cv = conv.clone();
     let chat = tokio::task::spawn_blocking(move || {
@@ -489,20 +509,7 @@ async fn cancel_mid_stream_and_busy_conversation_is_409() {
         let r = c.chat(Some(&cv), None, "SLOW please", |_| n += 1).unwrap();
         (r, n)
     });
-
-    // wait for the run to be active
-    let mut run_id = String::new();
-    for _ in 0..100 {
-        let c = d.client();
-        let v = blocking(move || c.call("GET", "/v1/conversations", None).unwrap()).await;
-        if let Some(r) = v["conversations"][0]["active_run"].as_str() {
-            run_id = r.to_string();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(!run_id.is_empty());
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let run_id = blocking(move || watcher.join().unwrap()).await;
 
     let c = d.client();
     let cv = conv.clone();
