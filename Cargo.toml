@@ -5,9 +5,11 @@ members = ["crates/planloop-contract", "crates/planloopd", "crates/planloop-cli"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "Apache-2.0"
-publish = false
+repository = "https://github.com/shipyard-media/planloop"
+readme = "README.md"
+keywords = ["agent", "llm", "mcp", "ollama", "planning"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -20,7 +22,7 @@ tokio-util = "0.7"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["stream", "json"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+jiff = "0.2"
 ulid = "1"
 tempfile = "3"

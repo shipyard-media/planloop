@@ -1,22 +1,63 @@
 # Changelog
 
-## Unreleased
+All notable changes to planloop are recorded here.
 
-- Add the Apache-2.0 `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md` and this changelog.
-- Add a `.gitleaks.toml` that allow-lists only the invented test key `a8Fk29xQzLm4Rt7Vb3Nc`, and only in `contract/fixtures/secrets/cases.json`, and a `deny.toml` for `cargo deny check licenses`.
-- Split the invented test key in the `secrets.rs` unit test so it no longer contains a gitleaks match. `contract/fixtures/secrets/cases.json` is unchanged (shared with Musterbook).
-- CI: `permissions: contents: read`; drop the unused placeholder-config step from the exeat-e2e job.
-- README: Rust 1.88 or newer (was 1.85); links to the new docs.
-- Replace the app icon in `assets/icon` with a white paper tile with a navy loop and check, subtle grain (SVG, 1024 px PNG, `.icns` and iconset).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and planloop
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The date on a version is
+added when it is tagged.
 
-## 0.1.0 (not released)
+## [Unreleased]
 
-What is on `main`:
+## [0.1.0] - Unreleased
 
-- `planloop-contract`: JSON Schemas (`urn:planloop:schema:1:*`) and fixtures for the trace, plan, session summary and config, validators, a front matter parser and the key tripwire.
-- `planloopd`: the daemon on a 0600 Unix socket (HTTP/1.1, JSON, SSE). Each message starts a run that adds a step to a Markdown plan, re-reads the plan before the model call, streams the reply, runs tools under the approval policy, appends to `trace.jsonl` and ticks the step. The SQLite index is derived and rebuilt on start.
+The first release: three crates (`planloop-contract`, `planloopd`, `planloop-cli`) and two binaries
+(`planloopd`, `planloop`).
+
+### Added
+
+- `planloop-contract`: JSON Schemas (`urn:planloop:schema:1:*`) and fixtures for the trace, plan,
+  session summary and config, validators, a front matter parser and the key tripwire. The schemas
+  are embedded in the crate, so the published package needs nothing from the repository.
+- `planloopd`: the daemon on a 0600 Unix socket (HTTP/1.1, JSON, SSE). Each message starts a run
+  that adds a step to a Markdown plan, re-reads the plan before the model call, streams the reply,
+  runs tools under the approval policy, appends to `trace.jsonl` and ticks the step. The SQLite
+  index is derived and rebuilt on start.
 - Local model aliases (Ollama, mlx_lm.server, LM Studio) with fallback.
-- MCP tools over stdio, including Musterbook memory. Memory writes and appends always wait for approval.
-- `exeat.run` for sandboxed coding work, gated by an empty-by-default project allow-list, with exeat approvals forwarded.
-- Frontier models through exeat's egress (Anthropic through a Messages adapter, OpenAI and xAI through chat completions), tested against the real exeat code at a pinned commit.
-- `planloop` CLI with `init`, `chat`, `cancel`, `approve`, `deny`, `models`, `tools`, `memory`, `paths` and `validate`.
+- MCP tools over stdio, including Musterbook memory. Memory writes and appends always wait for
+  approval.
+- `exeat.run` for sandboxed coding work, gated by an empty-by-default project allow-list, with
+  exeat approvals forwarded.
+- Frontier models through exeat's egress (Anthropic through a Messages adapter, OpenAI and xAI
+  through chat completions), tested against the real exeat code at a pinned commit.
+- `planloop` CLI with `init`, `chat`, `cancel`, `approve`, `deny`, `models`, `tools`, `memory`,
+  `paths`, `validate`, `--version` and `--help`. `planloopd --version` and `--print-paths`.
+- Apache-2.0 `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md` and this changelog.
+- A `.gitleaks.toml` that allow-lists only the invented test key `a8Fk29xQzLm4Rt7Vb3Nc`, and only in
+  `contract/fixtures/secrets/cases.json`, and a `deny.toml` for `cargo deny check`.
+- crates.io metadata (description, license, repository, readme, keywords, categories) and
+  versioned path dependencies, so each crate packages on its own.
+- CI on Linux and macOS: fmt, clippy, tests, a locked release build, `cargo package` and
+  `cargo deny`, plus the end-to-end job against exeat.
+- App icon in `assets/icon`: a white paper tile with a navy loop and check, subtle grain (SVG,
+  1024 px PNG, `.icns` and iconset).
+
+### Changed
+
+- Minimum Rust is 1.89 (was 1.88), which `rusqlite` 0.41 needs.
+- Time formatting uses `jiff` instead of `chrono`, which is unmaintained (RUSTSEC-2026-0543).
+
+### Fixed
+
+- macOS: `planloopd` no longer changes the process-wide umask to create its 0600 socket, which
+  could race files other threads were creating (it broke the e2e tests on macOS). It binds inside
+  a fresh 0700 directory and renames the socket into place. Linux keeps the thread-local umask.
+
+### Security
+
+- `rusqlite` 0.41 bundles SQLite 3.54, which fixes RUSTSEC-2026-0459 (uninitialized page-cache
+  memory with a mismatched `-wal` file).
+- The invented test key in the `secrets.rs` unit test is split so it no longer matches gitleaks.
+  `contract/fixtures/secrets/cases.json` is unchanged (shared with Musterbook).
+
+[Unreleased]: https://github.com/shipyard-media/planloop/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/shipyard-media/planloop/releases/tag/v0.1.0

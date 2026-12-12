@@ -20,14 +20,32 @@ Status: v0.1. The design is in [SPEC.md](SPEC.md).
 
 ## Install
 
-There is no release tag and no crates.io package yet, so build from source. You need Rust 1.88 or newer.
+planloop runs on macOS and Linux. The first release is v0.1.0. Homebrew and crates.io installs work once v0.1.0 is tagged and published; until then, build from source.
+
+**Homebrew** (builds from source; Homebrew brings its own Rust):
+
+```sh
+brew install shipyard-media/tap/planloop   # installs planloop and planloopd
+```
+
+**Cargo** (Rust 1.89 or newer):
+
+```sh
+cargo install --locked planloopd planloop-cli   # installs planloopd and planloop into ~/.cargo/bin
+```
+
+**From source:**
 
 ```sh
 git clone https://github.com/shipyard-media/planloop.git
 cd planloop
-cargo build --release      # produces target/release/planloopd and target/release/planloop
-cargo test --workspace     # optional
+cargo build --release --locked      # produces target/release/planloopd and target/release/planloop
+cargo test --workspace --locked     # optional
+cargo install --locked --path crates/planloopd       # optional: put both binaries on your PATH
+cargo install --locked --path crates/planloop-cli
 ```
+
+Check it with `planloop --version` and `planloopd --version`.
 
 The workspace has three crates:
 
@@ -38,7 +56,7 @@ The workspace has three crates:
 ## Quickstart
 
 ```sh
-export PATH="$PWD/target/release:$PATH"
+export PATH="$PWD/target/release:$PATH"   # only for a source build you didn't install
 planloop init               # writes ~/Planloop/config.yaml with three local aliases
 planloopd &                 # or run it in its own terminal tab
 planloop chat "Plan a Saturday surf session at the pier"

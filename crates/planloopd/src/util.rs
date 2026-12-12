@@ -4,7 +4,25 @@ use std::path::Path;
 
 /// Local time, RFC 3339 with offset and milliseconds, as the contract's examples use.
 pub fn now_ts() -> String {
-    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
+    jiff::Zoned::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
+        .to_string()
+}
+
+#[cfg(test)]
+mod ts_tests {
+    #[test]
+    fn now_ts_is_rfc3339_with_millis_and_offset() {
+        let ts = super::now_ts();
+        let b = ts.as_bytes();
+        assert_eq!(ts.len(), 29, "{ts}");
+        assert_eq!(
+            (b[4], b[7], b[10], b[13], b[16], b[19]),
+            (b'-', b'-', b'T', b':', b':', b'.'),
+            "{ts}"
+        );
+        assert!(matches!(b[23], b'+' | b'-') && b[26] == b':', "{ts}");
+    }
 }
 
 /// `prefix` + a ULID (26 Crockford base32 chars), e.g. `conv_01JF8Q…`.
