@@ -745,6 +745,11 @@ impl Engine {
         let mut work = evidence::StepWork::default();
         let mut nudges = 0u32;
         let mut hinted: Vec<String> = Vec::new();
+        // Where the ledger stood when the current step began, and the steps plan.done ticked in
+        // the current turn (one plan.done per step: a second one must not use up the next
+        // step's write).
+        let mut boundary = 0usize;
+        let mut ticked_turn: Vec<String> = Vec::new();
         let mut seen: std::collections::HashMap<String, steps::Seen> = Default::default();
         let mut changes = 0usize;
         // Successful calls this run, as evidence for steps (this step's and later ones).
@@ -796,7 +801,7 @@ impl Engine {
                 // A call made during an earlier step may already have done this one (the
                 // model often writes the file while on the step before); the ledger is
                 // searched for calls that name what the step names.
-                work = evidence::StepWork::starting_at(ledger.len());
+                work = evidence::StepWork::starting_at(boundary);
             }
             let stepping = use_steps && checklist.len() >= 2;
             let mut status: Option<String> = None;
@@ -852,6 +857,7 @@ impl Engine {
                         Ok(proof) => {
                             ledger.claim(&proof);
                             self.tick_step(&conv, &run, &plan_rel, id, &proof);
+                            boundary = ledger.len();
                             if let Some((n, next)) = checklist
                                 .iter()
                                 .enumerate()
@@ -939,6 +945,7 @@ impl Engine {
                     "function": {"name": c.name, "arguments": redact_secrets(&c.arguments)}
                 })).collect::<Vec<_>>(),
             }));
+            ticked_turn.clear();
             for (call, tc) in out.tool_calls.iter().zip(&ids) {
                 let text = if cancel.is_cancelled() {
                     "Not run: the run was cancelled.".to_string()
@@ -950,7 +957,8 @@ impl Engine {
                             .position(|s| &s.0 == id)
                             .map(|p| (p, id.clone()))
                     });
-                    self.plan_tool(
+                    let ticked_before = ticked_turn.len();
+                    let text = self.plan_tool(
                         &conv,
                         &run,
                         tc,
@@ -961,7 +969,12 @@ impl Engine {
                         &mut run_steps,
                         &work,
                         &mut ledger,
-                    )
+                        &mut ticked_turn,
+                    );
+                    if ticked_turn.len() > ticked_before {
+                        boundary = ledger.len();
+                    }
+                    text
                 } else {
                     totals.tool_calls += 1;
                     let key = format!("{}\u{1f}{}", call.name, call.arguments.trim());
@@ -1023,43 +1036,55 @@ impl Engine {
                     } else {
                         work.last_failed = true;
                     }
-                    // 3. A result that names a new address becomes a plan step.
-                    if stepping {
-                        if let Some(h) = steps::redirect_hint(&text) {
+                    // 3. A moved address becomes a retry only when the call that got it was an http
+                    // tool and its structured result says 3xx or 410, and only for a step of the same
+                    // kind (a write for a write, a read for a read). The step is rewritten in place
+                    // and stays open, so it keeps the same evidence rules; tool output never ticks it.
+                    if stepping && ok {
+                        let hint = toolbox.read_only_hint(&call.name);
+                        let args: Value =
+                            serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                        let target = evidence::is_http_tool(&dotted)
+                            .then(|| evidence::redirect_target(&text))
+                            .flatten();
+                        let at = cur_id
+                            .as_ref()
+                            .and_then(|id| run_steps.iter().position(|s| &s.0 == id));
+                        if let (Some(h), Some(p)) = (target, at) {
                             if !hinted.contains(&h) {
-                                hinted.push(h.clone());
-                                let after = cur_id.clone().unwrap_or_else(|| step.clone());
-                                // A moved write is retried as a write, so the retry step needs a
-                                // real write to the new address, not just any call.
-                                let args: Value =
-                                    serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-                                let retry = match (
-                                    evidence::classify(
-                                        &dotted,
-                                        &args,
-                                        toolbox.read_only_hint(&call.name),
-                                    ),
-                                    evidence::http_method(&dotted, &args),
-                                ) {
-                                    (evidence::Kind::Write, Some(m)) => {
-                                        format!("{m} again to {h} instead (the old address moved)")
+                                let class = evidence::classify(&dotted, &args, hint);
+                                let retry = match (evidence::step_kind(&run_steps[p].1), class.kind)
+                                {
+                                    (evidence::StepKind::Write, evidence::Kind::Write) => {
+                                        let m = evidence::http_method(&dotted, &args)
+                                            .unwrap_or_else(|| "POST".into());
+                                        Some(format!(
+                                            "{m} again to {h} instead (the old address moved)"
+                                        ))
                                     }
-                                    _ => format!("Retry with {h} instead (the old address moved)"),
+                                    (evidence::StepKind::WriteAndReply, evidence::Kind::Write) => {
+                                        let m = evidence::http_method(&dotted, &args)
+                                            .unwrap_or_else(|| "POST".into());
+                                        Some(format!("{m} again to {h} instead (the old address moved), then reply with the result"))
+                                    }
+                                    (
+                                        evidence::StepKind::Read | evidence::StepKind::Think,
+                                        evidence::Kind::Read,
+                                    ) => Some(format!(
+                                        "Retry with {h} instead (the old address moved)"
+                                    )),
+                                    _ => None,
                                 };
-                                let added =
-                                    self.add_steps_after(&conv, &run, &plan_rel, &after, &[retry]);
-                                insert_after(&mut run_steps, &after, added);
-                                // The old step is replaced by the retry, which needs its own call.
-                                if let Some(id) = &cur_id {
-                                    self.tick_step(
-                                        &conv,
-                                        &run,
-                                        &plan_rel,
-                                        id,
-                                        &evidence::Proof::Nothing,
-                                    );
+                                if let Some(retry) = retry {
+                                    hinted.push(h.clone());
+                                    let id = run_steps[p].0.clone();
+                                    if self.retarget_step(&conv, &run, &plan_rel, &id, &retry) {
+                                        run_steps[p].1 = one_line(&retry, 100);
+                                    }
+                                    // Only calls made after the move count for the new address.
+                                    work.start = ledger.len();
+                                    work.last_failed = true;
                                 }
-                                work.last_failed = true;
                             }
                         }
                     }
@@ -1086,6 +1111,7 @@ impl Engine {
                     if let Ok(proof) = evidence::check_step(text, &work, &ledger, None) {
                         ledger.claim(&proof);
                         self.tick_step(&conv, &run, &plan_rel, id, &proof);
+                        boundary = ledger.len();
                     }
                 }
             }
@@ -1126,6 +1152,7 @@ impl Engine {
                     json!({"role": "assistant", "content": content}),
                 );
                 self.emit(&conv, &run, json!({"type": "message", "conv": conv, "run": run, "role": "assistant", "content": content}));
+                let mut unproven: Option<String> = None;
                 if open_steps == 0 {
                     self.finish_plan(&conv, &run, &plan_rel, &step, "done");
                 } else {
@@ -1144,15 +1171,23 @@ impl Engine {
                         json!({"role": "system", "content": note}),
                     );
                     self.finish_plan(&conv, &run, &plan_rel, &step, "active");
+                    unproven = Some(note);
                 }
-                let _ = self.append(
-                    &conv,
-                    &run,
-                    "run.end",
-                    json!({"status": "success", "totals": totals.json(ms)}),
+                // The reply is kept, but a run with an unproven step did not succeed.
+                let end_status = if unproven.is_some() {
+                    "error"
+                } else {
+                    "success"
+                };
+                let mut end = json!({"status": end_status, "totals": totals.json(ms)});
+                if unproven.is_some() {
+                    end["reason"] = json!("unproven_steps");
+                }
+                let _ = self.append(&conv, &run, "run.end", end);
+                self.write_summary(
+                    &conv, &run, end_status, &alias, &plan_rel, &totals, &content,
                 );
-                self.write_summary(&conv, &run, "success", &alias, &plan_rel, &totals, &content);
-                ("success", None)
+                (end_status, unproven)
             }
             Err(ModelError::Cancelled) => {
                 let why = if self.shutdown.is_cancelled() {
@@ -1345,6 +1380,28 @@ impl Engine {
         }
     }
 
+    /// Rewrite a step's text in place (it stays open). False if the step is gone.
+    fn retarget_step(&self, conv: &str, run: &str, plan_rel: &str, id: &str, text: &str) -> bool {
+        let changed = Mutex::new(false);
+        match plan::update(&self.paths, plan_rel, |p| {
+            *lock(&changed) = p.set_step_text(id, text);
+        }) {
+            Ok(doc) => {
+                let hash = fnv_hex(doc.render().unwrap_or_default().as_bytes());
+                let _ = self.append(
+                    conv,
+                    run,
+                    "file.change",
+                    json!({"path": plan_rel, "hash": hash}),
+                );
+            }
+            Err(e) => {
+                let _ = self.append(conv, run, "message", json!({"role": "system", "content": redact_secrets(&format!("Could not update the plan: {e}"))}));
+            }
+        }
+        changed.into_inner().unwrap_or(false)
+    }
+
     /// Tick one step (only called after its check passed).
     ///
     /// The step's line gets `<!-- evidence: tc_… -->` (or `reply`) saying what showed it.
@@ -1382,6 +1439,7 @@ impl Engine {
         run_steps: &mut Vec<(String, String)>,
         work: &evidence::StepWork,
         ledger: &mut evidence::Ledger,
+        ticked: &mut Vec<String>,
     ) -> String {
         let t0 = Instant::now();
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
@@ -1404,10 +1462,18 @@ impl Engine {
                     false,
                     "There is no open step. Reply to the user without calling a tool.".to_string(),
                 ),
+                Some((p, id)) if ticked.contains(&id) => (
+                    false,
+                    format!(
+                        "Not ticked: step {} was already ticked in this turn. Do the next step in your next message.",
+                        p + 1
+                    ),
+                ),
                 Some((p, id)) => match evidence::check_step(&run_steps[p].1, work, ledger, None) {
                     Ok(proof) => {
                         ledger.claim(&proof);
                         self.tick_step(conv, run, plan_rel, &id, &proof);
+                        ticked.push(id.clone());
                         match run_steps.get(p + 1) {
                             Some((_, next)) => (true, format!("Ticked step {}. Next step {}: {next}", p + 1, p + 2)),
                             None => (true, "Ticked. All steps are done. Now reply to the user's request in full, without calling a tool.".to_string()),

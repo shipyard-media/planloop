@@ -13,18 +13,26 @@ added when it is tagged.
 - Plan loop (`tools.plan_steps`, on by default): a planning call writes the steps into the plan
   file, then planloopd works through them one at a time with a short checklist, nudges a model
   that announces instead of calling a tool, retries transient tool errors (writes only when
-  nothing was done), and turns a "moved to …" result into a retry step.
+  nothing was done; ambiguous "timed out"/"not confirmed" text is never retried), and, when an
+  http tool answers with a structured 3xx/410 and a same-origin path, rewrites the open step in
+  place to retry at the new address. Tool output never ticks a step and read output never
+  becomes an instruction.
 - Evidence-backed step completion (`evidence.rs`). Calls are classified as reads or writes
-  (SELECT/PRAGMA/EXPLAIN/WITH…SELECT SQL, http GET/HEAD and fs reads are reads; http
-  POST/PUT/PATCH/DELETE with a 2xx status, fs writes and other SQL are writes; other tools fall
-  back to their readOnlyHint). A step whose verb changes things is ticked only after a landed
-  write whose arguments name the step's endpoint, file, table or recipient; one write counts for
-  one step. A final-reply step is satisfied only by the final assistant message and never asks the
-  model for a tool call. `plan.done` and the run end apply the same check: the model is told which
-  step is unproven, and a run with an unproven step leaves the plan `active`.
+  (http by tool name or an HTTP-verb `method` next to a url; fs by name; SQL parsed from the
+  statement; a tool's readOnlyHint is honored before any guessing, and a `query` that is not SQL
+  is never a write). A step whose verb changes things is ticked only after a landed write (an
+  http write needs a numeric top-level 2xx status) whose parsed target matches the step's
+  endpoint path exactly, file, table or recipient, with a write type that fits. One write counts
+  for one step, and a second `plan.done` in one turn cannot spend the next step's write. A
+  step that both writes and replies ("email the summary and reply with the id") needs the write
+  and then the final reply. A pure final-reply step needs no tool call. `plan.done` and the run
+  end apply the same check: the model is told which step is unproven, and a run with an
+  unproven step leaves the plan `active` and ends with status `error` (reason
+  `unproven_steps`), keeping the reply.
 - Each ticked step records what showed it: `<!-- evidence: tc_… -->` (or `reply`) after the step
   marker in the plan file. `planloop-contract` exposes it as `PlanStep.evidence`. It is a body
-  comment, so the plan schema and `cases.json` are unchanged.
+  comment, so the plan schema and `cases.json` are unchanged. `tools.plan_steps` in
+  `config.schema.json` is unchanged and still on by default.
 
 ### Changed
 

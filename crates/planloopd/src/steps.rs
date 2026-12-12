@@ -101,12 +101,13 @@ pub fn transient_error(text: &str) -> bool {
     if !l.starts_with("error") {
         return false;
     }
+    if ["500", "502", "503", "504", "429"]
+        .iter()
+        .any(|c| has_token(&l, c))
+    {
+        return true;
+    }
     const CUES: &[&str] = &[
-        " 500 ",
-        " 502",
-        " 503",
-        " 504",
-        " 429",
         "service unavailable",
         "too many requests",
         "bad gateway",
@@ -119,8 +120,16 @@ pub fn transient_error(text: &str) -> bool {
         "try again",
         "retry",
     ];
-    let padded = format!(" {l} ");
-    CUES.iter().any(|c| padded.contains(c))
+    CUES.iter().any(|c| l.contains(c))
+}
+
+/// Does the text contain this number as a word of its own (429 but not 4291 or x429)?
+fn has_token(text: &str, tok: &str) -> bool {
+    text.match_indices(tok).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + tok.len()..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric()) && !after.is_some_and(|c| c.is_alphanumeric())
+    })
 }
 
 /// "moved to /api/v2/rates?base=USD", "Location: ..." gives the new address, if a result names one.
@@ -235,10 +244,14 @@ pub fn step_status(goal: &str, checklist: &[(bool, String)], current: usize) -> 
         list.push_str(&format!("{}. [{mark}] {text}{here}\n", i + 1));
     }
     let text = checklist.get(current).map(|c| c.1.as_str()).unwrap_or("");
-    let how = if crate::evidence::step_kind(text) == crate::evidence::StepKind::Final {
-        "This step is your final reply: write it now as your answer, without calling a tool."
-    } else {
-        "Do this step now. Call a tool if it needs one; if it only needs thinking, give the result in your reply."
+    let how = match crate::evidence::step_kind(text) {
+        crate::evidence::StepKind::Final => {
+            "This step is your final reply: write it now as your answer, without calling a tool."
+        }
+        crate::evidence::StepKind::WriteAndReply => {
+            "Do the write first with a tool call. Once it has succeeded, write your final reply as your answer, without calling a tool."
+        }
+        _ => "Do this step now. Call a tool if it needs one; if it only needs thinking, give the result in your reply.",
     };
     format!(
         "[planloop] Goal: {goal}\n\nPlan:\n{list}\nCurrent step {}: {text}\n{how}",
@@ -249,17 +262,31 @@ pub fn step_status(goal: &str, checklist: &[(bool, String)], current: usize) -> 
 /// Errors that say the request was not carried out, so even a write is safe to retry.
 pub fn not_processed(text: &str) -> bool {
     let l = text.to_lowercase();
-    [
-        " 429",
-        "too many requests",
-        "ebusy",
-        "eagain",
-        "locked",
-        "not created",
-        "was not",
-    ]
-    .iter()
-    .any(|c| format!(" {l}").contains(c))
+    if !l.trim_start().starts_with("error") {
+        return false;
+    }
+    // A timeout, or any text that leaves open whether the work happened, is never "not
+    // processed": retrying a payment that may have gone through would pay twice.
+    const AMBIGUOUS: &[&str] = &[
+        "timed out",
+        "timeout",
+        "not confirmed",
+        "unconfirmed",
+        "unknown",
+        "may have",
+        "might have",
+        "partial",
+        "pending",
+        "in progress",
+        "processing",
+    ];
+    if AMBIGUOUS.iter().any(|a| l.contains(a)) {
+        return false;
+    }
+    has_token(&l, "429")
+        || l.contains("too many requests")
+        || l.contains("ebusy")
+        || l.contains("eagain")
 }
 
 #[cfg(test)]
@@ -333,6 +360,24 @@ mod tests {
         assert!(!step_system("Friday").contains("Current step"));
         assert!(not_processed("Error: ERROR: 429 Too Many Requests"));
         assert!(!not_processed("Error: ERROR: 503 Service Unavailable"));
+        // A timeout on a write says nothing about whether it happened.
+        let charge =
+            "Error from pay.charge: upstream timed out; payment was not confirmed (order 4291)";
+        assert!(transient_error(charge), "a read may be retried on this");
+        assert!(!not_processed(charge), "a write may not");
+        assert!(!not_processed("Error: 429 upstream timed out"));
+        assert!(!not_processed(
+            "Error: request was not processed because the account is locked"
+        ));
+        assert!(!not_processed("Error: order 4291 failed"));
+        assert!(
+            !not_processed("429 Too Many Requests"),
+            "only a failed call"
+        );
+        assert!(not_processed(
+            "Error from x.y: ERROR: EBUSY: file is locked. Try again."
+        ));
+        assert!(!transient_error("Error: order 4291 not found"));
     }
 
     #[test]

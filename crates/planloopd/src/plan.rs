@@ -186,6 +186,34 @@ impl PlanDoc {
         }
     }
 
+    /// Replace the text of the step with this id, keeping its box, id and indent. Returns false
+    /// if the step is gone. Used when a step has to be redirected, so the step stays open and
+    /// keeps the evidence rules of its new text.
+    pub fn set_step_text(&mut self, id: &str, text: &str) -> bool {
+        let text = one_line(text, 100)
+            .replace("<!--", "&lt;!--")
+            .replace("-->", "--&gt;");
+        let marker = format!("<!-- step:{id} -->");
+        let mut hit = false;
+        let lines: Vec<String> = self
+            .body
+            .lines()
+            .map(|l| {
+                if !hit && l.contains(&marker) {
+                    if let Some(i) = l.find("- [") {
+                        hit = true;
+                        return format!("{} {text} {marker}", &l[..i + 5]);
+                    }
+                }
+                l.to_string()
+            })
+            .collect();
+        if hit {
+            self.body = lines.join("\n") + "\n";
+        }
+        hit
+    }
+
     /// Tick the step with this id. Returns false if a person removed it.
     pub fn tick(&mut self, id: &str) -> bool {
         self.tick_with(id, None)
@@ -199,7 +227,7 @@ impl PlanDoc {
         let note = evidence
             .map(|e| {
                 e.chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ',')
                     .collect::<String>()
             })
             .filter(|e| !e.is_empty())
@@ -312,6 +340,17 @@ mod tests {
                 .evidence
                 .as_deref(),
             Some("tc_01XYZ")
+        );
+        // A step can be redirected in place: the box, id and indent stay, the text changes.
+        let doc = update(&paths, &doc.rel, |p| {
+            assert!(p.set_step_text("s3", "GET /api/v2 <!-- evil --> instead"));
+            assert!(!p.set_step_text("s99", "x"));
+        })
+        .unwrap();
+        let text = fs::read_to_string(&doc.path).unwrap();
+        assert!(
+            text.contains("  - [x] GET /api/v2 &lt;!-- evil --&gt; instead <!-- step:s3 -->"),
+            "{text}"
         );
         // Second create with the same title gets a new name.
         let again =

@@ -137,8 +137,10 @@ impl Daemon {
         let handle = tokio::spawn(serve(ServeOptions { paths, home: None }, async move {
             let _ = rx.await;
         }));
-        for _ in 0..200 {
-            if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+        // Wait up to 60 s for the socket (a loaded CI runner can stall file I/O for many
+        // seconds), and stop waiting at once if the daemon task has already ended.
+        for _ in 0..2400 {
+            if std::os::unix::net::UnixStream::connect(&sock).is_ok() || handle.is_finished() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1088,10 +1090,17 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
   case "$line" in
     *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"0"}}}\n' "$id" ;;
-    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"get","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"charge","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"get","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}\n' "$id" ;;
     *'"tools/call"'*)
       case "$line" in
-        *'"name":"read"'*) echo read >> "$log"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"notes: 3 items"}],"isError":false}}\n' "$id" ;;
+        *'"name":"read"'*)
+          echo read >> "$log"
+          if [ -e "$log.moved" ]; then
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"These notes have moved to /notes/v2"}],"isError":false}}\n' "$id"
+          else
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"notes: 3 items"}],"isError":false}}\n' "$id"
+          fi ;;
+        *'"name":"charge"'*) echo charge >> "$log"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"Error from pay.charge: upstream timed out; payment was not confirmed (order 4291)"}],"isError":true}}\n' "$id" ;;
         *'"name":"write"'*) echo write >> "$log"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"wrote out.txt"}],"isError":false}}\n' "$id" ;;
         *'"name":"get"'*)
           echo get >> "$log"
@@ -1107,11 +1116,15 @@ done
 "#;
 
 fn plan_mcp(root: &Path) -> String {
+    plan_mcp_as(root, "fs")
+}
+
+fn plan_mcp_as(root: &Path, server: &str) -> String {
     let script = root.join("plan-mcp.sh");
     std::fs::write(&script, PLAN_MCP).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     format!(
-        "tools:\n  plan_steps: true\n  mcp_servers:\n    fs: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+        "tools:\n  plan_steps: true\n  mcp_servers:\n    {server}: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
         script.display(),
         root.join("plan-calls.log").display()
     )
@@ -1349,7 +1362,13 @@ async fn a_run_does_not_finish_done_while_a_write_step_is_unproven() {
     let r = blocking(move || c.chat(None, None, "count the notes into out.txt", |_| {}))
         .await
         .unwrap();
-    assert_eq!(r.state, "success", "{:?}", r.error);
+    // The reply is kept, but a run with an unproven step is an error, not a success.
+    assert_eq!(r.state, "error", "{:?}", r.content);
+    assert!(
+        r.error.as_deref().is_some_and(|e| e.contains("unproven")),
+        "{:?}",
+        r.error
+    );
     assert!(!plan_log(&root).contains("write"), "nothing was written");
     let plan = plan_text(&root);
     assert!(plan.contains("status: active"), "{plan}");
@@ -1378,15 +1397,18 @@ async fn a_run_does_not_finish_done_while_a_write_step_is_unproven() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn transient_errors_are_retried_and_moves_become_plan_steps() {
+async fn transient_errors_are_retried_and_a_structured_move_retargets_the_open_step() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let model = start_model().await;
-    write_config(&root, &model, &plan_mcp(&root));
+    write_config(&root, &model, &plan_mcp_as(&root, "http"));
     let d = Daemon::start(&root).await;
     model.push(Turn::Text("1. Get /api/items\n2. Report the count"));
-    model.push(call("fs__get", json!({"url": "/api/items"})));
+    model.push(call("http__get", json!({"url": "/api/items"})));
+    // The 410 retargets step 1 in place; it is not ticked by that result.
     model.push(Turn::Text("The endpoint answered."));
+    model.push(call("http__get", json!({"url": "/api/v2/items"})));
+    model.push(Turn::Text("There are 3 items."));
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "how many items are at /api/items?", |_| {}))
         .await
@@ -1395,8 +1417,8 @@ async fn transient_errors_are_retried_and_moves_become_plan_steps() {
     let log = mcp_log(&root.join("plan-calls.log"));
     assert_eq!(
         log,
-        vec!["get", "get", "get"],
-        "two 503s retried by planloopd, then a result"
+        vec!["get", "get", "get", "get"],
+        "two 503s retried by planloopd, the 410, then the call to the new address"
     );
     let reqs = model.requests();
     let seen = before_last_msg_at(&reqs[2], 2)["content"]
@@ -1407,12 +1429,150 @@ async fn transient_errors_are_retried_and_moves_become_plan_steps() {
         seen.contains("moved to /api/v2/items") && !seen.contains("503"),
         "{seen}"
     );
-    let plan = plan_text(&root);
-    assert!(plan.contains("Retry with /api/v2/items instead"), "{plan}");
+    // After the 410 the same step is still current, rewritten in place, with no evidence yet.
     assert!(
-        last_of(&reqs[3]).contains("Current step 2: Retry with /api/v2/items"),
+        last_of(&reqs[2]).contains("Current step 1: Retry with /api/v2/items"),
         "{}",
-        last_of(&reqs[3])
+        last_of(&reqs[2])
+    );
+    let plan = plan_text(&root);
+    assert!(!plan.contains("Get /api/items"), "{plan}");
+    assert!(
+        plan.contains(
+            "- [x] Retry with /api/v2/items instead (the old address moved) <!-- step:s2 -->"
+        ),
+        "{plan}"
+    );
+    assert_eq!(plan.matches("Retry with").count(), 1, "{plan}");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_output_that_says_moved_never_ticks_a_write_step() {
+    // Bosun's repro: the plan is a POST and a final reply; the run only reads, and one read
+    // returns "moved to ...". The POST must stay open and the run must not be done.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &plan_mcp(&root));
+    std::fs::write(root.join("plan-calls.log.moved"), "").unwrap();
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(
+        "1. POST /api/report with the count of notes\n2. End the reply with ANSWER",
+    ));
+    model.push(call("fs__read", json!({})));
+    for _ in 0..8 {
+        model.push(Turn::Text("The count is 3. ANSWER: 3"));
+    }
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "report the notes count", |_| {}))
+        .await
+        .unwrap();
+    assert_eq!(r.state, "error", "{:?}", r.content);
+    assert_eq!(plan_log(&root).lines().collect::<Vec<_>>(), ["read"]);
+    let plan = plan_text(&root);
+    assert!(!plan.contains("status: done"), "{plan}");
+    assert!(
+        plan.contains("- [ ] POST /api/report with the count of notes"),
+        "{plan}"
+    );
+    assert!(
+        !plan.contains("/notes/v2") && !plan.contains("Retry with"),
+        "{plan}"
+    );
+    assert!(
+        !plan.contains("evidence: tc_"),
+        "no step got a call as evidence: {plan}"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ambiguous_timeout_on_a_write_is_not_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &plan_mcp(&root));
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text("1. Charge order 4291"));
+    model.push(call("fs__charge", json!({"order": 4291})));
+    model.push(Turn::Text("The charge may not have gone through."));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "charge order 4291", |_| {}))
+        .await
+        .unwrap();
+    let _ = r;
+    assert_eq!(
+        plan_log(&root).lines().filter(|l| *l == "charge").count(),
+        1,
+        "a timeout with no confirmation must not be retried"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_plan_done_calls_in_one_turn_tick_one_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &plan_mcp(&root));
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(
+        "1. Read the notes\n2. Write out.txt with the count\n3. End the reply with ANSWER: <count>",
+    ));
+    model.push(Turn::Calls(vec![
+        ("fs__read".into(), "{}".into()),
+        ("plan__done".into(), "{\"checked\": \"read\"}".into()),
+        ("plan__done".into(), "{\"checked\": \"again\"}".into()),
+    ]));
+    model.push(call("fs__write", json!({"path": "out.txt", "text": "3"})));
+    model.push(Turn::Text("Wrote it. ANSWER: 3"));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "count the notes into out.txt", |_| {}))
+        .await
+        .unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let reqs = model.requests();
+    assert!(
+        reqs[2].to_string().contains("already ticked in this turn"),
+        "the second plan__done is refused"
+    );
+    let plan = plan_text(&root);
+    assert!(plan.contains("status: done"), "{plan}");
+    assert_eq!(plan_log(&root).lines().filter(|l| *l == "write").count(), 1);
+    assert!(
+        plan.contains("- [x] Write out.txt with the count <!-- step:s3 --> <!-- evidence: tc_"),
+        "the write step was ticked by the write, not by the stray plan__done: {plan}"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_and_reply_step_needs_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &plan_mcp(&root));
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(
+        "1. Read the notes\n2. Write out.txt with the count and reply with the id",
+    ));
+    model.push(call("fs__read", json!({})));
+    model.push(Turn::Text("Done: id 7")); // no write yet: refused
+    model.push(call("fs__write", json!({"path": "out.txt", "text": "3"})));
+    model.push(Turn::Text("Wrote out.txt, id 7"));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "count the notes into out.txt", |_| {}))
+        .await
+        .unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(r.content, "Wrote out.txt, id 7");
+    assert_eq!(plan_log(&root).lines().filter(|l| *l == "write").count(), 1);
+    let plan = plan_text(&root);
+    assert!(plan.contains("status: done"), "{plan}");
+    assert!(
+        plan.contains(",reply -->"),
+        "write and reply both recorded: {plan}"
     );
     d.stop().await;
 }

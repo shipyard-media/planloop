@@ -232,8 +232,10 @@ impl Daemon {
         let handle = tokio::spawn(serve(ServeOptions { paths, home: None }, async move {
             let _ = rx.await;
         }));
-        for _ in 0..200 {
-            if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+        // Wait up to 60 s for the socket (a loaded CI runner can stall file I/O for many
+        // seconds), and stop waiting at once if the daemon task has already ended.
+        for _ in 0..2400 {
+            if std::os::unix::net::UnixStream::connect(&sock).is_ok() || handle.is_finished() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
