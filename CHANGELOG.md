@@ -8,6 +8,13 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Fixed
+
+- A write or unknown-kind call whose result text begins with `Error:` or `Error from ` no longer
+  counts as landed, even when the server reported success (`isError: false`), so it cannot tick a
+  write step.
+- A tool call that succeeded is never retried, whatever its result text says.
+
 ## [0.1.0] - 2026-12-12
 
 The first release: three crates (`planloop-contract`, `planloopd`, `planloop`) and two binaries

@@ -1598,7 +1598,9 @@ impl Engine {
         // work twice.
         let safe = toolbox.is_read_only(&call.name) || toolbox.is_idempotent(&call.name);
         let mut n = 0;
+        // Only a call that failed is ever retried, whatever its text says.
         while retryable
+            && !ok
             && n < steps::TOOL_RETRIES
             && ((safe && steps::transient_error(&text)) || (!safe && steps::not_processed(&text)))
             && !cancel.is_cancelled()

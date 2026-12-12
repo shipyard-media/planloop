@@ -1142,7 +1142,11 @@ while IFS= read -r line; do
             printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"notes: 3 items"}],"isError":false}}\n' "$id"
           fi ;;
         *'"name":"charge"'*) echo charge >> "$log"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"Error from pay.charge: upstream timed out; payment was not confirmed (order 4291)"}],"isError":true}}\n' "$id" ;;
-        *'"name":"write"'*) echo write >> "$log"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"wrote out.txt"}],"isError":false}}\n' "$id" ;;
+        *'"name":"write"'*)
+          echo write >> "$log"
+          txt="wrote out.txt"
+          if [ -f "$log.text" ]; then txt=$(cat "$log.text"); fi
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "$id" "$txt" ;;
         *'"name":"get"'*)
           echo get >> "$log"
           n=$(grep -c get "$log")
@@ -2195,4 +2199,85 @@ async fn a_later_failed_call_in_the_batch_still_blocks_the_tick() {
         "a failed call in the batch keeps step 1 open: {after_batch}"
     );
     assert_eq!(r.state, "error", "{:?}", r.error);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successful_write_whose_text_says_error_does_not_tick_its_step() {
+    // fs.write answers isError: false, but its text says the write failed ("Error: ..." or
+    // "Error from ..."). That is not evidence for "Write out.txt", so the step stays open and the
+    // run ends in error. A normal result still ticks it.
+    for (text, ticks) in [
+        ("Error: disk full, out.txt was not written", false),
+        ("Error from fs.write: disk full", false),
+        ("wrote out.txt", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let model = start_model().await;
+        write_config(&root, &model, &plan_mcp(&root));
+        std::fs::write(root.join("plan-calls.log.text"), text).unwrap();
+        let d = Daemon::start(&root).await;
+        model.push(Turn::Text(
+            "1. Write out.txt with the count\n2. End the reply with ANSWER",
+        ));
+        model.push(call("fs__write", json!({"path": "out.txt", "text": "3"})));
+        for _ in 0..8 {
+            model.push(Turn::Text("Wrote out.txt. ANSWER: 3"));
+        }
+        let c = d.client();
+        let r = blocking(move || c.chat(None, None, "write the count to out.txt", |_| {}))
+            .await
+            .unwrap();
+        d.stop().await;
+        let plan = plan_text(&root);
+        if ticks {
+            assert_eq!(r.state, "success", "{text}: {:?}", r.error);
+            assert!(
+                plan.contains("- [x] Write out.txt with the count"),
+                "{text}: {plan}"
+            );
+        } else {
+            assert_eq!(r.state, "error", "{text}: {:?}", r.error);
+            assert!(
+                plan.contains("- [ ] Write out.txt with the count"),
+                "{text}: {plan}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successful_call_is_never_retried_even_if_its_text_looks_transient() {
+    // web.get answers isError: false with text that reads like a transient error. A call that
+    // succeeded is not run again.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &web_mcp(&root));
+    std::fs::write(
+        root.join("plan-calls.log.map"),
+        "/api/status|Error: 503 Service Unavailable, timed out\n",
+    )
+    .unwrap();
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(
+        "1. Get /api/status\n2. End the reply with ANSWER",
+    ));
+    model.push(call("web__get", json!({"url": "/api/status"})));
+    for _ in 0..8 {
+        model.push(Turn::Text("It is up. ANSWER: ok"));
+    }
+    let c = d.client();
+    let _ = blocking(move || c.chat(None, None, "check the status", |_| {}))
+        .await
+        .unwrap();
+    d.stop().await;
+    assert_eq!(
+        plan_log(&root)
+            .lines()
+            .filter(|l| l.starts_with("get"))
+            .count(),
+        1,
+        "a successful call is not retried"
+    );
 }
