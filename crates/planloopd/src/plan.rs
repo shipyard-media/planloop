@@ -165,13 +165,18 @@ impl PlanDoc {
     }
 
     pub fn next_step_id(&self) -> String {
-        let max = self
+        let used: Vec<u32> = self
             .steps()
             .iter()
             .filter_map(|s| s.id.as_deref()?.strip_prefix('s')?.parse::<u32>().ok())
-            .max()
-            .unwrap_or(0);
-        format!("s{}", max + 1)
+            .collect();
+        let max = used.iter().copied().max().unwrap_or(0);
+        // A hand-edited id of s4294967295 must not overflow: take the lowest unused number.
+        let next = max
+            .checked_add(1)
+            .or_else(|| (1..=u32::MAX).find(|n| !used.contains(n)))
+            .unwrap_or(1);
+        format!("s{next}")
     }
 
     /// Insert a step after the last task-list item, or at the end.
@@ -424,5 +429,26 @@ mod tests {
         );
         assert_eq!(step_text(&moved, MOVED_TEXT_MAX), moved);
         assert!(" (address moved to ".chars().count() == 19);
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn next_step_id_survives_a_hand_edited_max_id() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        let doc = PlanDoc::create(&paths, "conv_01ABCF", "run_01ABCF", "Fix it").unwrap();
+        let doc = update(&paths, &doc.rel, |p| {
+            p.add_step("first", "s4294967295");
+            p.add_step("second", "s2");
+        })
+        .unwrap();
+        // u32::MAX + 1 would overflow: the lowest unused number is taken instead.
+        assert_eq!(doc.next_step_id(), "s1");
+        let doc = update(&paths, &doc.rel, |p| p.add_step("third", "s1")).unwrap();
+        assert_eq!(doc.next_step_id(), "s3");
     }
 }

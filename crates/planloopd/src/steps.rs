@@ -134,7 +134,9 @@ fn has_token(text: &str, tok: &str) -> bool {
 
 /// "moved to /api/v2/rates?base=USD", "Location: ..." gives the new address, if a result names one.
 pub fn redirect_hint(text: &str) -> Option<String> {
-    let l = text.to_lowercase();
+    // ASCII lowercasing keeps every byte offset, so an index found in `l` is valid in `text`
+    // (to_lowercase does not: "İ" grows from 2 bytes to 3). The cues are all ASCII.
+    let l = text.to_ascii_lowercase();
     for cue in [
         "moved permanently to ",
         "has moved to ",

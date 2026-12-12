@@ -751,6 +751,8 @@ impl Engine {
         let mut ticked_turn: Vec<String> = Vec::new();
         let mut seen: std::collections::HashMap<String, steps::Seen> = Default::default();
         let mut changes = 0usize;
+        // Ids of the steps this run proved itself; the only record that decides success.
+        let mut proven: std::collections::HashSet<String> = Default::default();
         // Successful calls this run, as evidence for steps (this step's and later ones).
         let mut ledger = evidence::Ledger::default();
         let mut failed = false;
@@ -783,15 +785,12 @@ impl Engine {
             steps += 1;
             // Re-read the plan right before every model call: a person may have edited it.
             let doc = PlanDoc::load(&self.paths, &plan_rel);
-            let file_steps = doc.as_ref().map(|d| d.steps()).unwrap_or_default();
+            // A step is done only when this run proved it (`proven`, filled where the engine
+            // ticks a step). The plan file's checkboxes are a display, not a record: a step
+            // line that was deleted or ticked by a tool still counts as open.
             let checklist: Vec<(String, bool, String)> = run_steps
                 .iter()
-                .filter_map(|(id, text)| {
-                    file_steps
-                        .iter()
-                        .find(|s| s.id.as_deref() == Some(id.as_str()))
-                        .map(|s| (id.clone(), s.done, text.clone()))
-                })
+                .map(|(id, text)| (id.clone(), proven.contains(id), text.clone()))
                 .collect();
             let current = checklist.iter().position(|c| !c.1);
             let now_id = current.map(|i| checklist[i].0.clone());
@@ -856,6 +855,7 @@ impl Engine {
                         Ok(proof) => {
                             ledger.claim(&proof);
                             self.tick_step(&conv, &run, &plan_rel, id, &proof);
+                            proven.insert(id.clone());
                             boundary = ledger.len();
                             if let Some((n, next)) = checklist
                                 .iter()
@@ -969,6 +969,7 @@ impl Engine {
                         &work,
                         &mut ledger,
                         &mut ticked_turn,
+                        &mut proven,
                     );
                     if ticked_turn.len() > ticked_before {
                         boundary = ledger.len();
@@ -1046,31 +1047,7 @@ impl Engine {
                         let at = cur_id
                             .as_ref()
                             .and_then(|id| run_steps.iter().position(|s| &s.0 == id));
-                        // A move must not throw away a write that already landed for this step
-                        // (for example a 200 earlier in the same batch of calls).
-                        // The redirect itself did not land, so ignore that failure here: only
-                        // whether an earlier write already proves the step matters.
-                        let before = evidence::StepWork {
-                            last_failed: false,
-                            ..work.clone()
-                        };
-                        let proven = at.is_some_and(|p| {
-                            evidence::check_step(&run_steps[p].1, &before, &ledger, None).is_ok()
-                                || (evidence::step_kind(&run_steps[p].1)
-                                    == evidence::StepKind::WriteAndReply
-                                    && evidence::check_step(
-                                        &run_steps[p].1,
-                                        &before,
-                                        &ledger,
-                                        Some("reply"),
-                                    )
-                                    .is_ok())
-                        });
-                        if proven {
-                            // The step already has its write; the redirect does not undo it.
-                            work.last_failed = false;
-                        }
-                        let moved = if proven { None } else { at }.and_then(|p| {
+                        let moved = at.and_then(|p| {
                             evidence::retarget(
                                 &run_steps[p].1,
                                 &dotted,
@@ -1080,6 +1057,40 @@ impl Engine {
                             )
                             .map(|t| (p, t))
                         });
+                        // Only a call that would move the step gets this check (a call that is
+                        // not a redirect must never clear `last_failed`). A move must not throw
+                        // away a write that already landed for this step (for example a 200
+                        // earlier in the same batch of calls). The redirect itself did not land,
+                        // so ignore that failure here: only whether an earlier write already
+                        // proves the step matters.
+                        let moved = match moved {
+                            Some((p, t)) => {
+                                let before = evidence::StepWork {
+                                    last_failed: false,
+                                    ..work.clone()
+                                };
+                                let proven_already =
+                                    evidence::check_step(&run_steps[p].1, &before, &ledger, None)
+                                        .is_ok()
+                                        || (evidence::step_kind(&run_steps[p].1)
+                                            == evidence::StepKind::WriteAndReply
+                                            && evidence::check_step(
+                                                &run_steps[p].1,
+                                                &before,
+                                                &ledger,
+                                                Some("reply"),
+                                            )
+                                            .is_ok());
+                                if proven_already {
+                                    // The step already has its write; the redirect does not undo it.
+                                    work.last_failed = false;
+                                    None
+                                } else {
+                                    Some((p, t))
+                                }
+                            }
+                            None => None,
+                        };
                         if let Some((p, new_text)) = moved {
                             let id = run_steps[p].0.clone();
                             let old_text = run_steps[p].1.clone();
@@ -1117,17 +1128,12 @@ impl Engine {
                     .tool_calls
                     .iter()
                     .any(|c| c.name != steps::DONE_FN && c.name != steps::ADD_FN);
-                let still_open = PlanDoc::load(&self.paths, &plan_rel)
-                    .map(|d| {
-                        d.steps()
-                            .iter()
-                            .any(|s| s.id.as_deref() == Some(id.as_str()) && !s.done)
-                    })
-                    .unwrap_or(false);
+                let still_open = !proven.contains(id);
                 if real && still_open && ledger.len() > work.start && !cancel.is_cancelled() {
                     if let Ok(proof) = evidence::check_step(text, &work, &ledger, None) {
                         ledger.claim(&proof);
                         self.tick_step(&conv, &run, &plan_rel, id, &proof);
+                        proven.insert(id.clone());
                         boundary = ledger.len();
                     }
                 }
@@ -1145,20 +1151,12 @@ impl Engine {
         // A plan that cannot be read cannot show that its steps were done: fail closed.
         let plan_unreadable =
             !run_steps.is_empty() && PlanDoc::load(&self.paths, &plan_rel).is_err();
-        let open_texts: Vec<String> = PlanDoc::load(&self.paths, &plan_rel)
-            .map(|d| {
-                d.steps()
-                    .iter()
-                    .filter(|s| {
-                        !s.done
-                            && run_steps
-                                .iter()
-                                .any(|r| Some(r.0.as_str()) == s.id.as_deref())
-                    })
-                    .map(|s| s.text.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Success comes from the engine's own record, never from the file's checkboxes.
+        let open_texts: Vec<String> = run_steps
+            .iter()
+            .filter(|(id, _)| !proven.contains(id))
+            .map(|(_, text)| text.clone())
+            .collect();
         let open_steps = open_texts.len();
         toolbox.stop().await;
 
@@ -1488,6 +1486,7 @@ impl Engine {
         work: &evidence::StepWork,
         ledger: &mut evidence::Ledger,
         ticked: &mut Vec<String>,
+        proven: &mut std::collections::HashSet<String>,
     ) -> String {
         let t0 = Instant::now();
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
@@ -1521,6 +1520,7 @@ impl Engine {
                     Ok(proof) => {
                         ledger.claim(&proof);
                         self.tick_step(conv, run, plan_rel, &id, &proof);
+                        proven.insert(id.clone());
                         ticked.push(id.clone());
                         match run_steps.get(p + 1) {
                             Some((_, next)) => (true, format!("Ticked step {}. Next step {}: {next}", p + 1, p + 2)),
@@ -1586,7 +1586,7 @@ impl Engine {
         cancel: &CancellationToken,
     ) -> (String, bool, String) {
         let mut last_tc = tc.to_string();
-        let mut text = self
+        let (mut text, mut ok) = self
             .exec_tool(conv, run, tc, call, toolbox, cfg, cancel)
             .await;
         let retryable = toolbox.resolve(&call.name).is_some_and(|t| {
@@ -1619,14 +1619,11 @@ impl Engine {
                 _ = cancel.cancelled() => break,
             }
             let retry_tc = new_id("tc_");
-            text = self
+            (text, ok) = self
                 .exec_tool(conv, run, &retry_tc, call, toolbox, cfg, cancel)
                 .await;
             last_tc = retry_tc;
         }
-        let ok = !(text.starts_with("Error")
-            || text.starts_with("The user did not approve")
-            || text.starts_with("Not run"));
         (text, ok, last_tc)
     }
 
@@ -1642,7 +1639,7 @@ impl Engine {
         toolbox: &mut Toolbox,
         cfg: Option<&config::Config>,
         cancel: &CancellationToken,
-    ) -> String {
+    ) -> (String, bool) {
         let t0 = Instant::now();
         let Some(tool) = toolbox.resolve(&call.name) else {
             let note = format!(
@@ -1655,9 +1652,12 @@ impl Engine {
                 "message",
                 json!({"role": "system", "content": note}),
             );
-            return format!(
-                "Error: there is no tool named `{}`. Use only the tools you were given.",
-                one_line(&call.name, 80)
+            return (
+                format!(
+                    "Error: there is no tool named `{}`. Use only the tools you were given.",
+                    one_line(&call.name, 80)
+                ),
+                false,
             );
         };
         let parsed: Result<Value, String> = if call.arguments.trim().is_empty() {
@@ -1696,7 +1696,7 @@ impl Engine {
         if let Err(e) = &parsed {
             let msg = format!("arguments are not valid JSON: {e}");
             finish(false, &msg, json!({}));
-            return format!("Error: {msg}");
+            return (format!("Error: {msg}"), false);
         }
         let policy = cfg
             .map(|c| c.tools.policy(&tool))
@@ -1704,8 +1704,10 @@ impl Engine {
         match policy {
             config::Policy::Deny => {
                 finish(false, "refused: config.yaml denies this tool", json!({}));
-                return "Error: this tool is turned off by the user's config. Do not retry it."
-                    .into();
+                return (
+                    "Error: this tool is turned off by the user's config. Do not retry it.".into(),
+                    false,
+                );
             }
             config::Policy::Ask => {
                 let timeout = cfg
@@ -1717,7 +1719,7 @@ impl Engine {
                     .await;
                 if !approved {
                     finish(false, &format!("not approved: {by}"), json!({}));
-                    return format!("The user did not approve this call ({by}). It was not run. Do not retry it unless they ask.");
+                    return (format!("The user did not approve this call ({by}). It was not run. Do not retry it unless they ask."), false);
                 }
             }
             config::Policy::Allow => {}
@@ -1728,12 +1730,15 @@ impl Engine {
                 .exeat_run(conv, run, tc, &args, toolbox, cfg, cancel)
                 .await;
             finish(ok, &summary, extra);
-            return model_text;
+            return (model_text, ok);
         }
 
         let Some(session) = toolbox.session(server) else {
             finish(false, "server is not running", json!({}));
-            return format!("Error: the `{server}` tool server is not running.");
+            return (
+                format!("Error: the `{server}` tool server is not running."),
+                false,
+            );
         };
         let result = tokio::select! {
             r = session.call(short, args.clone()) => r,
@@ -1766,15 +1771,15 @@ impl Engine {
                     text.push_str("\n[truncated]");
                 }
                 if is_error {
-                    format!("Error from {tool}: {text}")
+                    (format!("Error from {tool}: {text}"), false)
                 } else {
-                    text
+                    (text, true)
                 }
             }
             Err(e) => {
                 let e = redact_secrets(&e);
                 finish(false, &e, json!({}));
-                format!("Error calling {tool}: {e}")
+                (format!("Error calling {tool}: {e}"), false)
             }
         }
     }
