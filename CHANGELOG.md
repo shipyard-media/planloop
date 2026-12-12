@@ -13,6 +13,15 @@ added when it is tagged.
 - A write or unknown-kind call whose result text begins with `Error:` or `Error from ` no longer
   counts as landed, even when the server reported success (`isError: false`), so it cannot tick a
   write step.
+- Review fixes for the step checks (fail closed). In a step that opens with a lookup, a write verb
+  anywhere makes it a write unless the word before it is a noun marker ("check the balance and
+  fully refund the order", "GET /a POST /b", "read the file.Delete it"); a slashed pair of verbs
+  ("create/overwrite", "add/update", "insert/upsert") is split, not dropped as a path; the
+  no-tools rule needs a plain statement ("no tool calls to prod" and "tools other than X" do not
+  count) and applies only when the request names no path, URL, table or recipient and asks for no
+  write; a table after "update" or "into" is kept without a SQL cue word; old/new, input/output,
+  start/end, before/after, m/d and y/m/d are paths again; and the calls after the fourth
+  identical refusal in a turn no longer run.
 - A date format such as `month/day/year` or `mm/dd/yyyy`, and a pair such as `yes/no`, in a step is
   no longer taken for a path. "Rewrite every joined date ... where the format is month/day/year"
   used to need a read of a file called month/day/year and the run ended with unproven steps.

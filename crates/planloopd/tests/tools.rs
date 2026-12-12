@@ -2856,3 +2856,256 @@ async fn integrity_still_holds_a_read_never_ticks_a_write_step_after_the_fix() {
         plan_text(root)
     );
 }
+
+// ---- Fail closed: steps that change something are never ticked without the change ----
+
+/// The calls the task server saw (empty when it saw none).
+fn task_calls(root: &Path) -> String {
+    std::fs::read_to_string(root.join("plan-calls.log")).unwrap_or_default()
+}
+
+/// Run a goal whose plan step 1 is the step under test, with a model that calls plan.done and
+/// makes the given calls first. The run must not succeed, and step 1 must stay open.
+async fn must_stay_open(goal: &'static str, plan: &'static str, calls: Vec<Turn>, open: &str) {
+    let mut turns = calls;
+    for _ in 0..5 {
+        turns.push(call("plan__done", json!({"checked": "done"})));
+    }
+    let (dir, r) = run_task(goal, plan, "", turns, 3).await;
+    let root = dir.path();
+    assert_ne!(r.state, "success", "{plan}: {:?}", r.error);
+    assert!(
+        plan_text(root).contains(&format!("  - [ ] {open}")),
+        "{plan}\n{}",
+        plan_text(root)
+    );
+    assert!(!refusals(root, &r.conv).is_empty(), "{plan}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_led_step_that_then_changes_something_is_refused_with_no_call() {
+    // Reviewer blocker 1: a word between the conjunction and the verb used to make these reads.
+    for (goal, step) in [
+        (
+            "Check the balance and fully refund order 77",
+            "Check the balance and fully refund the order",
+        ),
+        (
+            "Read notes.txt and then carefully update it",
+            "Read the file and then carefully update it",
+        ),
+        (
+            "List the old files and permanently delete them",
+            "List the old files and permanently delete them",
+        ),
+        (
+            "Review the PR and then squash merge it",
+            "Review the PR and then squash merge it",
+        ),
+        (
+            "Check whether it exists, otherwise create it",
+            "Check whether it exists, otherwise create it",
+        ),
+        ("GET /a then POST /b", "GET /a POST /b"),
+        ("GET /x then POST /y", "GET /x | POST /y"),
+        ("Read the file then delete it", "Read the file.Delete it"),
+    ] {
+        let plan: &'static str =
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+        must_stay_open(goal, plan, vec![], step).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_led_step_is_not_ticked_by_the_read_alone() {
+    // The read half is made (a call), the write half is not: plan.done is still refused.
+    let plan = "1. Check the balance and fully refund the order\n2. Reply with the result";
+    must_stay_open(
+        "Check the balance and fully refund order 77",
+        plan,
+        vec![call("task__http_get", json!({"url": "/api/balance"}))],
+        "Check the balance and fully refund the order",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slashed_verbs_are_still_verbs() {
+    // Reviewer blocker 2: create/overwrite, add/update and insert/upsert were dropped as paths.
+    for (goal, step, scratch) in [
+        (
+            "Create or overwrite out/report.md",
+            "Create/overwrite out/report.md",
+            json!({"path": "scratch.md", "content": "x"}),
+        ),
+        (
+            "Add or update the entry in config/app.json",
+            "Add/update the entry in config/app.json",
+            json!({"path": "scratch.json", "content": "x"}),
+        ),
+        (
+            "Insert or upsert rows into orders",
+            "Insert/upsert rows into orders",
+            json!({"path": "scratch.txt", "content": "x"}),
+        ),
+    ] {
+        let plan: &'static str =
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+        let read = call("task__fs_read", json!({"path": "out/report.md"}));
+        must_stay_open(
+            goal,
+            plan,
+            vec![read, call("task__fs_write", scratch)],
+            step,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_overwrite_is_ticked_by_the_write_that_names_the_file() {
+    let (dir, r) = run_task(
+        "Create or overwrite out/report.md",
+        "1. Create/overwrite out/report.md\n2. Reply with the result",
+        "",
+        vec![call(
+            "task__fs_write",
+            json!({"path": "out/report.md", "content": "x"}),
+        )],
+        2,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(dir.path(), &r.conv)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_tools_needed_for_part_of_a_request_waives_nothing_that_writes() {
+    // Reviewer blocker 3: the phrase used to turn every write step into a think step.
+    for (goal, plan, open) in [
+        (
+            "Compute 6*7, no tools are needed for the arithmetic, then write the number to out/a.txt",
+            "1. Compute 6*7\n2. Write out/a.txt with the result",
+            "Write out/a.txt with the result",
+        ),
+        (
+            "No tools are needed to work it out. Then write out/a.txt",
+            "1. Work out the answer\n2. Write out/a.txt with the answer",
+            "Write out/a.txt with the answer",
+        ),
+        (
+            "Compute 6*7. Make no tool calls to prod, then write the number to out/a.txt",
+            "1. Compute 6*7\n2. Write out/a.txt with the result",
+            "Write out/a.txt with the result",
+        ),
+        (
+            "Compute 6*7 without tools, then save the number",
+            "1. Compute 6*7\n2. Save the number to a file",
+            "Save the number to a file",
+        ),
+        (
+            "Do not use tools other than fs_write. Write the number 42 to out/a.txt",
+            "1. Write out/a.txt with 42\n2. Reply with the result",
+            "Write out/a.txt with 42",
+        ),
+    ] {
+        must_stay_open(goal, plan, vec![], open).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_named_after_update_or_into_still_needs_a_write_that_names_it() {
+    // Reviewer blocker 4: with no SQL cue word the table was dropped and any write ticked.
+    let scratch = || {
+        call(
+            "task__fs_write",
+            json!({"path": "scratch.txt", "content": "x"}),
+        )
+    };
+    for (goal, step) in [
+        (
+            "Update accounts to disable user 7",
+            "Update accounts to disable user 7",
+        ),
+        (
+            "Update orders, setting status to paid",
+            "Update orders, setting status to paid",
+        ),
+        (
+            "Insert the row into orders, using the values from step 2",
+            "Insert the row into orders, using the values from step 2",
+        ),
+        (
+            "Update users set role='x' for all superusers, admins",
+            "Update users set role='x' for all superusers, admins",
+        ),
+    ] {
+        let plan: &'static str =
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+        must_stay_open(goal, plan, vec![scratch()], step).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directories_named_like_word_pairs_are_still_paths() {
+    // Reviewer nit: old/new, input/output and m/d look like paths, so a write elsewhere is no proof.
+    for (goal, step) in [
+        ("Write the notes to old/new", "Write the notes to old/new"),
+        (
+            "Write the notes to input/output",
+            "Write the notes to input/output",
+        ),
+        ("Write the notes to m/d", "Write the notes to m/d"),
+    ] {
+        let plan: &'static str =
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+        must_stay_open(
+            goal,
+            plan,
+            vec![call(
+                "task__fs_write",
+                json!({"path": "scratch.txt", "content": "x"}),
+            )],
+            step,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fourth_refusal_stops_the_rest_of_the_turn() {
+    // The calls after the 4th identical refusal in one turn do not run.
+    let (dir, r) = run_task(
+        "Write out/a.txt with 1",
+        "1. Write out/a.txt with 1\n2. Reply with the result",
+        "",
+        vec![Turn::Calls(vec![
+            ("plan__done".into(), "{\"checked\": \"a\"}".into()),
+            ("plan__done".into(), "{\"checked\": \"b\"}".into()),
+            ("plan__done".into(), "{\"checked\": \"c\"}".into()),
+            ("plan__done".into(), "{\"checked\": \"d\"}".into()),
+            (
+                "task__fs_write".into(),
+                "{\"path\": \"out/a.txt\", \"content\": \"1\"}".into(),
+            ),
+        ])],
+        2,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(
+        r.error.as_deref().unwrap_or("").contains("refused 4 times"),
+        "{:?}",
+        r.error
+    );
+    assert!(
+        !task_calls(dir.path()).contains("fs_write"),
+        "{}",
+        task_calls(dir.path())
+    );
+}

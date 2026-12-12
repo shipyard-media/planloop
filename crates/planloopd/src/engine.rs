@@ -742,8 +742,10 @@ impl Engine {
         let know_ro = toolbox.knows_read_only();
         let mut run_steps: Vec<(String, String)> = Vec::new(); // (step id, text), this run's
         let mut cur_id: Option<String> = None;
+        // The request says no tools are needed: its steps are done by the answer.
+        let no_tools = evidence::goal_needs_no_tools(&goal);
         let mut work = evidence::StepWork {
-            no_tools: evidence::goal_needs_no_tools(&goal),
+            no_tools,
             ..Default::default()
         };
         let mut nudges = 0u32;
@@ -758,8 +760,6 @@ impl Engine {
         // ends the run when one refusal repeats too often.
         let mut refused: Option<(String, String, u32)> = None;
         let mut stuck: Option<String> = None;
-        // The request says no tools are needed: its steps are done by the answer.
-        let no_tools = evidence::goal_needs_no_tools(&goal);
         // Ids of the steps this run proved itself; the only record that decides success.
         let mut proven: std::collections::HashSet<String> = Default::default();
         // Successful calls this run, as evidence for steps (this step's and later ones).
@@ -1131,6 +1131,10 @@ impl Engine {
                     text
                 };
                 turn.push(json!({"role": "tool", "tool_call_id": tc, "content": text}));
+                // The step is stuck: the rest of this turn's calls do not run.
+                if stuck.is_some() {
+                    break;
+                }
             }
             if let Some(why) = stuck.take() {
                 outcome = Err(ModelError::StepStuck(why));
