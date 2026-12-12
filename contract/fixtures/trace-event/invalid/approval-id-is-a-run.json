@@ -1,0 +1,10 @@
+{
+ "v": 1,
+ "ts": "2026-12-11T14:10:00.000-08:00",
+ "conv": "conv_01JF8Q",
+ "run": "run_8fa2",
+ "seq": 5,
+ "type": "approval.requested",
+ "approval": "run_8fa2",
+ "label": "musterbook.memory.write"
+}

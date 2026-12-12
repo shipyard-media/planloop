@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:planloop:schema:1:common",
+  "title": "Planloop schema 1: shared definitions",
+  "description": "Id formats, timestamps, provenance, tool names and the schema-version rule shared by Planloop and Musterbook. source/toolRef/kebabName/tags are verbatim from Musterbook's musterbook-common.schema.json (drift-tested). Id prefixes come from the interop contract page.",
+  "$defs": {
+    "convId": {
+      "type": "string",
+      "pattern": "^conv_[0-9A-Za-z]{4,32}$"
+    },
+    "runId": {
+      "type": "string",
+      "pattern": "^run_[0-9A-Za-z]{4,32}$"
+    },
+    "tcId": {
+      "type": "string",
+      "pattern": "^tc_[0-9A-Za-z]{2,32}$"
+    },
+    "planId": {
+      "type": "string",
+      "pattern": "^plan_[0-9A-Za-z]{4,32}$"
+    },
+    "memId": {
+      "type": "string",
+      "description": "Musterbook memory id: mem_ + a 26-char ULID (Crockford base32).",
+      "pattern": "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "approvalId": {
+      "type": "string",
+      "description": "exeat's id, owned by exeat (ap_ + hex).",
+      "pattern": "^ap_[0-9a-f]{4,32}$"
+    },
+    "sandboxId": {
+      "type": "string",
+      "description": "exeat's id, owned by exeat.",
+      "pattern": "^sbx_[0-9A-Za-z]{2,32}$"
+    },
+    "timestamp": {
+      "type": "string",
+      "description": "RFC 3339 with an explicit offset (the contract examples use local -08:00 in traces and Z in exeat's audit log).",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "modelAlias": {
+      "type": "string",
+      "description": "Alias from config.yaml models.aliases, for example local/coder.",
+      "pattern": "^[a-z0-9][a-z0-9_.-]*(/[a-z0-9][a-z0-9_.-]*)+$"
+    },
+    "relPath": {
+      "type": "string",
+      "description": "Path relative to the root. No absolute paths, no '..' segments, no backslashes, no NUL.",
+      "pattern": "^(?!/)(?!.*(^|/)\\.\\.(/|$))[^\\\\\\u0000]+$"
+    },
+    "schemaVersion": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1,
+      "description": "Front matter 'schema: N'. A reader accepts its own N and lower, and refuses higher with no writes. This v0.1 contract knows only N=1."
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^(conv_[0-9A-Za-z]{4,32}|run_[0-9A-Za-z]{4,32}|tc_[0-9A-Za-z]{2,32}|user|cli|mcp:[A-Za-z0-9._-]{1,64}|import:.{1,150})$",
+      "description": "Provenance of a write. A conv_/run_/tc_ id lets a Wake trace link to the memory; 'user' for something the person said directly; 'cli' for musterbook add; 'mcp:<client>' for an MCP client that passed no id; 'import:<what>' for migrations.",
+      "examples": [
+        "run_8fa2",
+        "conv_01JF8Q",
+        "user",
+        "cli",
+        "mcp:claude-desktop"
+      ]
+    },
+    "toolRef": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_*-]+\\.[A-Za-z0-9_.*-]+$",
+      "description": "server.tool, the same dotted form as trace tool.call and exeat policy 'tools' rules. '*' wildcards allowed (musterbook.memory.*)."
+    },
+    "kebabName": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+      "maxLength": 64
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_/-]{0,39}$"
+      },
+      "uniqueItems": true,
+      "maxItems": 32
+    },
+    "toolCall": {
+      "type": "string",
+      "description": "server.tool as used in trace events: like toolRef but no '*' wildcards.",
+      "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_.-]+$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "flatScalar": {
+      "type": [
+        "string",
+        "number",
+        "integer",
+        "boolean",
+        "null"
+      ]
+    },
+    "flatValue": {
+      "description": "Front matter is flat: every value is a scalar or a list of scalars. Nested maps are rejected (Hashmark shows flat keys as a table).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/flatScalar"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/flatScalar"
+          }
+        }
+      ]
+    }
+  }
+}

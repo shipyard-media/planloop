@@ -1,0 +1,12 @@
+{
+ "v": 1,
+ "ts": "2026-12-11T14:30:00.000-08:00",
+ "conv": "conv_01JF8Q",
+ "run": "run_8fa2",
+ "seq": 4,
+ "type": "model.request",
+ "alias": "frontier/claude",
+ "model": "claude-sonnet",
+ "via": "exeat",
+ "provider": "anthropic"
+}

@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:planloop:schema:1:config",
+  "title": "Planloop config.yaml ($PLANLOOP_HOME/config.yaml): model aliases and MCP servers; never key values",
+  "description": "Shape from the contract page's config.yaml example. The loopback-vs-secret rule and the tool_calls key are PROPOSED.",
+  "type": "object",
+  "required": ["schema", "models"],
+  "properties": {
+    "schema": { "$ref": "urn:planloop:schema:1:common#/$defs/schemaVersion" },
+    "models": {
+      "type": "object",
+      "required": ["default", "aliases"],
+      "properties": {
+        "default": { "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias" },
+        "fallback": { "type": "array", "items": { "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias" } },
+        "aliases": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias" },
+          "additionalProperties": { "$ref": "#/$defs/alias" }
+        }
+      }
+    },
+    "tools": {
+      "type": "object",
+      "properties": {
+        "mcp_servers": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z0-9_-]{1,64}$", "not": { "const": "exeat" } },
+          "additionalProperties": {
+            "type": "object",
+            "required": ["command", "trust"],
+            "properties": {
+              "command": { "type": "string", "minLength": 1 },
+              "args":    { "type": "array", "items": { "type": "string" } },
+              "trust":   { "enum": ["host", "sandbox"] }
+            }
+          }
+        },
+        "approvals": {
+          "description": "PROPOSED (M4): server.tool, server.* or * to allow | ask | deny; the most specific key wins. memory.write, memory.append and Hashmark's export/open tools are always at least ask.",
+          "type": "object",
+          "propertyNames": { "$ref": "urn:planloop:schema:1:common#/$defs/toolRef" },
+          "additionalProperties": { "enum": ["allow", "ask", "deny"] }
+        },
+        "max_steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "PROPOSED: model calls per run (default 25)." },
+        "approval_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "PROPOSED: an unanswered ask is refused after this (default 300)." }
+      }
+    },
+    "exeat": {
+      "description": "PROPOSED (M3): risky work through exeat. No projects means no exeat.run tool. The socket is ~/.exeat/exeat.sock or $EXEAT_SOCKET; it is never configured here.",
+      "type": "object",
+      "properties": {
+        "projects": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^/" },
+          "uniqueItems": true,
+          "description": "Absolute project folders the model may hand to exeat.run. Empty by default."
+        },
+        "max_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 }
+      }
+    }
+  },
+  "$defs": {
+    "alias": {
+      "type": "object",
+      "required": ["model"],
+      "propertyNames": { "not": { "enum": ["api_key", "apikey", "key", "token", "authorization", "password", "headers"] } },
+      "properties": {
+        "base_url": { "type": "string", "pattern": "^https?://[^\\s]+$" },
+        "model":    { "type": "string", "minLength": 1 },
+        "secret":   { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$", "description": "Id in the exeat policy. Never a key value." },
+        "tool_calls": { "enum": ["auto", "native", "text"], "description": "PROPOSED: how to do tool calls for this alias." },
+        "via":      { "const": "exeat", "description": "PROPOSED (M5): model calls go over the exeat socket to exeat's egress (E1); exeat holds the key." },
+        "provider": { "enum": ["anthropic", "openai", "xai"], "description": "PROPOSED (M5): the exeat egress provider. Only with via: exeat." }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["via"] },
+          "then": { "required": ["provider"], "not": { "anyOf": [{ "required": ["base_url"] }, { "required": ["secret"] }] } },
+          "else": { "required": ["base_url"], "not": { "required": ["provider"] } }
+        },
+        {
+          "if": { "properties": { "base_url": { "pattern": "^http://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?(/|$)" } } },
+          "then": {},
+          "else": { "required": ["secret"] }
+        }
+      ]
+    }
+  }
+}

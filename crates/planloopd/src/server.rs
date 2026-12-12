@@ -1,0 +1,349 @@
+//! HTTP/1.1 + JSON + SSE on the 0600 Unix socket. Conventions follow exeat's API:
+//! JSON bodies, `{"error":"..."}` on any non-2xx, SSE events as one JSON object per `data:` line.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream::{self, Stream, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::UnixListener;
+use tokio::sync::broadcast::error::RecvError;
+
+/// Runs `f` with the umask set to `mask`, then restores the previous umask.
+///
+/// umask is process-wide, so a plain change would also affect files that other threads create
+/// meanwhile (the daemon runs `serve` on a tokio runtime, and tests run several in one process).
+/// On Linux the calling thread first gets its own fs context with `unshare(CLONE_FS)`, which
+/// makes the umask change local to this thread. Threads it spawns later inherit that context,
+/// so the umask is restored before returning. If `unshare` fails, `f` runs under the current
+/// umask and the caller's chmod still sets the mode.
+#[cfg(target_os = "linux")]
+fn with_umask<T>(mask: libc::mode_t, f: impl FnOnce() -> T) -> T {
+    // SAFETY: unshare(CLONE_FS) needs no privileges and only gives this thread a private copy
+    // of the fs context (umask, cwd, root).
+    if unsafe { libc::unshare(libc::CLONE_FS) } != 0 {
+        return f();
+    }
+    // SAFETY: umask only changes this thread's file-creation mask after the unshare above.
+    let old = unsafe { libc::umask(mask) };
+    let out = f();
+    // SAFETY: as above.
+    unsafe {
+        libc::umask(old);
+    }
+    out
+}
+
+/// Runs `f` with the process umask set to `mask`, then restores the previous umask.
+#[cfg(not(target_os = "linux"))]
+fn with_umask<T>(mask: libc::mode_t, f: impl FnOnce() -> T) -> T {
+    // SAFETY: umask only changes this process's file-creation mask.
+    let old = unsafe { libc::umask(mask) };
+    let out = f();
+    // SAFETY: as above.
+    unsafe {
+        libc::umask(old);
+    }
+    out
+}
+
+use crate::engine::{ApiError, Engine};
+use crate::paths::Paths;
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let code = StatusCode::from_u16(self.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (code, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+type Api = Result<(StatusCode, Json<Value>), ApiError>;
+
+fn ok(v: Value) -> Api {
+    Ok((StatusCode::OK, Json(v)))
+}
+
+fn parse_body(body: &Bytes) -> Result<Value, ApiError> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(json!({}));
+    }
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|e| ApiError(400, format!("invalid JSON body: {e}")))?;
+    if !v.is_object() {
+        return Err(ApiError(400, "JSON body must be an object".into()));
+    }
+    Ok(v)
+}
+
+fn query(raw: Option<String>) -> HashMap<String, String> {
+    raw.unwrap_or_default()
+        .split('&')
+        .filter_map(|kv| {
+            kv.split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+async fn health(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.health())
+}
+
+async fn create_conversation(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    parse_body(&body)?;
+    Ok((StatusCode::CREATED, Json(e.create_conversation()?)))
+}
+
+async fn list_conversations(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.list_conversations()?)
+}
+
+async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    let content = v["content"]
+        .as_str()
+        .ok_or_else(|| ApiError(400, "`content` (string) is required".into()))?;
+    let alias = match &v["alias"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "`alias` must be a string".into())),
+    };
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(e.post_message(&conv, content, alias).await?),
+    ))
+}
+
+async fn tools(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.tools().await?)
+}
+
+async fn models(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.models().await?)
+}
+
+async fn approvals(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.list_approvals().await)
+}
+
+async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.decide_approval(&id, true).await?)
+}
+
+async fn deny(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.decide_approval(&id, false).await?)
+}
+
+async fn memory_search(State(e): State<Arc<Engine>>, RawQuery(raw): RawQuery) -> Api {
+    let q = query(raw)
+        .get("q")
+        .map(|v| percent_decode(v))
+        .unwrap_or_default();
+    ok(e.memory_search(&q).await?)
+}
+
+/// `+` and `%XX` decoding for query values.
+fn percent_decode(v: &str) -> String {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                Some(x) => {
+                    out.push(x);
+                    i += 2;
+                }
+                None => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn get_run(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.get_run(&id)?)
+}
+
+async fn cancel_run(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.cancel_run(&id)?)
+}
+
+/// `GET /v1/events[?conv=…][&run=…]`. Starts with a `: connected` comment so a client knows
+/// it is subscribed before it posts a message.
+async fn events(
+    State(e): State<Arc<Engine>>,
+    RawQuery(raw): RawQuery,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let q = query(raw);
+    let (conv, run) = (q.get("conv").cloned(), q.get("run").cloned());
+    let rx = e.subscribe();
+    let stop = e.shutdown.clone();
+    let hello = stream::once(async { Ok::<_, Infallible>(Event::default().comment("connected")) });
+    let live = stream::unfold((rx, stop), move |(mut rx, stop)| {
+        let (conv, run) = (conv.clone(), run.clone());
+        async move {
+            loop {
+                let got = tokio::select! {
+                    _ = stop.cancelled() => return None,
+                    g = rx.recv() => g,
+                };
+                match got {
+                    Ok(ev) => {
+                        if conv.as_ref().is_some_and(|c| *c != ev.conv)
+                            || run.as_ref().is_some_and(|r| *r != ev.run)
+                        {
+                            continue;
+                        }
+                        let data = serde_json::to_string(&ev.json).unwrap_or_default();
+                        return Some((Ok(Event::default().data(data)), (rx, stop)));
+                    }
+                    Err(RecvError::Lagged(n)) => {
+                        let data = json!({"type": "lagged", "missed": n}).to_string();
+                        return Some((Ok(Event::default().data(data)), (rx, stop)));
+                    }
+                    Err(RecvError::Closed) => return None,
+                }
+            }
+        }
+    });
+    Sse::new(hello.chain(live)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
+}
+
+async fn not_found() -> ApiError {
+    ApiError(404, "no such route".into())
+}
+
+async fn method_not_allowed() -> ApiError {
+    ApiError(405, "method not allowed".into())
+}
+
+pub fn router(engine: Arc<Engine>) -> Router {
+    Router::new()
+        .route("/v1/health", get(health))
+        .route(
+            "/v1/conversations",
+            get(list_conversations).post(create_conversation),
+        )
+        .route("/v1/conversations/{id}/messages", post(post_message))
+        .route("/v1/tools", get(tools))
+        .route("/v1/models", get(models))
+        .route("/v1/approvals", get(approvals))
+        .route("/v1/approvals/{id}/approve", post(approve))
+        .route("/v1/approvals/{id}/deny", post(deny))
+        .route("/v1/memory/search", get(memory_search))
+        .route("/v1/runs/{id}", get(get_run))
+        .route("/v1/runs/{id}/cancel", post(cancel_run))
+        .route("/v1/events", get(events))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .with_state(engine)
+}
+
+pub struct ServeOptions {
+    pub paths: Paths,
+    /// The user's home, used only to refuse a PLANLOOP_HOME inside `~/.exeat`.
+    pub home: Option<PathBuf>,
+}
+
+/// Bind the socket and serve until `shutdown` resolves. Removes the socket on exit.
+pub async fn serve(
+    opts: ServeOptions,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), String> {
+    let paths = opts.paths;
+    if let Some(home) = &opts.home {
+        let exeat = home.join(".exeat");
+        let root = paths
+            .home
+            .canonicalize()
+            .unwrap_or_else(|_| paths.home.clone());
+        if root.starts_with(&exeat)
+            || root.starts_with(exeat.canonicalize().unwrap_or(exeat.clone()))
+        {
+            return Err(format!(
+                "refusing to use {} as PLANLOOP_HOME: it is inside ~/.exeat",
+                paths.home.display()
+            ));
+        }
+    }
+    let sock = paths.socket.clone();
+    if sock.as_os_str().len() >= 104 {
+        return Err(format!(
+            "socket path is too long for a Unix socket ({} bytes): {}; set PLANLOOP_SOCKET",
+            sock.as_os_str().len(),
+            sock.display()
+        ));
+    }
+    let run_dir = paths.socket_dir();
+    let created = !run_dir.exists();
+    std::fs::create_dir_all(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
+    let ours = created
+        || matches!(
+            run_dir.file_name().and_then(|n| n.to_str()),
+            Some("Planloop" | "planloop" | ".run")
+        );
+    if ours {
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("{}: {e}", run_dir.display()))?;
+    } else if let Ok(m) = std::fs::metadata(&run_dir) {
+        if m.permissions().mode() & 0o077 != 0 {
+            eprintln!(
+                "planloopd: warning: {} is readable by others; the socket itself is 0600",
+                run_dir.display()
+            );
+        }
+    }
+    if sock.exists() {
+        if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+            return Err(format!(
+                "another planloopd is already listening on {}",
+                sock.display()
+            ));
+        }
+        std::fs::remove_file(&sock).map_err(|e| format!("remove stale {}: {e}", sock.display()))?;
+    }
+    let engine = Engine::open(paths.clone())?;
+    // Create the socket 0600 from the start: bind under umask 0177 (0666 & !0177 = 0600),
+    // so there is no window where it is open to other users. The chmod below stays as
+    // belt-and-braces. See `with_umask` for why this does not disturb other threads.
+    let bound = with_umask(0o177, || UnixListener::bind(&sock));
+    let listener = bound.map_err(|e| format!("bind {}: {e}", sock.display()))?;
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("{}: {e}", sock.display()))?;
+    let _ = std::fs::write(paths.pid_file(), format!("{}\n", std::process::id()));
+    eprintln!("planloopd: listening on {}", sock.display());
+
+    let e2 = engine.clone();
+    let result = axum::serve(listener, router(engine))
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            e2.shutdown_runs().await;
+        })
+        .await;
+    let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(paths.pid_file());
+    result.map_err(|e| e.to_string())
+}

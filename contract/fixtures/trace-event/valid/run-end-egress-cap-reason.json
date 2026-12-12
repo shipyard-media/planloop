@@ -1,0 +1,11 @@
+{
+ "v": 1,
+ "ts": "2026-12-11T14:30:01.000-08:00",
+ "conv": "conv_01JF8Q",
+ "run": "run_8fa2",
+ "seq": 6,
+ "type": "run.end",
+ "status": "error",
+ "reason": "egress_cap_exceeded:daily_tokens",
+ "totals": {"input_tokens": 0, "output_tokens": 0, "tool_calls": 0, "ms": 120}
+}

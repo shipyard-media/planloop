@@ -1,0 +1,736 @@
+//! Tide-minimal: stream a chat completion from an OpenAI-compatible `/v1/chat/completions`.
+//!
+//! Local aliases: no Authorization header is ever sent, the HTTP client has no TLS, and system
+//! proxies are ignored, so they can only reach plain-http loopback endpoints (Ollama,
+//! mlx_lm.server, LM Studio).
+//!
+//! `via: exeat` aliases (M5): the call goes over the exeat Unix socket to exeat's egress (E1),
+//! with a fixed placeholder credential that exeat swaps for the real key. Planloop never holds
+//! a key. OpenAI and xAI use chat/completions; Anthropic goes through a small Messages adapter.
+
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::Resolved;
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub content: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub estimated: bool,
+    pub ms: u64,
+    pub finish_reason: Option<String>,
+    /// Native OpenAI-style tool calls, in order. Empty when the model just answered.
+    pub tool_calls: Vec<ToolCall>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolCall {
+    /// The function name as the model sent it (`musterbook__memory__search`).
+    pub name: String,
+    /// The arguments as the model sent them: a JSON object as text (may be invalid).
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelError {
+    /// Could not connect at all; the next fallback alias may work.
+    Connect(String),
+    Status(u16, String),
+    Stream(String),
+    Cancelled,
+    /// exeat refused the call (403 `egress_denied`). Never retried.
+    EgressDenied {
+        code: String,
+        message: String,
+    },
+    /// exeat's daily cap is reached (429 `egress_cap_exceeded`). Never retried.
+    CapReached {
+        code: String,
+        limit: String,
+        used: String,
+        resets_at: String,
+        retry_after: Option<String>,
+    },
+    /// exeat could not reach the provider (502 `egress_upstream`).
+    Upstream {
+        code: String,
+        message: String,
+    },
+}
+
+impl ModelError {
+    /// A short machine reason for the trace (`egress_denied:model_not_allowed`).
+    pub fn reason(&self) -> Option<String> {
+        match self {
+            Self::EgressDenied { code, .. } => Some(format!("egress_denied:{code}")),
+            Self::CapReached { code, .. } => Some(format!("egress_cap_exceeded:{code}")),
+            Self::Upstream { code, .. } => Some(format!("egress_upstream:{code}")),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(e) => write!(f, "cannot reach the model server: {e}"),
+            Self::Status(s, b) => write!(f, "model server answered {s}: {b}"),
+            Self::Stream(e) => write!(f, "model stream failed: {e}"),
+            Self::Cancelled => write!(f, "cancelled"),
+            Self::EgressDenied { code, message } => {
+                write!(f, "exeat egress refused the call ({code}): {message}")
+            }
+            Self::CapReached {
+                code,
+                limit,
+                used,
+                resets_at,
+                retry_after,
+            } => {
+                write!(f, "exeat's {code} cap is reached (used {used} of {limit}); it resets at {resets_at}")?;
+                if let Some(r) = retry_after {
+                    write!(f, " (Retry-After {r}s)")?;
+                }
+                write!(f, ". Not retried.")
+            }
+            Self::Upstream { code, message } => write!(
+                f,
+                "exeat could not reach the provider ({code}){}",
+                if message.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {message}")
+                }
+            ),
+        }
+    }
+}
+
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .expect("http client")
+}
+
+const IDLE: Duration = Duration::from_secs(300); // first token from a cold local model can be slow
+
+/// Stream one completion. `on_delta` gets each content fragment as it arrives.
+pub async fn stream_chat(
+    http: &reqwest::Client,
+    target: &Resolved,
+    messages: &[Value],
+    tools: &[Value],
+    cancel: &CancellationToken,
+    mut on_delta: impl FnMut(&str),
+) -> Result<Outcome, ModelError> {
+    if let Some(p) = target.egress.as_deref() {
+        return stream_egress(p, target, messages, tools, cancel, &mut on_delta).await;
+    }
+    let url = format!("{}/chat/completions", target.base_url.trim_end_matches('/'));
+    let started = Instant::now();
+    let mut body = json!({
+        "model": target.model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
+    let mut resp = send(http, &url, &body, cancel).await?;
+    if matches!(resp.status().as_u16(), 400 | 422) {
+        // Some servers reject stream_options. Retry once without it.
+        body.as_object_mut().unwrap().remove("stream_options");
+        resp = send(http, &url, &body, cancel).await?;
+    }
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let text = resp.text().await.unwrap_or_default();
+        let text = planloop_contract::redact_secrets(&text.chars().take(300).collect::<String>());
+        return Err(ModelError::Status(status, text));
+    }
+    let is_json = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+
+    let mut out = Outcome {
+        content: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+        estimated: true,
+        ms: 0,
+        finish_reason: None,
+        tool_calls: Vec::new(),
+    };
+    if is_json {
+        // A server that ignored stream:true.
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| ModelError::Stream(e.to_string()))?;
+        apply_chunk(&v, &mut out, &mut on_delta, true)?;
+    } else {
+        let mut stream = resp.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        'outer: loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => return Err(ModelError::Cancelled),
+                n = tokio::time::timeout(IDLE, stream.next()) => n,
+            };
+            let chunk = match next {
+                Err(_) => {
+                    return Err(ModelError::Stream(format!(
+                        "no data for {}s",
+                        IDLE.as_secs()
+                    )))
+                }
+                Ok(None) => break,
+                Ok(Some(Err(e))) => return Err(ModelError::Stream(e.to_string())),
+                Ok(Some(Ok(c))) => c,
+            };
+            buf.extend_from_slice(&chunk);
+            while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=i).collect();
+                let line = String::from_utf8_lossy(&line);
+                let line = line.trim();
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    break 'outer;
+                }
+                let v: Value = serde_json::from_str(data)
+                    .map_err(|e| ModelError::Stream(format!("bad chunk: {e}")))?;
+                apply_chunk(&v, &mut out, &mut on_delta, false)?;
+            }
+        }
+    }
+    out.tool_calls.retain(|c| !c.name.is_empty());
+    if out.estimated {
+        let prompt_chars: usize = messages
+            .iter()
+            .map(|m| m["content"].as_str().map_or(0, str::len))
+            .sum();
+        out.input_tokens = (prompt_chars / 4) as u64;
+        out.output_tokens = (out.content.len() / 4) as u64;
+    }
+    out.ms = started.elapsed().as_millis() as u64;
+    Ok(out)
+}
+
+async fn send(
+    http: &reqwest::Client,
+    url: &str,
+    body: &Value,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, ModelError> {
+    let req = http.post(url).json(body).send();
+    tokio::select! {
+        _ = cancel.cancelled() => Err(ModelError::Cancelled),
+        r = req => r.map_err(|e| {
+            if e.is_connect() { ModelError::Connect(e.to_string()) } else { ModelError::Stream(e.to_string()) }
+        }),
+    }
+}
+
+fn apply_chunk(
+    v: &Value,
+    out: &mut Outcome,
+    on_delta: &mut impl FnMut(&str),
+    whole: bool,
+) -> Result<(), ModelError> {
+    if let Some(err) = v.get("error") {
+        let msg = err["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        return Err(ModelError::Stream(planloop_contract::redact_secrets(&msg)));
+    }
+    if let Some(choice) = v["choices"].get(0) {
+        let piece = if whole {
+            &choice["message"]["content"]
+        } else {
+            &choice["delta"]["content"]
+        };
+        if let Some(s) = piece.as_str() {
+            if !s.is_empty() {
+                out.content.push_str(s);
+                on_delta(s);
+            }
+        }
+        let calls = if whole {
+            &choice["message"]["tool_calls"]
+        } else {
+            &choice["delta"]["tool_calls"]
+        };
+        for (n, c) in calls.as_array().into_iter().flatten().enumerate() {
+            // Streamed calls arrive in fragments keyed by `index`; a whole message lists them.
+            let i = if whole {
+                n
+            } else {
+                c["index"].as_u64().unwrap_or(n as u64) as usize
+            };
+            while out.tool_calls.len() <= i {
+                out.tool_calls.push(ToolCall::default());
+            }
+            let slot = &mut out.tool_calls[i];
+            if let Some(name) = c["function"]["name"].as_str() {
+                slot.name.push_str(name);
+            }
+            match &c["function"]["arguments"] {
+                Value::String(a) => slot.arguments.push_str(a),
+                Value::Null => {}
+                other => slot.arguments.push_str(&other.to_string()), // some servers send an object
+            }
+        }
+        if let Some(r) = choice["finish_reason"].as_str() {
+            out.finish_reason = Some(r.to_string());
+        }
+    }
+    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+        if let (Some(i), Some(o)) = (u["prompt_tokens"].as_u64(), u["completion_tokens"].as_u64()) {
+            out.input_tokens = i;
+            out.output_tokens = o;
+            out.estimated = false;
+        }
+    }
+    Ok(())
+}
+
+// ---------- M5: frontier models through exeat egress (E1) ----------
+
+/// The exact placeholder exeat expects for each provider. Not a key: exeat swaps in the real
+/// one, and refuses anything else with `403 bad_credential`.
+pub fn egress_headers(provider: &str) -> Vec<(&'static str, String)> {
+    let mut h = vec![("x-exeat-client", "planloopd".to_string())];
+    match provider {
+        "anthropic" => {
+            h.push(("x-api-key", "exeat-egress-anthropic-placeholder".into()));
+            h.push(("anthropic-version", "2023-06-01".into()));
+        }
+        "openai" => h.push((
+            "Authorization",
+            "Bearer exeat-egress-openai-placeholder".into(),
+        )),
+        "xai" => h.push((
+            "Authorization",
+            "Bearer exeat-egress-xai-placeholder".into(),
+        )),
+        _ => {}
+    }
+    h
+}
+
+/// The egress path for a chat call. Anthropic has no chat/completions route at exeat, so it
+/// goes to Messages through the adapter below.
+pub fn egress_path(provider: &str) -> String {
+    match provider {
+        "anthropic" => "/v1/egress/anthropic/v1/messages".into(),
+        p => format!("/v1/egress/{p}/v1/chat/completions"),
+    }
+}
+
+/// Map exeat's own egress errors; anything else is the upstream's answer, passed through.
+fn egress_error(status: u16, text: &str, retry_after: Option<String>) -> ModelError {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let e = &v["error"];
+    let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
+    match (status, e["type"].as_str()) {
+        (403, Some("egress_denied")) => ModelError::EgressDenied {
+            code: s("code"),
+            message: planloop_contract::redact_secrets(&s("message")),
+        },
+        (429, Some("egress_cap_exceeded")) => ModelError::CapReached {
+            code: s("code"),
+            limit: e["limit"].to_string(),
+            used: e["used"].to_string(),
+            resets_at: s("resets_at"),
+            retry_after,
+        },
+        (_, Some("egress_upstream")) => ModelError::Upstream {
+            code: s("code"),
+            message: planloop_contract::redact_secrets(&s("message")),
+        },
+        _ => ModelError::Status(
+            status,
+            planloop_contract::redact_secrets(&text.chars().take(300).collect::<String>()),
+        ),
+    }
+}
+
+/// OpenAI-style messages and tools to an Anthropic Messages request body.
+pub fn to_anthropic(model: &str, messages: &[Value], tools: &[Value]) -> Value {
+    let mut system: Vec<String> = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
+    let mut push = |role: &str, blocks: Vec<Value>| {
+        if blocks.is_empty() {
+            return;
+        }
+        if let Some(last) = out.last_mut().filter(|m| m["role"] == role) {
+            last["content"].as_array_mut().unwrap().extend(blocks);
+        } else {
+            out.push(json!({"role": role, "content": blocks}));
+        }
+    };
+    for m in messages {
+        let text = m["content"].as_str().unwrap_or("");
+        match m["role"].as_str() {
+            Some("system") => system.push(text.to_string()),
+            Some("user") => push(
+                "user",
+                if text.is_empty() {
+                    vec![]
+                } else {
+                    vec![json!({"type": "text", "text": text})]
+                },
+            ),
+            Some("assistant") => {
+                let mut blocks = Vec::new();
+                if !text.trim().is_empty() {
+                    blocks.push(json!({"type": "text", "text": text}));
+                }
+                for c in m["tool_calls"].as_array().into_iter().flatten() {
+                    let input: Value = c["function"]["arguments"]
+                        .as_str()
+                        .and_then(|a| serde_json::from_str(a).ok())
+                        .filter(|v: &Value| v.is_object())
+                        .unwrap_or_else(|| json!({}));
+                    blocks.push(json!({"type": "tool_use", "id": c["id"], "name": c["function"]["name"], "input": input}));
+                }
+                push("assistant", blocks);
+            }
+            Some("tool") => push(
+                "user",
+                vec![
+                    json!({"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": text}),
+                ],
+            ),
+            _ => {}
+        }
+    }
+    let mut body = json!({"model": model, "max_tokens": ANTHROPIC_MAX_TOKENS, "messages": out, "stream": true});
+    if !system.is_empty() {
+        body["system"] = json!(system.join("\n\n"));
+    }
+    if !tools.is_empty() {
+        body["tools"] = json!(tools
+            .iter()
+            .map(|t| json!({
+                "name": t["function"]["name"],
+                "description": t["function"]["description"],
+                "input_schema": t["function"]["parameters"],
+            }))
+            .collect::<Vec<_>>());
+    }
+    body
+}
+
+const ANTHROPIC_MAX_TOKENS: u64 = 4096;
+
+/// One Anthropic Messages stream event.
+fn apply_anthropic(
+    v: &Value,
+    out: &mut Outcome,
+    blocks: &mut std::collections::HashMap<u64, usize>,
+    on_delta: &mut impl FnMut(&str),
+) -> Result<(), ModelError> {
+    match v["type"].as_str() {
+        Some("message_start") => {
+            let u = &v["message"]["usage"];
+            if let Some(i) = u["input_tokens"].as_u64() {
+                // exeat counts cache-creation and cache-read tokens as input, so do the same:
+                // the trace totals then agree with exeat's daily caps.
+                out.input_tokens = i
+                    + u["cache_creation_input_tokens"].as_u64().unwrap_or(0)
+                    + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                out.estimated = false;
+            }
+            if let Some(o) = u["output_tokens"].as_u64() {
+                out.output_tokens = o;
+            }
+        }
+        Some("content_block_start") => {
+            let b = &v["content_block"];
+            if b["type"] == "tool_use" {
+                out.tool_calls.push(ToolCall {
+                    name: b["name"].as_str().unwrap_or("").to_string(),
+                    arguments: String::new(),
+                });
+                blocks.insert(v["index"].as_u64().unwrap_or(0), out.tool_calls.len() - 1);
+            } else if let Some(t) = b["text"].as_str().filter(|t| !t.is_empty()) {
+                out.content.push_str(t);
+                on_delta(t);
+            }
+        }
+        Some("content_block_delta") => {
+            let d = &v["delta"];
+            match d["type"].as_str() {
+                Some("text_delta") => {
+                    if let Some(t) = d["text"].as_str().filter(|t| !t.is_empty()) {
+                        out.content.push_str(t);
+                        on_delta(t);
+                    }
+                }
+                Some("input_json_delta") => {
+                    if let Some(i) = blocks.get(&v["index"].as_u64().unwrap_or(0)) {
+                        out.tool_calls[*i]
+                            .arguments
+                            .push_str(d["partial_json"].as_str().unwrap_or(""));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some("message_delta") => {
+            if let Some(r) = v["delta"]["stop_reason"].as_str() {
+                out.finish_reason = Some(r.to_string());
+            }
+            if let Some(o) = v["usage"]["output_tokens"].as_u64() {
+                out.output_tokens = o;
+                out.estimated = false;
+            }
+        }
+        Some("error") => {
+            let msg = v["error"]["message"].as_str().unwrap_or("unknown error");
+            return Err(ModelError::Stream(planloop_contract::redact_secrets(msg)));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Stream one completion through exeat's egress over the exeat socket. 403 and 429 are
+/// never retried; a socket that does not answer is `Connect`, so a fallback alias may run.
+async fn stream_egress(
+    provider: &str,
+    target: &Resolved,
+    messages: &[Value],
+    tools: &[Value],
+    cancel: &CancellationToken,
+    on_delta: &mut impl FnMut(&str),
+) -> Result<Outcome, ModelError> {
+    let started = Instant::now();
+    let client = crate::exeat::Client::from_env()
+        .ok_or_else(|| ModelError::Connect("no HOME and no EXEAT_SOCKET".into()))?;
+    let anthropic = provider == "anthropic";
+    let body = if anthropic {
+        to_anthropic(&target.model, messages, tools)
+    } else {
+        let mut b = json!({"model": target.model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}});
+        if !tools.is_empty() {
+            b["tools"] = json!(tools);
+        }
+        b
+    };
+    let headers = egress_headers(provider);
+    let path = egress_path(provider);
+    let mut resp = tokio::select! {
+        _ = cancel.cancelled() => return Err(ModelError::Cancelled),
+        r = client.stream("POST", &path, &headers, &body) => r.map_err(ModelError::Connect)?,
+    };
+    if !(200..300).contains(&resp.status) {
+        let (status, retry) = (resp.status, resp.retry_after.clone());
+        let text = resp.text().await;
+        return Err(egress_error(status, &text, retry));
+    }
+    let mut out = Outcome {
+        content: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+        estimated: true,
+        ms: 0,
+        finish_reason: None,
+        tool_calls: Vec::new(),
+    };
+    let mut blocks = std::collections::HashMap::new();
+    if resp.content_type.starts_with("application/json") {
+        let text = resp.text().await;
+        let v: Value =
+            serde_json::from_str(&text).map_err(|e| ModelError::Stream(e.to_string()))?;
+        if anthropic {
+            // a whole Messages response
+            for (i, b) in v["content"].as_array().into_iter().flatten().enumerate() {
+                apply_anthropic(
+                    &json!({"type": "content_block_start", "index": i, "content_block": b}),
+                    &mut out,
+                    &mut blocks,
+                    on_delta,
+                )?;
+                if b["type"] == "tool_use" {
+                    out.tool_calls.last_mut().unwrap().arguments = b["input"].to_string();
+                }
+            }
+            apply_anthropic(
+                &json!({"type": "message_start", "message": {"usage": v["usage"]}}),
+                &mut out,
+                &mut blocks,
+                on_delta,
+            )?;
+        } else {
+            apply_chunk(&v, &mut out, on_delta, true)?;
+        }
+    } else {
+        let mut buf: Vec<u8> = Vec::new();
+        'outer: loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => return Err(ModelError::Cancelled),
+                n = tokio::time::timeout(IDLE, resp.next()) => n,
+            };
+            let chunk = match next {
+                Err(_) => {
+                    return Err(ModelError::Stream(format!(
+                        "no data for {}s",
+                        IDLE.as_secs()
+                    )))
+                }
+                Ok(None) => break,
+                Ok(Some(Err(e))) => return Err(ModelError::Stream(e)),
+                Ok(Some(Ok(c))) => c,
+            };
+            buf.extend_from_slice(&chunk);
+            while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=i).collect();
+                let line = String::from_utf8_lossy(&line);
+                let Some(data) = line.trim().strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    break 'outer;
+                }
+                let v: Value = serde_json::from_str(data)
+                    .map_err(|e| ModelError::Stream(format!("bad chunk: {e}")))?;
+                if anthropic {
+                    apply_anthropic(&v, &mut out, &mut blocks, on_delta)?;
+                    if v["type"] == "message_stop" {
+                        break 'outer;
+                    }
+                } else {
+                    apply_chunk(&v, &mut out, on_delta, false)?;
+                }
+            }
+        }
+    }
+    out.tool_calls.retain(|c| !c.name.is_empty());
+    if out.estimated {
+        let prompt_chars: usize = messages
+            .iter()
+            .map(|m| m["content"].as_str().map_or(0, str::len))
+            .sum();
+        out.input_tokens = (prompt_chars / 4) as u64;
+        out.output_tokens = (out.content.len() / 4) as u64;
+    }
+    out.ms = started.elapsed().as_millis() as u64;
+    Ok(out)
+}
+
+/// `GET /v1/egress/{provider}/v1/models` through exeat: the provider's model list, as is.
+pub async fn egress_models(provider: &str) -> Result<Value, String> {
+    let client = crate::exeat::Client::from_env().ok_or("no HOME and no EXEAT_SOCKET")?;
+    let mut s = client
+        .stream(
+            "GET",
+            &format!("/v1/egress/{provider}/v1/models"),
+            &egress_headers(provider),
+            &json!({}),
+        )
+        .await?;
+    let status = s.status;
+    let retry = s.retry_after.take();
+    let text = s.text().await;
+    if !(200..300).contains(&status) {
+        return Err(egress_error(status, &text, retry).to_string());
+    }
+    serde_json::from_str(&text).map_err(|e| format!("bad model list: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anthropic_adapter_shapes_system_tools_and_results() {
+        let msgs = vec![
+            json!({"role":"system","content":"be brief"}),
+            json!({"role":"user","content":"hi"}),
+            json!({"role":"assistant","content":"","tool_calls":[{"id":"tc_1","type":"function","function":{"name":"musterbook__memory__search","arguments":"{\"query\":\"surf\"}"}}]}),
+            json!({"role":"tool","tool_call_id":"tc_1","content":"found"}),
+        ];
+        let tools = vec![
+            json!({"type":"function","function":{"name":"musterbook__memory__search","description":"d","parameters":{"type":"object"}}}),
+        ];
+        let b = to_anthropic("claude-x", &msgs, &tools);
+        assert_eq!(b["system"], "be brief");
+        assert_eq!(
+            b["messages"][0],
+            json!({"role":"user","content":[{"type":"text","text":"hi"}]})
+        );
+        assert_eq!(
+            b["messages"][1]["content"][0],
+            json!({"type":"tool_use","id":"tc_1","name":"musterbook__memory__search","input":{"query":"surf"}})
+        );
+        assert_eq!(
+            b["messages"][2]["content"][0],
+            json!({"type":"tool_result","tool_use_id":"tc_1","content":"found"})
+        );
+        assert_eq!(b["tools"][0]["input_schema"], json!({"type":"object"}));
+        assert_eq!(b["stream"], true);
+        assert!(b["max_tokens"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn anthropic_cache_tokens_count_as_input_like_exeat() {
+        let mut out = Outcome {
+            content: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated: true,
+            ms: 0,
+            finish_reason: None,
+            tool_calls: vec![],
+        };
+        let mut blocks = std::collections::HashMap::new();
+        let ev = json!({"type": "message_start", "message": {"usage": {"input_tokens": 10, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 5, "output_tokens": 1}}});
+        apply_anthropic(&ev, &mut out, &mut blocks, &mut |_| {}).unwrap();
+        assert_eq!(out.input_tokens, 18);
+    }
+
+    #[test]
+    fn egress_errors_are_classified() {
+        let d = egress_error(
+            403,
+            r#"{"error":{"type":"egress_denied","code":"model_not_allowed","message":"no"}}"#,
+            None,
+        );
+        assert!(matches!(&d, ModelError::EgressDenied { code, .. } if code == "model_not_allowed"));
+        assert_eq!(
+            d.reason().as_deref(),
+            Some("egress_denied:model_not_allowed")
+        );
+        let c = egress_error(
+            429,
+            r#"{"error":{"type":"egress_cap_exceeded","code":"daily_cost","limit":5,"used":5.2,"resets_at":"2026-12-12T08:00:00Z"}}"#,
+            Some("3600".into()),
+        );
+        assert!(c.to_string().contains("2026-12-12T08:00:00Z"), "{c}");
+        let u = egress_error(
+            429,
+            r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+            None,
+        );
+        assert!(
+            matches!(u, ModelError::Status(429, _)),
+            "upstream errors pass through"
+        );
+    }
+}

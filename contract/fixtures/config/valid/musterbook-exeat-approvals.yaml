@@ -1,0 +1,18 @@
+schema: 1
+models:
+  default: local/coder
+  aliases:
+    local/coder: { base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b" }
+tools:
+  mcp_servers:
+    musterbook:  { command: "musterbook", args: ["mcp"], trust: host }
+    hashmark: { command: "hashmark", args: ["mcp"], trust: host }
+  approvals:
+    musterbook.memory.write: ask
+    hashmark.*: allow
+    exeat.run: ask
+  max_steps: 25
+  approval_timeout_secs: 300
+exeat:
+  projects: ["/Users/me/code/app"]
+  max_minutes: 60

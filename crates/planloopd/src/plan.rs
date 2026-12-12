@@ -1,0 +1,246 @@
+//! Plan files: `plans/<date>-<slug>.md`, one per conversation in M2.
+//!
+//! Planloop owns the front matter and step ids. A person may tick boxes, add or reword steps,
+//! and Planloop re-reads the file before every model call. Every write is load, change,
+//! validate, then an atomic rename, retried if the file changed underneath.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+use planloop_contract::{
+    parse_front_matter, parse_plan_steps, validate_front_matter, FrontMatterKind, PlanStep,
+};
+use serde_yaml_ng::{Mapping, Value as Yaml};
+
+use crate::paths::Paths;
+use crate::util::{atomic_write, new_id, now_ts, one_line, slugify};
+
+#[derive(Debug, Clone)]
+pub struct PlanDoc {
+    pub path: PathBuf,
+    pub rel: String,
+    pub front: Mapping,
+    pub body: String,
+}
+
+fn stamp(p: &PathBuf) -> Option<(SystemTime, u64)> {
+    fs::metadata(p)
+        .ok()
+        .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
+}
+
+impl PlanDoc {
+    pub fn load(paths: &Paths, rel: &str) -> Result<Self, String> {
+        let path = paths.home.join(rel);
+        let text = fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
+        let problems = validate_front_matter(FrontMatterKind::Plan, &text);
+        if !problems.is_empty() {
+            return Err(format!("{rel}: {}", problems.join("; ")));
+        }
+        let (fm, body) = parse_front_matter(&text).map_err(|e| format!("{rel}: {e}"))?;
+        let front = match serde_yaml_ng::to_value(&fm).map_err(|e| e.to_string())? {
+            Yaml::Mapping(m) => m,
+            _ => return Err(format!("{rel}: front matter is not a mapping")),
+        };
+        Ok(Self {
+            path,
+            rel: rel.to_string(),
+            front,
+            body: body.to_string(),
+        })
+    }
+
+    /// Create a new plan for a conversation. The file name is unique under `plans/`.
+    pub fn create(
+        paths: &Paths,
+        conv: &str,
+        run: &str,
+        first_message: &str,
+    ) -> Result<Self, String> {
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let slug = slugify(first_message);
+        let dir = paths.plans();
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut n = 1;
+        let path = loop {
+            let name = if n == 1 {
+                format!("{date}-{slug}.md")
+            } else {
+                format!("{date}-{slug}-{n}.md")
+            };
+            let p = dir.join(name);
+            if !p.exists() {
+                break p;
+            }
+            n += 1;
+        };
+        let title = one_line(first_message, 72);
+        let now = now_ts();
+        let mut front = Mapping::new();
+        for (k, v) in [
+            ("schema", Yaml::from(1)),
+            ("id", Yaml::from(new_id("plan_"))),
+            ("status", Yaml::from("active")),
+            ("conv", Yaml::from(conv)),
+            ("owner", Yaml::from("planloop")),
+            ("run", Yaml::from(run)),
+            ("title", Yaml::from(title.clone())),
+            ("created", Yaml::from(now.clone())),
+            ("updated", Yaml::from(now)),
+        ] {
+            front.insert(Yaml::from(k), v);
+        }
+        let body = format!(
+            "# {}\n\nPlanloop keeps this plan. Tick a box, add a step, or reword one; Planloop reads your edits before it answers.\n\n",
+            if title.is_empty() { "Chat".to_string() } else { title }
+        );
+        let doc = Self {
+            rel: paths.rel(&path),
+            path,
+            front,
+            body,
+        };
+        doc.save()?;
+        Ok(doc)
+    }
+
+    pub fn render(&self) -> Result<String, String> {
+        let yaml = serde_yaml_ng::to_string(&self.front).map_err(|e| e.to_string())?;
+        Ok(format!("---\n{yaml}---\n{}", self.body))
+    }
+
+    /// Validate, then write atomically. Never writes a plan the contract would reject.
+    pub fn save(&self) -> Result<(), String> {
+        let text = self.render()?;
+        let problems = validate_front_matter(FrontMatterKind::Plan, &text);
+        if !problems.is_empty() {
+            return Err(format!(
+                "refusing to write invalid plan {}: {}",
+                self.rel,
+                problems.join("; ")
+            ));
+        }
+        atomic_write(&self.path, text.as_bytes()).map_err(|e| format!("{}: {e}", self.rel))
+    }
+
+    pub fn set(&mut self, key: &str, value: impl Into<Yaml>) {
+        self.front.insert(Yaml::from(key), value.into());
+    }
+
+    pub fn steps(&self) -> Vec<PlanStep> {
+        parse_plan_steps(&self.body)
+    }
+
+    pub fn next_step_id(&self) -> String {
+        let max = self
+            .steps()
+            .iter()
+            .filter_map(|s| s.id.as_deref()?.strip_prefix('s')?.parse::<u32>().ok())
+            .max()
+            .unwrap_or(0);
+        format!("s{}", max + 1)
+    }
+
+    /// Insert a step after the last task-list item, or at the end.
+    pub fn add_step(&mut self, text: &str, id: &str) {
+        let text = one_line(text, 100)
+            .replace("<!--", "&lt;!--")
+            .replace("-->", "--&gt;");
+        let item = format!("- [ ] {text} <!-- step:{id} -->");
+        let mut lines: Vec<String> = self.body.lines().map(str::to_string).collect();
+        match self.steps().last() {
+            Some(last) => lines.insert(last.line, item),
+            None => {
+                while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                    lines.pop();
+                }
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                lines.push(item);
+            }
+        }
+        self.body = lines.join("\n") + "\n";
+    }
+
+    /// Tick the step with this id. Returns false if a person removed it.
+    pub fn tick(&mut self, id: &str) -> bool {
+        let marker = format!("<!-- step:{id} -->");
+        let mut hit = false;
+        let lines: Vec<String> = self
+            .body
+            .lines()
+            .map(|l| {
+                if !hit && l.contains(&marker) && l.contains("- [ ]") {
+                    hit = true;
+                    l.replacen("- [ ]", "- [x]", 1)
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        if hit {
+            self.body = lines.join("\n") + "\n";
+        }
+        hit || self.body.contains(&marker)
+    }
+}
+
+/// Load, change, save; retry if a person saved the file between our read and our rename.
+pub fn update(paths: &Paths, rel: &str, f: impl Fn(&mut PlanDoc)) -> Result<PlanDoc, String> {
+    for _ in 0..5 {
+        let mut doc = PlanDoc::load(paths, rel)?;
+        let before = stamp(&doc.path);
+        f(&mut doc);
+        doc.set("updated", now_ts());
+        if stamp(&doc.path) != before {
+            continue;
+        }
+        doc.save()?;
+        return Ok(doc);
+    }
+    Err(format!(
+        "{rel} kept changing while Planloop tried to update it"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_add_tick_and_keep_human_edits() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        let doc =
+            PlanDoc::create(&paths, "conv_01ABCD", "run_01ABCD", "Fix the billing test").unwrap();
+        assert!(doc.rel.starts_with("plans/") && doc.rel.ends_with("-fix-the-billing-test.md"));
+        let doc = update(&paths, &doc.rel, |p| {
+            let id = p.next_step_id();
+            p.add_step("Fix the billing test", &id);
+        })
+        .unwrap();
+        // A person adds a step by hand.
+        let text = fs::read_to_string(&doc.path).unwrap() + "- [ ] a human step\n";
+        fs::write(&doc.path, text).unwrap();
+        let doc = update(&paths, &doc.rel, |p| {
+            p.tick("s1");
+            let id = p.next_step_id();
+            p.add_step("second <!-- sneaky -->", &id);
+        })
+        .unwrap();
+        let text = fs::read_to_string(&doc.path).unwrap();
+        assert!(
+            text.contains("- [x] Fix the billing test <!-- step:s1 -->"),
+            "{text}"
+        );
+        assert!(text.contains("- [ ] a human step"), "{text}");
+        assert!(text.contains("<!-- step:s2 -->"));
+        assert!(validate_front_matter(FrontMatterKind::Plan, &text).is_empty());
+        // Second create with the same title gets a new name.
+        let again =
+            PlanDoc::create(&paths, "conv_01ABCE", "run_01ABCE", "Fix the billing test").unwrap();
+        assert!(again.rel.ends_with("-fix-the-billing-test-2.md"));
+    }
+}

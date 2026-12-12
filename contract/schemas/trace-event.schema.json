@@ -1,0 +1,503 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:planloop:schema:1:trace-event",
+  "title": "Wake trace event (one line of sessions/<conv_id>/trace.jsonl)",
+  "description": "Envelope fields v, ts, conv, run, seq, type and the event type list are from the contract page. Per-type required fields are PROPOSED where the page only lists topics. Readers ignore unknown fields and treat unknown types as opaque, so unknown types validate against the envelope alone. Memory events carry the root-relative path, the mem_ id and Musterbook's sha256 hash (agreed with Musterbook, Dec 11).",
+  "type": "object",
+  "required": [
+    "v",
+    "ts",
+    "conv",
+    "run",
+    "seq",
+    "type"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "ts": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/timestamp"
+    },
+    "conv": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/convId"
+    },
+    "run": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/runId"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "PROPOSED: strictly increasing by 1 within one trace.jsonl (per conversation)."
+    },
+    "type": {
+      "type": "string",
+      "pattern": "^[a-z][a-z_]*(\\.[a-z_]+)*$"
+    }
+  },
+  "propertyNames": {
+    "not": {
+      "enum": [
+        "authorization",
+        "Authorization",
+        "api_key",
+        "apikey",
+        "x-api-key",
+        "headers",
+        "secret_value",
+        "password",
+        "token"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "run.start"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "alias",
+          "plan"
+        ],
+        "properties": {
+          "alias": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias"
+          },
+          "plan": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/relPath"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "run.end"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "enum": [
+              "success",
+              "error",
+              "cancelled"
+            ]
+          },
+          "totals": {
+            "type": "object",
+            "properties": {
+              "input_tokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "output_tokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "tool_calls": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "ms": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "message"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "role",
+          "content"
+        ],
+        "properties": {
+          "role": {
+            "enum": [
+              "user",
+              "assistant",
+              "system"
+            ]
+          },
+          "content": {
+            "type": "string"
+          },
+          "memory": {
+            "type": "array",
+            "items": {
+              "$ref": "urn:planloop:schema:1:common#/$defs/memId"
+            },
+            "description": "Memory ids used for this message."
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "model.request"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "alias",
+          "model"
+        ],
+        "properties": {
+          "alias": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias"
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Resolved upstream model name."
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "model.response"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "alias",
+          "model",
+          "input_tokens",
+          "output_tokens",
+          "ms"
+        ],
+        "properties": {
+          "alias": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias"
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "input_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ms": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "tool.call"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "tc",
+          "tool",
+          "args"
+        ],
+        "properties": {
+          "tc": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
+          },
+          "tool": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/toolCall"
+          },
+          "args": {
+            "type": "object",
+            "description": "Redacted by the same rules as exeat before writing."
+          },
+          "sandbox": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/sandboxId"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "tool.result"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "tc",
+          "ok",
+          "ms",
+          "summary"
+        ],
+        "properties": {
+          "tc": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "summary": {
+            "type": "string"
+          },
+          "sandbox": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/sandboxId"
+          },
+          "exit_code": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "approval.requested"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "approval",
+          "label"
+        ],
+        "properties": {
+          "approval": {
+            "anyOf": [
+              {
+                "$ref": "urn:planloop:schema:1:common#/$defs/approvalId"
+              },
+              {
+                "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
+              }
+            ],
+            "description": "exeat's ap_ id for approvals exeat raises; for a host tool marked ask in config.yaml, the tc_ id of the call it gates (PROPOSED, M4)."
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "tc": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
+          },
+          "tool": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/toolCall"
+          },
+          "sandbox": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/sandboxId"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "approval.resolved"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "approval",
+          "state"
+        ],
+        "properties": {
+          "approval": {
+            "anyOf": [
+              {
+                "$ref": "urn:planloop:schema:1:common#/$defs/approvalId"
+              },
+              {
+                "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
+              }
+            ],
+            "description": "exeat's ap_ id for approvals exeat raises; for a host tool marked ask in config.yaml, the tc_ id of the call it gates (PROPOSED, M4)."
+          },
+          "state": {
+            "enum": [
+              "approved",
+              "denied",
+              "expired"
+            ]
+          },
+          "by": {
+            "type": "string",
+            "description": "Who decided, as exeat reports it."
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "memory.read"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "path",
+          "mem"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/relPath"
+          },
+          "mem": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/memId"
+          },
+          "hash": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/sha256"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "memory.write"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "path",
+          "mem",
+          "hash"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/relPath"
+          },
+          "mem": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/memId"
+          },
+          "hash": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/sha256"
+          },
+          "op": {
+            "enum": [
+              "write",
+              "append"
+            ],
+            "description": "Musterbook's memory.append maps to memory.write with op: append."
+          },
+          "source": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/source"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "file.change"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "path"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "hash"
+            ]
+          },
+          {
+            "required": [
+              "mem"
+            ]
+          }
+        ],
+        "properties": {
+          "path": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/relPath"
+          },
+          "hash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16,128}$"
+          }
+        }
+      }
+    }
+  ]
+}

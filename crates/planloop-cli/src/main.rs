@@ -1,0 +1,256 @@
+//! `planloop`: chat with planloopd, inspect it, write a starter config, validate contract files.
+
+use std::io::{BufRead, Write};
+use std::process::ExitCode;
+
+use planloop_client::{default_socket, Client};
+use planloop_contract::paths::Paths;
+use planloop_contract::{
+    validate_config_yaml, validate_front_matter, validate_trace_event, validate_trace_replay,
+    FrontMatterKind,
+};
+
+const USAGE: &str = "usage:
+  planloop chat [--conv ID] [--alias NAME] [MESSAGE...]   one message, or a prompt loop without MESSAGE
+  planloop health | conversations | tools | run RUN_ID | cancel RUN_ID
+  planloop models                                          aliases, which are usable now, and exeat egress model lists
+  planloop approvals                                       what is waiting for you (Planloop tools and exeat)
+  planloop approve ID | deny ID                            answer one: tc_… (a Planloop tool) or ap_… (passed to exeat)
+  planloop memory QUERY...                                 search memory through the configured memory server (Musterbook)
+  planloop init [--force]                                  write $PLANLOOP_HOME/config.yaml for Ollama, mlx_lm.server and LM Studio
+  planloop paths                                           where everything lives
+  planloop validate <trace|trace-event|plan|session-summary|config> FILE
+env: PLANLOOP_HOME (default ~/Planloop), PLANLOOP_SOCKET, PLANLOOP_CACHE";
+
+pub const DEFAULT_CONFIG: &str = r#"# Planloop model aliases. Never put keys here: frontier models go through exeat's egress, which holds them.
+schema: 1
+models:
+  default: local/coder
+  aliases:
+    # Ollama: `ollama serve`, then `ollama pull <model>`
+    local/coder: { base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b" }
+    # mlx_lm.server: `mlx_lm.server --model <repo> --port 8080`
+    local/fast:  { base_url: "http://127.0.0.1:8080/v1",  model: "mlx-community/Qwen2.5-7B-Instruct-4bit" }
+    # LM Studio: Developer tab, Start Server (port 1234); use the model id it shows
+    local/chat:  { base_url: "http://127.0.0.1:1234/v1",  model: "qwen2.5-7b-instruct" }
+    # Frontier models through exeat (needs exeat with egress for that provider; see `planloop models`):
+    # frontier/claude: { via: exeat, provider: anthropic, model: "claude-sonnet-4-5" }
+    # frontier/gpt:    { via: exeat, provider: openai,    model: "gpt-5" }
+    # frontier/grok:   { via: exeat, provider: xai,       model: "grok-4" }
+  fallback: []
+# Tools (optional). planloopd starts `trust: host` MCP servers itself, per run.
+# Memory writes always wait for you: `planloop approve tc_…` or `planloop deny tc_…`.
+# tools:
+#   mcp_servers:
+#     musterbook:  { command: "musterbook", args: ["mcp"], trust: host }
+#     hashmark: { command: "hashmark", args: ["mcp"], trust: host }   # DMG/Homebrew builds
+#   approvals: { "musterbook.memory.write": ask }   # allow | ask | deny; memory writes are always at least ask
+#   max_steps: 25
+#   approval_timeout_secs: 300
+# Sandboxed work through exeat (socket ~/.exeat/exeat.sock or $EXEAT_SOCKET). No projects, no exeat.run tool.
+# exeat:
+#   projects: ["/Users/you/code/app"]
+"#;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let client = Client::new(default_socket());
+    let r = match a.as_slice() {
+        ["validate", kind, path] => return validate(kind, path),
+        ["chat", rest @ ..] => chat(&client, rest),
+        ["health"] => print(client.call("GET", "/v1/health", None)),
+        ["tools"] => print(client.call("GET", "/v1/tools", None)),
+        ["paths"] => {
+            let p = Paths::from_env();
+            println!(
+                "home    {}\nconfig  {}\nsocket  {}\nindex   {}",
+                p.home.display(),
+                p.config().display(),
+                p.socket.display(),
+                p.index().display()
+            );
+            Ok(())
+        }
+        ["conversations"] => print(client.call("GET", "/v1/conversations", None)),
+        ["run", id] => print(client.call("GET", &format!("/v1/runs/{id}"), None)),
+        ["cancel", id] => print(client.call("POST", &format!("/v1/runs/{id}/cancel"), None)),
+        ["models"] => print(client.call("GET", "/v1/models", None)),
+        ["approvals"] => print(client.call("GET", "/v1/approvals", None)),
+        ["approve", id] => print(client.call("POST", &format!("/v1/approvals/{id}/approve"), None)),
+        ["deny", id] => print(client.call("POST", &format!("/v1/approvals/{id}/deny"), None)),
+        ["memory", q @ ..] if !q.is_empty() => print(client.call(
+            "GET",
+            &format!("/v1/memory/search?q={}", encode(&q.join(" "))),
+            None,
+        )),
+        ["init", rest @ ..] => init(rest.contains(&"--force")),
+        _ => Err(USAGE.to_string()),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("planloop: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Percent-encode a query value.
+fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn print(v: Result<serde_json::Value, String>) -> Result<(), String> {
+    println!("{}", serde_json::to_string_pretty(&v?).unwrap());
+    Ok(())
+}
+
+fn init(force: bool) -> Result<(), String> {
+    let paths = Paths::from_env();
+    let root = paths.home.clone();
+    let path = paths.config();
+    if path.exists() && !force {
+        return Err(format!(
+            "{} exists; use --force to replace it",
+            path.display()
+        ));
+    }
+    assert!(
+        validate_config_yaml(DEFAULT_CONFIG).is_empty(),
+        "default config must validate"
+    );
+    for d in ["plans", "sessions"] {
+        std::fs::create_dir_all(root.join(d)).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, DEFAULT_CONFIG).map_err(|e| e.to_string())?;
+    println!(
+        "wrote {}. Edit the model names to ones you have pulled.",
+        path.display()
+    );
+    Ok(())
+}
+
+fn chat(client: &Client, rest: &[&str]) -> Result<(), String> {
+    let (mut conv, mut alias, mut words) = (None::<String>, None::<String>, Vec::new());
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--conv" => conv = it.next().map(|s| s.to_string()),
+            "--alias" => alias = it.next().map(|s| s.to_string()),
+            w => words.push(w),
+        }
+    }
+    let send = |conv: Option<&str>, text: &str| -> Result<String, String> {
+        let mut out = std::io::stdout();
+        let r = client.chat_with_events(
+            conv,
+            alias.as_deref(),
+            text,
+            |t| {
+                let _ = out.write_all(t.as_bytes());
+                let _ = out.flush();
+            },
+            |ev| match ev["type"].as_str() {
+                Some("tool") if ev["state"] == "started" => eprintln!("\n[tool] {} …", ev["tool"].as_str().unwrap_or("?")),
+                Some("tool") if ev["state"] == "finished" => {
+                    let mark = if ev["ok"] == true { "ok" } else { "failed" };
+                    eprintln!("[tool] {} {mark}: {}", ev["tool"].as_str().unwrap_or("?"), ev["summary"].as_str().unwrap_or(""))
+                }
+                Some("approval") if ev["approval"]["state"] == "pending" => {
+                    let a = &ev["approval"];
+                    let id = a["id"].as_str().unwrap_or("?");
+                    eprintln!(
+                        "[approval needed] {}\n  in another terminal: planloop approve {id}   or   planloop deny {id}",
+                        a["label"].as_str().unwrap_or("?")
+                    );
+                }
+                Some("approval") => eprintln!("[approval] {} {}", ev["approval"]["id"].as_str().unwrap_or("?"), ev["approval"]["state"].as_str().unwrap_or("")),
+                _ => {}
+            },
+        )?;
+        println!();
+        match r.state.as_str() {
+            "success" => {}
+            "cancelled" => eprintln!("(cancelled)"),
+            _ => eprintln!(
+                "(run {} ended: {})",
+                r.run,
+                r.error.as_deref().unwrap_or(&r.state)
+            ),
+        }
+        if conv.is_none() {
+            eprintln!("(conversation {}, plan {})", r.conv, r.plan);
+        }
+        Ok(r.conv)
+    };
+    if !words.is_empty() {
+        send(conv.as_deref(), &words.join(" "))?;
+        return Ok(());
+    }
+    let stdin = std::io::stdin();
+    loop {
+        eprint!("› ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        if stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            return Ok(());
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "/exit" || line == "/quit" {
+            return Ok(());
+        }
+        conv = Some(send(conv.as_deref(), line)?);
+    }
+}
+
+fn validate(kind: &str, path: &str) -> ExitCode {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let problems: Vec<String> = match kind {
+        "trace" => validate_trace_replay(&text)
+            .iter()
+            .map(|v| v.to_string())
+            .collect(),
+        "trace-event" => match serde_json::from_str(&text) {
+            Ok(v) => validate_trace_event(&v),
+            Err(e) => vec![format!("not valid JSON: {e}")],
+        },
+        "plan" => validate_front_matter(FrontMatterKind::Plan, &text),
+        "session-summary" => validate_front_matter(FrontMatterKind::SessionSummary, &text),
+        "config" => validate_config_yaml(&text),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if problems.is_empty() {
+        println!("{path}: ok");
+        ExitCode::SUCCESS
+    } else {
+        for p in &problems {
+            eprintln!("{path}: {p}");
+        }
+        ExitCode::FAILURE
+    }
+}

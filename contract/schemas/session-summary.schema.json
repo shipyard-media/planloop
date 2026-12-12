@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:planloop:schema:1:session-summary",
+  "title": "sessions/<conv_id>/summary.md front matter (PROPOSED)",
+  "description": "The contract page only says summary.md is 'written at run end'. Everything here is PROPOSED. Front matter is flat: unknown keys must be scalars or lists of scalars.",
+  "type": "object",
+  "required": [
+    "schema",
+    "conv",
+    "run",
+    "status",
+    "started",
+    "ended",
+    "alias"
+  ],
+  "properties": {
+    "schema": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/schemaVersion"
+    },
+    "conv": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/convId"
+    },
+    "run": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/runId"
+    },
+    "status": {
+      "enum": [
+        "success",
+        "error",
+        "cancelled"
+      ]
+    },
+    "started": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/timestamp"
+    },
+    "ended": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/timestamp"
+    },
+    "alias": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias"
+    },
+    "plan": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/relPath"
+    },
+    "input_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "output_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "tool_calls": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": {
+    "$ref": "urn:planloop:schema:1:common#/$defs/flatValue"
+  }
+}

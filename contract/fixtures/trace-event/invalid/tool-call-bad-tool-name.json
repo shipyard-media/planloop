@@ -1,0 +1,14 @@
+{
+ "v": 1,
+ "ts": "2026-12-11T09:44:02.118-08:00",
+ "conv": "conv_01JF8Q",
+ "run": "run_8fa2",
+ "seq": 14,
+ "type": "tool.call",
+ "tc": "tc_0c1",
+ "tool": "cargo test",
+ "args": {
+  "cmd": "cargo test"
+ },
+ "sandbox": "sbx_ab12"
+}

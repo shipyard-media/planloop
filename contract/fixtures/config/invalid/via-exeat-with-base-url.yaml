@@ -1,0 +1,5 @@
+schema: 1
+models:
+  default: frontier/claude
+  aliases:
+    frontier/claude: { via: exeat, provider: anthropic, base_url: "https://api.anthropic.com", model: "claude-sonnet-4-5" }

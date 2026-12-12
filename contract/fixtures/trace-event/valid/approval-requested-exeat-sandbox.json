@@ -1,0 +1,13 @@
+{
+ "v": 1,
+ "ts": "2026-12-11T14:10:00.000-08:00",
+ "conv": "conv_01JF8Q",
+ "run": "run_8fa2",
+ "seq": 6,
+ "type": "approval.requested",
+ "approval": "ap_b55ede4be63b",
+ "tc": "tc_0c2",
+ "tool": "exeat.run",
+ "sandbox": "sbx_ab12",
+ "label": "git push"
+}

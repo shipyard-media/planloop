@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:planloop:schema:1:plan",
+  "title": "plans/<date>-<slug>.md front matter",
+  "description": "schema, id, status, conv, owner and the status enum are from the contract page. title/created/updated/run are PROPOSED optional additions. Planloop owns the front matter; humans may edit the body. Unknown keys are allowed (readers ignore them). Front matter is flat: unknown keys must be scalars or lists of scalars.",
+  "type": "object",
+  "required": [
+    "schema",
+    "id",
+    "status",
+    "conv",
+    "owner"
+  ],
+  "properties": {
+    "schema": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/schemaVersion"
+    },
+    "id": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/planId"
+    },
+    "status": {
+      "enum": [
+        "draft",
+        "active",
+        "done",
+        "cancelled"
+      ]
+    },
+    "conv": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/convId"
+    },
+    "owner": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Who owns the front matter and step ids. 'planloop' for plans Planloop wrote."
+    },
+    "run": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/runId"
+    },
+    "title": {
+      "type": "string"
+    },
+    "created": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/timestamp"
+    },
+    "updated": {
+      "$ref": "urn:planloop:schema:1:common#/$defs/timestamp"
+    }
+  },
+  "additionalProperties": {
+    "$ref": "urn:planloop:schema:1:common#/$defs/flatValue"
+  }
+}

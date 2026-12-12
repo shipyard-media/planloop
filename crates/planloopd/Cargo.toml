@@ -1,0 +1,37 @@
+[package]
+name = "planloopd"
+description = "Planloop daemon (HTTP/1.1 + JSON + SSE on a 0600 Unix socket)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "planloopd"
+path = "src/main.rs"
+
+[dependencies]
+planloop-contract = { path = "../planloop-contract" }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+chrono.workspace = true
+ulid.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+planloop-cli = { path = "../planloop-cli" }
+tempfile.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
