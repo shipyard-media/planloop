@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:skipper:schema:1:session-summary",
+  "$id": "urn:planloop:schema:1:session-summary",
   "title": "sessions/<conv_id>/summary.md front matter (PROPOSED)",
   "description": "The contract page only says summary.md is 'written at run end'. Everything here is PROPOSED. Front matter is flat: unknown keys must be scalars or lists of scalars.",
   "type": "object",
@@ -15,13 +15,13 @@
   ],
   "properties": {
     "schema": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/schemaVersion"
+      "$ref": "urn:planloop:schema:1:common#/$defs/schemaVersion"
     },
     "conv": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/convId"
+      "$ref": "urn:planloop:schema:1:common#/$defs/convId"
     },
     "run": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/runId"
+      "$ref": "urn:planloop:schema:1:common#/$defs/runId"
     },
     "status": {
       "enum": [
@@ -31,16 +31,16 @@
       ]
     },
     "started": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/timestamp"
+      "$ref": "urn:planloop:schema:1:common#/$defs/timestamp"
     },
     "ended": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/timestamp"
+      "$ref": "urn:planloop:schema:1:common#/$defs/timestamp"
     },
     "alias": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/modelAlias"
+      "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias"
     },
     "plan": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/relPath"
+      "$ref": "urn:planloop:schema:1:common#/$defs/relPath"
     },
     "input_tokens": {
       "type": "integer",
@@ -56,6 +56,6 @@
     }
   },
   "additionalProperties": {
-    "$ref": "urn:skipper:schema:1:common#/$defs/flatValue"
+    "$ref": "urn:planloop:schema:1:common#/$defs/flatValue"
   }
 }

@@ -3,7 +3,7 @@ schema: 1
 id: plan_01JF8R
 status: active              # draft | active | done | cancelled
 conv: conv_01JF8Q
-owner: skipper
+owner: planloop
 ---
 # Fix the failing billing test
 - [x] Read the failing test and the invoice module <!-- step:s1 -->

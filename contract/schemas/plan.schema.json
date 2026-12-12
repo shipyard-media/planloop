@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:skipper:schema:1:plan",
+  "$id": "urn:planloop:schema:1:plan",
   "title": "plans/<date>-<slug>.md front matter",
-  "description": "schema, id, status, conv, owner and the status enum are from the contract page. title/created/updated/run are PROPOSED optional additions. Skipper owns the front matter; humans may edit the body. Unknown keys are allowed (readers ignore them). Front matter is flat: unknown keys must be scalars or lists of scalars.",
+  "description": "schema, id, status, conv, owner and the status enum are from the contract page. title/created/updated/run are PROPOSED optional additions. Planloop owns the front matter; humans may edit the body. Unknown keys are allowed (readers ignore them). Front matter is flat: unknown keys must be scalars or lists of scalars.",
   "type": "object",
   "required": [
     "schema",
@@ -13,10 +13,10 @@
   ],
   "properties": {
     "schema": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/schemaVersion"
+      "$ref": "urn:planloop:schema:1:common#/$defs/schemaVersion"
     },
     "id": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/planId"
+      "$ref": "urn:planloop:schema:1:common#/$defs/planId"
     },
     "status": {
       "enum": [
@@ -27,27 +27,27 @@
       ]
     },
     "conv": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/convId"
+      "$ref": "urn:planloop:schema:1:common#/$defs/convId"
     },
     "owner": {
       "type": "string",
       "minLength": 1,
-      "description": "Who owns the front matter and step ids. 'skipper' for plans Skipper wrote."
+      "description": "Who owns the front matter and step ids. 'planloop' for plans Planloop wrote."
     },
     "run": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/runId"
+      "$ref": "urn:planloop:schema:1:common#/$defs/runId"
     },
     "title": {
       "type": "string"
     },
     "created": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/timestamp"
+      "$ref": "urn:planloop:schema:1:common#/$defs/timestamp"
     },
     "updated": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/timestamp"
+      "$ref": "urn:planloop:schema:1:common#/$defs/timestamp"
     }
   },
   "additionalProperties": {
-    "$ref": "urn:skipper:schema:1:common#/$defs/flatValue"
+    "$ref": "urn:planloop:schema:1:common#/$defs/flatValue"
   }
 }

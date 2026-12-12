@@ -5,7 +5,7 @@
 {"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:01.000-08:00","seq":5,"type":"model.response","alias":"local/coder","model":"qwen2.5-coder:7b","input_tokens":900,"output_tokens":40,"ms":900}
 {"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:01.010-08:00","seq":6,"type":"tool.call","tc":"tc_01JF9A","tool":"musterbook.memory.write","args":{"title":"Surf spots","body":"Likes Goldenwest.","source":"run_9ab3"}}
 {"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:01.020-08:00","seq":7,"type":"approval.requested","approval":"tc_01JF9A","tc":"tc_01JF9A","tool":"musterbook.memory.write","label":"musterbook.memory.write: Surf spots"}
-{"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:09.000-08:00","seq":8,"type":"approval.resolved","approval":"tc_01JF9A","state":"approved","by":"you (skipper approve)"}
+{"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:09.000-08:00","seq":8,"type":"approval.resolved","approval":"tc_01JF9A","state":"approved","by":"you (planloop approve)"}
 {"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:09.050-08:00","seq":9,"type":"memory.write","path":"memory/surf-spots.md","mem":"mem_01JF8Q2K7Z3N4P5Q6R7S8T9V0W","hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","op":"write","source":"run_9ab3"}
 {"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:09.060-08:00","seq":10,"type":"tool.result","tc":"tc_01JF9A","ok":true,"ms":8050,"summary":"wrote memory/surf-spots.md"}
 {"v":1,"conv":"conv_01JF8Q","run":"run_9ab3","ts":"2026-12-11T14:00:09.100-08:00","seq":11,"type":"model.request","alias":"local/coder","model":"qwen2.5-coder:7b"}

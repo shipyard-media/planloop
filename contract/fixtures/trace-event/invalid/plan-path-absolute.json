@@ -6,5 +6,5 @@
  "seq": 1,
  "type": "run.start",
  "alias": "local/coder",
- "plan": "/Users/me/Skipper/plans/x.md"
+ "plan": "/Users/me/Planloop/plans/x.md"
 }

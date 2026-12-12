@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:skipper:schema:1:common",
-  "title": "Skipper schema 1: shared definitions",
-  "description": "Id formats, timestamps, provenance, tool names and the schema-version rule shared by Skipper and Musterbook. source/toolRef/kebabName/tags are verbatim from Musterbook's musterbook-common.schema.json (drift-tested). Id prefixes come from the interop contract page.",
+  "$id": "urn:planloop:schema:1:common",
+  "title": "Planloop schema 1: shared definitions",
+  "description": "Id formats, timestamps, provenance, tool names and the schema-version rule shared by Planloop and Musterbook. source/toolRef/kebabName/tags are verbatim from Musterbook's musterbook-common.schema.json (drift-tested). Id prefixes come from the interop contract page.",
   "$defs": {
     "convId": {
       "type": "string",

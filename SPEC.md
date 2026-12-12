@@ -1,12 +1,12 @@
-# Skipper and skipperd: spec (schema 1)
+# Planloop and planloopd: spec (schema 1)
 
-Status: draft for Todd's review, Dec 11, 2026. M1 to M5 are built for v0.1. exeat's PRs #1 to #3 are merged; M3 and M5 are pinned against exeat `bf6de4d` in the `shipyard-media/exeat` repo. M5's egress was tested against the real exeat egress code; M3 and the M5 binary path were tested against a mock, because the real `exeat daemon` needs Docker or Apple container, which this box does not have. Nothing here is published. Skipper is a standalone product: its own home folder, socket, cache, schema ids and binaries, with no shared umbrella root (Todd, Dec 11 12:09 PM PST; see §1.3).
+Status: draft for Todd's review, Dec 11, 2026. M1 to M5 are built for v0.1. exeat's PRs #1 to #3 are merged; M3 and M5 are pinned against exeat `bf6de4d` in the `shipyard-media/exeat` repo. M5's egress was tested against the real exeat egress code; M3 and the M5 binary path were tested against a mock, because the real `exeat daemon` needs Docker or Apple container, which this box does not have. Nothing here is published. Planloop is a standalone product: its own home folder, socket, cache, schema ids and binaries, with no shared umbrella root (Todd, Dec 11 12:09 PM PST; see §1.3).
 
 ## 0. How to read this
 
 Every point carries a tag.
 
-- **[contract]** is stated in a source I read. The source is cited: **P** is the Grok Bot page "Mac-first open-source agent stack: architecture and interop contract" (canvas `af14bce9-5d2d-48bd-af48-35fd274c69aa`, Dec 11 2026 11:42 AM PST, "Draft v0.1"); **B** is Grok Bot's brief to Skipper (Grok Bot transcript, 11:43 AM); **X** is exeat's repo, `github.com/toddw/exeat` (public, Apache-2.0), read from the box copy in `/workspace/stack-contract/exeat` (`docs/API.md`, `docs/ARCHITECTURE.md`, `crates/exeat-core`); **T** is Todd's standalone-layout decision relayed by the parent at 12:09 PM PST, which overrides P's single shared root; **H** is the Hashmark facts the Steve Jobs bot posted at 11:43 AM (transcript `cb36a693…`, position 2197) and the parent's correction.
+- **[contract]** is stated in a source I read. The source is cited: **P** is the Grok Bot page "Mac-first open-source agent stack: architecture and interop contract" (canvas `af14bce9-5d2d-48bd-af48-35fd274c69aa`, Dec 11 2026 11:42 AM PST, "Draft v0.1"); **B** is Grok Bot's brief to Planloop (Grok Bot transcript, 11:43 AM); **X** is exeat's repo, `github.com/toddw/exeat` (public, Apache-2.0), read from the box copy in `/workspace/stack-contract/exeat` (`docs/API.md`, `docs/ARCHITECTURE.md`, `crates/exeat-core`); **T** is Todd's standalone-layout decision relayed by the parent at 12:09 PM PST, which overrides P's single shared root; **H** is the Hashmark facts the Steve Jobs bot posted at 11:43 AM (transcript `cb36a693…`, position 2197) and the parent's correction.
 - **[proposed]** is my design. Nobody agreed to it. The contract page is itself a draft, so "contract" means "in the current draft", not "signed off".
 
 Where the page and a later correction disagree, the correction wins and I say so (§1.3).
@@ -15,75 +15,75 @@ Where the page and a later correction disagree, the correction wins and I say so
 
 ### 1.1 Read
 - P (full text), B (Grok Bot transcript tail, positions 1223-1239).
-- X: `docs/API.md`, `docs/ARCHITECTURE.md`, `Cargo.toml`, `exeat-core` (policy, audit, redact). GitHub check: `shipyard-media/exeat` (Rust, Apache-2.0). Hashmark has its own repo (MIT, Swift). **No repo named skipper, stack-contract, logbook or musterbook existed** when I checked.
-- Not found anywhere: a file called CONTRACT.md or any `skipperd` mention on the box outside P and B. The `stack-contract` repo that P proposed was dropped: shared schemas are verbatim copies (§11).
+- X: `docs/API.md`, `docs/ARCHITECTURE.md`, `Cargo.toml`, `exeat-core` (policy, audit, redact). GitHub check: `shipyard-media/exeat` (Rust, Apache-2.0). Hashmark has its own repo (MIT, Swift). **No repo named planloop, stack-contract, logbook or musterbook existed** when I checked.
+- Not found anywhere: a file called CONTRACT.md or any `planloopd` mention on the box outside P and B. The `stack-contract` repo that P proposed was dropped: shared schemas are verbatim copies (§11).
 
 ### 1.2 Contract facts I rely on
 | Fact | Source |
 |---|---|
 | Plain files are the source of truth; the index is derived and deletable | P principles |
-| Skipper's files live under `~/Skipper` (`$SKIPPER_HOME`); each product has its own root (Musterbook: `~/Musterbook`) | T (overrides P's single root) |
+| Planloop's files live under `~/Planloop` (`$PLANLOOP_HOME`); each product has its own root (Musterbook: `~/Musterbook`) | T (overrides P's single root) |
 | Each daemon: Unix socket mode 0600, HTTP/1.1, JSON bodies, SSE; errors are `{"error":"..."}` | P, X `docs/API.md` |
-| skipperd socket `~/Library/Application Support/Skipper/skipper.sock` (0600, dir 0700), `$SKIPPER_SOCKET` override; index `~/Library/Caches/Skipper/index.sqlite`, `$SKIPPER_CACHE` override | T |
-| Schema ids `urn:skipper:schema:1:<name>` for `common`, `trace-event`, `plan`, `session-summary`, `config` | T |
+| planloopd socket `~/Library/Application Support/Planloop/planloop.sock` (0600, dir 0700), `$PLANLOOP_SOCKET` override; index `~/Library/Caches/Planloop/index.sqlite`, `$PLANLOOP_CACHE` override | T |
+| Schema ids `urn:planloop:schema:1:<name>` for `common`, `trace-event`, `plan`, `session-summary`, `config` | T |
 | exeat socket `~/.exeat/exeat.sock` (0600) plus `127.0.0.1`, same routes | X |
 | Models only via an OpenAI-compatible `/v1`; tools only via MCP (protocol 2025-06-18, accept older) | P |
 | Ollama `:11434`, mlx_lm.server `:8080`, LM Studio `:1234` | P |
-| IDs: `conv_`, `run_`, `tc_` are Skipper's; exeat owns `ses_`, `sbx_`, `ap_` | P, B, X |
+| IDs: `conv_`, `run_`, `tc_` are Planloop's; exeat owns `ses_`, `sbx_`, `ap_` | P, B, X |
 | Trace envelope `{v,ts,conv,run,seq,type,...}` and the event type list | P |
 | Real keys only in `~/.exeat/secrets.env`; nothing else reads it | P, X |
 | exeat approvals/audit/event shapes | X `docs/API.md` |
 | Frontier models only through exeat egress (E1); Todd moved M5 into v0.1 on Dec 11 | B, P, parent 2:17 PM |
 
 ### 1.3 Corrections that override the page
-- **Standalone layout** (T, 12:09 PM PST): no umbrella root, path, schema id or binary name. Skipper owns `~/Skipper`, its socket under Application Support and its index under Caches. Musterbook owns `~/Musterbook` and indexes Skipper's `plans/` only as an optional extra root. skipperd finds Musterbook only through `tools.mcp_servers` in `config.yaml` and runs fine without it. P's single shared `index.sqlite` is gone: each product keeps its own.
+- **Standalone layout** (T, 12:09 PM PST): no umbrella root, path, schema id or binary name. Planloop owns `~/Planloop`, its socket under Application Support and its index under Caches. Musterbook owns `~/Musterbook` and indexes Planloop's `plans/` only as an optional extra root. planloopd finds Musterbook only through `tools.mcp_servers` in `config.yaml` and runs fine without it. P's single shared `index.sqlite` is gone: each product keeps its own.
 - **Hashmark** (H, from the Hashmark developer, Dec 11 11:59 AM PST, which replaces both the page and an earlier correction):
   - **Live reload:** the watcher uses kqueue on the file and on its parent folder, re-arms when the inode changes (so temp-then-rename works), debounces over 8 ms, gives an empty file a 0.12 s grace period, and keeps the scroll position.
   - **Front matter** is hidden by default. "Show Front Matter" renders flat keys as a key/value table, so **plan front matter must stay flat**. `<!-- step:sN -->` comments are dropped by the sanitizer and never show.
   - **`hashmark mcp` (stdio) has shipped since v1.0.2**, in the DMG and Homebrew builds only (not the App Store). Its tools are render_markdown, render_html, outline, stats, validate, export_html, export_pdf and open_in_hashmark. `hashmark --json` exists too. `validate` checks math, Mermaid, tables, links and anchors, **not front matter**, so our own schemas stay the front matter validator.
   - **There is still no URL scheme.** The page's asks H1 (URL scheme) and H3 stay open as asks. H2 (front matter `validate`) is not needed because our schemas cover it. H4 (minimal tick writes) is still worth confirming.
-  - Skipper's base stays plain Markdown plus atomic writes plus file watching. `hashmark mcp` is an optional extra: a `trust: host` server in `config.yaml` when installed, not a dependency.
+  - Planloop's base stays plain Markdown plus atomic writes plus file watching. `hashmark mcp` is an optional extra: a `trust: host` server in `config.yaml` when installed, not a dependency.
 - The earlier "hashmark not shipped" note in this spec was wrong and is corrected above. Grok Bot's 11:57 AM note calls the exeat repo private, but GitHub showed the exeat repo as public when I checked at 11:45 AM. Either way, build on its interfaces.
 
 ## 2. Responsibilities and non-goals
 
-**Skipper owns** [contract: P, B]: the agent loop (message, plan, model, tool calls, trace, repeat); conversations and runs; plan files; Wake traces (`sessions/<conv_id>/trace.jsonl`) and the derived index; the minimal model client (Tide-minimal: aliases from `config.yaml`); `skipper chat` CLI; event fan-out on `GET /v1/events`.
+**Planloop owns** [contract: P, B]: the agent loop (message, plan, model, tool calls, trace, repeat); conversations and runs; plan files; Wake traces (`sessions/<conv_id>/trace.jsonl`) and the derived index; the minimal model client (Tide-minimal: aliases from `config.yaml`); `planloop chat` CLI; event fan-out on `GET /v1/events`.
 
-**Skipper never** [contract]: reads `~/.exeat/secrets.env`; holds a real key (it may hold `exeat-placeholder-…` values); approves anything (exeat is the only approver); runs risky code on the host.
+**Planloop never** [contract]: reads `~/.exeat/secrets.env`; holds a real key (it may hold `exeat-placeholder-…` values); approves anything (exeat is the only approver); runs risky code on the host.
 
-**exeat owns** [contract: P, X]: sandboxes, policy, network allow-list, key injection, approvals, the audit log (`~/.exeat/audit.jsonl`). Skipper asks; exeat decides.
+**exeat owns** [contract: P, X]: sandboxes, policy, network allow-list, key injection, approvals, the audit log (`~/.exeat/audit.jsonl`). Planloop asks; exeat decides.
 
-**Hashmark owns** [contract: P, H]: showing Markdown, live. It is a reader/editor of the same files, not an API Skipper calls.
+**Hashmark owns** [contract: P, H]: showing Markdown, live. It is a reader/editor of the same files, not an API Planloop calls.
 
-**Musterbook** (formerly Logbook; separate bot) owns [contract: P, B, T]: memory, skills, routines and its MCP server, under its own root `~/Musterbook`. Skipper writes `plans/`; Musterbook may index them read-only as an optional extra root. Skipper reaches Musterbook only as an MCP server named in `config.yaml`.
+**Musterbook** (formerly Logbook; separate bot) owns [contract: P, B, T]: memory, skills, routines and its MCP server, under its own root `~/Musterbook`. Planloop writes `plans/`; Musterbook may index them read-only as an optional extra root. Planloop reaches Musterbook only as an MCP server named in `config.yaml`.
 
 **Non-goals for v0.1** [contract: B]: Mac app, scheduler, multi-agent, computer use, vector search. [proposed] also: no auth beyond socket permissions, no TCP listener, no remote access (Tailscale is later), no Windows/Linux packaging.
 
-## 3. Filesystem layout Skipper reads and writes
+## 3. Filesystem layout Planloop reads and writes
 
 ```
-~/Skipper/                           $SKIPPER_HOME                                       [T]
-  config.yaml                        Skipper reads (model aliases, MCP servers)          [contract: P; location T]
-  plans/<date>-<slug>.md             Skipper writes; humans edit; Hashmark shows live    [contract]
-  sessions/<conv_id>/trace.jsonl     append-only, Skipper writes                         [contract]
+~/Planloop/                           $PLANLOOP_HOME                                       [T]
+  config.yaml                        Planloop reads (model aliases, MCP servers)          [contract: P; location T]
+  plans/<date>-<slug>.md             Planloop writes; humans edit; Hashmark shows live    [contract]
+  sessions/<conv_id>/trace.jsonl     append-only, Planloop writes                         [contract]
   sessions/<conv_id>/summary.md      written at run end        [contract: exists; format proposed]
 
-~/Library/Application Support/Skipper/   0700                    $SKIPPER_SOCKET overrides the socket path [T]
-  skipper.sock                       0600
-  skipperd.pid                       [proposed]
+~/Library/Application Support/Planloop/   0700                    $PLANLOOP_SOCKET overrides the socket path [T]
+  planloop.sock                       0600
+  planloopd.pid                       [proposed]
 
-~/Library/Caches/Skipper/                                        $SKIPPER_CACHE (a directory) [T]
+~/Library/Caches/Planloop/                                        $PLANLOOP_CACHE (a directory) [T]
   index.sqlite                       derived, deletable
 
-~/Musterbook/                           Musterbook's; Skipper only through MCP [T]
+~/Musterbook/                           Musterbook's; Planloop only through MCP [T]
 ```
-Off macOS (Linux, CI) [proposed]: socket `$XDG_RUNTIME_DIR/skipper/skipper.sock`, else `$SKIPPER_HOME/.run/skipper.sock`; cache `$XDG_CACHE_HOME/skipper`, else `~/.cache/skipper`. Every location is resolved in one place, `skipper_contract::paths::Paths`, shared by skipperd and the CLI. `skipperd --print-paths` and `skipper paths` show the result. skipperd refuses a socket path of 104 bytes or more (macOS `sun_path` limit) and a `SKIPPER_HOME` inside `~/.exeat`. It always sets its own socket directories to 0700; if `SKIPPER_SOCKET` points into an existing directory it did not create, it leaves that directory alone and warns when others can read it.
+Off macOS (Linux, CI) [proposed]: socket `$XDG_RUNTIME_DIR/planloop/planloop.sock`, else `$PLANLOOP_HOME/.run/planloop.sock`; cache `$XDG_CACHE_HOME/planloop`, else `~/.cache/planloop`. Every location is resolved in one place, `planloop_contract::paths::Paths`, shared by planloopd and the CLI. `planloopd --print-paths` and `planloop paths` show the result. planloopd refuses a socket path of 104 bytes or more (macOS `sun_path` limit) and a `PLANLOOP_HOME` inside `~/.exeat`. It always sets its own socket directories to 0700; if `PLANLOOP_SOCKET` points into an existing directory it did not create, it leaves that directory alone and warns when others can read it.
 
-**config.yaml location** (decided): `$SKIPPER_HOME/config.yaml`, next to the files it describes, not under Application Support, so it is a plain file you can edit, diff and back up with the rest.
+**config.yaml location** (decided): `$PLANLOOP_HOME/config.yaml`, next to the files it describes, not under Application Support, so it is a plain file you can edit, diff and back up with the rest.
 
 Rules:
 - All Markdown writes: temp file in the same directory, `fsync`, `rename` [contract: B, P]. Temp names start with `.` and end `.tmp` so file watchers can ignore them [proposed]. Trace appends use `O_APPEND`, one `write` per line, newline-terminated [proposed].
-- Plan: Skipper owns front matter and step ids; a person may tick boxes and add or reword steps; Skipper re-reads the file before each model call and treats edits as instructions [contract: P]. Skipper re-reads and merges before every write; if the file changed since last read, it re-reads first, never overwrites [proposed].
+- Plan: Planloop owns front matter and step ids; a person may tick boxes and add or reword steps; Planloop re-reads the file before each model call and treats edits as instructions [contract: P]. Planloop re-reads and merges before every write; if the file changed since last read, it re-reads first, never overwrites [proposed].
 - A reader accepts `schema: N` up to its own and refuses higher with no writes [contract: P versioning].
 - Sandboxes never get the whole root [contract: P].
 
@@ -92,28 +92,28 @@ Rules:
 |---|---|---|
 | plan front matter `schema,id(plan_),status(draft/active/done/cancelled),conv,owner` + task list with `<!-- step:sN -->` | `plan.schema.json` | fields **[contract: P]**; optional `run,title,created,updated` **[proposed]**; unique step ids **[proposed]** |
 | trace event envelope + 12 event types | `trace-event.schema.json` | envelope and type list **[contract: P]**; per-type required fields **[proposed]** (P lists topics only) |
-| trace cross-line rules (see §6) | `skipper-contract::validate_trace_replay` | **[proposed]** |
+| trace cross-line rules (see §6) | `planloop-contract::validate_trace_replay` | **[proposed]** |
 | `summary.md` front matter | `session-summary.schema.json` | **[proposed]** |
 | `config.yaml` | `config.schema.json` | shape **[contract: P]**; remote-alias-needs-`secret` and `tool_calls` **[proposed]** |
 | ids, timestamp, relative path, `source`, `toolRef`, `toolCall`, `tags`, `sha256`, flat front matter values | `common.schema.json` | prefixes **[contract]**; id body 4-32 alphanumerics **[proposed]**, except `mem_` = 26-char ULID body and the defs shared with Musterbook **[agreed with Musterbook, §11]** |
 
 ## 4. Process, socket and HTTP/SSE API
 
-**Process** [contract]: `skipperd`, Rust, one binary. Listens only on its Unix socket (§3; default `~/Library/Application Support/Skipper/skipper.sock`) [T]. [proposed] Startup: create the socket directory 0700, remove a stale socket only if nothing answers on it, bind, `chmod 0600` before accepting; `umask 077` throughout. HTTP/1.1 with JSON and SSE (`text/event-stream`, `: keepalive` comments every 15 s, matching exeat). Errors `{"error":"..."}` with non-2xx. Clients ignore unknown fields.
+**Process** [contract]: `planloopd`, Rust, one binary. Listens only on its Unix socket (§3; default `~/Library/Application Support/Planloop/planloop.sock`) [T]. [proposed] Startup: create the socket directory 0700, remove a stale socket only if nothing answers on it, bind, `chmod 0600` before accepting; `umask 077` throughout. HTTP/1.1 with JSON and SSE (`text/event-stream`, `: keepalive` comments every 15 s, matching exeat). Errors `{"error":"..."}` with non-2xx. Clients ignore unknown fields.
 
 Routes in **[contract: P, B]** list (request/response bodies are **[proposed]** unless noted):
 
 | Route | Body / response |
 |---|---|
-| `GET /v1/health` | `{ok:true,name:"skipper",api_version:1,capabilities:["chat","sse","plans"],home,socket,index,config:{ok,default_alias,mcp_servers:[names]},exeat:{reachable,api_version?}}`. Shape from P; `capabilities` content proposed. exeat's own health lacks `api_version`/`capabilities` until ask E5 lands, so `exeat.reachable` is derived by a successful call [proposed] |
+| `GET /v1/health` | `{ok:true,name:"planloop",api_version:1,capabilities:["chat","sse","plans"],home,socket,index,config:{ok,default_alias,mcp_servers:[names]},exeat:{reachable,api_version?}}`. Shape from P; `capabilities` content proposed. exeat's own health lacks `api_version`/`capabilities` until ask E5 lands, so `exeat.reachable` is derived by a successful call [proposed] |
 | `POST /v1/conversations` | `{}` or `{"title"?}` → `201 {"id":"conv_…","created":ts}` |
 | `GET /v1/conversations` | `{"conversations":[{id,created,title?,last_run?}]}` [proposed; listed only for the CLI] |
 | `POST /v1/conversations/{id}/messages` | `{"content":"…","alias"?}` → `202 {"run":"run_…","plan":"plans/….md"}`. Starts a run; progress arrives on events |
 | `GET /v1/runs/{id}` | `{id,conv,state:"running"|"success"|"error"|"cancelled",alias,plan,trace,started,ended?}` |
 | `POST /v1/runs/{id}/cancel` | `200` run record; `409` if already ended (same convention as exeat's second decision = 409) |
 | `GET /v1/events` | SSE. Each event is one JSON object on a `data:` line, tagged union with `type`, as exeat does |
-| `GET /v1/approvals` | Built (M3/M4): `{approvals:[Skipper host-tool asks], exeat?:[exeat's pending list], exeat_error?}` |
-| `POST /v1/approvals/{id}/approve\|deny` | Built. `tc_…`: resolves a Skipper host-tool ask (§10.2). `ap_…`: passed to exeat's own `POST /v1/approvals/{id}/approve\|deny` with the person's decision. Only a person calls this (`skipper approve|deny`); the model has no route to it, and Skipper never approves itself [contract: P] |
+| `GET /v1/approvals` | Built (M3/M4): `{approvals:[Planloop host-tool asks], exeat?:[exeat's pending list], exeat_error?}` |
+| `POST /v1/approvals/{id}/approve\|deny` | Built. `tc_…`: resolves a Planloop host-tool ask (§10.2). `ap_…`: passed to exeat's own `POST /v1/approvals/{id}/approve\|deny` with the person's decision. Only a person calls this (`planloop approve|deny`); the model has no route to it, and Planloop never approves itself [contract: P] |
 | `GET /v1/tools` | Built in M2. Starts each `trust: host` MCP server from `config.yaml`, runs `initialize` + `tools/list`, stops it. Returns `{servers:[{name,trust,command,status:"ok"|"error"|"not started…",tools?:["server.tool"],error?}],memory_server}`. `memory_server` is the first server exposing `memory.search` (Musterbook when configured), else `null`. Sandbox servers are listed, not started [proposed] |
 | `GET /v1/memory/search?q=` | Built (M4): starts the first `trust: host` server that offers `memory.search` (Musterbook), calls it, returns `{server, result}`; 404 when none is configured [contract: P, B] |
 | `GET /v1/routines`, `POST /v1/routines/{name}/run` | Watch, later; out of v0.1 [contract: P] |
@@ -134,14 +134,14 @@ Every trace line is also an event source: the SSE `run`/`tool`/`message` events 
 [contract: B] message → write/update `plans/<date>-<slug>.md` → model → MCP tool calls → trace → repeat until done or cancelled. Detail, all **[proposed]** unless tagged:
 
 1. `POST …/messages`: append `message{role:user}`; create `run_`; emit `run.start` (alias, plan path) [contract: event types].
-2. **Plan**: first turn the model is asked for a short plan; Skipper writes `plans/<yyyy-mm-dd>-<slug>.md` atomically with front matter and `- [ ] … <!-- step:sN -->` items. Before every later model call Skipper re-reads the plan; human edits become context. Status moves draft → active → done/cancelled.
+2. **Plan**: first turn the model is asked for a short plan; Planloop writes `plans/<yyyy-mm-dd>-<slug>.md` atomically with front matter and `- [ ] … <!-- step:sN -->` items. Before every later model call Planloop re-reads the plan; human edits become context. Status moves draft → active → done/cancelled.
 3. **Model call**: `POST {base_url}/chat/completions` with `stream:true` to the alias's endpoint (OpenAI chat format, tools in OpenAI `tools` form) [contract]. Trace `model.request` / `model.response` (alias, resolved model, tokens, ms; never headers or keys) [contract]. Per-alias `tool_calls: auto|native|text`; `auto` probes once and falls back to a plain-text tool format [contract: P says detect per alias; mechanism proposed].
 4. **Tool call**: model returns a call → name `server.tool`, id `tc_…`, trace `tool.call` (args redacted) → execute through an MCP client (stdio, protocol 2025-06-18) → trace `tool.result` → feed result back. `trust: host` servers (first-party: musterbook, `hashmark mcp`) run as host child processes; `trust: sandbox` servers run inside an exeat sandbox (needs E3) [contract: P]. **Built in M4** (§10.2): host servers are started for each run and killed at run end; the model sees OpenAI-safe function names (`musterbook__memory__search`), traces and policy use `server.tool`; arguments are redacted before they are traced *or sent*; results are redacted, capped at 16 KiB for the model, and summarized (300 chars) in `tool.result`. `trust: sandbox` servers are listed, not started, in v0.1.
-5. **Risky actions** (M3). The design follows exeat's socket API, which is the contract; its MCP server is only a thin wrapper [contract: Grok Bot note, 11:57 AM; X `docs/API.md`]. skipperd **drives exeat through `POST /v1/runs` and subscribes to exeat's `GET /v1/events` for approvals**. It does not build its own sandbox channel. Details in §10.1.
-6. **Termination**: model returns no tool calls → `message{assistant}`, plan steps ticked by Skipper, `run.end{status,totals}`, write `summary.md`. Cancel: stop reading the model stream, close MCP calls, cancel pending approvals if exeat allows, `run.end{cancelled}`. Max model calls per run: `tools.max_steps` (default 25); hitting it ends the run with `run.end{error}` [built].
-7. **Crash safety** [proposed]: trace is the log of record. On start, skipperd finds runs with `run.start` but no `run.end` and appends `run.end{status:error}` plus a `message{system}` note. Index rebuild reads traces; the index is never needed for correctness [contract: P].
+5. **Risky actions** (M3). The design follows exeat's socket API, which is the contract; its MCP server is only a thin wrapper [contract: Grok Bot note, 11:57 AM; X `docs/API.md`]. planloopd **drives exeat through `POST /v1/runs` and subscribes to exeat's `GET /v1/events` for approvals**. It does not build its own sandbox channel. Details in §10.1.
+6. **Termination**: model returns no tool calls → `message{assistant}`, plan steps ticked by Planloop, `run.end{status,totals}`, write `summary.md`. Cancel: stop reading the model stream, close MCP calls, cancel pending approvals if exeat allows, `run.end{cancelled}`. Max model calls per run: `tools.max_steps` (default 25); hitting it ends the run with `run.end{error}` [built].
+7. **Crash safety** [proposed]: trace is the log of record. On start, planloopd finds runs with `run.start` but no `run.end` and appends `run.end{status:error}` plus a `message{system}` note. Index rebuild reads traces; the index is never needed for correctness [contract: P].
 
-**Secrets** [contract]: `config.yaml` holds secret *ids* only (`secret: anthropic`). A frontier alias works only as `via: exeat` and only while exeat's health advertises egress for its provider (§10.3); otherwise skipperd refuses it with the E1 error [contract: B "blocked"; built]. The conformance suite rejects key-like strings in traces, plans, front matter and config, and error output never echoes them [proposed].
+**Secrets** [contract]: `config.yaml` holds secret *ids* only (`secret: anthropic`). A frontier alias works only as `via: exeat` and only while exeat's health advertises egress for its provider (§10.3); otherwise planloopd refuses it with the E1 error [contract: B "blocked"; built]. The conformance suite rejects key-like strings in traces, plans, front matter and config, and error output never echoes them [proposed].
 
 ## 6. Trace and conformance (milestone 1, built)
 
@@ -149,13 +149,13 @@ Envelope [contract: P]: `{"v":1,"ts":…,"conv":…,"run":…,"seq":N,"type":…
 
 Cross-line rules **[proposed]**, enforced by `validate_trace_replay`: one `conv` per file; `seq` is 1,2,3… with no gaps (**per conversation file**, not per run; P's example is ambiguous); timestamps never go backwards (compared as instants, so `-08:00` and `Z` mix); each run begins with `run.start` and nothing follows its `run.end`; `tc` ids are unique and each `tool.result` answers an open call; no call left open at `run.end`; each `approval.resolved` answers an open request; no key-like strings anywhere.
 
-`crates/skipper-contract/tests/conformance.rs` runs every fixture under `contract/fixtures/<kind>/{valid,invalid}/` (84 files) and also pins the *reason* for the key invalid replays so a fixture cannot go red for the wrong cause. Other projects can copy `contract/` and run the same loop in CI [contract: P asked for a shared conformance suite; with no shared repo, each product runs its own on verbatim copies (§11)].
+`crates/planloop-contract/tests/conformance.rs` runs every fixture under `contract/fixtures/<kind>/{valid,invalid}/` (84 files) and also pins the *reason* for the key invalid replays so a fixture cannot go red for the wrong cause. Other projects can copy `contract/` and run the same loop in CI [contract: P asked for a shared conformance suite; with no shared repo, each product runs its own on verbatim copies (§11)].
 
 ## 7. SQLite index (derived)
 
-[contract: P] WAL, `PRAGMA user_version` is the schema version, rebuilt from files when version or content hash disagrees, holds nothing that exists nowhere else. [T] Skipper's index is its own file, `~/Library/Caches/Skipper/index.sqlite` (`$SKIPPER_CACHE`); Musterbook keeps its own. Nothing is shared, so there is no lock contention or table-prefix question. Tables (`skipper_runs`, `skipper_events`, plus `skipper_meta`) are rebuilt from traces when `user_version` or a trace's size/mtime changes [built in M2]. `busy_timeout` 5 s, WAL.
+[contract: P] WAL, `PRAGMA user_version` is the schema version, rebuilt from files when version or content hash disagrees, holds nothing that exists nowhere else. [T] Planloop's index is its own file, `~/Library/Caches/Planloop/index.sqlite` (`$PLANLOOP_CACHE`); Musterbook keeps its own. Nothing is shared, so there is no lock contention or table-prefix question. Tables (`planloop_runs`, `planloop_events`, plus `planloop_meta`) are rebuilt from traces when `user_version` or a trace's size/mtime changes [built in M2]. `busy_timeout` 5 s, WAL.
 
-## 8. Config (`$SKIPPER_HOME/config.yaml`, default `~/Skipper/config.yaml`)
+## 8. Config (`$PLANLOOP_HOME/config.yaml`, default `~/Planloop/config.yaml`)
 
 Shape [contract: P]; validated by `config.schema.json`:
 ```yaml
@@ -173,21 +173,21 @@ tools:
     musterbook:  { command: "musterbook", args: ["mcp"], trust: host }    # optional
     hashmark: { command: "hashmark", args: ["mcp"], trust: host }   # optional
 ```
-Note: P's example has `frontier/default:{ base_url…` with no space after the colon, which is not valid YAML; fixtures use the corrected form. `tools.mcp_servers` is a map from server name to `{command, args?, trust: host|sandbox}`. The name is the `server` in `server.tool`, so Musterbook is whatever server is named here; there is no hard-coded path or discovery [T]. If it is absent, skipperd runs normally and `/v1/tools` says `memory_server: null`; a server that fails to start is reported, never fatal [built in M2]. [proposed] `tool_calls: auto|native|text` per alias; env overrides `SKIPPER_HOME`, `SKIPPER_SOCKET`, `SKIPPER_CACHE`; config is re-read on every message (no restart needed); `hashmark mcp` (shipped since v1.0.2 in the DMG and Homebrew builds) can be listed as a `trust: host` server; it is optional (§1.3).
+Note: P's example has `frontier/default:{ base_url…` with no space after the colon, which is not valid YAML; fixtures use the corrected form. `tools.mcp_servers` is a map from server name to `{command, args?, trust: host|sandbox}`. The name is the `server` in `server.tool`, so Musterbook is whatever server is named here; there is no hard-coded path or discovery [T]. If it is absent, planloopd runs normally and `/v1/tools` says `memory_server: null`; a server that fails to start is reported, never fatal [built in M2]. [proposed] `tool_calls: auto|native|text` per alias; env overrides `PLANLOOP_HOME`, `PLANLOOP_SOCKET`, `PLANLOOP_CACHE`; config is re-read on every message (no restart needed); `hashmark mcp` (shipped since v1.0.2 in the DMG and Homebrew builds) can be listed as a `trust: host` server; it is optional (§1.3).
 
 Added in M3/M4 [proposed, built]: `tools.approvals` (`server.tool`/`server.*`/`*` → `allow|ask|deny`), `tools.max_steps` (default 25), `tools.approval_timeout_secs` (default 300), and a top-level `exeat: {projects: [absolute paths], max_minutes?}`. A server may not be named `exeat` (reserved for `exeat.run`). The exeat socket is never configured here: `$EXEAT_SOCKET`, else `~/.exeat/exeat.sock`. Only native OpenAI `tool_calls` are supported in v0.1; the `tool_calls: text` fallback for models without native tool calling is not built.
 
 ## 9. Crate and repo layout [proposed]
 
 ```
-skipper/                      (repo name and org unchecked; Apache-2.0)
+planloop/                      (repo name and org unchecked; Apache-2.0)
   Cargo.toml                  workspace
-  contract/schemas/{common,trace-event,plan,session-summary,config}.schema.json   JSON Schema 2020-12, $id urn:skipper:schema:1:<name>
+  contract/schemas/{common,trace-event,plan,session-summary,config}.schema.json   JSON Schema 2020-12, $id urn:planloop:schema:1:<name>
   contract/fixtures/<kind>/{valid,invalid}/…
   contract/fixtures/secrets/cases.json   verbatim copy of Musterbook's tripwire cases
-  crates/skipper-contract     schemas embedded, paths (every location), front matter + plan-step parsing, replay validator, key tripwire, RFC 3339 parse
-  crates/skipperd             daemon: server, loop, model client, MCP discovery client, trace writer, index
-  crates/skipper-cli          `skipper` binary and blocking socket client: validate, chat, health, tools, paths, init
+  crates/planloop-contract     schemas embedded, paths (every location), front matter + plan-step parsing, replay validator, key tripwire, RFC 3339 parse
+  crates/planloopd             daemon: server, loop, model client, MCP discovery client, trace writer, index
+  crates/planloop-cli          `planloop` binary and blocking socket client: validate, chat, health, tools, paths, init
 ```
 [proposed] M2 deps: `tokio`, `hyper` (HTTP/1.1 over `UnixListener`; keeps the SSE code small), `reqwest` (rustls, for model endpoints), `rusqlite` (bundled), `ulid`. Reuse exeat-core only for audit/approval *types* if they can be consumed as a git dependency without pulling the proxy (exeat-core depends on serde, serde_json, serde_yaml, chrono only), and the idea of its `redact()`; otherwise copy the five types and pin to X's `docs/API.md` [contract: B says "reuse exeat-core types where they fit" in P]. No shared contract repo: shared schemas are verbatim copies (§11).
 
@@ -195,29 +195,29 @@ skipper/                      (repo name and org unchecked; Apache-2.0)
 
 | M | Scope | Exit check |
 |---|---|---|
-| **M1** (done) | Contract skeleton: 5 schemas, fixtures (now 84), conformance + replay tests, workspace that compiles, `skipper validate` | `cargo test --workspace` green (see report) |
-| **M2** (done, commit `9c9ced2`) | `skipperd` + `skipper chat`, no tools, `trace.jsonl`, plan file updated atomically, derived index, recovery | 13 end-to-end tests against a mock server (including the standalone layout and Musterbook present/absent), and a real Ollama 0.40.22 + Qwen2.5-0.5B smoke run on this box. Not yet checked against Hashmark on a Mac |
+| **M1** (done) | Contract skeleton: 5 schemas, fixtures (now 84), conformance + replay tests, workspace that compiles, `planloop validate` | `cargo test --workspace` green (see report) |
+| **M2** (done, commit `9c9ced2`) | `planloopd` + `planloop chat`, no tools, `trace.jsonl`, plan file updated atomically, derived index, recovery | 13 end-to-end tests against a mock server (including the standalone layout and Musterbook present/absent), and a real Ollama 0.40.22 + Qwen2.5-0.5B smoke run on this box. Not yet checked against Hashmark on a Mac |
 | **M3** (done) | Risky work through exeat: an `exeat.run` tool that calls `POST /v1/runs`, approvals from exeat's `/v1/events`, results back to the model | §10.1. Tested against a mock exeat on a temp Unix socket (approval forwarding and linking, log route and `last_line` fallback, allow-list refusal, cancel → stop). Not yet run against the real exeat daemon |
 | **M4** (done) | Host MCP tools in the loop (Musterbook, `hashmark mcp`), person-resolved approvals, `memory.read/write` trace events, `/v1/memory/search` | §10.2. Tested against a mock MCP server and the real `musterbook mcp` (7 tools): write (approved) → search → read, with valid traces |
-| **M5** (done) | Frontier aliases through exeat egress (E1) | §10.3. Tested against a mock exeat that implements the egress contract, and against the real exeat egress code (PR #3, `f410b40`; merged, pinned to `shipyard-media/exeat` main `bf6de4d`, whose egress API is unchanged) through exeat's own harness (`crates/skipperd/tests/exeat_real.rs`, opt-in with `EXEAT_E2E_RIG`); see §10.3 |
+| **M5** (done) | Frontier aliases through exeat egress (E1) | §10.3. Tested against a mock exeat that implements the egress contract, and against the real exeat egress code (PR #3, `f410b40`; merged, pinned to `shipyard-media/exeat` main `bf6de4d`, whose egress API is unchanged) through exeat's own harness (`crates/planloopd/tests/exeat_real.rs`, opt-in with `EXEAT_E2E_RIG`); see §10.3 |
 
 ### 10.1 M3: driving exeat (built)
 
 exeat surface used [contract: Grok Bot's 11:57 AM note; X `docs/API.md`]:
-- **Socket:** `~/.exeat/exeat.sock`, or `$EXEAT_SOCKET` (0600). skipperd only connects to it and never opens anything else under `~/.exeat`.
+- **Socket:** `~/.exeat/exeat.sock`, or `$EXEAT_SOCKET` (0600). planloopd only connects to it and never opens anything else under `~/.exeat`.
 - **Routes:** `GET /v1/health`, `GET`/`POST /v1/sessions`, `POST /v1/runs`, `POST /v1/sessions/{id}/stop`, `GET /v1/stats`, `/v1/setup`, `/v1/ollama`, `GET /v1/approvals`, `POST /v1/approvals/{id}/approve|deny`, `GET /v1/decisions`, `GET /v1/audit`, `GET /v1/events` (SSE).
 - **Approval events:** `{"type":"approval","approval":{id,session_id,label,detail,created,state:"pending"|"approved"|"denied"|"expired",host}}`.
 
 The loop [proposed]:
-1. **`exeat.run` tool.** Offered only when `exeat.projects` in `config.yaml` is non-empty (default: empty). `exeat.run {agent, task, project, model?}`; `agent` is offered as claude, codex, grok or ollama (exeat decides what its policy defines). skipperd checks, before anything reaches exeat: the project resolves (symlinks followed) to a listed folder or a folder inside one, and is never `$HOME` or inside `~/.exeat`; the task is at most 8 KiB, has no NUL, does not start with `-`, and trips no key detector; `model` is `[A-Za-z0-9._:/@-]{1,128}`. It writes `tool.call` (`tool: "exeat.run"`, `tc_…`), subscribes to exeat's `GET /v1/events`, then calls `POST /v1/runs` with `{project, agent, prompt, model?}` (**only `prompt`**, confirmed by exeat). The response id is the `sbx_…`; `tool.result` carries `sandbox` and `exit_code`.
-2. **Approvals.** One `GET /v1/events` subscription per exeat run, opened before `POST /v1/runs` so nothing is missed. On a `pending` approval, skipperd writes `approval.requested` (`approval: ap_…`, `label`, `tc`) and forwards the event on its own `/v1/events` as `{"type":"approval",…}`, verbatim. On `approved`, `denied` or `expired`, it writes `approval.resolved` (`by: "exeat"`). Skipper never approves; the person approves in the exeat app or with `skipper approve ap_…`, which skipperd passes to exeat's own route. **Linking:** an approval with `sandbox` (exeat PR #2: optional `sandbox` on approval objects, SSE events and audit lines, set only when exactly one sandbox matches) is ours only if it names our `sbx_`. Without `sandbox`, skipperd relies on running **one exeat run at a time** (a per-daemon lock), so any approval during the run is ours. TODO: drop the lock once every approval carries `sandbox`. Approvals still open when the run ends are closed as `expired` in the trace. Records are parsed with small local serde structs (`#[serde(default)]`, unknown fields ignored); no exeat-core dependency.
-3. **Completion.** skipperd polls `GET /v1/sessions` every second until the `sbx_` leaves `running`. Output: `GET /v1/sessions/{sbx}/log?tail_bytes=8192` (exeat PR #2; text/plain, keys shown as `[redacted]`, ANSI kept, tail always requested, `x-exeat-truncated: true` when cut). skipperd strips ANSI and control codes, redacts again, and wraps it for the model as untrusted `<sandbox_output>`. On 404 (route not shipped) it falls back to `last_line`. It never reads `log_path`. `tool.result` has `ok: exit_code == 0` and the last non-empty output line as `summary`. `POST /v1/runs/{id}/cancel` on Skipper calls exeat's `POST /v1/sessions/{sbx}/stop`; so does `exeat.max_minutes` (default 60). If exeat never reports the exit within 15 s of a stop, skipperd gives up waiting.
+1. **`exeat.run` tool.** Offered only when `exeat.projects` in `config.yaml` is non-empty (default: empty). `exeat.run {agent, task, project, model?}`; `agent` is offered as claude, codex, grok or ollama (exeat decides what its policy defines). planloopd checks, before anything reaches exeat: the project resolves (symlinks followed) to a listed folder or a folder inside one, and is never `$HOME` or inside `~/.exeat`; the task is at most 8 KiB, has no NUL, does not start with `-`, and trips no key detector; `model` is `[A-Za-z0-9._:/@-]{1,128}`. It writes `tool.call` (`tool: "exeat.run"`, `tc_…`), subscribes to exeat's `GET /v1/events`, then calls `POST /v1/runs` with `{project, agent, prompt, model?}` (**only `prompt`**, confirmed by exeat). The response id is the `sbx_…`; `tool.result` carries `sandbox` and `exit_code`.
+2. **Approvals.** One `GET /v1/events` subscription per exeat run, opened before `POST /v1/runs` so nothing is missed. On a `pending` approval, planloopd writes `approval.requested` (`approval: ap_…`, `label`, `tc`) and forwards the event on its own `/v1/events` as `{"type":"approval",…}`, verbatim. On `approved`, `denied` or `expired`, it writes `approval.resolved` (`by: "exeat"`). Planloop never approves; the person approves in the exeat app or with `planloop approve ap_…`, which planloopd passes to exeat's own route. **Linking:** an approval with `sandbox` (exeat PR #2: optional `sandbox` on approval objects, SSE events and audit lines, set only when exactly one sandbox matches) is ours only if it names our `sbx_`. Without `sandbox`, planloopd relies on running **one exeat run at a time** (a per-daemon lock), so any approval during the run is ours. TODO: drop the lock once every approval carries `sandbox`. Approvals still open when the run ends are closed as `expired` in the trace. Records are parsed with small local serde structs (`#[serde(default)]`, unknown fields ignored); no exeat-core dependency.
+3. **Completion.** planloopd polls `GET /v1/sessions` every second until the `sbx_` leaves `running`. Output: `GET /v1/sessions/{sbx}/log?tail_bytes=8192` (exeat PR #2; text/plain, keys shown as `[redacted]`, ANSI kept, tail always requested, `x-exeat-truncated: true` when cut). planloopd strips ANSI and control codes, redacts again, and wraps it for the model as untrusted `<sandbox_output>`. On 404 (route not shipped) it falls back to `last_line`. It never reads `log_path`. `tool.result` has `ok: exit_code == 0` and the last non-empty output line as `summary`. `POST /v1/runs/{id}/cancel` on Planloop calls exeat's `POST /v1/sessions/{sbx}/stop`; so does `exeat.max_minutes` (default 60). If exeat never reports the exit within 15 s of a stop, planloopd gives up waiting.
 4. **Local models in the sandbox:** `model` maps to exeat's optional local model or server fields. Frontier still waits for E1.
-5. **Host MCP tools** (`trust: host`: musterbook, hashmark mcp) run as skipperd child processes over stdio. Everything else is reached only through `exeat.run`, so arbitrary MCP servers in a sandbox (the page's ask E3) are deferred, not required for M3.
+5. **Host MCP tools** (`trust: host`: musterbook, hashmark mcp) run as planloopd child processes over stdio. Everything else is reached only through `exeat.run`, so arbitrary MCP servers in a sandbox (the page's ask E3) are deferred, not required for M3.
 
 Asks, re-scoped:
-- **E2 (host approvals)** is mostly covered: approvals already exist and stream on `/v1/events`. What's left: Skipper-originated approvals for host tools with side effects (`kind: tool`, for example `mail.send`). That waits until such a tool exists.
-- **E5** (`api_version` and `capabilities` in health) is still useful so skipperd can detect features.
+- **E2 (host approvals)** is mostly covered: approvals already exist and stream on `/v1/events`. What's left: Planloop-originated approvals for host tools with side effects (`kind: tool`, for example `mail.send`). That waits until such a tool exists.
+- **E5** (`api_version` and `capabilities` in health) is still useful so planloopd can detect features.
 - **E4** (audit fields `actor`, `run`, `tool`) and **E3** (stdio attach) are nice to have, not blockers.
 - **E1 egress**: M5 is built to exeat's E1 contract and tested against a mock; it lights up when exeat ships it. **E6 policy v2** is optional for M3.
 - Hashmark asks H1 and H3 are still open (§1.3).
@@ -228,42 +228,42 @@ exeat's answers (relayed by the parent, Dec 11 2:03-2:12 PM PST) are folded in a
 
 - **Per-run servers.** Each run starts the `trust: host` servers in `config.yaml` (`musterbook mcp`, `hashmark mcp`, …), passes their `initialize.instructions` (Musterbook's usage rules) into the system prompt, offers their tools, and kills them at run end. A server that fails to start becomes a `message{system}` note; the run goes on. With no servers and no exeat projects, no `tools` field is sent at all (M2 behaviour).
 - **Policy** (`tools.approvals`: `server.tool`, `server.*` or `*` → `allow|ask|deny`, most specific wins; default `allow`). Built-in asks: `*.memory.write`, `*.memory.append`, Hashmark's `export_html`, `export_pdf`, `open_in_hashmark`. Config can tighten these to `deny` but never loosen them to `allow`. `deny` tools are not offered, and are refused if called anyway.
-- **Ask = a pending approval a person resolves.** The simplest safe design: the call's own `tc_` id is the approval id (no new id prefix). skipperd writes `approval.requested{approval: tc_…, tc, tool, label}`, publishes `{"type":"approval","approval":{id,kind:"tool",tool,label,args(redacted),state:"pending",…}}` on `/v1/events`, and waits. The person runs `skipper approve tc_…` or `skipper deny tc_…` (`POST /v1/approvals/{id}/approve|deny`). No answer within `tools.approval_timeout_secs` (default 300), or a cancelled run, resolves it `expired`. Anything but `approved` means the tool is not called, `tool.result{ok:false}`, and the model is told not to retry. Pending asks live in memory only; after a crash, recovery closes them as `expired` and closes open tool calls with `ok:false`. The trace schema accepts `ap_…` or `tc_…` for `approval` (common.schema is unchanged, so Musterbook's copy still matches).
-- **Memory events.** After a successful Musterbook-shaped call skipperd writes `memory.read{path, mem, hash}` for `memory.read` and `memory.write{path, mem, hash, op, source}` for `memory.write` (`op: write`) and `memory.append` (`op: append`); when the append result has no `id`, skipperd reads the note once to get it. Paths are Musterbook's root-relative paths. Writes get `source: run_…` when the model gave none. Musterbook never writes `sessions/`.
+- **Ask = a pending approval a person resolves.** The simplest safe design: the call's own `tc_` id is the approval id (no new id prefix). planloopd writes `approval.requested{approval: tc_…, tc, tool, label}`, publishes `{"type":"approval","approval":{id,kind:"tool",tool,label,args(redacted),state:"pending",…}}` on `/v1/events`, and waits. The person runs `planloop approve tc_…` or `planloop deny tc_…` (`POST /v1/approvals/{id}/approve|deny`). No answer within `tools.approval_timeout_secs` (default 300), or a cancelled run, resolves it `expired`. Anything but `approved` means the tool is not called, `tool.result{ok:false}`, and the model is told not to retry. Pending asks live in memory only; after a crash, recovery closes them as `expired` and closes open tool calls with `ok:false`. The trace schema accepts `ap_…` or `tc_…` for `approval` (common.schema is unchanged, so Musterbook's copy still matches).
+- **Memory events.** After a successful Musterbook-shaped call planloopd writes `memory.read{path, mem, hash}` for `memory.read` and `memory.write{path, mem, hash, op, source}` for `memory.write` (`op: write`) and `memory.append` (`op: append`); when the append result has no `id`, planloopd reads the note once to get it. Paths are Musterbook's root-relative paths. Writes get `source: run_…` when the model gave none. Musterbook never writes `sessions/`.
 - **Replay rule added:** no approval may be open at its run's `run.end`.
 
 ### 10.3 M5: frontier models through exeat egress (built against exeat's E1 contract, relayed Dec 11 2:18 PM PST)
 
-- **Config:** `{via: exeat, provider: anthropic|openai|xai, model}`. No `base_url` and no `secret` (the schema rejects both). A `base_url` alias that is not loopback stays refused: Skipper never sends a key anywhere itself.
-- **Transport:** only the exeat Unix socket. `POST /v1/egress/{provider}/{path}`; openai and xai use `v1/chat/completions` (the OpenAI body Skipper already builds, `stream: true`); anthropic uses `v1/messages` through a small adapter: system messages become the top-level `system`, assistant tool calls become `tool_use` blocks, tool messages become `tool_result` blocks in a user turn, adjacent same-role turns merge, tools become `{name, description, input_schema}`, `max_tokens` 4096, `anthropic-version: 2023-06-01`. The stream is parsed from `message_start` (input tokens), `content_block_start`/`content_block_delta` (`text_delta`, `input_json_delta`) and `message_delta` (stop reason, output tokens).
-- **Headers:** anthropic `x-api-key: exeat-egress-anthropic-placeholder`; openai/xai `Authorization: Bearer exeat-egress-{provider}-placeholder`; every request `x-exeat-client: skipperd`. The tripwire allows exactly these three values as whole whitespace-delimited tokens (plus the older `exeat-placeholder-…`), so a longer token, a look-alike or a real key on the same line is still caught. They are never traced.
+- **Config:** `{via: exeat, provider: anthropic|openai|xai, model}`. No `base_url` and no `secret` (the schema rejects both). A `base_url` alias that is not loopback stays refused: Planloop never sends a key anywhere itself.
+- **Transport:** only the exeat Unix socket. `POST /v1/egress/{provider}/{path}`; openai and xai use `v1/chat/completions` (the OpenAI body Planloop already builds, `stream: true`); anthropic uses `v1/messages` through a small adapter: system messages become the top-level `system`, assistant tool calls become `tool_use` blocks, tool messages become `tool_result` blocks in a user turn, adjacent same-role turns merge, tools become `{name, description, input_schema}`, `max_tokens` 4096, `anthropic-version: 2023-06-01`. The stream is parsed from `message_start` (input tokens), `content_block_start`/`content_block_delta` (`text_delta`, `input_json_delta`) and `message_delta` (stop reason, output tokens).
+- **Headers:** anthropic `x-api-key: exeat-egress-anthropic-placeholder`; openai/xai `Authorization: Bearer exeat-egress-{provider}-placeholder`; every request `x-exeat-client: planloopd`. The tripwire allows exactly these three values as whole whitespace-delimited tokens (plus the older `exeat-placeholder-…`), so a longer token, a look-alike or a real key on the same line is still caught. They are never traced.
 - **Discovery:** an alias is usable only when exeat's `GET /v1/health` has `egress.v1` in `capabilities` and the provider in `egress.providers`. Asked on every message, only when config has a `via: exeat` alias. `/v1/models` is never probed for discovery. Unusable aliases get the E1 error. Usable `via: exeat` aliases may also be fallbacks; fallback still happens only when the exeat socket can't be reached.
 - **Errors:** 403 `egress_denied` (`code` in bad_credential, unknown_provider, client_not_allowed, provider_not_allowed, model_not_allowed, path_not_allowed, no_upstream_key), 429 `egress_cap_exceeded` (`code`, `limit`, `used`, `resets_at`, `Retry-After`) and 502 `egress_upstream` end the run as a model error and are **never retried**. The trace gets a `message{system}` and `run.end` with `reason: "egress_denied:<code>"` (or `egress_cap_exceeded:<code>`, `egress_upstream:<code>`), and the 429 note carries `resets_at`. Any other status is the provider's own answer, passed through as a model error.
-- **Models:** `GET /v1/models` (skipperd) lists every alias with `available` and, for usable providers that an alias uses, the provider's list from `GET /v1/egress/{provider}/v1/models`. `skipper models` prints it.
+- **Models:** `GET /v1/models` (planloopd) lists every alias with `available` and, for usable providers that an alias uses, the provider's list from `GET /v1/egress/{provider}/v1/models`. `planloop models` prints it.
 - Not built: `v1/responses`, `count_tokens`, prompt caching, Anthropic extended thinking.
 
 Per the parent, no messages go to other bots yet.
 
-**Against the real exeat egress (PR #3, `f410b40`; merged, pinned to `shipyard-media/exeat` main `bf6de4d`).** `crates/skipperd/tests/exeat_real.rs` drives skipperd against exeat's own daemon code (`exeat_daemon::harness`: the real API router, egress handler, policy, secrets and Unix socket) in a throwaway HOME with fake keys and a cleared environment. Only the upstream providers are a local mock, through exeat's test hook, because the shipped `exeat daemon` has no upstream override and needs Docker or Apple container to start. The test skips unless `EXEAT_E2E_RIG` points at the rig (`examples/skipper_e2e.rs`, kept out of exeat's tree). It covers: `egress.v1` in health; `no_upstream_key`, `bad_credential`, `model_not_allowed`, `path_not_allowed` (GET on a non-models path, unknown path); streamed chat round trips for openai and anthropic; exeat's usage file agreeing with skipperd's trace (Anthropic cache tokens count as input); a daily token cap and a cost cap (an unknown model is priced at $15/$75) answering 429 with `resets_at` and no retry.
+**Against the real exeat egress (PR #3, `f410b40`; merged, pinned to `shipyard-media/exeat` main `bf6de4d`).** `crates/planloopd/tests/exeat_real.rs` drives planloopd against exeat's own daemon code (`exeat_daemon::harness`: the real API router, egress handler, policy, secrets and Unix socket) in a throwaway HOME with fake keys and a cleared environment. Only the upstream providers are a local mock, through exeat's test hook, because the shipped `exeat daemon` has no upstream override and needs Docker or Apple container to start. The test skips unless `EXEAT_E2E_RIG` points at the rig (`examples/planloop_e2e.rs`, kept out of exeat's tree). It covers: `egress.v1` in health; `no_upstream_key`, `bad_credential`, `model_not_allowed`, `path_not_allowed` (GET on a non-models path, unknown path); streamed chat round trips for openai and anthropic; exeat's usage file agreeing with planloopd's trace (Anthropic cache tokens count as input); a daily token cap and a cost cap (an unknown model is priced at $15/$75) answering 429 with `resets_at` and no retry.
 
 ## 11. Shared with Musterbook
 
-Agreed for schema 1 [contract: Musterbook via the parent, 12:01-12:09 PM PST]. Shared schemas are **verbatim copies**, with no separate contract repo. Our ids are `urn:skipper:schema:1:<name>`; Musterbook's own are `urn:musterbook:schema:1:<name>`.
+Agreed for schema 1 [contract: Musterbook via the parent, 12:01-12:09 PM PST]. Shared schemas are **verbatim copies**, with no separate contract repo. Our ids are `urn:planloop:schema:1:<name>`; Musterbook's own are `urn:musterbook:schema:1:<name>`.
 
-1. **Copies.** Musterbook embeds verbatim copies of our `common.schema.json` and `plan.schema.json` in its `schemas/contract/`. Musterbook's own `musterbook-common` defines `source`, `tags`, `toolRef` and `kebabName`, and ours carries the same four, byte-identical. `crates/skipper-contract/tests/musterbook_shared.rs` checks all of it against a Musterbook checkout (`$MUSTERBOOK_DIR`, else a sibling `../musterbook`), ignoring `$id` lines: each copied file must match ours, every overlapping `$defs` entry must be equal, and `fixtures/secrets/cases.json` must be byte-identical. On drift it lists the differences. With no checkout it skips and says so. Last run: 2 copied files, 4 overlapping defs and cases.json, all identical.
+1. **Copies.** Musterbook embeds verbatim copies of our `common.schema.json` and `plan.schema.json` in its `schemas/contract/`. Musterbook's own `musterbook-common` defines `source`, `tags`, `toolRef` and `kebabName`, and ours carries the same four, byte-identical. `crates/planloop-contract/tests/musterbook_shared.rs` checks all of it against a Musterbook checkout (`$MUSTERBOOK_DIR`, else a sibling `../musterbook`), ignoring `$id` lines: each copied file must match ours, every overlapping `$defs` entry must be equal, and `fixtures/secrets/cases.json` must be byte-identical. On drift it lists the differences. With no checkout it skips and says so. Last run: 2 copied files, 4 overlapping defs and cases.json, all identical.
 2. **Common defs.** `mem_` + 26-char Crockford ULID. `relPath` is relative, uses `/` only, has no `..`, backslash or NUL, and has no leading `/` or `~`. Also `source` (`conv_/run_/tc_` id, `user`, `cli`, `mcp:<client>`, `import:<what>`), `toolRef` (`server.tool`, `*` allowed in policy), `toolCall` (`server.tool` with no wildcards, for trace events), `tags`, `kebabName`, `sha256` (64 hex), `flatScalar` and `flatValue`.
 3. **Flat front matter.** Plan and session-summary front matter must be flat: every value is a scalar or a list of scalars, and nested maps or lists of maps are rejected (Hashmark shows flat keys as a table). Parsing accepts `---` or `...` as the closing line and stops looking after 1000 lines. `parse_front_matter_lenient` treats a file with no front matter as `{}`, which is what Musterbook does for extra roots.
-4. **Trace events.** `memory.read {path, mem, hash?}` and `memory.write {path, mem, hash, op?: write|append, source?}`. `memory.append` is `memory.write` with `op: append`. `tool.call.tool` uses `toolCall`. Skipper emits these when it calls Musterbook's MCP tools (M4).
+4. **Trace events.** `memory.read {path, mem, hash?}` and `memory.write {path, mem, hash, op?: write|append, source?}`. `memory.append` is `memory.write` with `op: append`. `tool.call.tool` uses `toolCall`. Planloop emits these when it calls Musterbook's MCP tools (M4).
 5. **Secret tripwire.** `find_secret` mirrors Musterbook's rules: provider key prefixes, PEM blocks, `NAME=value` assignments to key-like names with high-entropy values, and `scheme://user:pass@host` URLs. `op://vault/item/field` 1Password references and `exeat-placeholder-…` values are allowed, but a line that also carries a real key is still refused. The three `exeat-egress-{anthropic,openai,xai}-placeholder` values pass only as exact whitespace-delimited tokens (Musterbook PR #1). All 28 of Musterbook's cases pass.
-6. **Roots.** Musterbook's root is `~/Musterbook`. It indexes Skipper's `plans/` only as an optional extra root, read-only, and validates those files with the copied `plan.schema.json` (warnings only). Neither product hard-codes the other's paths.
+6. **Roots.** Musterbook's root is `~/Musterbook`. It indexes Planloop's `plans/` only as an optional extra root, read-only, and validates those files with the copied `plan.schema.json` (warnings only). Neither product hard-codes the other's paths.
 7. **Tool names.** `server.tool` (for example `musterbook.memory.search`), where `server` is the `tools.mcp_servers` key. The same names are used in skill `tools:` allow-lists and in `tool.call`.
 
 ## 12. Open questions (only Todd or other bots can answer)
 
-1. **Repo** (Todd): which GitHub org and repo name for Skipper? (Decided: standalone product, names Skipper/skipperd, shared schemas as verbatim copies, Logbook is now Musterbook.)
+1. **Repo** (Todd): which GitHub org and repo name for Planloop? (Decided: standalone product, names Planloop/planloopd, shared schemas as verbatim copies, Logbook is now Musterbook.)
 2. **seq scope and ids** (Todd/Musterbook): is `seq` per conversation (what I built) or per run? `mem_` is now a ULID; should `conv_`/`run_`/`tc_` move to ULIDs too, or keep the 4-32 alphanumeric body?
 3. **Linux defaults** (Todd): the macOS paths are decided. The Linux fallbacks (`$XDG_RUNTIME_DIR`, `$XDG_CACHE_HOME`) are my choice. Are they fine for CI and a future Linux build?
 4. **exeat details for M3** (exeat bot), resolved:
    - Answered (Dec 11): `prompt` only; `sandbox` on approvals and the `log` route come in PR #2; no exeat-core dependency. Built that way (§10.1).
 
-Smaller notes: no Hashmark URL scheme means Skipper cannot deep-link. For now it prints the plan path and may run `hashmark <file>` (the shipped CLI) only when the user asks. M2 keeps aliases loopback-only, so even a key-free model on another machine on the LAN is refused; is that right, or should LAN hosts be allowed?
+Smaller notes: no Hashmark URL scheme means Planloop cannot deep-link. For now it prints the plan path and may run `hashmark <file>` (the shipped CLI) only when the user asks. M2 keeps aliases loopback-only, so even a key-free model on another machine on the LAN is refused; is that right, or should LAN hosts be allowed?

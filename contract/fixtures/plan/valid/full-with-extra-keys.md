@@ -3,7 +3,7 @@ schema: 1
 id: plan_01JF8R
 status: done
 conv: conv_01JF8Q
-owner: skipper
+owner: planloop
 run: run_8fa2
 title: Fix the failing billing test
 created: 2026-12-11T09:40:00-08:00

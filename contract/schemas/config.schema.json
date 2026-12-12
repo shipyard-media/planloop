@@ -1,22 +1,22 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:skipper:schema:1:config",
-  "title": "Skipper config.yaml ($SKIPPER_HOME/config.yaml): model aliases and MCP servers; never key values",
+  "$id": "urn:planloop:schema:1:config",
+  "title": "Planloop config.yaml ($PLANLOOP_HOME/config.yaml): model aliases and MCP servers; never key values",
   "description": "Shape from the contract page's config.yaml example. The loopback-vs-secret rule and the tool_calls key are PROPOSED.",
   "type": "object",
   "required": ["schema", "models"],
   "properties": {
-    "schema": { "$ref": "urn:skipper:schema:1:common#/$defs/schemaVersion" },
+    "schema": { "$ref": "urn:planloop:schema:1:common#/$defs/schemaVersion" },
     "models": {
       "type": "object",
       "required": ["default", "aliases"],
       "properties": {
-        "default": { "$ref": "urn:skipper:schema:1:common#/$defs/modelAlias" },
-        "fallback": { "type": "array", "items": { "$ref": "urn:skipper:schema:1:common#/$defs/modelAlias" } },
+        "default": { "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias" },
+        "fallback": { "type": "array", "items": { "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias" } },
         "aliases": {
           "type": "object",
           "minProperties": 1,
-          "propertyNames": { "$ref": "urn:skipper:schema:1:common#/$defs/modelAlias" },
+          "propertyNames": { "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias" },
           "additionalProperties": { "$ref": "#/$defs/alias" }
         }
       }
@@ -40,7 +40,7 @@
         "approvals": {
           "description": "PROPOSED (M4): server.tool, server.* or * to allow | ask | deny; the most specific key wins. memory.write, memory.append and Hashmark's export/open tools are always at least ask.",
           "type": "object",
-          "propertyNames": { "$ref": "urn:skipper:schema:1:common#/$defs/toolRef" },
+          "propertyNames": { "$ref": "urn:planloop:schema:1:common#/$defs/toolRef" },
           "additionalProperties": { "enum": ["allow", "ask", "deny"] }
         },
         "max_steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "PROPOSED: model calls per run (default 25)." },

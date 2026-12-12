@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:skipper:schema:1:trace-event",
+  "$id": "urn:planloop:schema:1:trace-event",
   "title": "Wake trace event (one line of sessions/<conv_id>/trace.jsonl)",
   "description": "Envelope fields v, ts, conv, run, seq, type and the event type list are from the contract page. Per-type required fields are PROPOSED where the page only lists topics. Readers ignore unknown fields and treat unknown types as opaque, so unknown types validate against the envelope alone. Memory events carry the root-relative path, the mem_ id and Musterbook's sha256 hash (agreed with Musterbook, Dec 11).",
   "type": "object",
@@ -17,13 +17,13 @@
       "const": 1
     },
     "ts": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/timestamp"
+      "$ref": "urn:planloop:schema:1:common#/$defs/timestamp"
     },
     "conv": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/convId"
+      "$ref": "urn:planloop:schema:1:common#/$defs/convId"
     },
     "run": {
-      "$ref": "urn:skipper:schema:1:common#/$defs/runId"
+      "$ref": "urn:planloop:schema:1:common#/$defs/runId"
     },
     "seq": {
       "type": "integer",
@@ -69,10 +69,10 @@
         ],
         "properties": {
           "alias": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/modelAlias"
+            "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias"
           },
           "plan": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/relPath"
+            "$ref": "urn:planloop:schema:1:common#/$defs/relPath"
           }
         }
       }
@@ -154,7 +154,7 @@
           "memory": {
             "type": "array",
             "items": {
-              "$ref": "urn:skipper:schema:1:common#/$defs/memId"
+              "$ref": "urn:planloop:schema:1:common#/$defs/memId"
             },
             "description": "Memory ids used for this message."
           }
@@ -179,7 +179,7 @@
         ],
         "properties": {
           "alias": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/modelAlias"
+            "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias"
           },
           "model": {
             "type": "string",
@@ -210,7 +210,7 @@
         ],
         "properties": {
           "alias": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/modelAlias"
+            "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias"
           },
           "model": {
             "type": "string",
@@ -250,17 +250,17 @@
         ],
         "properties": {
           "tc": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/tcId"
+            "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
           },
           "tool": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/toolCall"
+            "$ref": "urn:planloop:schema:1:common#/$defs/toolCall"
           },
           "args": {
             "type": "object",
             "description": "Redacted by the same rules as exeat before writing."
           },
           "sandbox": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/sandboxId"
+            "$ref": "urn:planloop:schema:1:common#/$defs/sandboxId"
           }
         }
       }
@@ -285,7 +285,7 @@
         ],
         "properties": {
           "tc": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/tcId"
+            "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
           },
           "ok": {
             "type": "boolean"
@@ -298,7 +298,7 @@
             "type": "string"
           },
           "sandbox": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/sandboxId"
+            "$ref": "urn:planloop:schema:1:common#/$defs/sandboxId"
           },
           "exit_code": {
             "type": "integer"
@@ -326,10 +326,10 @@
           "approval": {
             "anyOf": [
               {
-                "$ref": "urn:skipper:schema:1:common#/$defs/approvalId"
+                "$ref": "urn:planloop:schema:1:common#/$defs/approvalId"
               },
               {
-                "$ref": "urn:skipper:schema:1:common#/$defs/tcId"
+                "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
               }
             ],
             "description": "exeat's ap_ id for approvals exeat raises; for a host tool marked ask in config.yaml, the tc_ id of the call it gates (PROPOSED, M4)."
@@ -339,13 +339,13 @@
             "minLength": 1
           },
           "tc": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/tcId"
+            "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
           },
           "tool": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/toolCall"
+            "$ref": "urn:planloop:schema:1:common#/$defs/toolCall"
           },
           "sandbox": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/sandboxId"
+            "$ref": "urn:planloop:schema:1:common#/$defs/sandboxId"
           }
         }
       }
@@ -370,10 +370,10 @@
           "approval": {
             "anyOf": [
               {
-                "$ref": "urn:skipper:schema:1:common#/$defs/approvalId"
+                "$ref": "urn:planloop:schema:1:common#/$defs/approvalId"
               },
               {
-                "$ref": "urn:skipper:schema:1:common#/$defs/tcId"
+                "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
               }
             ],
             "description": "exeat's ap_ id for approvals exeat raises; for a host tool marked ask in config.yaml, the tc_ id of the call it gates (PROPOSED, M4)."
@@ -410,13 +410,13 @@
         ],
         "properties": {
           "path": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/relPath"
+            "$ref": "urn:planloop:schema:1:common#/$defs/relPath"
           },
           "mem": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/memId"
+            "$ref": "urn:planloop:schema:1:common#/$defs/memId"
           },
           "hash": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/sha256"
+            "$ref": "urn:planloop:schema:1:common#/$defs/sha256"
           }
         }
       }
@@ -440,13 +440,13 @@
         ],
         "properties": {
           "path": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/relPath"
+            "$ref": "urn:planloop:schema:1:common#/$defs/relPath"
           },
           "mem": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/memId"
+            "$ref": "urn:planloop:schema:1:common#/$defs/memId"
           },
           "hash": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/sha256"
+            "$ref": "urn:planloop:schema:1:common#/$defs/sha256"
           },
           "op": {
             "enum": [
@@ -456,7 +456,7 @@
             "description": "Musterbook's memory.append maps to memory.write with op: append."
           },
           "source": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/source"
+            "$ref": "urn:planloop:schema:1:common#/$defs/source"
           }
         }
       }
@@ -490,7 +490,7 @@
         ],
         "properties": {
           "path": {
-            "$ref": "urn:skipper:schema:1:common#/$defs/relPath"
+            "$ref": "urn:planloop:schema:1:common#/$defs/relPath"
           },
           "hash": {
             "type": "string",

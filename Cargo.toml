@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/skipper-contract", "crates/skipperd", "crates/skipper-cli"]
+members = ["crates/planloop-contract", "crates/planloopd", "crates/planloop-cli"]
 
 [workspace.package]
 version = "0.1.0"

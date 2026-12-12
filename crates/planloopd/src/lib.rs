@@ -1,0 +1,21 @@
+//! planloopd: the Planloop daemon. HTTP/1.1 + JSON + SSE on a 0600 Unix socket (see `paths`).
+//!
+//! Conversations, runs, a plan file per conversation, model calls through a `config.yaml`
+//! alias (loopback OpenAI-compatible endpoints only), Wake traces, a derived SQLite index and
+//! recovery of interrupted runs (M2); host MCP tools such as Musterbook with person-resolved
+//! approvals (M4); and sandboxed work through exeat's socket API (M3).
+
+pub mod config;
+pub mod engine;
+pub mod exeat;
+pub mod index;
+pub mod mcp;
+pub mod model;
+pub use planloop_contract::paths;
+pub mod plan;
+pub mod server;
+pub mod tools;
+pub mod trace;
+pub mod util;
+
+pub use server::{serve, ServeOptions};
