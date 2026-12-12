@@ -22,7 +22,7 @@ Status: v0.1 (milestones 1 to 4). Chat, plans and traces work end to end; the mo
 ## Build
 
 ```sh
-cargo build --release      # Rust 1.85+; produces target/release/planloopd and target/release/planloop
+cargo build --release      # Rust 1.88+; produces target/release/planloopd and target/release/planloop
 cargo test --workspace     # contract fixtures plus end-to-end tests against mock model, MCP and exeat servers,
                            # and the real Musterbook when ../musterbook is built (or MUSTERBOOK_BIN is set)
 ```
@@ -188,4 +188,8 @@ data: {"type":"run","run":{"id":"run_…","state":"success",…}}
 - `crates/planloopd`: the daemon.
 - `crates/planloop-cli`: the `planloop` binary and its socket client library.
 
-License: Apache-2.0.
+## Contributing, security, license
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) (private vulnerability reports go through GitHub security advisories). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+License: Apache-2.0, see [LICENSE](LICENSE).

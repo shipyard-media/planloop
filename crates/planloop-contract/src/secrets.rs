@@ -306,8 +306,8 @@ mod tests {
         ));
         assert_eq!(r, "key [redacted] and Bearer [redacted] ok");
         let r = redact_secrets(&k(
-            "see op://Personal/x/y and API_",
-            "KEY=a8Fk29xQzLm4Rt7Vb3Nc\nnext",
+            &k("see op://Personal/x/y and API_", "KEY="),
+            "a8Fk29xQzLm4Rt7Vb3Nc\nnext",
         ));
         assert_eq!(r, "see op://Personal/x/y and API_KEY=[redacted]\nnext");
         let r = redact_secrets(&k("postgres://app:", "hunter2hunter2@db.example.com/x"));

@@ -1,0 +1,10 @@
+title = "planloop gitleaks config"
+
+[extend]
+useDefault = true
+
+# The key tripwire tests use an invented key-shaped value. The pushed commit below still
+# has it as one literal; the working tree no longer does. History can't be rewritten.
+[[allowlists]]
+description = "fake test key in already-pushed commit 9c5ffc5"
+commits = ["9c5ffc51e1564721412ea48aace1d32ccf8aa8c6"]
