@@ -16,6 +16,38 @@ use serde_yaml_ng::{Mapping, Value as Yaml};
 use crate::paths::Paths;
 use crate::util::{atomic_write, new_id, now_ts, one_line, slugify};
 
+/// The end of a step's checkbox ("- [ ]" or "- [x]") on a line, on a character boundary, or
+/// None if the line has no checkbox. A hand-edited line may have any character after "- [".
+fn box_end(line: &str) -> Option<usize> {
+    let i = line.find("- [")?;
+    let rest = &line[i + 3..];
+    let close = rest.find(']')?;
+    Some(i + 3 + close + 1)
+}
+
+/// Marks a step whose text was longer than STEP_TEXT_MAX and was cut.
+pub const CUT_MARK: &str = " [step text cut]";
+
+/// A step's text as stored, cut only past STEP_TEXT_MAX, and then visibly.
+pub fn step_text(text: &str, max: usize) -> String {
+    let line = one_line(text, usize::MAX);
+    if line.chars().count() <= max {
+        line
+    } else {
+        let mut s: String = line.chars().take(max).collect();
+        s.push_str(CUT_MARK);
+        s
+    }
+}
+
+/// The longest step text kept, in the plan file and in the run's own copy alike. Steps are checked
+/// against their full text (targets, the reply half of a write-and-reply step), so it is not cut
+/// short for display.
+pub const STEP_TEXT_MAX: usize = 1000;
+
+/// The longest moved step: the step, " (address moved to ", a path of up to 200 characters, ")".
+pub const MOVED_TEXT_MAX: usize = STEP_TEXT_MAX + 19 + 200 + 1;
+
 #[derive(Debug, Clone)]
 pub struct PlanDoc {
     pub path: PathBuf,
@@ -144,7 +176,7 @@ impl PlanDoc {
 
     /// Insert a step after the last task-list item, or at the end.
     pub fn add_step(&mut self, text: &str, id: &str) {
-        let text = one_line(text, 100)
+        let text = step_text(text, STEP_TEXT_MAX)
             .replace("<!--", "&lt;!--")
             .replace("-->", "--&gt;");
         let item = format!("- [ ] {text} <!-- step:{id} -->");
@@ -164,9 +196,74 @@ impl PlanDoc {
         self.body = lines.join("\n") + "\n";
     }
 
+    /// Insert a step right after the step with id after_id, as a sub-step of a top-level step
+    /// or a sibling of a sub-step. Appends at the end when after_id is gone.
+    pub fn insert_step_after(&mut self, after_id: &str, text: &str, id: &str) {
+        let text = step_text(text, STEP_TEXT_MAX)
+            .replace("<!--", "&lt;!--")
+            .replace("-->", "--&gt;");
+        let marker = format!("<!-- step:{after_id} -->");
+        let mut lines: Vec<String> = self.body.lines().map(str::to_string).collect();
+        match lines.iter().position(|l| l.contains(&marker)) {
+            Some(i) => {
+                let indent = lines[i].len() - lines[i].trim_start().len();
+                let pad = if indent == 0 { 2 } else { indent };
+                lines.insert(
+                    i + 1,
+                    format!("{}- [ ] {text} <!-- step:{id} -->", " ".repeat(pad)),
+                );
+                self.body = lines.join("\n") + "\n";
+            }
+            None => self.add_step(&text, id),
+        }
+    }
+
+    /// Replace the text of the step with this id, keeping its box, id and indent. Returns false
+    /// if the step is gone. Used when a step has to be redirected, so the step stays open and
+    /// keeps the evidence rules of its new text.
+    pub fn set_step_text(&mut self, id: &str, text: &str) -> bool {
+        let text = step_text(text, MOVED_TEXT_MAX)
+            .replace("<!--", "&lt;!--")
+            .replace("-->", "--&gt;");
+        let marker = format!("<!-- step:{id} -->");
+        let mut hit = false;
+        let lines: Vec<String> = self
+            .body
+            .lines()
+            .map(|l| {
+                if !hit && l.contains(&marker) {
+                    if let Some(end) = box_end(l) {
+                        hit = true;
+                        return format!("{} {text} {marker}", &l[..end]);
+                    }
+                }
+                l.to_string()
+            })
+            .collect();
+        if hit {
+            self.body = lines.join("\n") + "\n";
+        }
+        hit
+    }
+
     /// Tick the step with this id. Returns false if a person removed it.
     pub fn tick(&mut self, id: &str) -> bool {
+        self.tick_with(id, None)
+    }
+
+    /// Tick a step and record what showed it was done: `<!-- evidence: tc_… -->` after the step
+    /// marker (a tool call id, or `reply` for a final-reply step). Readers that do not know the
+    /// comment skip it.
+    pub fn tick_with(&mut self, id: &str, evidence: Option<&str>) -> bool {
         let marker = format!("<!-- step:{id} -->");
+        let note = evidence
+            .map(|e| {
+                e.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ',')
+                    .collect::<String>()
+            })
+            .filter(|e| !e.is_empty())
+            .map(|e| format!(" <!-- evidence: {e} -->"));
         let mut hit = false;
         let lines: Vec<String> = self
             .body
@@ -174,7 +271,13 @@ impl PlanDoc {
             .map(|l| {
                 if !hit && l.contains(&marker) && l.contains("- [ ]") {
                     hit = true;
-                    l.replacen("- [ ]", "- [x]", 1)
+                    let mut l = l.replacen("- [ ]", "- [x]", 1);
+                    if let Some(n) = &note {
+                        if !l.contains("<!-- evidence:") {
+                            l.push_str(n);
+                        }
+                    }
+                    l
                 } else {
                     l.to_string()
                 }
@@ -238,9 +341,88 @@ mod tests {
         assert!(text.contains("- [ ] a human step"), "{text}");
         assert!(text.contains("<!-- step:s2 -->"));
         assert!(validate_front_matter(FrontMatterKind::Plan, &text).is_empty());
+        // Planned sub-steps go under their run's step, in order, and tick like any step.
+        let doc = update(&paths, &doc.rel, |p| {
+            p.insert_step_after("s1", "read the file", "s3");
+            p.insert_step_after("s3", "write the fix", "s4");
+            p.tick("s3");
+        })
+        .unwrap();
+        let text = fs::read_to_string(&doc.path).unwrap();
+        assert!(
+            text.contains("<!-- step:s1 -->\n  - [x] read the file <!-- step:s3 -->\n  - [ ] write the fix <!-- step:s4 -->"),
+            "{text}"
+        );
+        assert_eq!(doc.steps().len(), 5);
+        // A step ticked with evidence records it in a second comment, and the parser reads it.
+        let doc = update(&paths, &doc.rel, |p| {
+            p.tick_with("s4", Some("tc_01XYZ"));
+        })
+        .unwrap();
+        let text = fs::read_to_string(&doc.path).unwrap();
+        assert!(
+            text.contains("- [x] write the fix <!-- step:s4 --> <!-- evidence: tc_01XYZ -->"),
+            "{text}"
+        );
+        assert_eq!(
+            doc.steps()
+                .iter()
+                .find(|s| s.id.as_deref() == Some("s4"))
+                .unwrap()
+                .evidence
+                .as_deref(),
+            Some("tc_01XYZ")
+        );
+        // A step can be redirected in place: the box, id and indent stay, the text changes.
+        let doc = update(&paths, &doc.rel, |p| {
+            assert!(p.set_step_text("s3", "GET /api/v2 <!-- evil --> instead"));
+            assert!(!p.set_step_text("s99", "x"));
+        })
+        .unwrap();
+        let text = fs::read_to_string(&doc.path).unwrap();
+        assert!(
+            text.contains("  - [x] GET /api/v2 &lt;!-- evil --&gt; instead <!-- step:s3 -->"),
+            "{text}"
+        );
         // Second create with the same title gets a new name.
         let again =
             PlanDoc::create(&paths, "conv_01ABCE", "run_01ABCE", "Fix the billing test").unwrap();
         assert!(again.rel.ends_with("-fix-the-billing-test-2.md"));
+    }
+
+    #[test]
+    fn set_step_text_handles_multibyte_text_after_the_checkbox() {
+        let mut p = PlanDoc {
+            path: PathBuf::new(),
+            rel: String::new(),
+            front: Mapping::new(),
+            body: "  - [é] old text <!-- step:s3 -->\n- [→] other <!-- step:s4 -->\n".into(),
+        };
+        assert!(p.set_step_text("s3", "new text"));
+        assert!(p.set_step_text("s4", "second"));
+        assert_eq!(
+            p.body,
+            "  - [é] new text <!-- step:s3 -->\n- [→] second <!-- step:s4 -->\n"
+        );
+    }
+
+    #[test]
+    fn long_steps_are_cut_visibly_and_moved_steps_fit() {
+        assert_eq!(step_text("short", STEP_TEXT_MAX), "short");
+        let long = "x".repeat(STEP_TEXT_MAX + 5);
+        let cut = step_text(&long, STEP_TEXT_MAX);
+        assert!(cut.ends_with(CUT_MARK));
+        assert_eq!(
+            cut.chars().count(),
+            STEP_TEXT_MAX + CUT_MARK.chars().count()
+        );
+        // Worst case: a 1000-character step, the marker text, a 200-character path.
+        let moved = format!(
+            "{} (address moved to /{})",
+            "y".repeat(STEP_TEXT_MAX),
+            "p".repeat(199)
+        );
+        assert_eq!(step_text(&moved, MOVED_TEXT_MAX), moved);
+        assert!(" (address moved to ".chars().count() == 19);
     }
 }

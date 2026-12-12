@@ -8,7 +8,42 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Added
+
+- Plan loop (`tools.plan_steps`, on by default): a planning call writes the steps into the plan
+  file, then planloopd works through them one at a time with a short checklist, nudges a model
+  that announces instead of calling a tool, retries transient tool errors (writes only when
+  nothing was done: a structured `status: 429` or an `errno` of EBUSY/EAGAIN, never
+  error text), and, when an http tool answers a call aimed at the step's own target with a
+  structured 3xx/410 and a clean path to the same resource (only an `api` or `v2` prefix may
+  differ), appends the new address to the step, keeping its original text. Tool output never
+  ticks a step and read output never becomes an instruction. A redirect path may not contain
+  `:` or `@`. A write to another host than the step's or the redirected call's does not count,
+  paths match case-sensitively, and a redirect does not move a step that already has its write.
+  A step longer than 1000 characters is cut with a visible marker and a trace note.
+- Evidence-backed step completion (`evidence.rs`). Calls are classified as reads or writes
+  (http by tool name or an HTTP-verb `method` next to a url; fs by name; SQL parsed from the
+  statement; a tool's readOnlyHint is honored before any guessing, and a `query` that is not SQL
+  is never a write). A step whose verb changes things is ticked only after a landed write (an
+  http write needs a numeric top-level 2xx status) whose parsed target matches the step's
+  endpoint path exactly, file, table or recipient, with a write type that fits. One write counts
+  for one step, and a second `plan.done` in one turn cannot spend the next step's write. A
+  step that both writes and replies ("email the summary and reply with the id") needs the write
+  and then the final reply. A pure final-reply step needs no tool call. `plan.done` and the run
+  end apply the same check: the model is told which step is unproven, and a run with an
+  unproven step, or whose plan file cannot be read, leaves the plan `active` and ends with
+  status `error` (reason `unproven_steps`), keeping the reply. A result with an `error` field
+  does not land, and a read that answered a non-2xx status does not count. Steps keep their full
+  text (up to 1000 characters) so targets and the reply half are never cut off.
+- Each ticked step records what showed it: `<!-- evidence: tc_… -->` (or `reply`) after the step
+  marker in the plan file. `planloop-contract` exposes it as `PlanStep.evidence`. It is a body
+  comment, so the plan schema and `cases.json` are unchanged. `tools.plan_steps` in
+  `config.schema.json` is unchanged and still on by default.
+
 ### Changed
+
+- The planner prompt asks for one step per repeated item (one per bill, say) instead of copying
+  the request's endpoint list into one step.
 
 - macOS socket bind: the socket is linked into place with `hard_link` instead of `rename`, so a
   socket another daemon created meanwhile is never replaced. The temporary socket is bound in a

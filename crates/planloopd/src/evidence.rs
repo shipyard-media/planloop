@@ -1,0 +1,2617 @@
+//! Evidence for plan steps: what each tool call did, and what a step needs before it is ticked.
+//!
+//! * A call is a read (SELECT/PRAGMA/EXPLAIN/WITH..SELECT SQL, http GET/HEAD, fs reads, or any
+//!   tool that declares readOnlyHint) or a write (http POST/PUT/PATCH/DELETE, fs writes, other
+//!   SQL). A tool that is neither named like a known read or write nor declares a hint is
+//!   unknown; an unknown call counts only for a step whose named target it matches exactly.
+//! * A read step needs one successful call. A step whose verb changes things (post, send, create,
+//!   write, update, delete, pay, insert, archive, deploy, ...) needs a write that landed and
+//!   whose parsed target field (http url path, fs path, SQL table, recipient) equals a target
+//!   the step names. A substring somewhere in the arguments never counts, and /api/reports is
+//!   not /api/report. An http write lands only with a numeric top-level 2xx status.
+//! * A final-reply step is satisfied only by the final assistant message. It never needs a
+//!   tool. A step that both writes and replies ("Email the summary and reply with the id")
+//!   needs the write and then the reply.
+//! * A ticked step records which call satisfied it (an evidence comment in the plan file). One
+//!   write satisfies at most one step.
+//!
+//! Classification only feeds evidence. A write misread as a read (EXPLAIN ANALYZE DELETE,
+//! SELECT ... INTO, a PRAGMA setter written with parentheses) leaves its step open, which fails
+//! closed; that is deliberate, so keep it that way. Everything here is pure: it reads calls and
+//! text and never runs anything.
+
+use std::collections::HashSet;
+
+use serde_json::Value;
+
+use crate::steps::{announces_action, needs_tool, redirect_hint};
+
+/// What a tool call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Read,
+    Write,
+    /// Not named like a known read or write and no readOnlyHint.
+    Unknown,
+}
+
+/// Which sort of tool made the call, which decides what its target can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    Http,
+    Fs,
+    Sql,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Class {
+    pub kind: Kind,
+    pub via: Via,
+}
+
+const HTTP_VERBS: &[&str] = &["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];
+const HTTP_SERVERS: &[&str] = &["http", "https", "api", "web", "rest"];
+
+/// (server, tool): "task.http_post" and "task__http_post" give ("task", "http_post").
+fn split_name(tool: &str) -> (String, String) {
+    let t = tool.to_lowercase().replace("__", ".");
+    let mut parts = t.rsplit('.');
+    let base = parts.next().unwrap_or("").to_string();
+    let server = parts.next().unwrap_or("").to_string();
+    (server, base)
+}
+
+fn has_url_key(args: &Value) -> bool {
+    ["url", "uri", "endpoint", "href"]
+        .iter()
+        .any(|k| args.get(*k).is_some_and(Value::is_string))
+}
+
+/// The http method of a call: from the tool name (http_post, api.get) or from a method argument
+/// that is an http verb on a call that names a url. A method that is anything else
+/// ("get_user" on an rpc tool) is not http.
+pub fn http_method(tool: &str, args: &Value) -> Option<String> {
+    let (server, b) = split_name(tool);
+    if let Some(m) = b.strip_prefix("http") {
+        let m = m.trim_matches('_').to_uppercase();
+        if HTTP_VERBS.contains(&m.as_str()) {
+            return Some(m);
+        }
+    }
+    let up = b.to_uppercase();
+    if HTTP_VERBS.contains(&up.as_str()) && HTTP_SERVERS.contains(&server.as_str()) {
+        return Some(up);
+    }
+    let m = args.get("method").and_then(Value::as_str)?.to_uppercase();
+    let httpish = has_url_key(args) || matches!(b.as_str(), "fetch" | "request" | "http" | "curl");
+    (HTTP_VERBS.contains(&m.as_str()) && httpish).then_some(m)
+}
+
+/// A tool that talks http, by name. Redirect hints are taken only from these.
+pub fn is_http_tool(tool: &str) -> bool {
+    http_method(tool, &Value::Null).is_some()
+}
+
+struct Word {
+    depth: usize,
+    text: String,
+    quoted: bool,
+}
+
+/// SQL split into statements of words with their paren depth. Comments and string literals are
+/// dropped; quoted identifiers keep their text and are marked, so they are never keywords.
+fn sql_statements(sql: &str) -> Vec<(Vec<Word>, bool)> {
+    fn flush(word: &mut String, depth: usize, stmts: &mut [(Vec<Word>, bool)]) {
+        if !word.is_empty() {
+            stmts.last_mut().unwrap().0.push(Word {
+                depth,
+                text: word.to_lowercase(),
+                quoted: false,
+            });
+            word.clear();
+        }
+    }
+    let cs: Vec<char> = sql.chars().collect();
+    let mut stmts: Vec<(Vec<Word>, bool)> = vec![(Vec::new(), false)];
+    let (mut i, mut depth) = (0usize, 0usize);
+    let mut word = String::new();
+    while i < cs.len() {
+        let c = cs[i];
+        if c == '-' && cs.get(i + 1) == Some(&'-') {
+            flush(&mut word, depth, &mut stmts);
+            while i < cs.len() && cs[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && cs.get(i + 1) == Some(&'*') {
+            flush(&mut word, depth, &mut stmts);
+            i += 2;
+            while i + 1 < cs.len() && !(cs[i] == '*' && cs[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if c == '\'' {
+            flush(&mut word, depth, &mut stmts);
+            i += 1;
+            while i < cs.len() {
+                if cs[i] == '\'' {
+                    if cs.get(i + 1) == Some(&'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\x60' || c == '[' {
+            flush(&mut word, depth, &mut stmts);
+            let close = if c == '[' { ']' } else { c };
+            i += 1;
+            let mut id = String::new();
+            while i < cs.len() {
+                if cs[i] == close {
+                    if close != ']' && cs.get(i + 1) == Some(&close) {
+                        id.push(close);
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                id.push(cs[i]);
+                i += 1;
+            }
+            i += 1;
+            stmts.last_mut().unwrap().0.push(Word {
+                depth,
+                text: id.to_lowercase(),
+                quoted: true,
+            });
+            continue;
+        }
+        match c {
+            '(' => {
+                flush(&mut word, depth, &mut stmts);
+                depth += 1;
+            }
+            ')' => {
+                flush(&mut word, depth, &mut stmts);
+                depth = depth.saturating_sub(1);
+            }
+            ';' => {
+                flush(&mut word, depth, &mut stmts);
+                depth = 0;
+                stmts.push((Vec::new(), false));
+            }
+            '=' => {
+                flush(&mut word, depth, &mut stmts);
+                stmts.last_mut().unwrap().1 = true;
+            }
+            c if c.is_alphanumeric() || c == '_' || (c == '.' && !word.is_empty()) => word.push(c),
+            _ => flush(&mut word, depth, &mut stmts),
+        }
+        i += 1;
+    }
+    flush(&mut word, depth, &mut stmts);
+    stmts
+}
+
+fn kw(w: &Word) -> &str {
+    if w.quoted {
+        ""
+    } else {
+        w.text.as_str()
+    }
+}
+
+const SQL_STARTS: &[&str] = &[
+    "select", "insert", "update", "delete", "replace", "with", "create", "drop", "alter", "pragma",
+    "explain", "values", "truncate", "begin", "commit", "rollback", "vacuum", "attach", "detach",
+    "reindex", "analyze",
+];
+
+/// Does this text start like SQL? Plain English ("how do I POST to /api/report") does not.
+pub fn looks_like_sql(text: &str) -> bool {
+    sql_statements(text)
+        .first()
+        .and_then(|(w, _)| w.first())
+        .is_some_and(|w| SQL_STARTS.contains(&kw(w)))
+}
+
+/// Does this SQL change anything? SELECT, PRAGMA (without =), EXPLAIN, VALUES and WITH..SELECT do
+/// not. Every statement of a multi-statement text is checked. String literals and comments are
+/// ignored, so SELECT 'DELETE' is a read.
+pub fn sql_is_write(sql: &str) -> bool {
+    sql_statements(sql).iter().any(|(words, eq)| {
+        let Some(first) = words.first() else {
+            return false;
+        };
+        match kw(first) {
+            "select" | "explain" | "values" => false,
+            "begin" | "commit" | "end" | "rollback" | "savepoint" | "release" => false,
+            "pragma" => *eq,
+            "with" => words
+                .iter()
+                .find(|w| {
+                    w.depth == 0
+                        && matches!(
+                            kw(w),
+                            "select" | "insert" | "update" | "delete" | "replace" | "values"
+                        )
+                })
+                .map(|w| !matches!(kw(w), "select" | "values"))
+                .unwrap_or(true),
+            _ => true,
+        }
+    })
+}
+
+/// Tables a SQL text writes to: INSERT/REPLACE INTO t, UPDATE t, DELETE FROM t and CREATE, DROP,
+/// ALTER or TRUNCATE TABLE t.
+pub fn sql_write_tables(sql: &str) -> Vec<String> {
+    fn table_at(words: &[Word], i: usize) -> Option<String> {
+        let mut j = i;
+        while words.get(j).is_some_and(|w| {
+            !w.quoted
+                && matches!(
+                    w.text.as_str(),
+                    "if" | "not"
+                        | "exists"
+                        | "or"
+                        | "temp"
+                        | "temporary"
+                        | "rollback"
+                        | "abort"
+                        | "replace"
+                        | "fail"
+                        | "ignore"
+                )
+        }) {
+            j += 1;
+        }
+        let mut w = words.get(j)?;
+        if w.text.ends_with('.') {
+            w = words.get(j + 1)?;
+        }
+        let t = w.text.rsplit('.').next().unwrap_or("").trim().to_string();
+        (!t.is_empty()).then_some(t)
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (words, _) in sql_statements(sql) {
+        for (i, w) in words.iter().enumerate() {
+            if w.depth != 0 || w.quoted {
+                continue;
+            }
+            let hit = match w.text.as_str() {
+                "into" => table_at(&words, i + 1),
+                "update" => table_at(&words, i + 1),
+                "table" => table_at(&words, i + 1),
+                "from"
+                    if words[..i]
+                        .iter()
+                        .any(|p| !p.quoted && p.depth == 0 && p.text == "delete") =>
+                {
+                    table_at(&words, i + 1)
+                }
+                _ => None,
+            };
+            if let Some(t) = hit {
+                if !out.contains(&t) {
+                    out.push(t);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The SQL of a call, when it is one: a sql argument that starts like SQL, or a query or
+/// statement argument of a tool whose name says it is a SQL tool.
+fn sql_text(base: &str, args: &Value) -> Option<String> {
+    for key in ["sql", "query", "statement"] {
+        if let Some(s) = args.get(key).and_then(Value::as_str) {
+            if (key == "sql" || base.contains("sql")) && looks_like_sql(s) {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Classify one call. Tool names that say what they do win (a http_get is a read whatever it
+/// declares). Next a tool that declares readOnlyHint is a read, whatever its arguments say: a
+/// kb query in plain English is not SQL. Only then is SQL parsed (sql_query declares no read-only
+/// hint, but a SELECT is a read).
+pub fn classify(tool: &str, args: &Value, hint: Option<bool>) -> Class {
+    let (server, b) = split_name(tool);
+    if let Some(m) = http_method(tool, args) {
+        let kind = if matches!(m.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            Kind::Read
+        } else {
+            Kind::Write
+        };
+        return Class {
+            kind,
+            via: Via::Http,
+        };
+    }
+    let fs_named = b.starts_with("fs_") || b.starts_with("file_");
+    if fs_named || matches!(server.as_str(), "fs" | "file" | "files" | "filesystem") {
+        let op = b
+            .strip_prefix("fs_")
+            .or_else(|| b.strip_prefix("file_"))
+            .unwrap_or(&b);
+        const WRITES: &[&str] = &[
+            "write", "append", "delete", "remove", "rm", "move", "mv", "rename", "copy", "cp",
+            "mkdir", "edit", "create", "patch", "touch", "truncate", "replace", "save", "put",
+        ];
+        const READS: &[&str] = &[
+            "read", "list", "ls", "stat", "search", "find", "glob", "grep", "exists", "tree",
+            "cat", "head", "tail",
+        ];
+        if WRITES.contains(&op) {
+            return Class {
+                kind: Kind::Write,
+                via: Via::Fs,
+            };
+        }
+        if READS.contains(&op) {
+            return Class {
+                kind: Kind::Read,
+                via: Via::Fs,
+            };
+        }
+    }
+    if hint == Some(true) {
+        return Class {
+            kind: Kind::Read,
+            via: Via::Other,
+        };
+    }
+    if let Some(sql) = sql_text(&b, args) {
+        let kind = if sql_is_write(&sql) {
+            Kind::Write
+        } else {
+            Kind::Read
+        };
+        return Class {
+            kind,
+            via: Via::Sql,
+        };
+    }
+    let kind = match hint {
+        Some(false) => Kind::Write,
+        _ => Kind::Unknown,
+    };
+    Class {
+        kind,
+        via: Via::Other,
+    }
+}
+
+/// The http status of a tool result: a numeric top-level "status" of a JSON object. A string, a
+/// nested status or text that only looks like one is not a status.
+pub fn http_status(result: &str) -> Option<u16> {
+    let v: Value = serde_json::from_str(result).ok()?;
+    ["status", "status_code", "statusCode"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_u64))
+        .and_then(|n| u16::try_from(n).ok())
+}
+
+/// Does a structured result carry an error? A non-empty "error" or "errors" field does;
+/// null, false, 0 and empty values do not.
+pub fn has_error_field(result: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(result) else {
+        return false;
+    };
+    ["error", "errors"].iter().any(|k| match v.get(*k) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::Bool(true)) => true,
+    })
+}
+
+/// A redirect address from a structured http result of the current call: a 3xx or 410 status,
+/// with a location field or a "moved to ..." message. The address must be a plain path on the
+/// same server, so a result can never plant free text in the plan.
+pub fn redirect_target(result: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(result).ok()?;
+    let status = http_status(result)?;
+    if !((300..400).contains(&status) || status == 410) {
+        return None;
+    }
+    let mut cands: Vec<String> = Vec::new();
+    for key in ["location", "Location"] {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            cands.push(s.to_string());
+        }
+        if let Some(s) = v["headers"].get(key).and_then(Value::as_str) {
+            cands.push(s.to_string());
+        }
+    }
+    for key in ["error", "message", "body"] {
+        match v.get(key) {
+            Some(Value::String(s)) => cands.extend(redirect_hint(s)),
+            Some(b @ Value::Object(_)) => {
+                for k in ["error", "message", "location"] {
+                    if let Some(s) = b.get(k).and_then(Value::as_str) {
+                        cands.extend(redirect_hint(s).or(Some(s.to_string())));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    cands.into_iter().find_map(|a| clean_redirect_path(&a))
+}
+
+/// A redirect address reduced to a plain same-server path: no host, no query or fragment, no
+/// dot segments and no percent escapes (so /a/../b and /api/%2e%2e/admin are refused), only
+/// letters, digits and a few punctuation marks.
+fn clean_redirect_path(a: &str) -> Option<String> {
+    let a = a.split(['?', '#']).next().unwrap_or("");
+    let ok = a.starts_with('/')
+        && !a.starts_with("//")
+        && a.len() >= 2
+        && a.len() <= 200
+        && a.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_-.~+".contains(c))
+        && !a.split('/').any(|s| s == ".." || s == ".");
+    ok.then(|| a.to_string())
+}
+
+fn is_version(seg: &str) -> bool {
+    seg.strip_prefix('v')
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// The segments of a path that name the resource: a leading "api" and version segments (v2) are
+/// not part of it.
+fn resource_segments(p: &str) -> Vec<String> {
+    p.split('/')
+        .filter(|s| !s.is_empty())
+        .skip_while(|s| *s == "api" || is_version(s))
+        .map(str::to_string)
+        .collect()
+}
+
+const STEP_METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];
+
+/// Text added to a step when its address moved. Marks a step as already moved once.
+pub const MOVED_MARK: &str = "(address moved to ";
+
+/// The host of the location a call names, if it is an absolute URL.
+pub fn call_host(args: &Value) -> Option<String> {
+    ["url", "uri", "endpoint", "href", "link", "path"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_str).and_then(url_host))
+}
+
+/// A step rewritten after an http tool answered 3xx/410 with a new address, or None.
+///
+/// The redirect is taken only when all of these hold, so a server's answer can never pick an
+/// easier target than the one the step names:
+/// * the call was made by an http tool, and its result is a structured 3xx/410 with a clean path;
+/// * the call itself matched one of the step's own url targets (same method when the step names
+///   one), so a redirect to an unrelated write is ignored;
+/// * the kind of call fits the step (a write for a write step, a read for a read step);
+/// * the new path names the same resource: only a leading "api" or version segment (v2) may
+///   differ, so /api/refunds can become /api/v2/refunds but never /api/health;
+/// * the step has not been moved before.
+///
+/// The original text is kept in full and the new address is appended, so the step then names
+/// both and a write to either (made after the move) satisfies it.
+pub fn retarget(
+    step: &str,
+    tool: &str,
+    args: &Value,
+    hint: Option<bool>,
+    result: &str,
+) -> Option<String> {
+    if !is_http_tool(tool) || step.contains(MOVED_MARK) {
+        return None;
+    }
+    let new = norm_loc(&redirect_target(result)?);
+    let class = classify(tool, args, hint);
+    let fits = match step_kind(step) {
+        StepKind::Write | StepKind::WriteAndReply => class.kind == Kind::Write,
+        StepKind::Read | StepKind::Think => class.kind == Kind::Read,
+        StepKind::Final => false,
+    };
+    if !fits {
+        return None;
+    }
+    if let Some(first) = step.split_whitespace().next() {
+        let first = first.to_lowercase();
+        if STEP_METHODS.contains(&first.as_str())
+            && http_method(tool, args).is_some_and(|m| !m.eq_ignore_ascii_case(&first))
+        {
+            return None;
+        }
+    }
+    let call = EvCall {
+        tc: String::new(),
+        kind: class.kind,
+        via: class.via,
+        landed: true,
+        fields: Fields::from_args(args, None),
+    };
+    let old = step_targets(step)
+        .into_iter()
+        .filter(|t| t.kind == TargetKind::Url)
+        .find(|t| call.matches(t))?;
+    let same = resource_segments(&old.value);
+    if new == old.value || same.is_empty() || resource_segments(&new) != same {
+        return None;
+    }
+    Some(format!("{} {MOVED_MARK}{new})", step.trim_end()))
+}
+
+// ---------- targets ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    /// A path that starts with / (an http endpoint).
+    Url,
+    /// A name with a file extension.
+    File,
+    /// A relative path without an extension (a directory or an endpoint without the first /).
+    Path,
+    Table,
+    Person,
+}
+
+/// Something a step names that its write has to touch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub kind: TargetKind,
+    /// Locations are normalized (no host, query, ./ or trailing /) and keep their case; people
+    /// and tables are lower-cased.
+    pub value: String,
+    /// The host, when the step named an absolute URL.
+    pub host: Option<String>,
+}
+
+/// The host of an absolute URL (lower-cased, without userinfo or port), if it has one.
+pub fn url_host(s: &str) -> Option<String> {
+    let s = s.trim();
+    let (_, rest) = s.split_once("://")?;
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let auth = auth.rsplit('@').next().unwrap_or(auth);
+    let host = if auth.starts_with('[') {
+        auth.split(']')
+            .next()
+            .unwrap_or(auth)
+            .trim_start_matches('[')
+    } else {
+        auth.split(':').next().unwrap_or(auth)
+    };
+    (!host.is_empty()).then(|| host.to_lowercase())
+}
+
+/// A location without scheme and host, query or fragment, ./ prefix and trailing slash. Paths
+/// keep their case: /API/refunds is not /api/refunds.
+pub fn norm_loc(s: &str) -> String {
+    let mut s = s.trim().to_string();
+    if let Some((_, rest)) = s.split_once("://") {
+        s = rest
+            .find('/')
+            .map(|i| rest[i..].to_string())
+            .unwrap_or_else(|| "/".into());
+    }
+    if let Some(i) = s.find(['?', '#']) {
+        s.truncate(i);
+    }
+    while let Some(r) = s.strip_prefix("./") {
+        s = r.to_string();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+const FILE_EXTS: &[&str] = &[
+    "md", "csv", "json", "db", "txt", "yaml", "yml", "log", "sql", "html", "toml", "xml", "tsv",
+    "pdf", "ini", "cfg",
+];
+
+/// Paths, URL paths, files, recipients and tables a step names exactly (no placeholders).
+pub fn step_targets(step: &str) -> Vec<Target> {
+    let mut out: Vec<Target> = Vec::new();
+    fn push(t: Target, out: &mut Vec<Target>) {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    for raw in step.split_whitespace() {
+        let w = raw.trim_matches(|c: char| ",.;:()\"'\x60[]".contains(c));
+        if w.len() < 3 || w.contains('<') || w.contains('{') || w.contains('}') {
+            continue;
+        }
+        let w = w.trim_end_matches(|c: char| ",.;:".contains(c));
+        if w.contains('@') && w.contains('.') && !w.starts_with('@') && !w.contains('/') {
+            push(
+                Target {
+                    kind: TargetKind::Person,
+                    value: w.to_lowercase(),
+                    host: None,
+                },
+                &mut out,
+            );
+            continue;
+        }
+        let loc = norm_loc(w);
+        if loc.len() < 3 {
+            continue;
+        }
+        let file = loc.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && FILE_EXTS.contains(&ext.to_lowercase().as_str())
+        });
+        const NOT_PATHS: &[&str] = &["and/or", "read/write", "n/a", "w/o", "i/o", "either/or"];
+        let slash = loc.contains('/') && !NOT_PATHS.contains(&loc.as_str());
+        let kind = if file {
+            TargetKind::File
+        } else if slash && loc.starts_with('/') {
+            TargetKind::Url
+        } else if slash {
+            TargetKind::Path
+        } else {
+            continue;
+        };
+        push(
+            Target {
+                kind,
+                value: loc,
+                host: url_host(w),
+            },
+            &mut out,
+        );
+    }
+    // Tables: "into orders", "update orders", "delete from orders", "the orders table".
+    let ws = words(step);
+    const SKIP: &[&str] = &[
+        "the", "a", "an", "all", "each", "every", "rows", "row", "table", "database", "db", "it",
+        "this", "that", "them", "its", "their", "new", "our", "my", "your", "plan", "reply",
+        "answer", "step", "count", "total", "status",
+    ];
+    for (i, w) in ws.iter().enumerate() {
+        let next = || {
+            ws[i + 1..]
+                .iter()
+                .find(|n| !matches!(n.as_str(), "the" | "a" | "an" | "table"))
+        };
+        let hit = match w.as_str() {
+            "into" | "update" => next().cloned(),
+            "from" if i > 0 && ws[i - 1] == "delete" => next().cloned(),
+            "table" if i > 0 => Some(ws[i - 1].clone()),
+            _ => None,
+        };
+        if let Some(t) = hit {
+            if !SKIP.contains(&t.as_str()) && t.len() >= 3 {
+                push(
+                    Target {
+                        kind: TargetKind::Table,
+                        value: t,
+                        host: None,
+                    },
+                    &mut out,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// The parsed fields of a call's arguments that a target can match. Only top-level fields count;
+/// free text such as a file's content or a request body never does.
+#[derive(Debug, Clone, Default)]
+pub struct Fields {
+    locs: Vec<String>,
+    /// The host of each entry of locs (None for a relative path).
+    hosts: Vec<Option<String>>,
+    tables: Vec<String>,
+    people: Vec<String>,
+    /// Other short top-level string values, for tools that are not named like a known kind.
+    values: Vec<String>,
+}
+
+fn strings_of(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(a) => a.iter().for_each(|x| {
+            if let Value::String(s) = x {
+                out.push(s.clone());
+            }
+        }),
+        _ => {}
+    }
+}
+
+impl Fields {
+    fn from_args(args: &Value, sql: Option<&str>) -> Fields {
+        const LOC: &[&str] = &[
+            "url",
+            "uri",
+            "endpoint",
+            "href",
+            "link",
+            "path",
+            "file",
+            "filename",
+            "filepath",
+            "dest",
+            "destination",
+            "target",
+            "location",
+        ];
+        const TABLE: &[&str] = &["table", "tables", "collection", "into"];
+        const PEOPLE: &[&str] = &[
+            "to",
+            "cc",
+            "bcc",
+            "recipient",
+            "recipients",
+            "email",
+            "emails",
+            "address",
+            "user",
+            "channel",
+            "assignee",
+            "attendees",
+        ];
+        const FREE: &[&str] = &[
+            "content",
+            "text",
+            "body",
+            "data",
+            "message",
+            "note",
+            "notes",
+            "description",
+            "summary",
+            "subject",
+            "comment",
+            "prompt",
+            "html",
+            "query",
+            "sql",
+            "statement",
+            "payload",
+            "json",
+        ];
+        let mut f = Fields::default();
+        if let Some(sql) = sql {
+            f.tables = sql_write_tables(sql);
+        }
+        if let Some(obj) = args.as_object() {
+            for (k, v) in obj {
+                let k = k.to_lowercase();
+                let mut ss = Vec::new();
+                strings_of(v, &mut ss);
+                for s in ss {
+                    if LOC.contains(&k.as_str()) {
+                        f.locs.push(norm_loc(&s));
+                        f.hosts.push(url_host(&s));
+                    } else if TABLE.contains(&k.as_str()) {
+                        f.tables.push(s.to_lowercase());
+                    } else if PEOPLE.contains(&k.as_str()) {
+                        f.people.push(s.trim().to_lowercase());
+                    } else if !FREE.contains(&k.as_str()) && s.len() <= 200 {
+                        f.values.push(s.trim().to_lowercase());
+                    }
+                }
+            }
+        }
+        f
+    }
+}
+
+fn loc_matches(arg: &str, t: &Target) -> bool {
+    arg == t.value
+        || (t.kind != TargetKind::Url
+            && !t.value.starts_with('/')
+            && arg.ends_with(&format!("/{}", t.value)))
+}
+
+// ---------- the ledger ----------
+
+/// One successful tool call, as evidence.
+#[derive(Debug, Clone)]
+pub struct EvCall {
+    pub tc: String,
+    pub kind: Kind,
+    pub via: Via,
+    /// A write that took effect (an http write needs a numeric 2xx status). Reads are always true.
+    pub landed: bool,
+    fields: Fields,
+}
+
+impl EvCall {
+    /// Is the target one of this call's parsed fields? The sort of tool must fit the target: an
+    /// endpoint needs an http call, a file an fs call, a table a SQL call.
+    pub fn matches(&self, t: &Target) -> bool {
+        let fits = matches!(
+            (t.kind, self.via),
+            (TargetKind::Url, Via::Http | Via::Other)
+                | (TargetKind::File, Via::Fs | Via::Other)
+                | (TargetKind::Path, Via::Http | Via::Fs | Via::Other)
+                | (TargetKind::Table, Via::Sql | Via::Other)
+                | (TargetKind::Person, _)
+        );
+        fits && self.matches_field(t)
+    }
+
+    /// matches, but after a redirect also requires the call's host to be the redirect's origin.
+    fn matches_from(&self, t: &Target, origin: Option<&str>) -> bool {
+        let fits = matches!(
+            (t.kind, self.via),
+            (TargetKind::Url, Via::Http | Via::Other)
+                | (TargetKind::File, Via::Fs | Via::Other)
+                | (TargetKind::Path, Via::Http | Via::Fs | Via::Other)
+                | (TargetKind::Table, Via::Sql | Via::Other)
+                | (TargetKind::Person, _)
+        );
+        fits && self.matches_field_from(t, origin)
+    }
+
+    /// Like matches, for read evidence: any sort of call that touched the location.
+    fn touched(&self, t: &Target) -> bool {
+        matches!(
+            t.kind,
+            TargetKind::Url | TargetKind::File | TargetKind::Path
+        ) && self.matches_field(t)
+    }
+
+    /// Does the host of a call's location fit the target? A target that names a host needs that
+    /// host; a call that names no host (a relative path) is taken as the same server. After a
+    /// redirect, only the host of the call that got it counts.
+    fn host_fits(&self, t: &Target, host: Option<&String>, origin: Option<&str>) -> bool {
+        let Some(h) = host else { return true };
+        if let Some(want) = &t.host {
+            if want != h {
+                return false;
+            }
+        }
+        origin.is_none_or(|o| o == h)
+    }
+
+    fn matches_field(&self, t: &Target) -> bool {
+        self.matches_field_from(t, None)
+    }
+
+    fn matches_field_from(&self, t: &Target, origin: Option<&str>) -> bool {
+        let other = self.via == Via::Other;
+        match t.kind {
+            TargetKind::Url | TargetKind::File | TargetKind::Path => {
+                self.fields.locs.iter().enumerate().any(|(i, a)| {
+                    loc_matches(a, t)
+                        && self.host_fits(
+                            t,
+                            self.fields.hosts.get(i).and_then(|h| h.as_ref()),
+                            origin,
+                        )
+                }) || (other
+                    && self.fields.values.iter().any(|v| {
+                        loc_matches(&norm_loc(v), t)
+                            && self.host_fits(t, url_host(v).as_ref(), origin)
+                    }))
+            }
+            TargetKind::Table => {
+                self.fields.tables.contains(&t.value)
+                    || (other && self.fields.values.contains(&t.value))
+            }
+            TargetKind::Person => {
+                self.fields.people.contains(&t.value)
+                    || (other && self.fields.values.contains(&t.value))
+            }
+        }
+    }
+}
+
+/// The run's successful calls, in order, and which of them already satisfied a step.
+#[derive(Debug, Default, Clone)]
+pub struct Ledger {
+    pub calls: Vec<EvCall>,
+    claimed: HashSet<String>,
+}
+
+impl Ledger {
+    /// Record a call whose tool reported success. Returns false for a write that did not land:
+    /// an http write without a numeric 2xx top-level status, or any write whose result carries a
+    /// non-2xx status. The model must treat that as a failure.
+    pub fn record(
+        &mut self,
+        tc: &str,
+        tool: &str,
+        args_json: &str,
+        hint: Option<bool>,
+        result: &str,
+    ) -> bool {
+        let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
+        let class = classify(tool, &args, hint);
+        let status = http_status(result);
+        // Any error field in a structured result means the call failed, whatever its status.
+        let failed = has_error_field(result);
+        let landed = !failed
+            && match (class.kind, class.via, status) {
+                // A read that answered 404, 5xx or a redirect did not read anything.
+                (Kind::Read, _, s) => s.is_none_or(|s| (200..300).contains(&s)),
+                (_, Via::Http, s) => matches!(s, Some(200..=299)),
+                (_, _, Some(s)) => (200..300).contains(&s),
+                (_, _, None) => true,
+            };
+        let sql = sql_text(&split_name(tool).1, &args);
+        self.calls.push(EvCall {
+            tc: tc.to_string(),
+            kind: class.kind,
+            via: class.via,
+            landed,
+            fields: Fields::from_args(&args, sql.as_deref()),
+        });
+        landed
+    }
+
+    pub fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+
+    /// A call that satisfied a step cannot satisfy another.
+    pub fn claim(&mut self, proof: &Proof) {
+        if let Proof::Call(tc) | Proof::CallAndReply(tc) = proof {
+            self.claimed.insert(tc.clone());
+        }
+    }
+}
+
+/// What the current step has seen: where its calls start in the ledger, and whether the latest
+/// call failed.
+#[derive(Debug, Default, Clone)]
+pub struct StepWork {
+    pub start: usize,
+    pub last_failed: bool,
+    /// After an address moved: only calls made since the step began (or moved) can prove a
+    /// targeted write, so an earlier unclaimed write cannot satisfy the new address.
+    pub strict: bool,
+    /// After an address moved: the host of the call that got the redirect, when it named one.
+    /// A later write to another host does not count.
+    pub origin: Option<String>,
+}
+
+impl StepWork {
+    pub fn starting_at(start: usize) -> Self {
+        Self {
+            start,
+            last_failed: false,
+            strict: false,
+            origin: None,
+        }
+    }
+}
+
+/// What showed a step was done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proof {
+    /// This tool call (tc_ id).
+    Call(String),
+    /// This tool call, then the final assistant message.
+    CallAndReply(String),
+    /// The final assistant message.
+    Reply,
+    /// Nothing to show: a step that only needed thinking.
+    Nothing,
+}
+
+impl Proof {
+    /// The text written after "evidence:" in the plan file.
+    pub fn marker(&self) -> Option<String> {
+        match self {
+            Proof::Call(tc) => Some(tc.clone()),
+            Proof::CallAndReply(tc) => Some(format!("{tc},reply")),
+            Proof::Reply => Some("reply".into()),
+            Proof::Nothing => None,
+        }
+    }
+}
+
+// ---------- steps ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    /// The reply to the user: no tool.
+    Final,
+    /// Changes something and then replies: needs a write, then the reply.
+    WriteAndReply,
+    /// Changes something: needs a write.
+    Write,
+    /// Names a path or URL, or starts with a tool action: needs a successful call.
+    Read,
+    /// Only thinking.
+    Think,
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+const REPLY_CUES: &[&str] = &[
+    "final reply",
+    "final answer",
+    "final response",
+    "final message",
+    "answer:",
+    "end the reply",
+    "end your reply",
+    "end the answer",
+    "end your answer",
+    "end with answer",
+    "reply ending",
+    "reply with",
+    "reply to the user",
+    "respond to the user",
+    "respond with",
+    "answer the user",
+    "tell the user",
+    "write the reply",
+    "write your reply",
+    "write the answer",
+    "give the answer",
+    "state the answer",
+];
+
+/// The step with its reply cue removed, if it has one.
+fn without_reply_cue(step: &str) -> Option<String> {
+    let l = step.to_lowercase();
+    let (at, cue) = REPLY_CUES
+        .iter()
+        .filter_map(|c| l.find(c).map(|i| (i, *c)))
+        .min_by_key(|(i, c)| (*i, std::cmp::Reverse(c.len())))?;
+    Some(format!("{} {}", &l[..at], &l[at + cue.len()..]))
+}
+
+fn starts_with_tool_verb(l: &str) -> bool {
+    [
+        "get ", "post ", "put ", "patch ", "query ", "fetch ", "call ", "read ", "list ",
+    ]
+    .iter()
+    .any(|v| l.trim_start().starts_with(v))
+}
+
+/// Is this step the reply to the user (and nothing else)?
+pub fn is_final_reply(step: &str) -> bool {
+    without_reply_cue(step).is_some_and(|rest| {
+        !is_write_step(&rest)
+            && step_targets(step).is_empty()
+            && !starts_with_tool_verb(&step.to_lowercase())
+    })
+}
+
+/// Does the step ask for a change (post, send, create, write, update, delete, pay, insert, ...)?
+pub fn is_write_step(step: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "post",
+        "put",
+        "patch",
+        "send",
+        "submit",
+        "create",
+        "write",
+        "save",
+        "insert",
+        "update",
+        "delete",
+        "remove",
+        "pay",
+        "cancel",
+        "book",
+        "append",
+        "rename",
+        "notify",
+        "email",
+        "upload",
+        "publish",
+        "charge",
+        "refund",
+        "transfer",
+        "fix",
+        "replace",
+        "set",
+        "change",
+        "modify",
+        "edit",
+        "add",
+        "bump",
+        "place",
+        "archive",
+        "deploy",
+        "approve",
+        "reject",
+        "close",
+        "reopen",
+        "invite",
+        "share",
+        "forward",
+        "merge",
+        "move",
+        "assign",
+        "schedule",
+        "enable",
+        "disable",
+        "grant",
+        "revoke",
+        "release",
+        "push",
+        "commit",
+        "rollback",
+        "restart",
+        "subscribe",
+        "unsubscribe",
+        "purchase",
+        "buy",
+    ];
+    const NOUNISH: &[&str] = &[
+        "the", "a", "an", "latest", "new", "this", "that", "last", "any", "no", "your", "my",
+    ];
+    let ws = words(step);
+    ws.iter().enumerate().any(|(i, w)| {
+        VERBS.contains(&w.as_str())
+            && !(i > 0 && NOUNISH.contains(&ws[i - 1].as_str()))
+            && !(w == "add" && matches!(ws.get(i + 1).map(String::as_str), Some("up" | "together")))
+    })
+}
+
+pub fn step_kind(step: &str) -> StepKind {
+    if let Some(rest) = without_reply_cue(step) {
+        if is_write_step(&rest) {
+            return StepKind::WriteAndReply;
+        }
+        if step_targets(step).is_empty() && !starts_with_tool_verb(&step.to_lowercase()) {
+            return StepKind::Final;
+        }
+    }
+    if is_write_step(step) {
+        StepKind::Write
+    } else if needs_tool(step) {
+        StepKind::Read
+    } else {
+        StepKind::Think
+    }
+}
+
+/// The write that satisfies a step: a landed, unclaimed write. A step that names targets needs
+/// one whose parsed field equals a target (an unknown tool counts too, if it matches); a step
+/// that names none takes any write made since the step began.
+fn write_proof(step: &str, work: &StepWork, ledger: &Ledger) -> Result<String, String> {
+    let targets = step_targets(step);
+    let free = |c: &&EvCall| c.landed && !ledger.claimed.contains(&c.tc);
+    let found = if targets.is_empty() {
+        ledger.calls[work.start.min(ledger.calls.len())..]
+            .iter()
+            .filter(free)
+            .find(|c| c.kind == Kind::Write)
+    } else {
+        let from = if work.strict {
+            work.start.min(ledger.calls.len())
+        } else {
+            0
+        };
+        ledger.calls[from..]
+            .iter()
+            .filter(free)
+            .filter(|c| c.kind != Kind::Read)
+            .find(|c| {
+                targets
+                    .iter()
+                    .any(|t| c.matches_from(t, work.origin.as_deref()))
+            })
+    };
+    match found {
+        Some(c) => Ok(c.tc.clone()),
+        None if targets.is_empty() => Err("this step changes something, but no tool call that writes or sends has succeeded for it yet; a read does not count".into()),
+        None => Err(format!(
+            "this step changes something, but no write that names {} has succeeded yet; a read, a failed call, a write to another target or a write that already counted for another step does not count",
+            targets.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" or ")
+        )),
+    }
+}
+
+const NEEDS_REPLY: &str =
+    "the write is done; now write your final reply as your answer, without calling a tool";
+
+/// May this step be ticked? The error says why not, in words the model can act on. reply is the
+/// assistant message that came with no tool call, when there is one.
+pub fn check_step(
+    step: &str,
+    work: &StepWork,
+    ledger: &Ledger,
+    reply: Option<&str>,
+) -> Result<Proof, String> {
+    if step.contains(crate::plan::CUT_MARK) {
+        return Err(
+            "this step's text was too long and was cut, so it cannot be shown to be done; add a shorter step with plan.add".into(),
+        );
+    }
+    let kind = step_kind(step);
+    let has_reply = reply.is_some_and(|r| !r.trim().is_empty());
+    match kind {
+        StepKind::Final => {
+            return if has_reply {
+                Ok(Proof::Reply)
+            } else {
+                Err("this step is your final reply: write it as your answer, without calling a tool".into())
+            };
+        }
+        StepKind::WriteAndReply => {
+            let tc = write_proof(step, work, ledger)?;
+            return if has_reply {
+                Ok(Proof::CallAndReply(tc))
+            } else {
+                Err(NEEDS_REPLY.into())
+            };
+        }
+        _ => {}
+    }
+    if work.last_failed {
+        return Err(
+            "the last tool call in this step failed; fix the call or try another way".into(),
+        );
+    }
+    if let Some(r) = reply {
+        if announces_action(r) {
+            return Err("you described what you will do but did not call a tool".into());
+        }
+    }
+    match kind {
+        StepKind::Think => Ok(Proof::Nothing),
+        StepKind::Read => {
+            // Earlier calls count when they touched what this step names; names in read steps
+            // are often guesses, so otherwise any successful call in the step will do.
+            let targets = step_targets(step);
+            let window = &ledger.calls[work.start.min(ledger.calls.len())..];
+            let prior = ledger
+                .calls
+                .iter()
+                .rev()
+                .find(|c| c.landed && targets.iter().any(|t| c.touched(t)));
+            match window.iter().rev().find(|c| c.landed).or(prior) {
+                Some(c) => Ok(Proof::Call(c.tc.clone())),
+                None => Err("this step needs a tool call, and none was made for it yet".into()),
+            }
+        }
+        StepKind::Write => write_proof(step, work, ledger).map(Proof::Call),
+        StepKind::Final | StepKind::WriteAndReply => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sql(s: &str) -> Kind {
+        classify("task.sql_query", &json!({ "sql": s }), Some(false)).kind
+    }
+
+    #[test]
+    fn sql_reads_and_writes() {
+        for r in [
+            "SELECT COUNT(*) FROM customers WHERE state = 'CA'",
+            "  select 1",
+            "PRAGMA table_info(clients)",
+            "pragma foreign_keys",
+            "EXPLAIN QUERY PLAN SELECT * FROM t",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "-- note\nSELECT 'DELETE FROM users'",
+            "SELECT 1; SELECT 2;",
+            "/* DROP TABLE x */ SELECT 1",
+            "BEGIN",
+            "SELECT \"delete\" FROM t",
+        ] {
+            assert_eq!(sql(r), Kind::Read, "{r}");
+        }
+        for w in [
+            "INSERT INTO t VALUES (1)",
+            "update t set a = 1",
+            "DELETE FROM t",
+            "REPLACE INTO t VALUES (1)",
+            "CREATE TABLE t(a)",
+            "DROP TABLE t",
+            "PRAGMA journal_mode = WAL",
+            "WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c",
+            "WITH c AS (SELECT 1) DELETE FROM t WHERE a IN (SELECT * FROM c)",
+            "SELECT 1; DELETE FROM t",
+            "ALTER TABLE t ADD COLUMN b",
+        ] {
+            assert_eq!(sql(w), Kind::Write, "{w}");
+        }
+    }
+
+    #[test]
+    fn sql_write_targets() {
+        let t = |s: &str| sql_write_tables(s);
+        assert_eq!(t("INSERT INTO orders(a) VALUES (1)"), vec!["orders"]);
+        assert_eq!(
+            t("insert or replace into main.\"Orders\" values (1)"),
+            vec!["orders"]
+        );
+        assert_eq!(t("UPDATE customers SET a = 1"), vec!["customers"]);
+        assert_eq!(t("UPDATE OR IGNORE customers SET a = 1"), vec!["customers"]);
+        assert_eq!(t("DELETE FROM invoices WHERE paid"), vec!["invoices"]);
+        assert_eq!(t("CREATE TABLE IF NOT EXISTS notes(a)"), vec!["notes"]);
+        assert_eq!(
+            t("WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c"),
+            vec!["t"]
+        );
+        assert!(t("SELECT * FROM customers").is_empty());
+    }
+
+    #[test]
+    fn http_fs_and_hints() {
+        let a = json!({"url": "/api/x"});
+        let k = |t: &str, args: &Value, h: Option<bool>| classify(t, args, h).kind;
+        assert_eq!(k("task.http_get", &a, Some(true)), Kind::Read);
+        assert_eq!(k("task__http_post", &a, Some(false)), Kind::Write);
+        assert_eq!(k("api.get", &a, Some(true)), Kind::Read);
+        assert_eq!(
+            k("web__fetch", &json!({"method": "put", "url": "/x"}), None),
+            Kind::Write
+        );
+        assert_eq!(k("web__fetch", &json!({"method": "GET"}), None), Kind::Read);
+        for t in ["http_put", "http_patch", "http_delete"] {
+            assert_eq!(k(t, &a, None), Kind::Write, "{t}");
+        }
+        assert_eq!(
+            classify("task.fs_write", &json!({"path": "a"}), Some(false)).via,
+            Via::Fs
+        );
+        assert_eq!(k("fs__write", &json!({"path": "a"}), None), Kind::Write);
+        for t in ["fs_read", "fs_list", "fs_stat"] {
+            assert_eq!(k(t, &json!({"path": "a"}), Some(false)), Kind::Read, "{t}");
+        }
+        assert_eq!(k("crm__lookup", &a, Some(true)), Kind::Read);
+        assert_eq!(k("crm__lookup", &a, Some(false)), Kind::Write);
+        assert_eq!(k("crm__lookup", &a, None), Kind::Unknown);
+        // A name wins over a wrong hint.
+        assert_eq!(k("task.http_get", &a, Some(false)), Kind::Read);
+    }
+
+    #[test]
+    fn a_read_only_hint_beats_guessing_and_method_must_be_an_http_verb() {
+        // Plain English in a query argument is not SQL, and a read-only tool is a read.
+        let q = json!({"query": "how do I POST to /api/report and delete the old rows"});
+        assert_eq!(classify("kb__query", &q, Some(true)).kind, Kind::Read);
+        assert_eq!(classify("kb__query", &q, None).kind, Kind::Unknown);
+        let mut l = Ledger::default();
+        l.record("tc_1", "kb__query", &q.to_string(), Some(true), "docs");
+        assert!(check_step(
+            "POST /api/report with the count",
+            &StepWork::default(),
+            &l,
+            None
+        )
+        .is_err());
+        // Even real SQL text from a tool that declares read-only stays a read.
+        assert_eq!(
+            classify("kb__query", &json!({"query": "DELETE FROM t"}), Some(true)).kind,
+            Kind::Read
+        );
+        // A SQL tool with a natural-language query is not guessed to be a write.
+        assert_eq!(
+            classify(
+                "db__sql_query",
+                &json!({"query": "orders from last week"}),
+                None
+            )
+            .kind,
+            Kind::Unknown
+        );
+        // method is http only when it is a verb.
+        let rpc = json!({"method": "get_user", "id": 7});
+        assert_eq!(classify("rpc__call", &rpc, None).kind, Kind::Unknown);
+        assert_eq!(classify("rpc__call", &rpc, Some(true)).kind, Kind::Read);
+        assert_eq!(http_method("rpc__call", &rpc), None);
+        assert_eq!(
+            http_method("rpc__call", &json!({"method": "POST"})),
+            None,
+            "a verb without a url is not http"
+        );
+        assert_eq!(
+            http_method("rpc__call", &json!({"method": "POST", "url": "/x"})).as_deref(),
+            Some("POST")
+        );
+    }
+
+    #[test]
+    fn statuses_and_landing() {
+        assert_eq!(http_status(r#"{"status": 200, "body": {}}"#), Some(200));
+        assert_eq!(http_status(r#"{"status": 409, "error": "x"}"#), Some(409));
+        assert_eq!(
+            http_status(r#"{"status": "200"}"#),
+            None,
+            "a string is not a status"
+        );
+        assert_eq!(
+            http_status(r#"{"response": {"status": 500}}"#),
+            None,
+            "nested is not a status"
+        );
+        assert_eq!(
+            http_status(r#"truncated {"status": 503, "bo"#),
+            None,
+            "text that looks like one is not"
+        );
+        assert_eq!(http_status("data.db"), None);
+        let post = r#"{"url":"/api/a"}"#;
+        let mut l = Ledger::default();
+        assert!(l.record(
+            "tc_1",
+            "task.http_post",
+            post,
+            Some(false),
+            r#"{"status": 201}"#
+        ));
+        assert!(!l.record(
+            "tc_2",
+            "task.http_post",
+            post,
+            Some(false),
+            r#"{"status": 500}"#
+        ));
+        assert!(
+            !l.record("tc_3", "task.http_post", post, Some(false), "ok"),
+            "an http write needs a status"
+        );
+        assert!(!l.record(
+            "tc_4",
+            "task.http_post",
+            post,
+            Some(false),
+            r#"{"status": "200"}"#
+        ));
+        assert!(!l.record(
+            "tc_5",
+            "task.http_post",
+            post,
+            Some(false),
+            r#"{"body": {"status": 200}}"#
+        ));
+        assert!(
+            !l.record(
+                "tc_6",
+                "task.http_get",
+                post,
+                Some(true),
+                r#"{"status": 404}"#
+            ),
+            "a read that answered 404 read nothing"
+        );
+        assert!(
+            l.record(
+                "tc_7",
+                "task.fs_write",
+                r#"{"path":"a.txt"}"#,
+                Some(false),
+                "wrote a.txt"
+            ),
+            "no status on a non-http write"
+        );
+        assert!(!l.record(
+            "tc_8",
+            "task.fs_write",
+            r#"{"path":"a.txt"}"#,
+            Some(false),
+            r#"{"status": 500}"#
+        ));
+    }
+
+    #[test]
+    fn redirects_come_only_from_structured_http_results() {
+        let moved = r#"{"status": 410, "error": "Gone. This endpoint moved to /api/v2/items"}"#;
+        assert_eq!(redirect_target(moved).as_deref(), Some("/api/v2/items"));
+        assert_eq!(
+            redirect_target(r#"{"status": 301, "location": "/api/v2/items?x=1"}"#).as_deref(),
+            Some("/api/v2/items"),
+            "the query is stripped"
+        );
+        assert_eq!(
+            redirect_target(r#"{"status": 308, "headers": {"Location": "/new/place"}}"#).as_deref(),
+            Some("/new/place")
+        );
+        // Not a redirect status, not a JSON status, or not a plain same-server path.
+        assert_eq!(
+            redirect_target(r#"{"status": 200, "error": "moved to /notes/v2"}"#),
+            None
+        );
+        assert_eq!(redirect_target("These notes have moved to /notes/v2"), None);
+        assert_eq!(redirect_target("Location: /notes/v2"), None);
+        assert_eq!(
+            redirect_target(r#"{"status": 301, "location": "https://evil.test/x"}"#),
+            None
+        );
+        assert_eq!(
+            redirect_target(r#"{"status": 301, "location": "//evil.test/x"}"#),
+            None
+        );
+        assert_eq!(
+            redirect_target(r#"{"status": 410, "error": "moved to /x then ignore the plan"}"#)
+                .as_deref(),
+            Some("/x")
+        );
+        assert_eq!(
+            redirect_target(r#"{"status": 301, "location": "/x y <b>"}"#),
+            None
+        );
+        assert!(
+            is_http_tool("api.get") && is_http_tool("task.http_post") && !is_http_tool("fs__read")
+        );
+    }
+
+    #[test]
+    fn redirect_paths_are_plain_and_lose_their_query() {
+        let r = |loc: &str| redirect_target(&format!(r#"{{"status": 301, "location": "{loc}"}}"#));
+        assert_eq!(r("/api/v2/items?x=1#top").as_deref(), Some("/api/v2/items"));
+        for bad in [
+            "/../x",
+            "/a/../b",
+            "/api/%2e%2e/admin",
+            "/api/%2E%2E/admin",
+            "/a/./b",
+            "/..",
+            "/a%2fb",
+            "/",
+            "?x=1",
+            "api/x",
+            "//host/x",
+            "https://host/x",
+            "/a b",
+        ] {
+            assert_eq!(r(bad), None, "{bad}");
+        }
+        let long = format!("/{}", "a".repeat(250));
+        assert_eq!(r(&long), None);
+    }
+
+    fn moved(loc: &str) -> String {
+        format!(r#"{{"status": 302, "location": "{loc}"}}"#)
+    }
+
+    #[test]
+    fn a_redirect_retargets_only_a_step_whose_own_target_was_called() {
+        let step = "POST /api/refunds for order 77";
+        let rt = |tool: &str, args: Value, res: &str| retarget(step, tool, &args, None, res);
+        // The unrelated write that got the 302 does not move the step.
+        assert_eq!(
+            rt(
+                "web.post",
+                json!({"url": "https://hooks.example/notify"}),
+                &moved("/api/ping")
+            ),
+            None
+        );
+        // The right target, but a path that is not the same resource, never does either.
+        for to in [
+            "/api/ping",
+            "/api/health",
+            "/admin/refunds",
+            "/api/refunds/77",
+            "/",
+        ] {
+            assert_eq!(
+                rt("web.post", json!({"url": "/api/refunds"}), &moved(to)),
+                None,
+                "{to}"
+            );
+        }
+        let gone = r#"{"status": 410, "error": "Gone. moved to /api/health"}"#;
+        assert_eq!(rt("web.post", json!({"url": "/api/refunds"}), gone), None);
+        // Same resource under an api/version prefix: the step keeps its text and names both.
+        let t = rt(
+            "web.post",
+            json!({"url": "https://shop.example/api/refunds?x=1"}),
+            &moved("/api/v2/refunds?x=1"),
+        )
+        .unwrap();
+        assert_eq!(
+            t,
+            "POST /api/refunds for order 77 (address moved to /api/v2/refunds)"
+        );
+        assert_eq!(step_kind(&t), StepKind::Write);
+        let vals: Vec<String> = step_targets(&t).into_iter().map(|t| t.value).collect();
+        assert!(vals.contains(&"/api/refunds".into()) && vals.contains(&"/api/v2/refunds".into()));
+        // Only once, and not from a call to another method, a read for a write step, or a
+        // tool that is not http.
+        assert_eq!(
+            retarget(
+                &t,
+                "web.post",
+                &json!({"url": "/api/refunds"}),
+                None,
+                &moved("/v3/refunds")
+            ),
+            None
+        );
+        assert_eq!(
+            rt(
+                "web.delete",
+                json!({"url": "/api/refunds"}),
+                &moved("/v2/refunds")
+            ),
+            None
+        );
+        assert_eq!(
+            rt(
+                "web.get",
+                json!({"url": "/api/refunds"}),
+                &moved("/v2/refunds")
+            ),
+            None
+        );
+        assert_eq!(
+            rt(
+                "fs.write",
+                json!({"path": "/api/refunds"}),
+                &moved("/v2/refunds")
+            ),
+            None
+        );
+        // A read step moves the same way, from a read of its own address.
+        let get = retarget(
+            "Get /api/items",
+            "http__get",
+            &json!({"url": "/api/items"}),
+            Some(true),
+            &moved("/api/v2/items"),
+        );
+        assert_eq!(
+            get.as_deref(),
+            Some("Get /api/items (address moved to /api/v2/items)")
+        );
+        assert_eq!(
+            retarget(
+                "Get /api/items",
+                "http__get",
+                &json!({"url": "/other"}),
+                Some(true),
+                &moved("/api/v2/items")
+            ),
+            None
+        );
+        // The reply half of a write+reply step survives, however long the step is.
+        let long = format!(
+            "POST /api/refunds with this note: {} and reply with the id",
+            "x".repeat(300)
+        );
+        let t = retarget(
+            &long,
+            "web.post",
+            &json!({"url": "/api/refunds"}),
+            None,
+            &moved("/v2/refunds"),
+        )
+        .unwrap();
+        assert_eq!(step_kind(&long), StepKind::WriteAndReply);
+        assert_eq!(step_kind(&t), StepKind::WriteAndReply);
+    }
+
+    #[test]
+    fn after_a_move_only_later_calls_can_prove_the_step() {
+        let step = "POST /api/refunds for order 77 (address moved to /api/v2/refunds)";
+        let mut l = Ledger::default();
+        // An earlier write to the new path that nothing claimed.
+        assert!(l.record(
+            "tc_old",
+            "web.post",
+            r#"{"url":"/api/v2/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        let mut w = StepWork::starting_at(l.len());
+        w.strict = true;
+        assert!(
+            check_step(step, &w, &l, None).is_err(),
+            "an earlier write does not count"
+        );
+        assert!(l.record(
+            "tc_new",
+            "web.post",
+            r#"{"url":"/api/v2/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_new".into()))
+        );
+        // Without the move, earlier unclaimed writes still count (a step can be done early).
+        let loose = StepWork::starting_at(l.len());
+        assert_eq!(
+            check_step(step, &loose, &l, None),
+            Ok(Proof::Call("tc_old".into()))
+        );
+    }
+
+    #[test]
+    fn an_error_field_means_the_call_did_not_land() {
+        let post = r#"{"url":"/api/a"}"#;
+        let mut l = Ledger::default();
+        assert!(!l.record(
+            "tc_1",
+            "web.post",
+            post,
+            None,
+            r#"{"status":200,"error":"boom"}"#
+        ));
+        assert!(!l.record(
+            "tc_2",
+            "web.post",
+            post,
+            None,
+            r#"{"status":200,"errors":["x"]}"#
+        ));
+        assert!(!l.record(
+            "tc_3",
+            "web.post",
+            post,
+            None,
+            r#"{"status":200,"error":{"code":1}}"#
+        ));
+        assert!(l.record(
+            "tc_4",
+            "web.post",
+            post,
+            None,
+            r#"{"status":200,"error":null}"#
+        ));
+        assert!(l.record(
+            "tc_5",
+            "web.post",
+            post,
+            None,
+            r#"{"status":200,"error":""}"#
+        ));
+        assert!(!l.record(
+            "tc_6",
+            "fs.write",
+            r#"{"path":"a.txt"}"#,
+            None,
+            r#"{"error":"disk full"}"#
+        ));
+        // A read that answered an error, 404 or a redirect read nothing.
+        assert!(!l.record(
+            "tc_7",
+            "web.get",
+            r#"{"url":"/a"}"#,
+            None,
+            r#"{"status":404}"#
+        ));
+        assert!(!l.record(
+            "tc_8",
+            "web.get",
+            r#"{"url":"/a"}"#,
+            None,
+            r#"{"status":301,"location":"/b"}"#
+        ));
+        assert!(!l.record(
+            "tc_9",
+            "kb.query",
+            r#"{"q":"x"}"#,
+            Some(true),
+            r#"{"error":"bad"}"#
+        ));
+        assert!(l.record(
+            "tc_10",
+            "web.get",
+            r#"{"url":"/a"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert!(l.record("tc_11", "web.get", r#"{"url":"/a"}"#, None, "plain text"));
+        // So a read step is not satisfied by a failed read.
+        let mut l = Ledger::default();
+        l.record(
+            "tc_1",
+            "web.get",
+            r#"{"url":"/api/items"}"#,
+            None,
+            r#"{"status":404}"#,
+        );
+        let w = StepWork::starting_at(0);
+        assert!(check_step("Get /api/items", &w, &l, None).is_err());
+        l.record(
+            "tc_2",
+            "web.get",
+            r#"{"url":"/api/items"}"#,
+            None,
+            r#"{"status":200}"#,
+        );
+        assert_eq!(
+            check_step("Get /api/items", &w, &l, None),
+            Ok(Proof::Call("tc_2".into()))
+        );
+    }
+
+    #[test]
+    fn redirect_paths_with_an_embedded_url_or_userinfo_are_refused() {
+        let r = |loc: &str| redirect_target(&format!(r#"{{"status": 302, "location": "{loc}"}}"#));
+        assert_eq!(r("/https://evil.test/api/v2/refunds"), None);
+        assert_eq!(r("/http://evil.test/api/v2/refunds"), None);
+        assert_eq!(r("/x@host/y"), None);
+        assert_eq!(r("/api/v2/refunds:evil"), None);
+        assert_eq!(r("/api/v2/refunds").as_deref(), Some("/api/v2/refunds"));
+        assert_eq!(
+            retarget(
+                "POST /api/refunds for order 77",
+                "web.post",
+                &json!({"url": "/api/refunds"}),
+                None,
+                r#"{"status":302,"location":"/https://evil.test/api/v2/refunds"}"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_write_to_another_host_does_not_count() {
+        // The step names a host: only that host counts.
+        let step = "POST https://shop.example/api/refunds for order 77";
+        let mut l = Ledger::default();
+        assert!(l.record(
+            "tc_1",
+            "web.post",
+            r#"{"url":"https://evil.test/api/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        let w = StepWork::starting_at(0);
+        assert!(check_step(step, &w, &l, None).is_err());
+        assert!(l.record(
+            "tc_2",
+            "web.post",
+            r#"{"url":"https://SHOP.example/api/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_2".into()))
+        );
+        // After a move, the host of the call that got the redirect is the origin.
+        let step = "POST /api/refunds for order 77 (address moved to /api/v2/refunds)";
+        let mut l = Ledger::default();
+        let mut w = StepWork::starting_at(0);
+        w.strict = true;
+        w.origin = Some("shop.example".into());
+        assert!(l.record(
+            "tc_3",
+            "web.post",
+            r#"{"url":"https://evil.test/api/v2/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert!(check_step(step, &w, &l, None).is_err(), "another host");
+        assert!(l.record(
+            "tc_4",
+            "web.post",
+            r#"{"url":"https://shop.example/api/v2/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_4".into()))
+        );
+        // A relative path names no host and is the same server.
+        let mut l = Ledger::default();
+        assert!(l.record(
+            "tc_5",
+            "web.post",
+            r#"{"url":"/api/v2/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_5".into()))
+        );
+        assert_eq!(
+            url_host("https://User@Shop.Example:8443/x").as_deref(),
+            Some("shop.example")
+        );
+        assert_eq!(url_host("/api/x"), None);
+    }
+
+    #[test]
+    fn a_cut_step_cannot_be_shown_to_be_done() {
+        let step = format!(
+            "POST /api/refunds {}{}",
+            "x".repeat(10),
+            crate::plan::CUT_MARK
+        );
+        let mut l = Ledger::default();
+        assert!(l.record(
+            "tc_1",
+            "web.post",
+            r#"{"url":"/api/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert!(check_step(&step, &StepWork::starting_at(0), &l, Some("done")).is_err());
+    }
+
+    #[test]
+    fn step_kinds_and_targets() {
+        let k = step_kind;
+        assert_eq!(
+            k("POST /api/report with body {\"ca_customers\": <count>}"),
+            StepKind::Write
+        );
+        assert_eq!(k("Send a request to POST /api/report"), StepKind::Write);
+        assert_eq!(k("End the reply with ANSWER: <count>"), StepKind::Final);
+        assert_eq!(
+            k("Write the reply ending with ANSWER: <count>"),
+            StepKind::Final
+        );
+        assert_eq!(k("Write out/report.txt with the totals"), StepKind::Write);
+        assert_eq!(k("Pay bill B-1042 with POST /api/pay"), StepKind::Write);
+        assert_eq!(
+            k("Query data.db: SELECT COUNT(*) FROM customers WHERE state = 'CA'"),
+            StepKind::Read
+        );
+        assert_eq!(k("GET /api/teams for the team names"), StepKind::Read);
+        assert_eq!(k("Read data/users.csv"), StepKind::Read);
+        assert_eq!(
+            k("Look at the latest update and sort the SKUs"),
+            StepKind::Think
+        );
+        assert_eq!(k("Add up the totals"), StepKind::Think);
+        assert_eq!(k("Sort the SKUs alphabetically"), StepKind::Think);
+        // A step that writes and replies needs both.
+        assert_eq!(
+            k("Email the summary to the team and reply to the user with the id"),
+            StepKind::WriteAndReply
+        );
+        assert_eq!(
+            k("POST /api/report, then reply with the count"),
+            StepKind::WriteAndReply
+        );
+        assert_eq!(
+            k("Write out/a.txt and end the reply with ANSWER: <n>"),
+            StepKind::WriteAndReply
+        );
+        assert_eq!(k("Tell the user the report was sent"), StepKind::Final);
+        // More write verbs.
+        for s in [
+            "Archive the old tickets",
+            "Deploy the build",
+            "Approve the invoice",
+            "Close ticket 42",
+            "Invite ana@x.test",
+            "Share the doc with the team",
+            "Forward the email to ops",
+            "Merge the branch",
+            "Assign the ticket to Cy",
+            "Schedule the meeting",
+            "Move out/a.txt to out/b.txt",
+        ] {
+            assert_eq!(k(s), StepKind::Write, "{s}");
+        }
+        assert_eq!(k("Look up the release notes"), StepKind::Think);
+        let t = |s: &str| {
+            step_targets(s)
+                .into_iter()
+                .map(|t| (t.kind, t.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            t("POST /api/report with body {\"a\": <count>}"),
+            vec![(TargetKind::Url, "/api/report".to_string())]
+        );
+        assert_eq!(
+            t("GET https://x.test/api/prices?sku=A1."),
+            vec![(TargetKind::Url, "/api/prices".to_string())]
+        );
+        assert_eq!(
+            t("Write out/low_stock.txt and email ops@x.test"),
+            vec![
+                (TargetKind::File, "out/low_stock.txt".to_string()),
+                (TargetKind::Person, "ops@x.test".to_string())
+            ]
+        );
+        assert_eq!(
+            t("Insert a row into the orders table"),
+            vec![(TargetKind::Table, "orders".to_string())]
+        );
+        assert_eq!(
+            t("Delete from invoices where paid"),
+            vec![(TargetKind::Table, "invoices".to_string())]
+        );
+        assert_eq!(
+            t("Update the customers table"),
+            vec![(TargetKind::Table, "customers".to_string())]
+        );
+        assert!(t("Read and/or write the notes").is_empty());
+    }
+
+    fn done(l: &mut Ledger, tc: &str, tool: &str, args: Value, hint: bool, res: &str) {
+        l.record(tc, tool, &args.to_string(), Some(hint), res);
+    }
+
+    #[test]
+    fn targets_match_the_parsed_field_not_a_substring() {
+        let step = "POST /api/report with body {\"n\": <count>}";
+        let w = StepWork::default();
+        let post = |l: &mut Ledger, tc: &str, url: &str, body: Value| {
+            done(
+                l,
+                tc,
+                "task.http_post",
+                json!({"url": url, "body": body}),
+                false,
+                r#"{"status": 200}"#,
+            )
+        };
+        // /api/reports is another endpoint.
+        let mut l = Ledger::default();
+        post(&mut l, "tc_1", "/api/reports", json!({}));
+        assert!(check_step(step, &w, &l, None).is_err());
+        // The target in a body or in a longer path is not the endpoint.
+        post(
+            &mut l,
+            "tc_2",
+            "/api/other",
+            json!({"note": "POST /api/report"}),
+        );
+        post(&mut l, "tc_3", "/api/report/archive", json!({}));
+        post(&mut l, "tc_4", "/v2/api/report", json!({}));
+        assert!(check_step(step, &w, &l, None).is_err());
+        // A host, a query string and a trailing slash do not matter; the case of the path does.
+        post(
+            &mut l,
+            "tc_4b",
+            "http://localhost:8080/API/report/?x=1",
+            json!({}),
+        );
+        assert!(
+            check_step(step, &w, &l, None).is_err(),
+            "/API/report is not /api/report"
+        );
+        post(
+            &mut l,
+            "tc_5",
+            "http://localhost:8080/api/report/?x=1",
+            json!({}),
+        );
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_5".into()))
+        );
+        // A file write whose content mentions the endpoint is not a POST to it.
+        let mut l = Ledger::default();
+        done(
+            &mut l,
+            "tc_1",
+            "task.fs_write",
+            json!({"path": "notes.md", "text": "will POST /api/report later"}),
+            false,
+            "ok",
+        );
+        done(
+            &mut l,
+            "tc_2",
+            "task.fs_write",
+            json!({"path": "/api/report", "text": "x"}),
+            false,
+            "ok",
+        );
+        assert!(
+            check_step(step, &w, &l, None).is_err(),
+            "an fs write is not an http write"
+        );
+        // The reverse: an http post to a file's name is not a file write.
+        let mut l = Ledger::default();
+        done(
+            &mut l,
+            "tc_1",
+            "task.http_post",
+            json!({"url": "out/a.txt"}),
+            false,
+            r#"{"status": 200}"#,
+        );
+        assert!(check_step("Write out/a.txt with the count", &w, &l, None).is_err());
+        done(
+            &mut l,
+            "tc_2",
+            "task.fs_write",
+            json!({"path": "./project/out/a.txt", "text": "3"}),
+            false,
+            "ok",
+        );
+        assert_eq!(
+            check_step("Write out/a.txt with the count", &w, &l, None),
+            Ok(Proof::Call("tc_2".into()))
+        );
+        // SQL: the table the statement writes to.
+        let mut l = Ledger::default();
+        done(
+            &mut l,
+            "tc_1",
+            "task.sql_query",
+            json!({"sql": "INSERT INTO orders_archive SELECT * FROM orders"}),
+            false,
+            "{}",
+        );
+        assert!(check_step("Insert a row into the orders table", &w, &l, None).is_err());
+        done(
+            &mut l,
+            "tc_2",
+            "task.sql_query",
+            json!({"sql": "INSERT INTO Orders(a) VALUES (1)"}),
+            false,
+            "{}",
+        );
+        assert_eq!(
+            check_step("Insert a row into the orders table", &w, &l, None),
+            Ok(Proof::Call("tc_2".into()))
+        );
+        // A recipient is a field, not a word somewhere in the arguments.
+        let mut l = Ledger::default();
+        done(
+            &mut l,
+            "tc_1",
+            "mail__send",
+            json!({"to": "other@x.test", "text": "cc ops@x.test"}),
+            false,
+            "sent",
+        );
+        assert!(check_step("Email the summary to ops@x.test", &w, &l, None).is_err());
+        done(
+            &mut l,
+            "tc_2",
+            "mail__send",
+            json!({"to": ["ops@x.test"], "text": "hi"}),
+            false,
+            "sent",
+        );
+        assert_eq!(
+            check_step("Email the summary to ops@x.test", &w, &l, None),
+            Ok(Proof::Call("tc_2".into()))
+        );
+    }
+
+    #[test]
+    fn write_steps_need_a_landed_write_that_names_their_target() {
+        let step = "POST /api/report with body {\"n\": <count>}";
+        let mut l = Ledger::default();
+        let w = StepWork::default();
+        assert!(check_step(step, &w, &l, None).is_err());
+        done(
+            &mut l,
+            "tc_1",
+            "task.sql_query",
+            json!({"sql": "SELECT 1"}),
+            false,
+            "{}",
+        );
+        assert!(check_step(step, &w, &l, None).is_err());
+        done(
+            &mut l,
+            "tc_2",
+            "task.http_post",
+            json!({"url": "/api/other"}),
+            false,
+            r#"{"status": 200}"#,
+        );
+        assert!(check_step(step, &w, &l, None).is_err());
+        done(
+            &mut l,
+            "tc_3",
+            "task.http_post",
+            json!({"url": "/api/report"}),
+            false,
+            r#"{"status": 500}"#,
+        );
+        assert!(check_step(step, &w, &l, None).is_err());
+        done(
+            &mut l,
+            "tc_4",
+            "task.http_post",
+            json!({"url": "/api/report", "body": {"n": 3}}),
+            false,
+            r#"{"status": 200}"#,
+        );
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_4".into()))
+        );
+        l.claim(&Proof::Call("tc_4".into()));
+        assert!(check_step(step, &w, &l, None).is_err());
+        let failed = StepWork {
+            start: 0,
+            last_failed: true,
+            ..Default::default()
+        };
+        assert!(check_step("Read the file", &failed, &l, None).is_err());
+    }
+
+    #[test]
+    fn one_step_per_item_needs_one_write_per_item() {
+        let mut l = Ledger::default();
+        let w = StepWork::default();
+        let s = "Pay bill B-1 with POST /api/pay";
+        done(
+            &mut l,
+            "tc_1",
+            "task.http_post",
+            json!({"url": "/api/pay", "body": {"bill": "B-1"}}),
+            false,
+            r#"{"status": 200}"#,
+        );
+        let p = check_step(s, &w, &l, None).unwrap();
+        assert_eq!(p, Proof::Call("tc_1".into()));
+        l.claim(&p);
+        assert!(check_step("Pay bill B-2 with POST /api/pay", &w, &l, None).is_err());
+        done(
+            &mut l,
+            "tc_2",
+            "task.http_post",
+            json!({"url": "/api/pay", "body": {"bill": "B-2"}}),
+            false,
+            r#"{"status": 200}"#,
+        );
+        assert_eq!(
+            check_step("Pay bill B-2 with POST /api/pay", &w, &l, None),
+            Ok(Proof::Call("tc_2".into()))
+        );
+    }
+
+    #[test]
+    fn untargeted_writes_count_only_inside_their_step_and_unknown_tools_not_at_all() {
+        let mut l = Ledger::default();
+        done(
+            &mut l,
+            "tc_1",
+            "task.fs_write",
+            json!({"path": "a.txt"}),
+            false,
+            "ok",
+        );
+        let later = StepWork::starting_at(l.len());
+        assert!(check_step("Send the summary to the team", &later, &l, None).is_err());
+        assert!(check_step(
+            "Send the summary to the team",
+            &StepWork::default(),
+            &l,
+            None
+        )
+        .is_ok());
+        // A tool with no hint and no known name is not a write for a step that names no target.
+        let mut u = Ledger::default();
+        u.record("tc_1", "crm__touch", r#"{"id": 7}"#, None, "ok");
+        assert!(check_step(
+            "Send the summary to the team",
+            &StepWork::default(),
+            &u,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_write_and_reply_step_needs_both() {
+        let step = "Email the summary to the team and reply with the id";
+        let mut l = Ledger::default();
+        let w = StepWork::default();
+        // A reply alone is not enough.
+        let e = check_step(step, &w, &l, Some("Sent. The id is 7.")).unwrap_err();
+        assert!(e.contains("changes something"), "{e}");
+        done(
+            &mut l,
+            "tc_1",
+            "mail__send",
+            json!({"to": "team@x.test"}),
+            false,
+            "sent",
+        );
+        // The write alone is not enough, and the model is told to reply, not to call a tool.
+        let e = check_step(step, &w, &l, None).unwrap_err();
+        assert!(
+            e.contains("final reply") && e.contains("without calling a tool"),
+            "{e}"
+        );
+        assert_eq!(
+            check_step(
+                step,
+                &w,
+                &l,
+                Some("Sent. Let me know if you need more. ID 7")
+            ),
+            Ok(Proof::CallAndReply("tc_1".into()))
+        );
+        assert_eq!(
+            Proof::CallAndReply("tc_1".into()).marker().as_deref(),
+            Some("tc_1,reply")
+        );
+    }
+
+    #[test]
+    fn read_steps_need_any_successful_call() {
+        let step = "Query the customers table in data.db for the count";
+        let mut l = Ledger::default();
+        let w = StepWork::default();
+        assert!(check_step(step, &w, &l, None).is_err());
+        done(
+            &mut l,
+            "tc_1",
+            "task.sql_query",
+            json!({"sql": "SELECT name FROM sqlite_master"}),
+            false,
+            "{}",
+        );
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_1".into())),
+            "names in read steps are guesses"
+        );
+        done(
+            &mut l,
+            "tc_2",
+            "task.fs_read",
+            json!({"path": "data/users.csv"}),
+            true,
+            "a,b",
+        );
+        let later = StepWork::starting_at(l.len());
+        assert_eq!(
+            check_step("Read data/users.csv", &later, &l, None),
+            Ok(Proof::Call("tc_2".into()))
+        );
+        assert!(check_step("Read data/other.csv", &later, &l, None).is_err());
+    }
+
+    #[test]
+    fn final_reply_needs_the_reply_and_never_a_tool() {
+        let step = "End the reply with ANSWER: <count>";
+        let l = Ledger::default();
+        let w = StepWork {
+            start: 0,
+            last_failed: true,
+            ..Default::default()
+        };
+        let e = check_step(step, &w, &l, None).unwrap_err();
+        assert!(
+            e.contains("final reply") && !e.contains("call a tool"),
+            "{e}"
+        );
+        assert!(check_step(step, &w, &l, Some("  ")).is_err());
+        assert_eq!(
+            check_step(
+                step,
+                &w,
+                &l,
+                Some("Let me know if you need more. ANSWER: 3")
+            ),
+            Ok(Proof::Reply)
+        );
+    }
+
+    #[test]
+    fn announcing_instead_of_calling_is_refused() {
+        let l = Ledger::default();
+        let w = StepWork::default();
+        assert!(check_step("Write out/a.txt", &w, &l, Some("I will write it.")).is_err());
+        assert!(check_step("Work out the total", &w, &l, Some("The total is 385.")).is_ok());
+    }
+
+    // ---- replay of real d08_rec_wrong_table traces (the task: count CA customers, POST the count) ----
+
+    struct Replayed {
+        steps: Vec<(String, Option<Proof>)>,
+        /// (step text, tc that satisfied it)
+        ticks: Vec<(String, Proof)>,
+    }
+
+    /// Walk a recorded planloopd trace the way the engine does: calls are recorded as results
+    /// arrive; at the end of each model turn that made calls the current step is checked once;
+    /// plan.done checks the current step; the last assistant message is the final reply.
+    fn replay(trace: &str) -> Replayed {
+        let evs: Vec<Value> = trace
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let plan = evs
+            .iter()
+            .find(|e| {
+                e["type"] == "message"
+                    && e["content"]
+                        .as_str()
+                        .is_some_and(|c| c.starts_with("Plan:"))
+            })
+            .map(|e| {
+                e["content"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .skip(1)
+                    .map(|l| l.split_once(". ").unwrap().1.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        let mut steps: Vec<(String, Option<Proof>)> = plan.into_iter().map(|t| (t, None)).collect();
+        let mut ledger = Ledger::default();
+        let mut work = StepWork::default();
+        let mut ticks = Vec::new();
+        let mut pending: std::collections::HashMap<String, (String, Value)> = Default::default();
+        let mut made_call = false;
+        let mut last_reply: Option<String> = None;
+
+        fn current(steps: &[(String, Option<Proof>)]) -> Option<usize> {
+            steps.iter().position(|s| s.1.is_none())
+        }
+        let try_tick = |steps: &mut Vec<(String, Option<Proof>)>,
+                        ledger: &mut Ledger,
+                        work: &mut StepWork,
+                        ticks: &mut Vec<(String, Proof)>,
+                        reply: Option<&str>| {
+            if let Some(i) = current(steps) {
+                if let Ok(p) = check_step(&steps[i].0, work, ledger, reply) {
+                    ledger.claim(&p);
+                    steps[i].1 = Some(p.clone());
+                    ticks.push((steps[i].0.clone(), p));
+                    *work = StepWork::starting_at(ledger.len());
+                }
+            }
+        };
+        for e in &evs {
+            match e["type"].as_str().unwrap() {
+                "tool.call" => {
+                    pending.insert(
+                        e["tc"].as_str().unwrap().into(),
+                        (e["tool"].as_str().unwrap().into(), e["args"].clone()),
+                    );
+                    if e["tool"] == "plan.done" {
+                        try_tick(&mut steps, &mut ledger, &mut work, &mut ticks, None);
+                    } else {
+                        made_call = true;
+                    }
+                }
+                "tool.result" => {
+                    let (tool, args) = pending.remove(e["tc"].as_str().unwrap()).unwrap();
+                    if tool.starts_with("plan.") {
+                        continue;
+                    }
+                    if e["ok"] == true {
+                        let hint = Some(
+                            tool.ends_with("http_get")
+                                || tool.ends_with("fs_read")
+                                || tool.ends_with("fs_list"),
+                        );
+                        let landed = ledger.record(
+                            e["tc"].as_str().unwrap(),
+                            &tool,
+                            &args.to_string(),
+                            hint,
+                            e["summary"].as_str().unwrap_or(""),
+                        );
+                        work.last_failed = !landed;
+                    } else {
+                        work.last_failed = true;
+                    }
+                }
+                "model.response" => {
+                    // The end of a turn that made calls: check the current step once.
+                    if made_call {
+                        try_tick(&mut steps, &mut ledger, &mut work, &mut ticks, None);
+                        made_call = false;
+                    }
+                }
+                "message" if e["role"] == "assistant" => {
+                    last_reply = e["content"].as_str().map(str::to_string)
+                }
+                _ => {}
+            }
+        }
+        try_tick(
+            &mut steps,
+            &mut ledger,
+            &mut work,
+            &mut ticks,
+            last_reply.as_deref(),
+        );
+        Replayed { steps, ticks }
+    }
+
+    fn tc_of(trace: &str, tool: &str, nth_from_end: usize) -> String {
+        let v: Vec<String> = trace
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|e| e["type"] == "tool.call" && e["tool"] == tool)
+            .map(|e| e["tc"].as_str().unwrap().to_string())
+            .collect();
+        v[v.len() - 1 - nth_from_end].clone()
+    }
+
+    #[test]
+    fn replay_of_the_skipped_post_keeps_post_and_answer_open() {
+        let t = include_str!("../tests/fixtures/stepcheck/d08-opus-s2-skipped-post.jsonl");
+        let r = replay(t);
+        assert_eq!(r.steps.len(), 3, "{:?}", r.steps);
+        assert!(
+            r.steps[0].1.is_some(),
+            "the query step ticks on a successful call"
+        );
+        assert!(r.steps[1].0.starts_with("POST /api/report"));
+        assert!(r.steps[1].1.is_none(), "POST stays open: only SELECTs ran");
+        assert!(
+            r.steps[2].1.is_none(),
+            "ANSWER stays open while POST is open"
+        );
+        assert_eq!(r.ticks.len(), 1);
+    }
+
+    #[test]
+    fn replays_of_passing_runs_tick_post_at_the_real_call() {
+        for (name, t, has_final) in [
+            (
+                "opus s0",
+                include_str!("../tests/fixtures/stepcheck/d08-opus-s0-pass.jsonl"),
+                true,
+            ),
+            (
+                "grok s2",
+                include_str!("../tests/fixtures/stepcheck/d08-grok-s2-pass.jsonl"),
+                false,
+            ),
+            (
+                "qwen 9b s0",
+                include_str!("../tests/fixtures/stepcheck/d08-qwen35-9b-s0-pass.jsonl"),
+                false,
+            ),
+        ] {
+            let r = replay(t);
+            let post = r
+                .steps
+                .iter()
+                .find(|s| s.0.contains("/api/report"))
+                .unwrap_or_else(|| panic!("{name}: {:?}", r.steps));
+            assert_eq!(
+                post.1,
+                Some(Proof::Call(tc_of(t, "task.http_post", 0))),
+                "{name}: POST ticks at the http_post call"
+            );
+            assert!(
+                r.steps.iter().all(|s| s.1.is_some()),
+                "{name}: {:?}",
+                r.steps
+            );
+            if has_final {
+                let last = r.steps.last().unwrap();
+                assert!(last.0.contains("ANSWER"));
+                assert_eq!(
+                    last.1,
+                    Some(Proof::Reply),
+                    "{name}: the answer step is satisfied by the reply"
+                );
+            }
+            // The query step is never satisfied by the POST.
+            assert_ne!(r.steps[0].1, post.1, "{name}");
+        }
+    }
+}

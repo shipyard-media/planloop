@@ -172,9 +172,19 @@ impl Client {
             ));
         }
         req.push_str("\r\n");
-        s.write_all(req.as_bytes())
+        // A server may answer (404, 400) and close before it has read the whole body. That is a
+        // finished exchange, not a failed write: ignore EPIPE/ECONNRESET and read the answer.
+        if let Err(e) = s
+            .write_all(req.as_bytes())
             .and_then(|_| s.write_all(payload.as_bytes()))
-            .map_err(|e| e.to_string())?;
+        {
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) {
+                return Err(e.to_string());
+            }
+        }
         let mut r = BufReader::new(s);
         let head = read_head(&mut r)?;
         let mut bytes = Vec::new();
