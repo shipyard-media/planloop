@@ -8,7 +8,44 @@ added when it is tagged.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-12
+
+The first release: three crates (`planloop-contract`, `planloopd`, `planloop`) and two binaries
+(`planloopd`, `planloop`).
+
 ### Added
+
+- `planloop-contract`: JSON Schemas (`urn:planloop:schema:1:*`) and fixtures for the trace, plan,
+  session summary and config, validators, a front matter parser and the key tripwire. The schemas
+  are embedded in the crate, so the published package needs nothing from the repository.
+- `planloopd`: the daemon on a 0600 Unix socket (HTTP/1.1, JSON, SSE). Each message starts a run
+  that adds a step to a Markdown plan, re-reads the plan before the model call, streams the reply,
+  runs tools under the approval policy, appends to `trace.jsonl` and ticks the step. The SQLite
+  index is derived and rebuilt on start.
+- Local model aliases (Ollama, mlx_lm.server, LM Studio) with fallback.
+- MCP tools over stdio, including Musterbook memory. Memory writes and appends always wait for
+  approval.
+- `exeat.run` for sandboxed coding work, gated by an empty-by-default project allow-list, with
+  exeat approvals forwarded.
+- Frontier models through exeat's egress (Anthropic through a Messages adapter, OpenAI and xAI
+  through chat completions), tested against the real exeat code at a pinned commit.
+- `planloop` CLI (crate `planloop`, so `cargo install planloop` installs the `planloop`
+  command) with `init`, `chat`, `cancel`, `approve`, `deny`, `models`, `tools`, `memory`, `paths`,
+  `validate`, `--version` and `--help`. `planloopd --version` and `--print-paths`.
+- Apache-2.0 `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md` and this changelog.
+- A `.gitleaks.toml` that allow-lists only the invented test key `a8Fk29xQzLm4Rt7Vb3Nc` in
+  `contract/fixtures/secrets/cases.json`, and the exact fake value in the trace replay fixture
+  `contract/fixtures/trace-replay/invalid/secret-in-args.jsonl` for the `curl-auth-header` rule,
+  and a `deny.toml` for `cargo deny check`.
+- crates.io metadata (description, license, repository, readme, keywords, categories) and
+  versioned path dependencies, so each crate packages on its own.
+- CI on Linux and macOS: fmt, clippy, tests, a locked release build, `cargo package` and
+  `cargo deny`, plus the end-to-end job against exeat. GitHub Actions are pinned by commit SHA.
+- App icon in `assets/icon`: a white paper tile with a navy loop and check, subtle grain (SVG,
+  1024 px PNG, `.icns` and iconset).
+- `docs/RELEASING.md` lists the release steps, and a manual `publish.yml` workflow publishes the
+  crates to crates.io in dependency order. Its dry run runs without the crates.io token, and the
+  step that holds the token publishes with `--no-verify` (the dry run already built the crate).
 
 - Plan loop (`tools.plan_steps`, on by default): a planning call writes the steps into the plan
   file, then planloopd works through them one at a time with a short checklist, nudges a model
@@ -40,72 +77,48 @@ added when it is tagged.
   comment, so the plan schema and `cases.json` are unchanged. `tools.plan_steps` in
   `config.schema.json` is unchanged and still on by default.
 
+
 ### Changed
 
 - The planner prompt asks for one step per repeated item (one per bill, say) instead of copying
   the request's endpoint list into one step.
-
-- macOS socket bind: the socket is linked into place with `hard_link` instead of `rename`, so a
-  socket another daemon created meanwhile is never replaced. The temporary socket is bound in a
-  private 0700 directory `.bXXXX`. If that temporary path would exceed the Unix socket path
-  limit, binding fails with a clear error; nothing is bound outside the private directory, and
-  cleanup only removes what the bind itself created. Leftover `.bXXXX` (and 0.1.0
-  `.bXXXXXXXX`) directories from a crash mid-bind are removed on the next bind only when the
-  name matches that format exactly and the socket inside refuses connections.
-- `.gitleaks.toml`: allow-list the known invented `a8Fk…` test key at its old
-  `crates/skipper-contract/src/secrets.rs` path on the `v0.1` branch, and the exact fake
-  value in the trace replay fixture `contract/fixtures/trace-replay/invalid/secret-in-args.jsonl`
-  for the `curl-auth-header` rule (gitleaks 8.21.2).
-- CI: GitHub Actions pinned by commit SHA; `timeout-minutes: 30` on the exeat-e2e job.
-- The CLI crate is named `planloop` (was `planloop-cli`) and lives in `crates/planloop`, so
-  `cargo install planloop` installs the `planloop` command. The binary and the `planloop_client`
-  library are unchanged.
-- `docs/RELEASING.md` lists the v0.1.0 release steps, and a manual `publish.yml` workflow publishes
-  the crates to crates.io in dependency order.
-
-## [0.1.0] - Unreleased
-
-The first release: three crates (`planloop-contract`, `planloopd`, `planloop`) and two binaries
-(`planloopd`, `planloop`).
-
-### Added
-
-- `planloop-contract`: JSON Schemas (`urn:planloop:schema:1:*`) and fixtures for the trace, plan,
-  session summary and config, validators, a front matter parser and the key tripwire. The schemas
-  are embedded in the crate, so the published package needs nothing from the repository.
-- `planloopd`: the daemon on a 0600 Unix socket (HTTP/1.1, JSON, SSE). Each message starts a run
-  that adds a step to a Markdown plan, re-reads the plan before the model call, streams the reply,
-  runs tools under the approval policy, appends to `trace.jsonl` and ticks the step. The SQLite
-  index is derived and rebuilt on start.
-- Local model aliases (Ollama, mlx_lm.server, LM Studio) with fallback.
-- MCP tools over stdio, including Musterbook memory. Memory writes and appends always wait for
-  approval.
-- `exeat.run` for sandboxed coding work, gated by an empty-by-default project allow-list, with
-  exeat approvals forwarded.
-- Frontier models through exeat's egress (Anthropic through a Messages adapter, OpenAI and xAI
-  through chat completions), tested against the real exeat code at a pinned commit.
-- `planloop` CLI with `init`, `chat`, `cancel`, `approve`, `deny`, `models`, `tools`, `memory`,
-  `paths`, `validate`, `--version` and `--help`. `planloopd --version` and `--print-paths`.
-- Apache-2.0 `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md` and this changelog.
-- A `.gitleaks.toml` that allow-lists only the invented test key `a8Fk29xQzLm4Rt7Vb3Nc`, and only in
-  `contract/fixtures/secrets/cases.json`, and a `deny.toml` for `cargo deny check`.
-- crates.io metadata (description, license, repository, readme, keywords, categories) and
-  versioned path dependencies, so each crate packages on its own.
-- CI on Linux and macOS: fmt, clippy, tests, a locked release build, `cargo package` and
-  `cargo deny`, plus the end-to-end job against exeat.
-- App icon in `assets/icon`: a white paper tile with a navy loop and check, subtle grain (SVG,
-  1024 px PNG, `.icns` and iconset).
-
-### Changed
-
 - Minimum Rust is 1.89 (was 1.88), which `rusqlite` 0.41 needs.
 - Time formatting uses `jiff` instead of `chrono`, which is unmaintained (RUSTSEC-2026-0543).
+- The `planloopd` and `planloop-contract` packages leave out their `tests/` directory.
+- A read step takes a read call and never a write, so a SELECT and a POST in the same turn tick
+  both steps. A tool's arguments can only turn a call into a read, never into a write: a tool that
+  declares `readOnlyHint` stays a read even if the model passes `method: POST`. An unknown tool
+  (no hint) whose name only looks things up (`lookup`, `search`, `get`, ...) is a read, so it
+  cannot satisfy a write step. A file target matches only the same normalized path: `..` is
+  refused, and `/etc/out/a.txt` or `evil/out/a.txt` is not `out/a.txt`. Steps that drop,
+  truncate, wipe, restore, reset, kill, purge or revert something are write steps, never thinking
+  steps that tick with no call.
 
 ### Fixed
 
 - macOS: `planloopd` no longer changes the process-wide umask to create its 0600 socket, which
   could race files other threads were creating (it broke the e2e tests on macOS). It binds inside
-  a fresh 0700 directory and renames the socket into place. Linux keeps the thread-local umask.
+  a private 0700 directory `.bXXXX` and links the socket into place with `hard_link` instead of
+  `rename`, so a socket another daemon created meanwhile is never replaced. If the temporary
+  path would exceed the Unix socket path limit, binding fails with a clear error; nothing is bound
+  outside the private directory, and cleanup only removes what the bind itself created. Leftover
+  `.bXXXX` (and 0.1.0 `.bXXXXXXXX`) directories from a crash mid-bind are removed on the next
+  bind only when the name matches that format exactly and the socket inside refuses connections.
+  Linux keeps the thread-local umask.
+- A run's success comes from the steps the engine proved itself, never from the plan file's
+  checkboxes. A step line that a tool deleted or ticked `- [x]` still counts as open, and the run
+  ends `error` with reason `unproven_steps`.
+- A failed or stopped `exeat.run` (exit code not 0, stopped, or no exit code) is a failed call:
+  it is not evidence, does not tick a step and is not reported to the model as a success. Tool
+  success is now the tool's structured result, not a prefix of its text.
+- The "step already has its write" check runs only when a redirect would move a step. It no longer
+  clears the last-call-failed flag after every successful call.
+- Crashes on untrusted input: a result like `İİİ moved to /é` panicked the redirect parser
+  (it sliced the text with offsets from its lowercased copy); an RFC 3339 timestamp with a
+  multibyte offset panicked `parse_rfc3339_nanos` (which now also checks field ranges); a streamed
+  tool-call index of 4 billion allocated without bound (capped at 64 calls); a chunk size of
+  `ffffffffffffffff` overflowed `dechunk`; a hand-edited step id `s4294967295` overflowed
+  `next_step_id`.
 
 ### Security
 

@@ -95,18 +95,19 @@ still works and keeps the order safe if that dev-dependency ever gets a version.
     ```
 
     The workflow refuses to run on anything but `refs/tags/v0.1.0`. It checks the crate versions,
-    then for each crate in order: skips it if that version is already on crates.io, dry-runs it,
-    publishes it, and waits until crates.io serves it before the next crate.
+    then for each crate in order: skips it if that version is already on crates.io, dry-runs it in
+    a step that has no token, publishes it with `--no-verify` in a step that has the token (the dry
+    run already built it), and waits until crates.io serves it before the next crate.
 
     Or publish by hand from a clean checkout of the tag, logged in with `cargo login` (the token is
     typed at its prompt, never passed on the command line):
 
     ```sh
-    cargo publish -p planloop-contract --locked --dry-run && cargo publish -p planloop-contract --locked
+    cargo publish -p planloop-contract --locked --dry-run && cargo publish -p planloop-contract --locked --no-verify
     # wait until https://crates.io/crates/planloop-contract shows 0.1.0
-    cargo publish -p planloop --locked --dry-run && cargo publish -p planloop --locked
+    cargo publish -p planloop --locked --dry-run && cargo publish -p planloop --locked --no-verify
     # wait until https://crates.io/crates/planloop shows 0.1.0
-    cargo publish -p planloopd --locked --dry-run && cargo publish -p planloopd --locked
+    cargo publish -p planloopd --locked --dry-run && cargo publish -p planloopd --locked --no-verify
     ```
 
 13. Check the result:
