@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/planloop-contract", "crates/planloopd", "crates/planloop-cli"]
+members = ["crates/planloop-contract", "crates/planloopd", "crates/planloop"]
 
 [workspace.package]
 version = "0.1.0"

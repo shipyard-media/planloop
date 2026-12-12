@@ -1,5 +1,5 @@
 [package]
-name = "planloop-cli"
+name = "planloop"
 description = "The `planloop` CLI (`planloop chat`, `planloop validate`, `planloop init`)"
 version.workspace = true
 edition.workspace = true

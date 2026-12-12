@@ -33,7 +33,7 @@ ulid.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-planloop-cli = { path = "../planloop-cli" }
+planloop = { path = "../planloop" }
 tempfile.workspace = true
 axum.workspace = true
 futures-util.workspace = true
