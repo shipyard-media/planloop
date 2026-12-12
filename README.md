@@ -2,7 +2,7 @@
 
 planloop writes a plan for each task and then works through it one step at a time, checking off each step as it goes. That plan-then-loop discipline is meant to let small local models compete with leading frontier models on real tasks; we have not measured this yet. It is a small agent loop and its local daemon, `planloopd`, for a Mac mini or Mac Studio. It runs on local models (Ollama, mlx_lm.server or LM Studio) and writes everything it does to plain files under `~/Planloop`. It stands alone: exeat (risky work), Hashmark (reading the files) and Musterbook (memory) are optional neighbours, never requirements.
 
-Status: v0.1 (milestones 1 to 4). Chat, plans and traces work end to end; the model can call MCP tools such as Musterbook's memory, with memory writes waiting for your approval; and it can hand coding work to exeat, which runs it in a sandbox. Frontier models (Anthropic, OpenAI, xAI) work through exeat's egress, which holds the keys (M5; tested against the real exeat egress code, pinned to `shipyard-media/exeat` main `bf6de4d`). See [SPEC.md](SPEC.md).
+Status: v0.1 (milestones 1 to 4). Chat, plans and traces work end to end; the model can call MCP tools such as Musterbook's memory, with memory writes waiting for your approval; and it can hand coding work to exeat, which runs it in a sandbox. Frontier models (Anthropic, OpenAI, xAI) work through exeat's egress, which holds the keys (M5; tested against the real exeat egress code, pinned to `shipyard-media/exeat` main `c5029f8058a0b6e4afd9aae0b6322161398fdd7a`). See [SPEC.md](SPEC.md).
 
 
 ## What it does
