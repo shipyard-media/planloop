@@ -3,7 +3,7 @@
 [![CI](https://github.com/shipyard-media/planloop/actions/workflows/ci.yml/badge.svg)](https://github.com/shipyard-media/planloop/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-planloop is a thin agent loop and local daemon (`planloopd`) that writes an explicit plan for each task, then works through it one step at a time and checks each step off, so small local models (Ollama/MLX) can hold their own against frontier models through one OpenAI-compatible alias.
+planloop is a thin agent loop and local daemon (`planloopd`) that writes an explicit plan for each task, then works through it one step at a time and checks each step off. The explicit plan-then-loop discipline is meant to help smaller local models (Ollama/MLX) stay on track through long, multi-step tasks. Local and frontier models are reached through one OpenAI-compatible alias.
 
 ## What it does and why
 
@@ -12,7 +12,7 @@ Small models lose track of multi-step work. planloop gives every task a plan fil
 - **Plan files on disk are the source of truth.** Each conversation gets `plans/<date>-<slug>.md`, a Markdown task list written atomically (temp file, then rename). Edit it while a run is going; your edits count.
 - **A local Rust daemon.** `planloopd` listens on a Unix socket (directory 0700, socket 0600) and speaks HTTP/1.1 with JSON and Server-Sent Events. There is no TCP listener.
 - **Tools go through MCP.** `planloopd` starts the MCP servers named in `config.yaml` over stdio. Without them it works the same, just with no tools.
-- **Risky execution and approvals go through exeat.** planloop never runs code and never approves anything. Code runs only through `exeat.run`, in exeat's sandbox, on project folders you list. Tool calls that need a yes pause until you answer (`planloop approve tc_…` / `planloop deny tc_…`).
+- **Risky execution and approvals go through exeat.** planloop never runs model-written commands itself (risky execution goes through exeat) and never approves anything. Code runs only through `exeat.run`, in exeat's sandbox, on project folders you list. Tool calls that need a yes pause until you answer (`planloop approve tc_…` / `planloop deny tc_…`).
 - **No keys.** Local aliases can only reach `http://127.0.0.1`. Frontier models (Anthropic, OpenAI, xAI) go through exeat's egress, which holds the real keys; planloop sends only fixed placeholders. Anything that looks like a key is replaced with `[redacted]` before it reaches a trace, a plan or the model.
 - **Plain files.** Traces are append-only `sessions/<conv_id>/trace.jsonl`. The SQLite index is derived and can be deleted at any time.
 
