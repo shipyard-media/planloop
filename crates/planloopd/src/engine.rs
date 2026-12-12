@@ -744,7 +744,6 @@ impl Engine {
         let mut cur_id: Option<String> = None;
         let mut work = evidence::StepWork::default();
         let mut nudges = 0u32;
-        let mut hinted: Vec<String> = Vec::new();
         // Where the ledger stood when the current step began, and the steps plan.done ticked in
         // the current turn (one plan.done per step: a second one must not use up the next
         // step's write).
@@ -1036,55 +1035,48 @@ impl Engine {
                     } else {
                         work.last_failed = true;
                     }
-                    // 3. A moved address becomes a retry only when the call that got it was an http
-                    // tool and its structured result says 3xx or 410, and only for a step of the same
-                    // kind (a write for a write, a read for a read). The step is rewritten in place
-                    // and stays open, so it keeps the same evidence rules; tool output never ticks it.
+                    // 3. An http tool answered 3xx/410 with a new address. The step is rewritten only
+                    // if this very call was aimed at one of the step's own targets and the new
+                    // address names the same resource (see evidence::retarget). The original text
+                    // is kept and the new address appended, the step stays open, and from here
+                    // on only calls made after the move can prove it. Tool output never ticks.
                     if stepping && ok {
-                        let hint = toolbox.read_only_hint(&call.name);
                         let args: Value =
                             serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-                        let target = evidence::is_http_tool(&dotted)
-                            .then(|| evidence::redirect_target(&text))
-                            .flatten();
                         let at = cur_id
                             .as_ref()
                             .and_then(|id| run_steps.iter().position(|s| &s.0 == id));
-                        if let (Some(h), Some(p)) = (target, at) {
-                            if !hinted.contains(&h) {
-                                let class = evidence::classify(&dotted, &args, hint);
-                                let retry = match (evidence::step_kind(&run_steps[p].1), class.kind)
-                                {
-                                    (evidence::StepKind::Write, evidence::Kind::Write) => {
-                                        let m = evidence::http_method(&dotted, &args)
-                                            .unwrap_or_else(|| "POST".into());
-                                        Some(format!(
-                                            "{m} again to {h} instead (the old address moved)"
-                                        ))
-                                    }
-                                    (evidence::StepKind::WriteAndReply, evidence::Kind::Write) => {
-                                        let m = evidence::http_method(&dotted, &args)
-                                            .unwrap_or_else(|| "POST".into());
-                                        Some(format!("{m} again to {h} instead (the old address moved), then reply with the result"))
-                                    }
-                                    (
-                                        evidence::StepKind::Read | evidence::StepKind::Think,
-                                        evidence::Kind::Read,
-                                    ) => Some(format!(
-                                        "Retry with {h} instead (the old address moved)"
-                                    )),
-                                    _ => None,
-                                };
-                                if let Some(retry) = retry {
-                                    hinted.push(h.clone());
-                                    let id = run_steps[p].0.clone();
-                                    if self.retarget_step(&conv, &run, &plan_rel, &id, &retry) {
-                                        run_steps[p].1 = one_line(&retry, 100);
-                                    }
-                                    // Only calls made after the move count for the new address.
-                                    work.start = ledger.len();
-                                    work.last_failed = true;
-                                }
+                        let moved = at.and_then(|p| {
+                            evidence::retarget(
+                                &run_steps[p].1,
+                                &dotted,
+                                &args,
+                                toolbox.read_only_hint(&call.name),
+                                &text,
+                            )
+                            .map(|t| (p, t))
+                        });
+                        if let Some((p, new_text)) = moved {
+                            let id = run_steps[p].0.clone();
+                            let old_text = run_steps[p].1.clone();
+                            let new_text = one_line(&new_text, plan::STEP_TEXT_MAX + 200);
+                            if self.retarget_step(&conv, &run, &plan_rel, &id, &new_text) {
+                                let note = format!(
+                                    "Step {} was: {}\nIt now reads: {}",
+                                    p + 1,
+                                    one_line(&old_text, 400),
+                                    one_line(&new_text, 400)
+                                );
+                                let _ = self.append(
+                                    &conv,
+                                    &run,
+                                    "message",
+                                    json!({"role": "system", "content": redact_secrets(&note)}),
+                                );
+                                run_steps[p].1 = new_text;
+                                work.start = ledger.len();
+                                work.strict = true;
+                                work.last_failed = true;
                             }
                         }
                     }
@@ -1125,6 +1117,9 @@ impl Engine {
                 )));
             }
         }
+        // A plan that cannot be read cannot show that its steps were done: fail closed.
+        let plan_unreadable =
+            !run_steps.is_empty() && PlanDoc::load(&self.paths, &plan_rel).is_err();
         let open_texts: Vec<String> = PlanDoc::load(&self.paths, &plan_rel)
             .map(|d| {
                 d.steps()
@@ -1153,7 +1148,16 @@ impl Engine {
                 );
                 self.emit(&conv, &run, json!({"type": "message", "conv": conv, "run": run, "role": "assistant", "content": content}));
                 let mut unproven: Option<String> = None;
-                if open_steps == 0 {
+                if plan_unreadable {
+                    let note = "The run ended but its plan file could not be read, so no step is shown to be done.".to_string();
+                    let _ = self.append(
+                        &conv,
+                        &run,
+                        "message",
+                        json!({"role": "system", "content": note}),
+                    );
+                    unproven = Some(note);
+                } else if open_steps == 0 {
                     self.finish_plan(&conv, &run, &plan_rel, &step, "done");
                 } else {
                     // A run is not done while a step lacks evidence: the plan stays active and
@@ -1357,7 +1361,7 @@ impl Engine {
             for t in texts {
                 let id = p.next_step_id();
                 p.insert_step_after(&after, t, &id);
-                out.push((id.clone(), one_line(t, 100)));
+                out.push((id.clone(), one_line(t, plan::STEP_TEXT_MAX)));
                 after = id;
             }
             *lock(&added) = out;
@@ -1544,14 +1548,15 @@ impl Engine {
         let retryable = toolbox.resolve(&call.name).is_some_and(|t| {
             t != EXEAT_RUN && cfg.is_some_and(|c| c.tools.policy(&t) == config::Policy::Allow)
         });
-        // Reads and idempotent tools retry on any transient error; other writes only when the
-        // error says nothing was done (429, EBUSY), so a retry cannot do the work twice.
+        // Reads and idempotent tools retry on any transient error; other writes only on a
+        // structured signal that nothing was done (a numeric status 429 or an errno of
+        // EBUSY/EAGAIN in the result's own fields, never error text), so a retry cannot do the
+        // work twice.
         let safe = toolbox.is_read_only(&call.name) || toolbox.is_idempotent(&call.name);
         let mut n = 0;
         while retryable
             && n < steps::TOOL_RETRIES
-            && steps::transient_error(&text)
-            && (safe || steps::not_processed(&text))
+            && ((safe && steps::transient_error(&text)) || (!safe && steps::not_processed(&text)))
             && !cancel.is_cancelled()
         {
             n += 1;

@@ -405,6 +405,22 @@ pub fn http_status(result: &str) -> Option<u16> {
         .and_then(|n| u16::try_from(n).ok())
 }
 
+/// Does a structured result carry an error? A non-empty "error" or "errors" field does;
+/// null, false, 0 and empty values do not.
+pub fn has_error_field(result: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(result) else {
+        return false;
+    };
+    ["error", "errors"].iter().any(|k| match v.get(*k) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::Bool(true)) => true,
+    })
+}
+
 /// A redirect address from a structured http result of the current call: a 3xx or 410 status,
 /// with a location field or a "moved to ..." message. The address must be a plain path on the
 /// same server, so a result can never plant free text in the plan.
@@ -436,13 +452,103 @@ pub fn redirect_target(result: &str) -> Option<String> {
             _ => {}
         }
     }
-    cands.into_iter().find(|a| {
-        a.starts_with('/')
-            && !a.starts_with("//")
-            && a.len() <= 200
-            && a.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "/_-.~%?=&:+,@".contains(c))
-    })
+    cands.into_iter().find_map(|a| clean_redirect_path(&a))
+}
+
+/// A redirect address reduced to a plain same-server path: no host, no query or fragment, no
+/// dot segments and no percent escapes (so /a/../b and /api/%2e%2e/admin are refused), only
+/// letters, digits and a few punctuation marks.
+fn clean_redirect_path(a: &str) -> Option<String> {
+    let a = a.split(['?', '#']).next().unwrap_or("");
+    let ok = a.starts_with('/')
+        && !a.starts_with("//")
+        && a.len() >= 2
+        && a.len() <= 200
+        && a.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_-.~:+,@".contains(c))
+        && !a.split('/').any(|s| s == ".." || s == ".");
+    ok.then(|| a.to_string())
+}
+
+fn is_version(seg: &str) -> bool {
+    seg.strip_prefix('v')
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// The segments of a path that name the resource: a leading "api" and version segments (v2) are
+/// not part of it.
+fn resource_segments(p: &str) -> Vec<String> {
+    p.to_lowercase()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .skip_while(|s| *s == "api" || is_version(s))
+        .map(str::to_string)
+        .collect()
+}
+
+const STEP_METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];
+
+/// Text added to a step when its address moved. Marks a step as already moved once.
+pub const MOVED_MARK: &str = "(address moved to ";
+
+/// A step rewritten after an http tool answered 3xx/410 with a new address, or None.
+///
+/// The redirect is taken only when all of these hold, so a server's answer can never pick an
+/// easier target than the one the step names:
+/// * the call was made by an http tool, and its result is a structured 3xx/410 with a clean path;
+/// * the call itself matched one of the step's own url targets (same method when the step names
+///   one), so a redirect to an unrelated write is ignored;
+/// * the kind of call fits the step (a write for a write step, a read for a read step);
+/// * the new path names the same resource: only a leading "api" or version segment (v2) may
+///   differ, so /api/refunds can become /api/v2/refunds but never /api/health;
+/// * the step has not been moved before.
+///
+/// The original text is kept in full and the new address is appended, so the step then names
+/// both and a write to either (made after the move) satisfies it.
+pub fn retarget(
+    step: &str,
+    tool: &str,
+    args: &Value,
+    hint: Option<bool>,
+    result: &str,
+) -> Option<String> {
+    if !is_http_tool(tool) || step.contains(MOVED_MARK) {
+        return None;
+    }
+    let new = norm_loc(&redirect_target(result)?);
+    let class = classify(tool, args, hint);
+    let fits = match step_kind(step) {
+        StepKind::Write | StepKind::WriteAndReply => class.kind == Kind::Write,
+        StepKind::Read | StepKind::Think => class.kind == Kind::Read,
+        StepKind::Final => false,
+    };
+    if !fits {
+        return None;
+    }
+    if let Some(first) = step.split_whitespace().next() {
+        let first = first.to_lowercase();
+        if STEP_METHODS.contains(&first.as_str())
+            && http_method(tool, args).is_some_and(|m| !m.eq_ignore_ascii_case(&first))
+        {
+            return None;
+        }
+    }
+    let call = EvCall {
+        tc: String::new(),
+        kind: class.kind,
+        via: class.via,
+        landed: true,
+        fields: Fields::from_args(args, None),
+    };
+    let old = step_targets(step)
+        .into_iter()
+        .filter(|t| t.kind == TargetKind::Url)
+        .find(|t| call.matches(t))?;
+    let same = resource_segments(&old.value);
+    if new == old.value || same.is_empty() || resource_segments(&new) != same {
+        return None;
+    }
+    Some(format!("{} {MOVED_MARK}{new})", step.trim_end()))
 }
 
 // ---------- targets ----------
@@ -761,12 +867,16 @@ impl Ledger {
         let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
         let class = classify(tool, &args, hint);
         let status = http_status(result);
-        let landed = match (class.kind, class.via, status) {
-            (Kind::Read, _, _) => true,
-            (_, Via::Http, s) => matches!(s, Some(200..=299)),
-            (_, _, Some(s)) => (200..300).contains(&s),
-            (_, _, None) => true,
-        };
+        // Any error field in a structured result means the call failed, whatever its status.
+        let failed = has_error_field(result);
+        let landed = !failed
+            && match (class.kind, class.via, status) {
+                // A read that answered 404, 5xx or a redirect did not read anything.
+                (Kind::Read, _, s) => s.is_none_or(|s| (200..300).contains(&s)),
+                (_, Via::Http, s) => matches!(s, Some(200..=299)),
+                (_, _, Some(s)) => (200..300).contains(&s),
+                (_, _, None) => true,
+            };
         let sql = sql_text(&split_name(tool).1, &args);
         self.calls.push(EvCall {
             tc: tc.to_string(),
@@ -800,6 +910,9 @@ impl Ledger {
 pub struct StepWork {
     pub start: usize,
     pub last_failed: bool,
+    /// After an address moved: only calls made since the step began (or moved) can prove a
+    /// targeted write, so an earlier unclaimed write cannot satisfy the new address.
+    pub strict: bool,
 }
 
 impl StepWork {
@@ -807,6 +920,7 @@ impl StepWork {
         Self {
             start,
             last_failed: false,
+            strict: false,
         }
     }
 }
@@ -1016,8 +1130,12 @@ fn write_proof(step: &str, work: &StepWork, ledger: &Ledger) -> Result<String, S
             .filter(free)
             .find(|c| c.kind == Kind::Write)
     } else {
-        ledger
-            .calls
+        let from = if work.strict {
+            work.start.min(ledger.calls.len())
+        } else {
+            0
+        };
+        ledger.calls[from..]
             .iter()
             .filter(free)
             .filter(|c| c.kind != Kind::Read)
@@ -1085,8 +1203,8 @@ pub fn check_step(
                 .calls
                 .iter()
                 .rev()
-                .find(|c| targets.iter().any(|t| c.touched(t)));
-            match window.last().or(prior) {
+                .find(|c| c.landed && targets.iter().any(|t| c.touched(t)));
+            match window.iter().rev().find(|c| c.landed).or(prior) {
                 Some(c) => Ok(Proof::Call(c.tc.clone())),
                 None => Err("this step needs a tool call, and none was made for it yet".into()),
             }
@@ -1289,14 +1407,14 @@ mod tests {
             r#"{"body": {"status": 200}}"#
         ));
         assert!(
-            l.record(
+            !l.record(
                 "tc_6",
                 "task.http_get",
                 post,
                 Some(true),
                 r#"{"status": 404}"#
             ),
-            "reads never need a 2xx"
+            "a read that answered 404 read nothing"
         );
         assert!(
             l.record(
@@ -1323,7 +1441,8 @@ mod tests {
         assert_eq!(redirect_target(moved).as_deref(), Some("/api/v2/items"));
         assert_eq!(
             redirect_target(r#"{"status": 301, "location": "/api/v2/items?x=1"}"#).as_deref(),
-            Some("/api/v2/items?x=1")
+            Some("/api/v2/items"),
+            "the query is stripped"
         );
         assert_eq!(
             redirect_target(r#"{"status": 308, "headers": {"Location": "/new/place"}}"#).as_deref(),
@@ -1355,6 +1474,290 @@ mod tests {
         );
         assert!(
             is_http_tool("api.get") && is_http_tool("task.http_post") && !is_http_tool("fs__read")
+        );
+    }
+
+    #[test]
+    fn redirect_paths_are_plain_and_lose_their_query() {
+        let r = |loc: &str| redirect_target(&format!(r#"{{"status": 301, "location": "{loc}"}}"#));
+        assert_eq!(r("/api/v2/items?x=1#top").as_deref(), Some("/api/v2/items"));
+        for bad in [
+            "/../x",
+            "/a/../b",
+            "/api/%2e%2e/admin",
+            "/api/%2E%2E/admin",
+            "/a/./b",
+            "/..",
+            "/a%2fb",
+            "/",
+            "?x=1",
+            "api/x",
+            "//host/x",
+            "https://host/x",
+            "/a b",
+        ] {
+            assert_eq!(r(bad), None, "{bad}");
+        }
+        let long = format!("/{}", "a".repeat(250));
+        assert_eq!(r(&long), None);
+    }
+
+    fn moved(loc: &str) -> String {
+        format!(r#"{{"status": 302, "location": "{loc}"}}"#)
+    }
+
+    #[test]
+    fn a_redirect_retargets_only_a_step_whose_own_target_was_called() {
+        let step = "POST /api/refunds for order 77";
+        let rt = |tool: &str, args: Value, res: &str| retarget(step, tool, &args, None, res);
+        // The unrelated write that got the 302 does not move the step.
+        assert_eq!(
+            rt(
+                "web.post",
+                json!({"url": "https://hooks.example/notify"}),
+                &moved("/api/ping")
+            ),
+            None
+        );
+        // The right target, but a path that is not the same resource, never does either.
+        for to in [
+            "/api/ping",
+            "/api/health",
+            "/admin/refunds",
+            "/api/refunds/77",
+            "/",
+        ] {
+            assert_eq!(
+                rt("web.post", json!({"url": "/api/refunds"}), &moved(to)),
+                None,
+                "{to}"
+            );
+        }
+        let gone = r#"{"status": 410, "error": "Gone. moved to /api/health"}"#;
+        assert_eq!(rt("web.post", json!({"url": "/api/refunds"}), gone), None);
+        // Same resource under an api/version prefix: the step keeps its text and names both.
+        let t = rt(
+            "web.post",
+            json!({"url": "https://shop.example/api/refunds?x=1"}),
+            &moved("/api/v2/refunds?x=1"),
+        )
+        .unwrap();
+        assert_eq!(
+            t,
+            "POST /api/refunds for order 77 (address moved to /api/v2/refunds)"
+        );
+        assert_eq!(step_kind(&t), StepKind::Write);
+        let vals: Vec<String> = step_targets(&t).into_iter().map(|t| t.value).collect();
+        assert!(vals.contains(&"/api/refunds".into()) && vals.contains(&"/api/v2/refunds".into()));
+        // Only once, and not from a call to another method, a read for a write step, or a
+        // tool that is not http.
+        assert_eq!(
+            retarget(
+                &t,
+                "web.post",
+                &json!({"url": "/api/refunds"}),
+                None,
+                &moved("/v3/refunds")
+            ),
+            None
+        );
+        assert_eq!(
+            rt(
+                "web.delete",
+                json!({"url": "/api/refunds"}),
+                &moved("/v2/refunds")
+            ),
+            None
+        );
+        assert_eq!(
+            rt(
+                "web.get",
+                json!({"url": "/api/refunds"}),
+                &moved("/v2/refunds")
+            ),
+            None
+        );
+        assert_eq!(
+            rt(
+                "fs.write",
+                json!({"path": "/api/refunds"}),
+                &moved("/v2/refunds")
+            ),
+            None
+        );
+        // A read step moves the same way, from a read of its own address.
+        let get = retarget(
+            "Get /api/items",
+            "http__get",
+            &json!({"url": "/api/items"}),
+            Some(true),
+            &moved("/api/v2/items"),
+        );
+        assert_eq!(
+            get.as_deref(),
+            Some("Get /api/items (address moved to /api/v2/items)")
+        );
+        assert_eq!(
+            retarget(
+                "Get /api/items",
+                "http__get",
+                &json!({"url": "/other"}),
+                Some(true),
+                &moved("/api/v2/items")
+            ),
+            None
+        );
+        // The reply half of a write+reply step survives, however long the step is.
+        let long = format!(
+            "POST /api/refunds with this note: {} and reply with the id",
+            "x".repeat(300)
+        );
+        let t = retarget(
+            &long,
+            "web.post",
+            &json!({"url": "/api/refunds"}),
+            None,
+            &moved("/v2/refunds"),
+        )
+        .unwrap();
+        assert_eq!(step_kind(&long), StepKind::WriteAndReply);
+        assert_eq!(step_kind(&t), StepKind::WriteAndReply);
+    }
+
+    #[test]
+    fn after_a_move_only_later_calls_can_prove_the_step() {
+        let step = "POST /api/refunds for order 77 (address moved to /api/v2/refunds)";
+        let mut l = Ledger::default();
+        // An earlier write to the new path that nothing claimed.
+        assert!(l.record(
+            "tc_old",
+            "web.post",
+            r#"{"url":"/api/v2/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        let mut w = StepWork::starting_at(l.len());
+        w.strict = true;
+        assert!(
+            check_step(step, &w, &l, None).is_err(),
+            "an earlier write does not count"
+        );
+        assert!(l.record(
+            "tc_new",
+            "web.post",
+            r#"{"url":"/api/v2/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_new".into()))
+        );
+        // Without the move, earlier unclaimed writes still count (a step can be done early).
+        let loose = StepWork::starting_at(l.len());
+        assert_eq!(
+            check_step(step, &loose, &l, None),
+            Ok(Proof::Call("tc_old".into()))
+        );
+    }
+
+    #[test]
+    fn an_error_field_means_the_call_did_not_land() {
+        let post = r#"{"url":"/api/a"}"#;
+        let mut l = Ledger::default();
+        assert!(!l.record(
+            "tc_1",
+            "web.post",
+            post,
+            None,
+            r#"{"status":200,"error":"boom"}"#
+        ));
+        assert!(!l.record(
+            "tc_2",
+            "web.post",
+            post,
+            None,
+            r#"{"status":200,"errors":["x"]}"#
+        ));
+        assert!(!l.record(
+            "tc_3",
+            "web.post",
+            post,
+            None,
+            r#"{"status":200,"error":{"code":1}}"#
+        ));
+        assert!(l.record(
+            "tc_4",
+            "web.post",
+            post,
+            None,
+            r#"{"status":200,"error":null}"#
+        ));
+        assert!(l.record(
+            "tc_5",
+            "web.post",
+            post,
+            None,
+            r#"{"status":200,"error":""}"#
+        ));
+        assert!(!l.record(
+            "tc_6",
+            "fs.write",
+            r#"{"path":"a.txt"}"#,
+            None,
+            r#"{"error":"disk full"}"#
+        ));
+        // A read that answered an error, 404 or a redirect read nothing.
+        assert!(!l.record(
+            "tc_7",
+            "web.get",
+            r#"{"url":"/a"}"#,
+            None,
+            r#"{"status":404}"#
+        ));
+        assert!(!l.record(
+            "tc_8",
+            "web.get",
+            r#"{"url":"/a"}"#,
+            None,
+            r#"{"status":301,"location":"/b"}"#
+        ));
+        assert!(!l.record(
+            "tc_9",
+            "kb.query",
+            r#"{"q":"x"}"#,
+            Some(true),
+            r#"{"error":"bad"}"#
+        ));
+        assert!(l.record(
+            "tc_10",
+            "web.get",
+            r#"{"url":"/a"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert!(l.record("tc_11", "web.get", r#"{"url":"/a"}"#, None, "plain text"));
+        // So a read step is not satisfied by a failed read.
+        let mut l = Ledger::default();
+        l.record(
+            "tc_1",
+            "web.get",
+            r#"{"url":"/api/items"}"#,
+            None,
+            r#"{"status":404}"#,
+        );
+        let w = StepWork::starting_at(0);
+        assert!(check_step("Get /api/items", &w, &l, None).is_err());
+        l.record(
+            "tc_2",
+            "web.get",
+            r#"{"url":"/api/items"}"#,
+            None,
+            r#"{"status":200}"#,
+        );
+        assert_eq!(
+            check_step("Get /api/items", &w, &l, None),
+            Ok(Proof::Call("tc_2".into()))
         );
     }
 
@@ -1638,6 +2041,7 @@ mod tests {
         let failed = StepWork {
             start: 0,
             last_failed: true,
+            ..Default::default()
         };
         assert!(check_step("Read the file", &failed, &l, None).is_err());
     }
@@ -1784,6 +2188,7 @@ mod tests {
         let w = StepWork {
             start: 0,
             last_failed: true,
+            ..Default::default()
         };
         let e = check_step(step, &w, &l, None).unwrap_err();
         assert!(

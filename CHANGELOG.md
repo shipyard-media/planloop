@@ -13,10 +13,11 @@ added when it is tagged.
 - Plan loop (`tools.plan_steps`, on by default): a planning call writes the steps into the plan
   file, then planloopd works through them one at a time with a short checklist, nudges a model
   that announces instead of calling a tool, retries transient tool errors (writes only when
-  nothing was done; ambiguous "timed out"/"not confirmed" text is never retried), and, when an
-  http tool answers with a structured 3xx/410 and a same-origin path, rewrites the open step in
-  place to retry at the new address. Tool output never ticks a step and read output never
-  becomes an instruction.
+  nothing was done: a structured `status: 429` or an `errno`/`code` of EBUSY/EAGAIN, never
+  error text), and, when an http tool answers a call aimed at the step's own target with a
+  structured 3xx/410 and a clean path to the same resource (only an `api` or `v2` prefix may
+  differ), appends the new address to the step, keeping its original text. Tool output never
+  ticks a step and read output never becomes an instruction.
 - Evidence-backed step completion (`evidence.rs`). Calls are classified as reads or writes
   (http by tool name or an HTTP-verb `method` next to a url; fs by name; SQL parsed from the
   statement; a tool's readOnlyHint is honored before any guessing, and a `query` that is not SQL
@@ -27,8 +28,10 @@ added when it is tagged.
   step that both writes and replies ("email the summary and reply with the id") needs the write
   and then the final reply. A pure final-reply step needs no tool call. `plan.done` and the run
   end apply the same check: the model is told which step is unproven, and a run with an
-  unproven step leaves the plan `active` and ends with status `error` (reason
-  `unproven_steps`), keeping the reply.
+  unproven step, or whose plan file cannot be read, leaves the plan `active` and ends with
+  status `error` (reason `unproven_steps`), keeping the reply. A result with an `error` field
+  does not land, and a read that answered a non-2xx status does not count. Steps keep their full
+  text (up to 1000 characters) so targets and the reply half are never cut off.
 - Each ticked step records what showed it: `<!-- evidence: tc_… -->` (or `reply`) after the step
   marker in the plan file. `planloop-contract` exposes it as `PlanStep.evidence`. It is a body
   comment, so the plan schema and `cases.json` are unchanged. `tools.plan_steps` in

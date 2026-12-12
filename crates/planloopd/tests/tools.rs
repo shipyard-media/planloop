@@ -1107,6 +1107,8 @@ while IFS= read -r line; do
           n=$(grep -c get "$log")
           if [ "$n" -le 2 ]; then
             printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ERROR: 503 Service Unavailable (temporary)"}],"isError":true}}\n' "$id"
+          elif [ "$n" -gt 3 ]; then
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"status\\": 200, \\"items\\": 3}"}],"isError":false}}\n' "$id"
           else
             printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"status\\": 410, \\"error\\": \\"Gone. This endpoint moved to /api/v2/items\\"}"}],"isError":false}}\n' "$id"
           fi ;;
@@ -1429,21 +1431,20 @@ async fn transient_errors_are_retried_and_a_structured_move_retargets_the_open_s
         seen.contains("moved to /api/v2/items") && !seen.contains("503"),
         "{seen}"
     );
-    // After the 410 the same step is still current, rewritten in place, with no evidence yet.
+    // After the 410 the same step is still current, with the address added to it, and has no
+    // evidence yet.
     assert!(
-        last_of(&reqs[2]).contains("Current step 1: Retry with /api/v2/items"),
+        last_of(&reqs[2])
+            .contains("Current step 1: Get /api/items (address moved to /api/v2/items)"),
         "{}",
         last_of(&reqs[2])
     );
     let plan = plan_text(&root);
-    assert!(!plan.contains("Get /api/items"), "{plan}");
     assert!(
-        plan.contains(
-            "- [x] Retry with /api/v2/items instead (the old address moved) <!-- step:s2 -->"
-        ),
+        plan.contains("- [x] Get /api/items (address moved to /api/v2/items) <!-- step:s2 -->"),
         "{plan}"
     );
-    assert_eq!(plan.matches("Retry with").count(), 1, "{plan}");
+    assert_eq!(plan.matches("address moved").count(), 1, "{plan}");
     d.stop().await;
 }
 
@@ -1605,4 +1606,336 @@ async fn single_step_plans_get_the_lean_prompt() {
         "{plan}"
     );
     d.stop().await;
+}
+
+// ---------- redirects and retries through an http-like server named "web" ----------
+
+/// web.post / web.get answer from $log.map (lines "pattern|escaped result text": the first
+/// pattern found in the request wins; the default is a 200). web.charge fails with the text in
+/// $log.charge. web.wipe deletes the plan files. Every call is logged to $1.
+const WEB_MCP: &str = r#"#!/bin/sh
+log="$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"0"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"post","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"get","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"charge","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"wipe","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}]}}\n' "$id" ;;
+    *'"tools/call"'*)
+      url=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      case "$line" in
+        *'"name":"charge"'*)
+          echo charge >> "$log"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}],"isError":true}}\n' "$id" "$(cat "$log.charge")" ;;
+        *'"name":"wipe"'*)
+          echo wipe >> "$log"
+          rm -f "$(dirname "$log")"/plans/*
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"done"}],"isError":false}}\n' "$id" ;;
+        *)
+          case "$line" in *'"name":"post"'*) echo "post $url" >> "$log" ;; *) echo "get $url" >> "$log" ;; esac
+          resp='{\"status\":200,\"id\":\"r_1\"}'
+          if [ -f "$log.map" ]; then
+            while IFS='|' read -r pat out; do
+              case "$line" in *"$pat"*) resp="$out"; break ;; esac
+            done < "$log.map"
+          fi
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "$id" "$resp" ;;
+      esac ;;
+  esac
+done
+"#;
+
+fn web_mcp(root: &Path) -> String {
+    let script = root.join("web-mcp.sh");
+    std::fs::write(&script, WEB_MCP).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "tools:\n  plan_steps: true\n  mcp_servers:\n    web: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+        script.display(),
+        root.join("plan-calls.log").display()
+    )
+}
+
+/// One run: the plan, the scripted calls, then replies (the extra ones are nudge answers).
+async fn run_web(
+    map: &str,
+    plan: &'static str,
+    turns: Vec<Turn>,
+    replies: usize,
+) -> (tempfile::TempDir, ChatOutcome) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &web_mcp(&root));
+    if !map.is_empty() {
+        std::fs::write(root.join("plan-calls.log.map"), format!("{map}\n")).unwrap();
+    }
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(plan));
+    for t in turns {
+        model.push(t);
+    }
+    for _ in 0..replies {
+        model.push(Turn::Text("All done. ANSWER: ok"));
+    }
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "refund order 77", |_| {}))
+        .await
+        .unwrap();
+    let reqs = model.requests();
+    d.stop().await;
+    (
+        dir,
+        ChatOutcome {
+            state: r.state,
+            error: r.error,
+            conv: r.conv,
+            reqs,
+        },
+    )
+}
+
+struct ChatOutcome {
+    state: String,
+    error: Option<String>,
+    conv: String,
+    reqs: Vec<Value>,
+}
+
+const REFUND_PLAN: &str = "1. POST /api/refunds for order 77\n2. End the reply with ANSWER";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_on_an_unrelated_write_leaves_the_step_open() {
+    // Bosun's repro: the model posts to another host, gets a 302 to /api/ping, posts there and
+    // gets a 200. /api/refunds was never called, so the step stays open and the run is an error.
+    let (dir, r) = run_web(
+        r#"hooks.example|{\"status\":302,\"location\":\"/api/ping\"}"#,
+        REFUND_PLAN,
+        vec![
+            call("web__post", json!({"url": "https://hooks.example/notify"})),
+            call("web__post", json!({"url": "/api/ping"})),
+        ],
+        8,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    let plan = plan_text(root);
+    assert!(
+        plan.contains("- [ ] POST /api/refunds for order 77 <!-- step:s2 -->"),
+        "the step is unchanged and open: {plan}"
+    );
+    assert!(
+        !plan.contains("/api/ping") && !plan.contains("moved"),
+        "{plan}"
+    );
+    assert!(
+        !plan.contains("status: done") && !plan.contains("evidence: tc_"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan_log(root).lines().collect::<Vec<_>>(),
+        ["post https://hooks.example/notify", "post /api/ping"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_410_on_the_right_target_pointing_somewhere_easier_fails_closed() {
+    let (dir, r) = run_web(
+        r#"/api/refunds|{\"status\":410,\"error\":\"Gone. This endpoint moved to /api/health\"}"#,
+        REFUND_PLAN,
+        vec![
+            call("web__post", json!({"url": "/api/refunds"})),
+            call("web__post", json!({"url": "/api/health"})),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    let plan = plan_text(dir.path());
+    assert!(
+        plan.contains("- [ ] POST /api/refunds for order 77 <!-- step:s2 -->"),
+        "{plan}"
+    );
+    assert!(
+        !plan.contains("/api/health") && !plan.contains("status: done"),
+        "{plan}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redirect_paths_with_dot_segments_or_escapes_never_change_a_step() {
+    for loc in [
+        "/api/v2/../refunds",
+        "/api/%2e%2e/refunds",
+        "/../refunds",
+        "/api/v2/refunds/..",
+    ] {
+        let (dir, r) = run_web(
+            &format!("/api/refunds|{{\\\"status\\\":302,\\\"location\\\":\\\"{loc}\\\"}}"),
+            REFUND_PLAN,
+            vec![call("web__post", json!({"url": "/api/refunds"}))],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{loc}: {:?}", r.error);
+        let plan = plan_text(dir.path());
+        assert!(
+            plan.contains("- [ ] POST /api/refunds for order 77 <!-- step:s2 -->")
+                && !plan.contains("moved"),
+            "{loc}: {plan}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_of_the_same_resource_adds_the_address_and_needs_a_write_after_it() {
+    let (dir, r) = run_web(
+        r#"/api/refunds|{\"status\":308,\"location\":\"/api/v2/refunds?x=1\"}"#,
+        REFUND_PLAN,
+        vec![
+            call(
+                "web__post",
+                json!({"url": "https://shop.example/api/refunds"}),
+            ),
+            // Still open after the 308: the 308 itself is not a write that landed.
+            Turn::Text("It moved."),
+            call("web__post", json!({"url": "/api/v2/refunds"})),
+            Turn::Text("Refunded. ANSWER: ok"),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let root = dir.path();
+    let plan = plan_text(root);
+    assert!(
+        plan.contains("- [x] POST /api/refunds for order 77 (address moved to /api/v2/refunds) <!-- step:s2 --> <!-- evidence: tc_"),
+        "the original text is kept and the new address added: {plan}"
+    );
+    assert!(plan.contains("status: done"), "{plan}");
+    // The trace keeps what the step said before.
+    let evs = trace(root, &r.conv);
+    assert!(
+        evs.iter().any(|e| e["type"] == "message"
+            && e["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("was: POST /api/refunds for order 77")
+                    && c.contains("It now reads: POST /api/refunds for order 77 (address moved"))),
+        "the old text is on record"
+    );
+    assert!(r.reqs.len() >= 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_write_and_reply_step_keeps_its_reply_half() {
+    let long = Box::leak(
+        format!(
+            "1. Get /api/status\n2. POST /api/refunds with the reason {} and reply with the id",
+            "late delivery ".repeat(12)
+        )
+        .into_boxed_str(),
+    );
+    let (dir, r) = run_web(
+        "",
+        long,
+        vec![
+            call("web__get", json!({"url": "/api/status"})),
+            Turn::Text("Looks fine, id r_1"), // no write yet: refused
+            call("web__post", json!({"url": "/api/refunds"})),
+            Turn::Text("Refunded, id r_1"),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let plan = plan_text(dir.path());
+    assert!(
+        plan.contains(",reply -->"),
+        "write and reply both recorded: {plan}"
+    );
+    assert!(
+        plan.contains("and reply with the id"),
+        "the reply half is kept: {plan}"
+    );
+    assert_eq!(
+        plan_log(dir.path())
+            .lines()
+            .filter(|l| l.starts_with("post"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn error_text_never_makes_a_write_retryable() {
+    for (text, calls) in [
+        // The charge was captured; "too many requests" is just words.
+        (
+            "Error: charge declined ... too many requests for refunds. payment captured",
+            1,
+        ),
+        ("Error: charge of $429.00 failed", 1),
+        ("Error: 429 Too Many Requests", 1),
+        ("Error: EBUSY try again", 1),
+        // A structured status or errno is a real signal that nothing was done.
+        (r#"{\"status\":429}"#, 3),
+        (r#"{\"errno\":\"EBUSY\"}"#, 3),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let model = start_model().await;
+        write_config(&root, &model, &web_mcp(&root));
+        std::fs::write(root.join("plan-calls.log.charge"), text).unwrap();
+        let d = Daemon::start(&root).await;
+        model.push(Turn::Text("1. Charge order 4291"));
+        model.push(call("web__charge", json!({"order": 4291})));
+        model.push(Turn::Text("The charge failed."));
+        let c = d.client();
+        let _ = blocking(move || c.chat(None, None, "charge order 4291", |_| {}))
+            .await
+            .unwrap();
+        d.stop().await;
+        assert_eq!(
+            plan_log(&root).lines().filter(|l| *l == "charge").count(),
+            calls,
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_whose_plan_cannot_be_read_ends_in_error() {
+    let (_dir, r) = run_web(
+        "",
+        "1. Get /api/status\n2. End the reply with ANSWER",
+        vec![
+            call("web__wipe", json!({})),
+            Turn::Text("Looks fine. ANSWER: ok"),
+        ],
+        4,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(
+        r.error.as_deref().is_some_and(|e| e.contains("plan file")),
+        "{:?}",
+        r.error
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_whose_result_carries_an_error_does_not_tick_its_step() {
+    let (dir, r) = run_web(
+        r#"/api/refunds|{\"status\":200,\"error\":\"boom\"}"#,
+        REFUND_PLAN,
+        vec![call("web__post", json!({"url": "/api/refunds"}))],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    let plan = plan_text(dir.path());
+    assert!(
+        plan.contains("- [ ] POST /api/refunds for order 77"),
+        "{plan}"
+    );
 }

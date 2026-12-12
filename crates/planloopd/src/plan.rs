@@ -16,6 +16,11 @@ use serde_yaml_ng::{Mapping, Value as Yaml};
 use crate::paths::Paths;
 use crate::util::{atomic_write, new_id, now_ts, one_line, slugify};
 
+/// The longest step text kept, in the plan file and in the run's own copy alike. Steps are checked
+/// against their full text (targets, the reply half of a write-and-reply step), so it is not cut
+/// short for display.
+pub const STEP_TEXT_MAX: usize = 1000;
+
 #[derive(Debug, Clone)]
 pub struct PlanDoc {
     pub path: PathBuf,
@@ -144,7 +149,7 @@ impl PlanDoc {
 
     /// Insert a step after the last task-list item, or at the end.
     pub fn add_step(&mut self, text: &str, id: &str) {
-        let text = one_line(text, 100)
+        let text = one_line(text, STEP_TEXT_MAX)
             .replace("<!--", "&lt;!--")
             .replace("-->", "--&gt;");
         let item = format!("- [ ] {text} <!-- step:{id} -->");
@@ -167,7 +172,7 @@ impl PlanDoc {
     /// Insert a step right after the step with id after_id, as a sub-step of a top-level step
     /// or a sibling of a sub-step. Appends at the end when after_id is gone.
     pub fn insert_step_after(&mut self, after_id: &str, text: &str, id: &str) {
-        let text = one_line(text, 100)
+        let text = one_line(text, STEP_TEXT_MAX)
             .replace("<!--", "&lt;!--")
             .replace("-->", "--&gt;");
         let marker = format!("<!-- step:{after_id} -->");
@@ -190,7 +195,7 @@ impl PlanDoc {
     /// if the step is gone. Used when a step has to be redirected, so the step stays open and
     /// keeps the evidence rules of its new text.
     pub fn set_step_text(&mut self, id: &str, text: &str) -> bool {
-        let text = one_line(text, 100)
+        let text = one_line(text, STEP_TEXT_MAX + 200)
             .replace("<!--", "&lt;!--")
             .replace("-->", "--&gt;");
         let marker = format!("<!-- step:{id} -->");

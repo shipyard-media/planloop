@@ -259,34 +259,38 @@ pub fn step_status(goal: &str, checklist: &[(bool, String)], current: usize) -> 
     )
 }
 
-/// Errors that say the request was not carried out, so even a write is safe to retry.
+/// Does a failed tool result carry a structured "nothing was done" signal? Only these count:
+/// a numeric status 429, or an errno/code of EBUSY or EAGAIN, as fields of a JSON object that
+/// the tool itself returned. Error text never counts, however it is worded: "too many requests",
+/// a bare 429 or "$429.00" in a message can sit in a result for a payment that did go through,
+/// and retrying that would pay twice. Only a write that is not idempotent is gated by this; reads
+/// and idempotent tools retry on any transient error.
 pub fn not_processed(text: &str) -> bool {
-    let l = text.to_lowercase();
-    if !l.trim_start().starts_with("error") {
+    // The engine prefixes a tool's own error text with "Error from <tool>: ". Transport errors
+    // ("Error calling ...") are not structured and never match.
+    let Some(rest) = text.strip_prefix("Error from ") else {
+        return false;
+    };
+    let Some((_, body)) = rest.split_once(": ") else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return false;
+    };
+    if !v.is_object() {
         return false;
     }
-    // A timeout, or any text that leaves open whether the work happened, is never "not
-    // processed": retrying a payment that may have gone through would pay twice.
-    const AMBIGUOUS: &[&str] = &[
-        "timed out",
-        "timeout",
-        "not confirmed",
-        "unconfirmed",
-        "unknown",
-        "may have",
-        "might have",
-        "partial",
-        "pending",
-        "in progress",
-        "processing",
-    ];
-    if AMBIGUOUS.iter().any(|a| l.contains(a)) {
-        return false;
+    let status = ["status", "status_code", "statusCode"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(serde_json::Value::as_u64));
+    if status == Some(429) {
+        return true;
     }
-    has_token(&l, "429")
-        || l.contains("too many requests")
-        || l.contains("ebusy")
-        || l.contains("eagain")
+    ["errno", "code"].iter().any(|k| {
+        v.get(*k)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("EBUSY") || s.eq_ignore_ascii_case("EAGAIN"))
+    })
 }
 
 #[cfg(test)]
@@ -358,8 +362,30 @@ mod tests {
         );
         assert!(p.contains("Current step 2: b"));
         assert!(!step_system("Friday").contains("Current step"));
-        assert!(not_processed("Error: ERROR: 429 Too Many Requests"));
+        // Only structured signals mean "nothing was done".
+        assert!(!not_processed("Error: ERROR: 429 Too Many Requests"));
         assert!(!not_processed("Error: ERROR: 503 Service Unavailable"));
+        assert!(not_processed(
+            r#"Error from pay.charge: {"status": 429, "error": "slow down"}"#
+        ));
+        assert!(not_processed(
+            r#"Error from fs.write: {"errno": "EBUSY", "path": "out.txt"}"#
+        ));
+        assert!(not_processed(r#"Error from fs.write: {"code": "eagain"}"#));
+        // Untrusted words are not signals: this charge was captured.
+        assert!(!not_processed(
+            "Error from pay.charge: charge declined ... too many requests for refunds. payment captured"
+        ));
+        assert!(!not_processed(
+            "Error from pay.charge: charge of $429.00 failed"
+        ));
+        assert!(!not_processed(
+            r#"Error from pay.charge: {"status": 200, "message": "too many requests", "note": "429"}"#
+        ));
+        assert!(!not_processed(
+            r#"Error from pay.charge: {"status": "429"}"#
+        ));
+        assert!(!not_processed("Error calling pay.charge: EBUSY"));
         // A timeout on a write says nothing about whether it happened.
         let charge =
             "Error from pay.charge: upstream timed out; payment was not confirmed (order 4291)";
@@ -370,11 +396,7 @@ mod tests {
             "Error: request was not processed because the account is locked"
         ));
         assert!(!not_processed("Error: order 4291 failed"));
-        assert!(
-            !not_processed("429 Too Many Requests"),
-            "only a failed call"
-        );
-        assert!(not_processed(
+        assert!(!not_processed(
             "Error from x.y: ERROR: EBUSY: file is locked. Try again."
         ));
         assert!(!transient_error("Error: order 4291 not found"));
