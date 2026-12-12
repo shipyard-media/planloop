@@ -1207,6 +1207,11 @@ async fn plan_loop_plans_first_checks_before_ticking_and_nudges() {
         last_of(&reqs[4]).contains("Current step 2: Write out.txt"),
         "step 1 was ticked"
     );
+    assert_eq!(
+        system_of(&reqs[1]),
+        system_of(&reqs[4]),
+        "the system prompt stays the same, for prompt caching"
+    );
     let refused = before_last_msg_at(&reqs[5], 2)["content"]
         .as_str()
         .unwrap()
