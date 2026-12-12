@@ -7,7 +7,7 @@
 - Split the invented test key in `contract/fixtures/secrets/cases.json` and `secrets.rs` so the working tree has no gitleaks match.
 - CI: `permissions: contents: read`; drop the unused placeholder-config step from the exeat-e2e job.
 - README: Rust 1.88 or newer (was 1.85); links to the new docs.
-- Replace the app icon in `assets/icon` with the all-navy version (SVG, 1024 px PNG, `.icns` and iconset).
+- Replace the app icon in `assets/icon` with the all-navy, subtle-grain version (SVG, 1024 px PNG, `.icns` and iconset).
 
 ## 0.1.0 (not released)
 
