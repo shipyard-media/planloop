@@ -6,8 +6,9 @@ useDefault = true
 # The key tripwire tests need a key-shaped string. This value is invented, not a credential.
 # cases.json is a verbatim shared copy with Musterbook, so it is not changed to split it.
 # The allowlist sits on the generic-api-key rule, so other rules still scan these files.
-# Only this exact value is allowed, and only in the two paths where it was committed.
+# Only this exact value is allowed, and only in the paths where it was committed.
 # secrets.rs is split in the working tree now, but the pushed commit 9c5ffc5 still has it.
+# crates/skipper-contract is the same file's path on the old origin/v0.1 branch (before the rename).
 [[rules]]
 id = "generic-api-key"
 
@@ -15,5 +16,15 @@ id = "generic-api-key"
   description = "invented test key in the shared secret cases fixture"
   condition = "AND"
   regexTarget = "secret"
-  regexes = ['''^a8Fk29xQzLm4Rt7Vb3Nc$''']
-  paths = ['''(^|/)contract/fixtures/secrets/cases\.json$''', '''(^|/)crates/planloop-contract/src/secrets\.rs$''']
+  regexes = ['''^(KEY=)?a8Fk29xQzLm4Rt7Vb3Nc$''']
+  paths = ['''(^|/)contract/fixtures/secrets/cases\.json$''', '''(^|/)crates/planloop-contract/src/secrets\.rs$''', '''(^|/)crates/skipper-contract/src/secrets\.rs$''']
+
+# contract/fixtures/trace-replay/invalid/secret-in-args.jsonl holds an obviously fake
+# Anthropic-style test key (sk-ant-api99-..., repeated letters) that the trace replay
+# validator must reject. Allow-list that path for the Anthropic rule only.
+[[rules]]
+id = "anthropic-api-key"
+
+  [[rules.allowlists]]
+  description = "fake test key in the trace replay fixture"
+  paths = ['''(^|/)contract/fixtures/trace-replay/invalid/secret-in-args\.jsonl$''']

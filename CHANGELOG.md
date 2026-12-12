@@ -8,6 +8,18 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Changed
+
+- macOS socket bind: the socket is linked into place with `hard_link` instead of `rename`, so a
+  socket another daemon created meanwhile is never replaced. A socket file name shorter than 3
+  bytes now binds a short sibling temp file instead of relying on `.bXXXX/s` being shorter.
+  Leftover `.bXXXX` (and 0.1.0 `.bXXXXXXXX`) temp directories from a crash mid-bind are removed
+  on the next bind, unless their socket still accepts connections.
+- `.gitleaks.toml`: allow-list the known invented `a8Fk…` test key at its old
+  `crates/skipper-contract/src/secrets.rs` path on the `v0.1` branch, and the trace replay
+  fixture `contract/fixtures/trace-replay/invalid/secret-in-args.jsonl` for the Anthropic rule.
+- CI: GitHub Actions pinned by commit SHA; `timeout-minutes: 30` on the exeat-e2e job.
+
 ## [0.1.0] - Unreleased
 
 The first release: three crates (`planloop-contract`, `planloopd`, `planloop-cli`) and two binaries
