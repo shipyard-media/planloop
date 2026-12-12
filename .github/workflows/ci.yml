@@ -25,11 +25,12 @@ jobs:
         # The opt-in tests (musterbook_copies_match, exeat_real) are #[ignore]d and show as ignored.
         run: cargo test --workspace
 
-  # TODO (unblocked: exeat PR #6 has merged, and exeat c5029f8058a0b6e4afd9aae0b6322161398fdd7a
-  # has clients.planloopd): add a job that checks out exeat at that pinned commit,
-  # builds its planloop_e2e rig (cargo build --release -p exeat-daemon --example planloop_e2e),
+  # TODO (unblocked: exeat PR #6 has merged, and exeat 7792e656e0d66a513f7045d794758152909fbedf
+  # has clients.planloopd and the rig at crates/exeat-daemon/examples/planloop_e2e.rs):
+  # add a job that checks out exeat at that pinned commit, builds its planloop_e2e rig
+  # (cargo build -p exeat-daemon --example planloop_e2e --features test-harness),
   # and runs the real-egress test:
-  #   EXEAT_E2E_RIG=<exeat>/target/release/examples/planloop_e2e \
+  #   EXEAT_E2E_RIG=<exeat>/target/debug/examples/planloop_e2e \
   #     cargo test -p planloopd --test exeat_real -- --ignored
   # A similar opt-in job could run the Musterbook schema-drift check:
   #   MUSTERBOOK_DIR=<musterbook> cargo test -p planloop-contract --test musterbook_shared -- --ignored

@@ -9,8 +9,11 @@
 //! `#[ignore]`d because the rig is not part of this repo; run it with `-- --ignored` and
 //! `EXEAT_E2E_RIG` pointing at the built rig. When run without it, the test panics (it never
 //! passes silently):
-//!   cd <exeat checkout at PR #3> && cargo build --release -p exeat-daemon --example planloop_e2e
-//!   EXEAT_E2E_RIG=<exeat>/target/release/examples/planloop_e2e cargo test -p planloopd --test exeat_real -- --ignored
+//!   cd <exeat checkout at 7792e656e0d66a513f7045d794758152909fbedf> && cargo build -p exeat-daemon --example planloop_e2e --features test-harness
+//!   EXEAT_E2E_RIG=<exeat>/target/debug/examples/planloop_e2e cargo test -p planloopd --test exeat_real -- --ignored
+//!
+//! The rig is `crates/exeat-daemon/examples/planloop_e2e.rs` in exeat. On startup it prints
+//! `READY <socket>`, and this test waits for that line.
 //!
 //! Everything lives in a throwaway HOME (a temp dir). Only fake key values are used, and the
 //! test asserts none of them (nor the placeholders) reach planloopd's trace.
