@@ -190,12 +190,25 @@ pub fn check_step(
             return Err("you described what you will do but did not call a tool".into());
         }
     }
+    if know_read_only && needs_tool(step) && work.ok_calls == 0 {
+        return Err("this step needs a tool call, and none was made for it yet".into());
+    }
     if know_read_only && needs_change(step) && work.ok_changes == 0 {
         return Err(
             "this step changes something, but no tool that writes or sends was called yet".into(),
         );
     }
     Ok(())
+}
+
+/// A step that names a path or URL, or starts with an action only a tool can do.
+pub fn needs_tool(step: &str) -> bool {
+    let l = step.trim().to_lowercase();
+    const VERBS: &[&str] = &[
+        "get ", "post ", "read ", "fetch ", "call ", "query ", "retry ", "list ", "open ",
+        "write ", "send ", "save ", "create ", "update ", "delete ", "run ", "select ",
+    ];
+    l.contains('/') || VERBS.iter().any(|v| l.starts_with(v))
 }
 
 pub fn planner_prompt() -> String {
@@ -230,10 +243,12 @@ pub struct Seen {
 /// run again until something has changed since; a read made twice already gets a nudge.
 pub fn repeat_policy(seen: Option<&Seen>, changes_now: usize, read_only: bool) -> Repeat {
     match seen {
-        Some(s) if !s.ok && s.changes == changes_now => Repeat::Refuse(format!(
+        Some(s) if !s.ok && s.changes == changes_now && !transient_error(&s.summary) => {
+            Repeat::Refuse(format!(
             "Error: not run again. This exact call already failed: {}. Change the arguments, use another tool, or go on to the next step.",
             s.summary
-        )),
+        ))
+        }
         Some(s) if s.ok && read_only && s.count >= 2 => Repeat::RunWithNote(format!(
             "\n\n(You have made this exact call {} times and the result is the same. Use it and move on.)",
             s.count + 1
@@ -394,6 +409,16 @@ mod tests {
     }
 
     #[test]
+    fn tool_steps_need_a_tool_call() {
+        assert!(needs_tool("Retry with /api/v2/items instead"));
+        assert!(needs_tool("Read data/users.csv"));
+        assert!(!needs_tool("Sort the SKUs alphabetically"));
+        let none = StepWork::default();
+        assert!(check_step("GET /api/items", &none, Some("Done."), true).is_err());
+        assert!(check_step("Sort the SKUs", &none, Some("A1, C3"), true).is_ok());
+    }
+
+    #[test]
     fn failed_calls_are_not_repeated_until_something_changes() {
         let failed = Seen {
             count: 1,
@@ -417,6 +442,16 @@ mod tests {
         ));
         assert!(matches!(repeat_policy(Some(&read), 0, false), Repeat::Run));
         assert!(matches!(repeat_policy(None, 0, true), Repeat::Run));
+        let busy = Seen {
+            count: 3,
+            ok: false,
+            summary: "Error: ERROR: 429 Too Many Requests".into(),
+            changes: 0,
+        };
+        assert!(
+            matches!(repeat_policy(Some(&busy), 0, true), Repeat::Run),
+            "transient errors may be retried"
+        );
         assert!(!lean_prompt("Friday", true).contains("Current step"));
     }
 }

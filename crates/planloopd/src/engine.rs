@@ -1012,12 +1012,41 @@ impl Engine {
                                     &[format!("Retry with {h} instead (the old address moved)")],
                                 );
                                 insert_after(&mut run_steps, &after, added);
+                                // The old step is replaced by the retry, which needs its own call.
+                                if let Some(id) = &cur_id {
+                                    self.tick_step(&conv, &run, &plan_rel, id);
+                                }
+                                work.last_failed = true;
                             }
                         }
                     }
                     text
                 };
                 turn.push(json!({"role": "tool", "tool_call_id": tc, "content": text}));
+            }
+            // 4. A step whose tool calls succeeded and pass its check is ticked right away, so a
+            // small model that never calls plan__done still moves on to the next step.
+            if let (true, Some(i)) = (stepping, current) {
+                let (id, _, text) = &checklist[i];
+                let real = out
+                    .tool_calls
+                    .iter()
+                    .any(|c| c.name != steps::DONE_FN && c.name != steps::ADD_FN);
+                let still_open = PlanDoc::load(&self.paths, &plan_rel)
+                    .map(|d| {
+                        d.steps()
+                            .iter()
+                            .any(|s| s.id.as_deref() == Some(id.as_str()) && !s.done)
+                    })
+                    .unwrap_or(false);
+                if real
+                    && still_open
+                    && work.ok_calls > 0
+                    && !cancel.is_cancelled()
+                    && steps::check_step(text, &work, None, know_ro).is_ok()
+                {
+                    self.tick_step(&conv, &run, &plan_rel, id);
+                }
             }
             if cancel.is_cancelled() {
                 outcome = Err(ModelError::Cancelled);

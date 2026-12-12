@@ -1285,7 +1285,7 @@ async fn transient_errors_are_retried_and_moves_become_plan_steps() {
     assert!(
         last_of(&reqs[3]).contains("Current step 2: Retry with /api/v2/items"),
         "{}",
-        system_of(&reqs[3])
+        last_of(&reqs[3])
     );
     d.stop().await;
 }
