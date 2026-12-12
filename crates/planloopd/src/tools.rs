@@ -137,6 +137,12 @@ impl Toolbox {
         !self.read_only.is_empty()
     }
 
+    /// The readOnlyHint the tool the model called declared, if it declared one.
+    pub fn read_only_hint(&self, called: &str) -> Option<bool> {
+        self.resolve(called)
+            .and_then(|d| self.read_only.get(&d).copied())
+    }
+
     /// Did the tool the model called declare readOnlyHint: true? Unknown tools count as writes.
     pub fn is_read_only(&self, called: &str) -> bool {
         self.resolve(called)

@@ -188,7 +188,22 @@ impl PlanDoc {
 
     /// Tick the step with this id. Returns false if a person removed it.
     pub fn tick(&mut self, id: &str) -> bool {
+        self.tick_with(id, None)
+    }
+
+    /// Tick a step and record what showed it was done: `<!-- evidence: tc_… -->` after the step
+    /// marker (a tool call id, or `reply` for a final-reply step). Readers that do not know the
+    /// comment skip it.
+    pub fn tick_with(&mut self, id: &str, evidence: Option<&str>) -> bool {
         let marker = format!("<!-- step:{id} -->");
+        let note = evidence
+            .map(|e| {
+                e.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect::<String>()
+            })
+            .filter(|e| !e.is_empty())
+            .map(|e| format!(" <!-- evidence: {e} -->"));
         let mut hit = false;
         let lines: Vec<String> = self
             .body
@@ -196,7 +211,13 @@ impl PlanDoc {
             .map(|l| {
                 if !hit && l.contains(&marker) && l.contains("- [ ]") {
                     hit = true;
-                    l.replacen("- [ ]", "- [x]", 1)
+                    let mut l = l.replacen("- [ ]", "- [x]", 1);
+                    if let Some(n) = &note {
+                        if !l.contains("<!-- evidence:") {
+                            l.push_str(n);
+                        }
+                    }
+                    l
                 } else {
                     l.to_string()
                 }
@@ -273,6 +294,25 @@ mod tests {
             "{text}"
         );
         assert_eq!(doc.steps().len(), 5);
+        // A step ticked with evidence records it in a second comment, and the parser reads it.
+        let doc = update(&paths, &doc.rel, |p| {
+            p.tick_with("s4", Some("tc_01XYZ"));
+        })
+        .unwrap();
+        let text = fs::read_to_string(&doc.path).unwrap();
+        assert!(
+            text.contains("- [x] write the fix <!-- step:s4 --> <!-- evidence: tc_01XYZ -->"),
+            "{text}"
+        );
+        assert_eq!(
+            doc.steps()
+                .iter()
+                .find(|s| s.id.as_deref() == Some("s4"))
+                .unwrap()
+                .evidence
+                .as_deref(),
+            Some("tc_01XYZ")
+        );
         // Second create with the same title gets a new name.
         let again =
             PlanDoc::create(&paths, "conv_01ABCE", "run_01ABCE", "Fix the billing test").unwrap();

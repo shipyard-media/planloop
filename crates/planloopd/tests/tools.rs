@@ -1162,7 +1162,9 @@ async fn plan_loop_plans_first_checks_before_ticking_and_nudges() {
     model.push(call("fs__read", json!({})));
     model.push(Turn::Text("The notes list 3 items.")); // step 1 checks out: ticked
     model.push(call("plan__done", json!({"checked": "wrote it"}))); // no write yet: refused
-    model.push(call("fs__write", json!({"text": "3"})));
+    model.push(call("fs__write", json!({"text": "3"}))); // writes, but names no file
+    model.push(call("plan__done", json!({"checked": "wrote it again"}))); // unproven: refused
+    model.push(call("fs__write", json!({"path": "out.txt", "text": "3"})));
     model.push(call("plan__done", json!({"checked": "wrote out.txt"})));
     model.push(Turn::Text("Wrote out.txt: 3 items."));
     let c = d.client();
@@ -1173,7 +1175,7 @@ async fn plan_loop_plans_first_checks_before_ticking_and_nudges() {
     assert_eq!(r.content, "Wrote out.txt: 3 items.");
 
     let reqs = model.requests();
-    assert_eq!(reqs.len(), 8);
+    assert_eq!(reqs.len(), 10);
     assert!(
         reqs[0].get("tools").is_none() || reqs[0]["tools"].as_array().is_some_and(|a| a.is_empty()),
         "the planning call offers no tools"
@@ -1217,6 +1219,15 @@ async fn plan_loop_plans_first_checks_before_ticking_and_nudges() {
         .unwrap()
         .to_string();
     assert!(refused.starts_with("Not ticked"), "{refused}");
+    // A write that never names the file is not evidence for "Write out.txt".
+    let refused2 = before_last_msg_at(&reqs[7], 2)["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        refused2.starts_with("Not ticked") && refused2.contains("out.txt"),
+        "{refused2}"
+    );
 
     let plan = plan_text(&root);
     assert!(
@@ -1224,11 +1235,22 @@ async fn plan_loop_plans_first_checks_before_ticking_and_nudges() {
         "{plan}"
     );
     assert!(
-        plan.contains("  - [x] Read the notes <!-- step:s2 -->"),
+        plan.contains("  - [x] Read the notes <!-- step:s2 --> <!-- evidence: tc_"),
         "{plan}"
     );
     assert!(
-        plan.contains("  - [x] Write out.txt with the count <!-- step:s3 -->"),
+        plan.contains("  - [x] Write out.txt with the count <!-- step:s3 --> <!-- evidence: tc_"),
+        "{plan}"
+    );
+    // The write step's evidence is the write call that named the file.
+    let write_tc = of_type(&trace(&root, &r.conv), "tool.call")
+        .into_iter()
+        .rev()
+        .find(|e| e["tool"] == "fs.write" && e["args"]["path"] == "out.txt")
+        .map(|e| e["tc"].as_str().unwrap().to_string())
+        .expect("the write call is traced");
+    assert!(
+        plan.contains(&format!("<!-- step:s3 --> <!-- evidence: {write_tc} -->")),
         "{plan}"
     );
     let evs = trace(&root, &r.conv);
@@ -1236,7 +1258,7 @@ async fn plan_loop_plans_first_checks_before_ticking_and_nudges() {
         .into_iter()
         .filter(|e| e["tool"] == "plan.done")
         .collect();
-    assert_eq!(done.len(), 2);
+    assert_eq!(done.len(), 3);
     let text: String = evs
         .iter()
         .map(|e| e.to_string())
@@ -1246,6 +1268,111 @@ async fn plan_loop_plans_first_checks_before_ticking_and_nudges() {
         validate_trace_replay(&text).is_empty(),
         "{:?}",
         validate_trace_replay(&text)
+    );
+    d.stop().await;
+}
+
+fn plan_log(root: &Path) -> String {
+    std::fs::read_to_string(root.join("plan-calls.log")).unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_cannot_skip_an_unproven_write_and_the_final_step_needs_no_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &plan_mcp(&root));
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(
+        "1. Read the notes\n2. Write out.txt with the count\n3. End the reply with ANSWER: <count>",
+    ));
+    model.push(call("fs__read", json!({}))); // step 1: ticked at the end of this turn
+    model.push(Turn::Text("The notes list 3 items. ANSWER: 3")); // step 2 has no write yet: told so
+    model.push(call("fs__write", json!({"path": "out.txt", "text": "3"})));
+    model.push(Turn::Text("Wrote it. ANSWER: 3")); // the final step: the reply is the evidence
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "count the notes into out.txt", |_| {}))
+        .await
+        .unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(r.content, "Wrote it. ANSWER: 3");
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 5);
+    let nudge = before_last_msg_at(&reqs[3], 2)["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        nudge.contains("Step 2 is not done yet") && nudge.contains("out.txt"),
+        "{nudge}"
+    );
+    let status = last_of(&reqs[4]);
+    assert!(
+        status.contains("Current step 3: End the reply with ANSWER")
+            && status.contains("final reply")
+            && status.contains("without calling a tool"),
+        "{status}"
+    );
+    assert_eq!(plan_log(&root).lines().filter(|l| *l == "write").count(), 1);
+    let plan = plan_text(&root);
+    assert!(plan.contains("status: done"), "{plan}");
+    assert!(
+        plan.contains("<!-- step:s3 --> <!-- evidence: tc_"),
+        "the write step names its call: {plan}"
+    );
+    assert!(
+        plan.contains(
+            "- [x] End the reply with ANSWER: <count> <!-- step:s4 --> <!-- evidence: reply -->"
+        ),
+        "{plan}"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_does_not_finish_done_while_a_write_step_is_unproven() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &plan_mcp(&root));
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(
+        "1. Read the notes\n2. Write out.txt with the count\n3. End the reply with ANSWER: <count>",
+    ));
+    model.push(call("fs__read", json!({})));
+    // The model answers five times and never writes: four nudges, then the reply is accepted
+    // as it is, but the plan is not done.
+    for _ in 0..5 {
+        model.push(Turn::Text("The count is 3. ANSWER: 3"));
+    }
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "count the notes into out.txt", |_| {}))
+        .await
+        .unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert!(!plan_log(&root).contains("write"), "nothing was written");
+    let plan = plan_text(&root);
+    assert!(plan.contains("status: active"), "{plan}");
+    assert!(
+        plan.contains("- [ ] Write out.txt with the count"),
+        "{plan}"
+    );
+    assert!(plan.contains("- [ ] End the reply with ANSWER"), "{plan}");
+    assert!(
+        plan.contains("- [ ] count the notes into out.txt"),
+        "{plan}"
+    );
+    let evs = trace(&root, &r.conv);
+    let notes: Vec<String> = evs
+        .iter()
+        .filter(|e| e["type"] == "message" && e["role"] == "system")
+        .filter_map(|e| e["content"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("unproven") && n.contains("Write out.txt")),
+        "{notes:?}"
     );
     d.stop().await;
 }

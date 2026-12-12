@@ -8,7 +8,28 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Added
+
+- Plan loop (`tools.plan_steps`, on by default): a planning call writes the steps into the plan
+  file, then planloopd works through them one at a time with a short checklist, nudges a model
+  that announces instead of calling a tool, retries transient tool errors (writes only when
+  nothing was done), and turns a "moved to …" result into a retry step.
+- Evidence-backed step completion (`evidence.rs`). Calls are classified as reads or writes
+  (SELECT/PRAGMA/EXPLAIN/WITH…SELECT SQL, http GET/HEAD and fs reads are reads; http
+  POST/PUT/PATCH/DELETE with a 2xx status, fs writes and other SQL are writes; other tools fall
+  back to their readOnlyHint). A step whose verb changes things is ticked only after a landed
+  write whose arguments name the step's endpoint, file, table or recipient; one write counts for
+  one step. A final-reply step is satisfied only by the final assistant message and never asks the
+  model for a tool call. `plan.done` and the run end apply the same check: the model is told which
+  step is unproven, and a run with an unproven step leaves the plan `active`.
+- Each ticked step records what showed it: `<!-- evidence: tc_… -->` (or `reply`) after the step
+  marker in the plan file. `planloop-contract` exposes it as `PlanStep.evidence`. It is a body
+  comment, so the plan schema and `cases.json` are unchanged.
+
 ### Changed
+
+- The planner prompt asks for one step per repeated item (one per bill, say) instead of copying
+  the request's endpoint list into one step.
 
 - macOS socket bind: the socket is linked into place with `hard_link` instead of `rename`, so a
   socket another daemon created meanwhile is never replaced. The temporary socket is bound in a

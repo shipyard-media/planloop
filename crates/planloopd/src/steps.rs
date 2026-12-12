@@ -3,7 +3,7 @@
 //!
 //! A run with tools goes: one planning call (no tools) that writes concrete steps into the plan
 //! file, then one step at a time. The model sees the goal, a compact checklist and the current
-//! step. A step is ticked only after it passes [check_step]. A reply without a tool call while
+//! step. A step is ticked only after it passes [crate::evidence::check_step]. A reply without a tool call while
 //! steps are open is not accepted as the answer; the model is told to continue, a bounded number
 //! of times ([MAX_NUDGES]).
 
@@ -151,56 +151,6 @@ pub fn redirect_hint(text: &str) -> Option<String> {
     None
 }
 
-/// Does a step's text ask for a change (write, send, post, rename, ...)?
-pub fn needs_change(step: &str) -> bool {
-    let l = format!(" {} ", step.to_lowercase());
-    const VERBS: &[&str] = &[
-        " write", " save", " create", " post ", " send", " update", " rename", " edit", " fix",
-        " replace", " insert", " append", " bump", " set ", " change", " modify", " notify",
-        " place ", " submit", " delete", " remove", " add ",
-    ];
-    VERBS.iter().any(|v| l.contains(v))
-}
-
-/// What a step did, for [check_step].
-#[derive(Debug, Default, Clone)]
-pub struct StepWork {
-    /// Tool calls that succeeded during this step.
-    pub ok_calls: u32,
-    /// Successful calls to tools that may change things (no readOnlyHint).
-    pub ok_changes: u32,
-    /// The latest tool call during this step failed.
-    pub last_failed: bool,
-}
-
-/// May this step be ticked? The error says why not, in words the model can act on.
-pub fn check_step(
-    step: &str,
-    work: &StepWork,
-    reply: Option<&str>,
-    know_read_only: bool,
-) -> Result<(), String> {
-    if work.last_failed {
-        return Err(
-            "the last tool call in this step failed; fix the call or try another way".into(),
-        );
-    }
-    if let Some(r) = reply {
-        if announces_action(r) {
-            return Err("you described what you will do but did not call a tool".into());
-        }
-    }
-    if know_read_only && needs_tool(step) && work.ok_calls == 0 {
-        return Err("this step needs a tool call, and none was made for it yet".into());
-    }
-    if know_read_only && needs_change(step) && work.ok_changes == 0 {
-        return Err(
-            "this step changes something, but no tool that writes or sends was called yet".into(),
-        );
-    }
-    Ok(())
-}
-
 /// A step that names a path or URL, or starts with an action only a tool can do.
 pub fn needs_tool(step: &str) -> bool {
     let l = step.trim().to_lowercase();
@@ -211,37 +161,11 @@ pub fn needs_tool(step: &str) -> bool {
     l.contains('/') || VERBS.iter().any(|v| l.starts_with(v))
 }
 
-/// Paths and URLs a step names exactly (no placeholders).
-fn named_targets(step: &str) -> Vec<String> {
-    step.split_whitespace()
-        .map(|w| w.trim_matches(|c: char| ",.;:()\"'".contains(c)))
-        .filter(|w| w.contains('/') && w.len() > 2 && !w.contains('<') && !w.contains('{'))
-        .map(|w| w.to_string())
-        .collect()
-}
-
-/// Did an earlier successful call touch a path or URL this step names? Returns (by a read, by a
-/// write).
-pub fn prior_evidence(step: &str, done: &[(String, bool)]) -> (bool, bool) {
-    let targets = named_targets(step);
-    let mut hit = (false, false);
-    for (args, ro) in done {
-        if targets.iter().any(|t| args.contains(t.as_str())) {
-            if *ro {
-                hit.0 = true;
-            } else {
-                hit.1 = true;
-            }
-        }
-    }
-    hit
-}
-
 pub fn planner_prompt() -> String {
     // Small local models write pseudo-code when they see tool names here, so the planner gets
     // plain English rules and a short example instead.
     format!(
-        "Write a short checklist for the user's latest request. Use 2 to {MAX_STEPS} plain English steps, one line each, starting with '- '. Each step is one action: read a file, call a URL, query the database, compute, write a file, or send a request. When the same action is needed for several known items, write one step per item. Copy exact file names, URLs and values from the request; do not guess anything else. If the request is a simple question, write one step.\n\nExample:\n- Read data/users.csv\n- GET /api/teams for the team names\n- Write out/report.txt with the totals"
+        "Write a short checklist for the user's latest request. Use 2 to {MAX_STEPS} plain English steps, one line each, starting with '- '. Each step is one action: read a file, call a URL, query the database, compute, write a file, or send a request. Give each repeated item its own step (one step per bill, for example: 'Pay bill B-1042 with POST /api/pay'); never copy the request's list of endpoints or items into one step. A step that sends or writes must name the file, URL path or table it uses. A final step that only writes the reply is fine; it needs no tool. Copy exact file names, URLs and values from the request; do not guess anything else. If the request is a simple question, write one step.\n\nExample:\n- Read data/users.csv\n- GET /api/teams for the team names\n- Write out/report.txt with the totals"
     )
 }
 
@@ -310,10 +234,15 @@ pub fn step_status(goal: &str, checklist: &[(bool, String)], current: usize) -> 
         let here = if i == current { "  <- current" } else { "" };
         list.push_str(&format!("{}. [{mark}] {text}{here}\n", i + 1));
     }
+    let text = checklist.get(current).map(|c| c.1.as_str()).unwrap_or("");
+    let how = if crate::evidence::step_kind(text) == crate::evidence::StepKind::Final {
+        "This step is your final reply: write it now as your answer, without calling a tool."
+    } else {
+        "Do this step now. Call a tool if it needs one; if it only needs thinking, give the result in your reply."
+    };
     format!(
-        "[planloop] Goal: {goal}\n\nPlan:\n{list}\nCurrent step {}: {}\nDo this step now. Call a tool if it needs one; if it only needs thinking, give the result in your reply.",
-        current + 1,
-        checklist.get(current).map(|c| c.1.as_str()).unwrap_or("")
+        "[planloop] Goal: {goal}\n\nPlan:\n{list}\nCurrent step {}: {text}\n{how}",
+        current + 1
     )
 }
 
@@ -390,34 +319,6 @@ mod tests {
     }
 
     #[test]
-    fn a_step_is_ticked_only_after_its_check() {
-        let none = StepWork::default();
-        let read = StepWork {
-            ok_calls: 1,
-            ..Default::default()
-        };
-        let wrote = StepWork {
-            ok_calls: 1,
-            ok_changes: 1,
-            last_failed: false,
-        };
-        let failed = StepWork {
-            ok_calls: 1,
-            ok_changes: 0,
-            last_failed: true,
-        };
-        assert!(check_step("Write out/a.txt", &none, Some("I will write it."), true).is_err());
-        assert!(check_step("Write out/a.txt", &read, None, true).is_err());
-        assert!(check_step("Write out/a.txt", &wrote, None, true).is_ok());
-        assert!(check_step("Read the file", &failed, None, true).is_err());
-        assert!(check_step("Work out the total", &none, Some("The total is 385."), true).is_ok());
-        assert!(
-            check_step("Write out/a.txt", &read, None, false).is_ok(),
-            "without readOnlyHint data only failures block"
-        );
-    }
-
-    #[test]
     fn prompts_show_only_the_current_step_and_a_checklist() {
         let p = step_status(
             "Do X",
@@ -435,30 +336,10 @@ mod tests {
     }
 
     #[test]
-    fn earlier_calls_count_for_the_steps_they_did() {
-        let done = vec![(
-            r#"{"path":"out/low_stock.txt","content":"A1"}"#.to_string(),
-            false,
-        )];
-        assert_eq!(
-            prior_evidence("Write out/low_stock.txt, one SKU per line", &done),
-            (false, true)
-        );
-        assert_eq!(
-            prior_evidence("GET /api/prices?sku=<SKU> for each SKU", &done),
-            (false, false)
-        );
-        assert_eq!(prior_evidence("Sort the SKUs", &done), (false, false));
-    }
-
-    #[test]
     fn tool_steps_need_a_tool_call() {
         assert!(needs_tool("Retry with /api/v2/items instead"));
         assert!(needs_tool("Read data/users.csv"));
         assert!(!needs_tool("Sort the SKUs alphabetically"));
-        let none = StepWork::default();
-        assert!(check_step("GET /api/items", &none, Some("Done."), true).is_err());
-        assert!(check_step("Sort the SKUs", &none, Some("A1, C3"), true).is_ok());
     }
 
     #[test]

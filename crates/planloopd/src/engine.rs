@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, Resolved};
+use crate::evidence;
 use crate::exeat;
 use crate::index::Index;
 use crate::mcp;
@@ -729,7 +730,7 @@ impl Engine {
             Err(ModelError::Connect("no model call".into()));
         let mut steps = 0;
 
-        let today = chrono::Local::now().format("%A, %B %-d, %Y").to_string();
+        let today = jiff::Zoned::now().strftime("%A, %B %-d, %Y").to_string();
         let goal = history
             .last()
             .and_then(|m| m["content"].as_str())
@@ -741,13 +742,13 @@ impl Engine {
         let know_ro = toolbox.knows_read_only();
         let mut run_steps: Vec<(String, String)> = Vec::new(); // (step id, text), this run's
         let mut cur_id: Option<String> = None;
-        let mut work = steps::StepWork::default();
+        let mut work = evidence::StepWork::default();
         let mut nudges = 0u32;
         let mut hinted: Vec<String> = Vec::new();
         let mut seen: std::collections::HashMap<String, steps::Seen> = Default::default();
         let mut changes = 0usize;
-        // Successful calls this run (arguments, read-only), as evidence for later steps.
-        let mut done_calls: Vec<(String, bool)> = Vec::new();
+        // Successful calls this run, as evidence for steps (this step's and later ones).
+        let mut ledger = evidence::Ledger::default();
         let mut failed = false;
 
         if use_steps && steps < max_steps {
@@ -792,18 +793,10 @@ impl Engine {
             let now_id = current.map(|i| checklist[i].0.clone());
             if now_id != cur_id {
                 cur_id = now_id;
-                work = steps::StepWork::default();
                 // A call made during an earlier step may already have done this one (the
-                // model often writes the file while on the step before).
-                if let Some(i) = current {
-                    let (ro_hit, rw_hit) = steps::prior_evidence(&checklist[i].2, &done_calls);
-                    if ro_hit || rw_hit {
-                        work.ok_calls += 1;
-                    }
-                    if rw_hit {
-                        work.ok_changes += 1;
-                    }
-                }
+                // model often writes the file while on the step before); the ledger is
+                // searched for calls that name what the step names.
+                work = evidence::StepWork::starting_at(ledger.len());
             }
             let stepping = use_steps && checklist.len() >= 2;
             let mut status: Option<String> = None;
@@ -855,9 +848,10 @@ impl Engine {
                 let mut nudge: Option<String> = None;
                 if let (true, Some(i)) = (stepping, current) {
                     let (id, _, text) = &checklist[i];
-                    match steps::check_step(text, &work, Some(&content), know_ro) {
-                        Ok(()) => {
-                            self.tick_step(&conv, &run, &plan_rel, id);
+                    match evidence::check_step(text, &work, &ledger, Some(&content)) {
+                        Ok(proof) => {
+                            ledger.claim(&proof);
+                            self.tick_step(&conv, &run, &plan_rel, id, &proof);
                             if let Some((n, next)) = checklist
                                 .iter()
                                 .enumerate()
@@ -966,7 +960,7 @@ impl Engine {
                         cur,
                         &mut run_steps,
                         &work,
-                        know_ro,
+                        &mut ledger,
                     )
                 } else {
                     totals.tool_calls += 1;
@@ -977,7 +971,7 @@ impl Engine {
                     } else {
                         steps::Repeat::Run
                     };
-                    let (text, ok) = match policy {
+                    let (text, ok, last_tc) = match policy {
                         steps::Repeat::Refuse(msg) => {
                             let _ = self.append(
                                 &conv,
@@ -985,10 +979,10 @@ impl Engine {
                                 "message",
                                 json!({"role": "system", "content": "Repeated failed call not run again."}),
                             );
-                            (msg, false)
+                            (msg, false, tc.clone())
                         }
                         p => {
-                            let (mut text, ok) = self
+                            let (mut text, ok, last_tc) = self
                                 .exec_tool_retry(
                                     &conv,
                                     &run,
@@ -1010,16 +1004,22 @@ impl Engine {
                             if ok && !ro {
                                 changes += 1;
                             }
-                            (text, ok)
+                            (text, ok, last_tc)
                         }
                     };
+                    let dotted = toolbox
+                        .resolve(&call.name)
+                        .unwrap_or_else(|| call.name.clone());
                     if ok {
-                        done_calls.push((call.arguments.clone(), toolbox.is_read_only(&call.name)));
-                        work.ok_calls += 1;
-                        if !toolbox.is_read_only(&call.name) {
-                            work.ok_changes += 1;
-                        }
-                        work.last_failed = false;
+                        // A write that came back 4xx/5xx did not happen: it is not evidence.
+                        let landed = ledger.record(
+                            &last_tc,
+                            &dotted,
+                            &call.arguments,
+                            toolbox.read_only_hint(&call.name),
+                            &text,
+                        );
+                        work.last_failed = !landed;
                     } else {
                         work.last_failed = true;
                     }
@@ -1029,17 +1029,35 @@ impl Engine {
                             if !hinted.contains(&h) {
                                 hinted.push(h.clone());
                                 let after = cur_id.clone().unwrap_or_else(|| step.clone());
-                                let added = self.add_steps_after(
-                                    &conv,
-                                    &run,
-                                    &plan_rel,
-                                    &after,
-                                    &[format!("Retry with {h} instead (the old address moved)")],
-                                );
+                                // A moved write is retried as a write, so the retry step needs a
+                                // real write to the new address, not just any call.
+                                let args: Value =
+                                    serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                                let retry = match (
+                                    evidence::classify(
+                                        &dotted,
+                                        &args,
+                                        toolbox.read_only_hint(&call.name),
+                                    ),
+                                    evidence::http_method(&dotted, &args),
+                                ) {
+                                    (evidence::Kind::Write, Some(m)) => {
+                                        format!("{m} again to {h} instead (the old address moved)")
+                                    }
+                                    _ => format!("Retry with {h} instead (the old address moved)"),
+                                };
+                                let added =
+                                    self.add_steps_after(&conv, &run, &plan_rel, &after, &[retry]);
                                 insert_after(&mut run_steps, &after, added);
                                 // The old step is replaced by the retry, which needs its own call.
                                 if let Some(id) = &cur_id {
-                                    self.tick_step(&conv, &run, &plan_rel, id);
+                                    self.tick_step(
+                                        &conv,
+                                        &run,
+                                        &plan_rel,
+                                        id,
+                                        &evidence::Proof::Nothing,
+                                    );
                                 }
                                 work.last_failed = true;
                             }
@@ -1064,13 +1082,11 @@ impl Engine {
                             .any(|s| s.id.as_deref() == Some(id.as_str()) && !s.done)
                     })
                     .unwrap_or(false);
-                if real
-                    && still_open
-                    && work.ok_calls > 0
-                    && !cancel.is_cancelled()
-                    && steps::check_step(text, &work, None, know_ro).is_ok()
-                {
-                    self.tick_step(&conv, &run, &plan_rel, id);
+                if real && still_open && ledger.len() > work.start && !cancel.is_cancelled() {
+                    if let Ok(proof) = evidence::check_step(text, &work, &ledger, None) {
+                        ledger.claim(&proof);
+                        self.tick_step(&conv, &run, &plan_rel, id, &proof);
+                    }
                 }
             }
             if cancel.is_cancelled() {
@@ -1083,7 +1099,7 @@ impl Engine {
                 )));
             }
         }
-        let open_steps = PlanDoc::load(&self.paths, &plan_rel)
+        let open_texts: Vec<String> = PlanDoc::load(&self.paths, &plan_rel)
             .map(|d| {
                 d.steps()
                     .iter()
@@ -1093,9 +1109,11 @@ impl Engine {
                                 .iter()
                                 .any(|r| Some(r.0.as_str()) == s.id.as_deref())
                     })
-                    .count()
+                    .map(|s| s.text.clone())
+                    .collect()
             })
-            .unwrap_or(0);
+            .unwrap_or_default();
+        let open_steps = open_texts.len();
         toolbox.stop().await;
 
         let ms = t0.elapsed().as_millis() as u64;
@@ -1111,7 +1129,14 @@ impl Engine {
                 if open_steps == 0 {
                     self.finish_plan(&conv, &run, &plan_rel, &step, "done");
                 } else {
-                    let note = format!("The run ended with {open_steps} plan step(s) still open, so its step is not ticked.");
+                    // A run is not done while a step lacks evidence: the plan stays active and
+                    // says which steps were never shown to be done.
+                    let list = open_texts
+                        .iter()
+                        .map(|t| one_line(t, 80))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let note = format!("The run ended with {open_steps} plan step(s) still open or unproven ({list}), so its step is not ticked.");
                     let _ = self.append(
                         &conv,
                         &run,
@@ -1320,10 +1345,13 @@ impl Engine {
         }
     }
 
-    /// 4. Tick one step (only called after its check passed).
-    fn tick_step(&self, conv: &str, run: &str, plan_rel: &str, id: &str) {
+    /// Tick one step (only called after its check passed).
+    ///
+    /// The step's line gets `<!-- evidence: tc_… -->` (or `reply`) saying what showed it.
+    fn tick_step(&self, conv: &str, run: &str, plan_rel: &str, id: &str, proof: &evidence::Proof) {
+        let marker = proof.marker();
         match plan::update(&self.paths, plan_rel, |p| {
-            p.tick(id);
+            p.tick_with(id, marker.as_deref());
         }) {
             Ok(doc) => {
                 let hash = fnv_hex(doc.render().unwrap_or_default().as_bytes());
@@ -1352,8 +1380,8 @@ impl Engine {
         step: &str,
         cur: Option<(usize, String)>,
         run_steps: &mut Vec<(String, String)>,
-        work: &steps::StepWork,
-        know_ro: bool,
+        work: &evidence::StepWork,
+        ledger: &mut evidence::Ledger,
     ) -> String {
         let t0 = Instant::now();
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
@@ -1376,15 +1404,19 @@ impl Engine {
                     false,
                     "There is no open step. Reply to the user without calling a tool.".to_string(),
                 ),
-                Some((p, id)) => match steps::check_step(&run_steps[p].1, work, None, know_ro) {
-                    Ok(()) => {
-                        self.tick_step(conv, run, plan_rel, &id);
+                Some((p, id)) => match evidence::check_step(&run_steps[p].1, work, ledger, None) {
+                    Ok(proof) => {
+                        ledger.claim(&proof);
+                        self.tick_step(conv, run, plan_rel, &id, &proof);
                         match run_steps.get(p + 1) {
                             Some((_, next)) => (true, format!("Ticked step {}. Next step {}: {next}", p + 1, p + 2)),
                             None => (true, "Ticked. All steps are done. Now reply to the user's request in full, without calling a tool.".to_string()),
                         }
                     }
-                    Err(why) => (false, format!("Not ticked: {why}.")),
+                    Err(why) => (
+                        false,
+                        format!("Not ticked: step {} is unproven: {why}.", p + 1),
+                    ),
                 },
             }
         } else {
@@ -1438,7 +1470,8 @@ impl Engine {
         toolbox: &mut Toolbox,
         cfg: Option<&config::Config>,
         cancel: &CancellationToken,
-    ) -> (String, bool) {
+    ) -> (String, bool, String) {
+        let mut last_tc = tc.to_string();
         let mut text = self
             .exec_tool(conv, run, tc, call, toolbox, cfg, cancel)
             .await;
@@ -1474,11 +1507,12 @@ impl Engine {
             text = self
                 .exec_tool(conv, run, &retry_tc, call, toolbox, cfg, cancel)
                 .await;
+            last_tc = retry_tc;
         }
         let ok = !(text.starts_with("Error")
             || text.starts_with("The user did not approve")
             || text.starts_with("Not run"));
-        (text, ok)
+        (text, ok, last_tc)
     }
 
     /// Run one tool call end to end: trace `tool.call`, apply the approval policy, call the

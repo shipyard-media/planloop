@@ -74,6 +74,9 @@ pub struct PlanStep {
     /// From `<!-- step:ID -->`. Humans may add steps without one.
     pub id: Option<String>,
     pub text: String,
+    /// From a second comment on the same line, `<!-- evidence: tc_… -->`: which tool call (or
+    /// `reply`) showed the step was done. Older readers ignore it.
+    pub evidence: Option<String>,
 }
 
 /// Find task-list items (`- [ ]` / `- [x]`) and their optional `<!-- step:ID -->` markers.
@@ -96,24 +99,35 @@ pub fn parse_plan_steps(body: &str) -> Vec<PlanStep> {
             _ => continue,
         };
         let after = chars.as_str();
-        let (text, id) = match after.find("<!--") {
+        let (text, id, evidence) = match after.find("<!--") {
             Some(start) => {
                 let comment = &after[start + 4..];
-                let id = comment.find("-->").and_then(|end| {
+                let end = comment.find("-->");
+                let id = end.and_then(|end| {
                     comment[..end]
                         .trim()
                         .strip_prefix("step:")
                         .map(|s| s.trim().to_string())
                 });
-                (after[..start].trim().to_string(), id)
+                // Any later comment on the line may carry `evidence: <tc_id|reply>`.
+                let evidence = end.and_then(|end| {
+                    comment[end + 3..].split("<!--").skip(1).find_map(|c| {
+                        let c = c.split("-->").next().unwrap_or("").trim();
+                        c.strip_prefix("evidence:")
+                            .map(|e| e.trim().to_string())
+                            .filter(|e| !e.is_empty())
+                    })
+                });
+                (after[..start].trim().to_string(), id, evidence)
             }
-            None => (after.trim().to_string(), None),
+            None => (after.trim().to_string(), None, None),
         };
         out.push(PlanStep {
             line: i + 1,
             done,
             id,
             text,
+            evidence,
         });
     }
     out
@@ -171,5 +185,18 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert!(s[0].done && s[0].id.as_deref() == Some("s1") && s[0].text == "one");
         assert!(!s[1].done && s[1].id.is_none() && s[1].line == 2);
+        assert!(s[0].evidence.is_none() && s[1].evidence.is_none());
+    }
+
+    #[test]
+    fn evidence_is_a_second_comment_that_older_readers_skip() {
+        let body = "- [x] POST /api/report <!-- step:s2 --> <!-- evidence: tc_01ABC -->\n- [x] Reply <!-- step:s3 --> <!-- evidence:reply -->\n- [x] bare <!-- step:s4 --> <!-- note -->\n";
+        let s = parse_plan_steps(body);
+        assert_eq!(s[0].id.as_deref(), Some("s2"));
+        assert_eq!(s[0].text, "POST /api/report");
+        assert_eq!(s[0].evidence.as_deref(), Some("tc_01ABC"));
+        assert_eq!(s[1].evidence.as_deref(), Some("reply"));
+        assert_eq!(s[2].id.as_deref(), Some("s4"));
+        assert_eq!(s[2].evidence, None);
     }
 }
