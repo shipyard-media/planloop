@@ -188,7 +188,7 @@ planloop/                      (repo name and org unchecked; Apache-2.0)
   contract/fixtures/secrets/cases.json   verbatim copy of Musterbook's tripwire cases
   crates/planloop-contract     schemas embedded, paths (every location), front matter + plan-step parsing, replay validator, key tripwire, RFC 3339 parse
   crates/planloopd             daemon: server, loop, model client, MCP discovery client, trace writer, index
-  crates/planloop-cli          `planloop` binary and blocking socket client: validate, chat, health, tools, paths, init
+  crates/planloop              `planloop` binary and blocking socket client: validate, chat, health, tools, paths, init
 ```
 [proposed] M2 deps: `tokio`, `hyper` (HTTP/1.1 over `UnixListener`; keeps the SSE code small), `reqwest` (rustls, for model endpoints), `rusqlite` (bundled), `ulid`. Reuse exeat-core only for audit/approval *types* if they can be consumed as a git dependency without pulling the proxy (exeat-core depends on serde, serde_json, serde_yaml, chrono only), and the idea of its `redact()`; otherwise copy the five types and pin to X's `docs/API.md` [contract: B says "reuse exeat-core types where they fit" in P]. No shared contract repo: shared schemas are verbatim copies (§11).
 

@@ -57,10 +57,15 @@ added when it is tagged.
   value in the trace replay fixture `contract/fixtures/trace-replay/invalid/secret-in-args.jsonl`
   for the `curl-auth-header` rule (gitleaks 8.21.2).
 - CI: GitHub Actions pinned by commit SHA; `timeout-minutes: 30` on the exeat-e2e job.
+- The CLI crate is named `planloop` (was `planloop-cli`) and lives in `crates/planloop`, so
+  `cargo install planloop` installs the `planloop` command. The binary and the `planloop_client`
+  library are unchanged.
+- `docs/RELEASING.md` lists the v0.1.0 release steps, and a manual `publish.yml` workflow publishes
+  the crates to crates.io in dependency order.
 
 ## [0.1.0] - Unreleased
 
-The first release: three crates (`planloop-contract`, `planloopd`, `planloop-cli`) and two binaries
+The first release: three crates (`planloop-contract`, `planloopd`, `planloop`) and two binaries
 (`planloopd`, `planloop`).
 
 ### Added

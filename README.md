@@ -31,7 +31,7 @@ brew install shipyard-media/tap/planloop   # installs planloop and planloopd
 **Cargo** (Rust 1.89 or newer):
 
 ```sh
-cargo install --locked planloopd planloop-cli   # installs planloopd and planloop into ~/.cargo/bin
+cargo install --locked planloopd planloop   # installs planloopd and planloop into ~/.cargo/bin
 ```
 
 **From source:**
@@ -42,7 +42,7 @@ cd planloop
 cargo build --release --locked      # produces target/release/planloopd and target/release/planloop
 cargo test --workspace --locked     # optional
 cargo install --locked --path crates/planloopd       # optional: put both binaries on your PATH
-cargo install --locked --path crates/planloop-cli
+cargo install --locked --path crates/planloop
 ```
 
 Check it with `planloop --version` and `planloopd --version`.
@@ -51,7 +51,7 @@ The workspace has three crates:
 
 - `planloop-contract`: validators, a front matter parser, the key tripwire and `paths`.
 - `planloopd`: the daemon.
-- `planloop-cli`: the `planloop` binary and its socket client library.
+- `planloop`: the `planloop` binary and its socket client library.
 
 ## Quickstart
 
