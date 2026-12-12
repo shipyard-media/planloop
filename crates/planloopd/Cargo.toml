@@ -26,6 +26,7 @@ reqwest.workspace = true
 rusqlite.workspace = true
 chrono.workspace = true
 ulid.workspace = true
+libc = "0.2"
 
 [dev-dependencies]
 planloop-cli = { path = "../planloop-cli" }

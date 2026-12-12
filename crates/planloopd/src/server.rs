@@ -21,6 +21,44 @@ use serde_json::{json, Value};
 use tokio::net::UnixListener;
 use tokio::sync::broadcast::error::RecvError;
 
+/// Runs `f` with the umask set to `mask`, then restores the previous umask.
+///
+/// umask is process-wide, so a plain change would also affect files that other threads create
+/// meanwhile (the daemon runs `serve` on a tokio runtime, and tests run several in one process).
+/// On Linux the calling thread first gets its own fs context with `unshare(CLONE_FS)`, which
+/// makes the umask change local to this thread. Threads it spawns later inherit that context,
+/// so the umask is restored before returning. If `unshare` fails, `f` runs under the current
+/// umask and the caller's chmod still sets the mode.
+#[cfg(target_os = "linux")]
+fn with_umask<T>(mask: libc::mode_t, f: impl FnOnce() -> T) -> T {
+    // SAFETY: unshare(CLONE_FS) needs no privileges and only gives this thread a private copy
+    // of the fs context (umask, cwd, root).
+    if unsafe { libc::unshare(libc::CLONE_FS) } != 0 {
+        return f();
+    }
+    // SAFETY: umask only changes this thread's file-creation mask after the unshare above.
+    let old = unsafe { libc::umask(mask) };
+    let out = f();
+    // SAFETY: as above.
+    unsafe {
+        libc::umask(old);
+    }
+    out
+}
+
+/// Runs `f` with the process umask set to `mask`, then restores the previous umask.
+#[cfg(not(target_os = "linux"))]
+fn with_umask<T>(mask: libc::mode_t, f: impl FnOnce() -> T) -> T {
+    // SAFETY: umask only changes this process's file-creation mask.
+    let old = unsafe { libc::umask(mask) };
+    let out = f();
+    // SAFETY: as above.
+    unsafe {
+        libc::umask(old);
+    }
+    out
+}
+
 use crate::engine::{ApiError, Engine};
 use crate::paths::Paths;
 
@@ -288,8 +326,11 @@ pub async fn serve(
         std::fs::remove_file(&sock).map_err(|e| format!("remove stale {}: {e}", sock.display()))?;
     }
     let engine = Engine::open(paths.clone())?;
-    let listener =
-        UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
+    // Create the socket 0600 from the start: bind under umask 0177 (0666 & !0177 = 0600),
+    // so there is no window where it is open to other users. The chmod below stays as
+    // belt-and-braces. See `with_umask` for why this does not disturb other threads.
+    let bound = with_umask(0o177, || UnixListener::bind(&sock));
+    let listener = bound.map_err(|e| format!("bind {}: {e}", sock.display()))?;
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("{}: {e}", sock.display()))?;
     let _ = std::fs::write(paths.pid_file(), format!("{}\n", std::process::id()));

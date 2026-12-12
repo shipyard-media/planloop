@@ -925,6 +925,7 @@ dependencies = [
  "axum",
  "chrono",
  "futures-util",
+ "libc",
  "planloop-cli",
  "planloop-contract",
  "reqwest",
