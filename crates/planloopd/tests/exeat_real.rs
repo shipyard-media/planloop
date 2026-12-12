@@ -6,9 +6,11 @@
 //! socket, a real policy and secrets file. Only the upstream providers are a local mock,
 //! installed through exeat's test hook.
 //!
-//! Skipped (passes, says so) unless `EXEAT_E2E_RIG` points at the built rig:
+//! `#[ignore]`d because the rig is not part of this repo; run it with `-- --ignored` and
+//! `EXEAT_E2E_RIG` pointing at the built rig. When run without it, the test panics (it never
+//! passes silently):
 //!   cd <exeat checkout at PR #3> && cargo build --release -p exeat-daemon --example planloop_e2e
-//!   EXEAT_E2E_RIG=<exeat>/target/release/examples/planloop_e2e cargo test -p planloopd --test exeat_real
+//!   EXEAT_E2E_RIG=<exeat>/target/release/examples/planloop_e2e cargo test -p planloopd --test exeat_real -- --ignored
 //!
 //! Everything lives in a throwaway HOME (a temp dir). Only fake key values are used, and the
 //! test asserts none of them (nor the placeholders) reach planloopd's trace.
@@ -239,13 +241,18 @@ fn code(v: &Value) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs EXEAT_E2E_RIG (exeat planloop_e2e rig)"]
 async fn planloopd_against_the_real_exeat_egress() {
-    let Ok(rig_bin) = std::env::var("EXEAT_E2E_RIG") else {
-        eprintln!(
-            "skipped: set EXEAT_E2E_RIG to the exeat planloop_e2e rig (see this file's header)"
-        );
-        return;
-    };
+    let rig_bin = std::env::var("EXEAT_E2E_RIG")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            panic!("EXEAT_E2E_RIG is not set: point it at the built exeat planloop_e2e rig (see this file's header)")
+        });
+    assert!(
+        Path::new(&rig_bin).is_file(),
+        "EXEAT_E2E_RIG={rig_bin} is not a file (expected the built exeat planloop_e2e rig)"
+    );
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let root = tmp.path().join("planloop");

@@ -1,8 +1,9 @@
 //! Schema 1 is shared with Musterbook by verbatim copy (no separate contract repo).
 //!
 //! * `secret_cases` always runs, from our copy of Musterbook's `fixtures/secrets/cases.json`.
-//! * `musterbook_copies_match` compares against a Musterbook checkout: `$MUSTERBOOK_DIR`, else a
-//!   sibling `../musterbook` next to this repo. It skips (and says so) when neither exists.
+//! * `musterbook_copies_match` compares against a Musterbook checkout at `$MUSTERBOOK_DIR`. It is
+//!   `#[ignore]`d because CI has no Musterbook checkout; run it with `-- --ignored`. When run, it
+//!   panics if `MUSTERBOOK_DIR` is unset or does not point at a checkout (it never passes silently).
 //!   This is a test-time convenience only: planloopd never looks for Musterbook on disk; it finds
 //!   it through `tools.mcp_servers` in config.yaml.
 //!
@@ -58,11 +59,20 @@ fn secret_cases() {
     );
 }
 
-fn musterbook_dir() -> Option<PathBuf> {
-    let d = std::env::var_os("MUSTERBOOK_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo().join("../musterbook"));
-    d.join("schemas").is_dir().then_some(d)
+fn musterbook_dir() -> PathBuf {
+    let Some(d) = std::env::var_os("MUSTERBOOK_DIR").filter(|v| !v.is_empty()) else {
+        panic!(
+            "MUSTERBOOK_DIR is not set: point it at a Musterbook checkout to run this ignored test"
+        );
+    };
+    let d = PathBuf::from(d);
+    if !d.join("schemas").is_dir() {
+        panic!(
+            "MUSTERBOOK_DIR={} is not a Musterbook checkout (no schemas/ directory)",
+            d.display()
+        );
+    }
+    d
 }
 
 fn json_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -77,11 +87,9 @@ fn json_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
+#[ignore = "needs MUSTERBOOK_DIR; run with --ignored"]
 fn musterbook_copies_match() {
-    let Some(alm) = musterbook_dir() else {
-        eprintln!("skipped: no Musterbook checkout (set MUSTERBOOK_DIR)");
-        return;
-    };
+    let alm = musterbook_dir();
     let ours = repo().join("contract/schemas");
     let mut diffs = Vec::new();
 
