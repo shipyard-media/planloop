@@ -744,14 +744,14 @@ impl Engine {
         let mut work = steps::StepWork::default();
         let mut nudges = 0u32;
         let mut hinted: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashMap<String, steps::Seen> = Default::default();
+        let mut changes = 0usize;
         let mut failed = false;
 
         if use_steps && steps < max_steps {
             // 1. The planning call: no tools, only the request; its steps go into the plan file.
             steps += 1;
-            let mut msgs = vec![
-                json!({"role": "system", "content": steps::planner_prompt(&today, &toolbox.tool_names())}),
-            ];
+            let mut msgs = vec![json!({"role": "system", "content": steps::planner_prompt()})];
             msgs.extend(history.iter().skip(skip).cloned());
             match self
                 .call_model(&conv, &run, &chain, &msgs, &[], &cancel, false)
@@ -946,9 +946,49 @@ impl Engine {
                     )
                 } else {
                     totals.tool_calls += 1;
-                    let (text, ok) = self
-                        .exec_tool_retry(&conv, &run, tc, call, &mut toolbox, cfg.as_ref(), &cancel)
-                        .await;
+                    let key = format!("{}\u{1f}{}", call.name, call.arguments.trim());
+                    let ro = toolbox.is_read_only(&call.name);
+                    let policy = if use_steps {
+                        steps::repeat_policy(seen.get(&key), changes, ro)
+                    } else {
+                        steps::Repeat::Run
+                    };
+                    let (text, ok) = match policy {
+                        steps::Repeat::Refuse(msg) => {
+                            let _ = self.append(
+                                &conv,
+                                &run,
+                                "message",
+                                json!({"role": "system", "content": "Repeated failed call not run again."}),
+                            );
+                            (msg, false)
+                        }
+                        p => {
+                            let (mut text, ok) = self
+                                .exec_tool_retry(
+                                    &conv,
+                                    &run,
+                                    tc,
+                                    call,
+                                    &mut toolbox,
+                                    cfg.as_ref(),
+                                    &cancel,
+                                )
+                                .await;
+                            if let (steps::Repeat::RunWithNote(n), true) = (p, ok) {
+                                text.push_str(&n);
+                            }
+                            let e = seen.entry(key).or_default();
+                            e.count += 1;
+                            e.ok = ok;
+                            e.summary = text.chars().take(200).collect();
+                            e.changes = changes;
+                            if ok && !ro {
+                                changes += 1;
+                            }
+                            (text, ok)
+                        }
+                    };
                     if ok {
                         work.ok_calls += 1;
                         if !toolbox.is_read_only(&call.name) {

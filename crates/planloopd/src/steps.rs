@@ -198,15 +198,48 @@ pub fn check_step(
     Ok(())
 }
 
-pub fn planner_prompt(today: &str, tool_names: &[String]) -> String {
+pub fn planner_prompt() -> String {
+    // Small local models write pseudo-code when they see tool names here, so the planner gets
+    // plain English rules and a short example instead.
     format!(
-        "You plan work for an agent. Today is {today}. The agent's tools: {}.\n\nBreak the user's latest request into 1 to {MAX_STEPS} short, concrete steps the agent can do in order, each doable with one or a few tool calls. Name exact files, URLs and values from the request. When the same action is needed for several items, write one step per item if the items are known; otherwise write one step to find the items. The last step delivers what was asked (writes the file, sends the request, or answers). If the request is a question that needs no tools, write exactly one step.\n\nReply with only the numbered list.",
-        if tool_names.is_empty() {
-            "none".to_string()
-        } else {
-            tool_names.join(", ")
-        }
+        "Write a short checklist for the user's latest request. Use 2 to {MAX_STEPS} plain English steps, one line each, starting with '- '. Each step is one action: read a file, call a URL, query the database, compute, write a file, or send a request. When the same action is needed for several known items, write one step per item. Copy exact file names, URLs and values from the request; do not guess anything else. If the request is a simple question, write one step.\n\nExample:\n- Read data/users.csv\n- GET /api/teams for the team names\n- Write out/report.txt with the totals"
     )
+}
+
+/// Why a repeated tool call is not run again, or a note to add to its result.
+pub enum Repeat {
+    /// Run it.
+    Run,
+    /// Run it, then add this note to the result.
+    RunWithNote(String),
+    /// Do not run it; return this error to the model.
+    Refuse(String),
+}
+
+/// What happened to earlier identical calls in this run.
+#[derive(Default, Clone)]
+pub struct Seen {
+    pub count: usize,
+    pub ok: bool,
+    pub summary: String,
+    /// The run's count of successful changes when the call last ran.
+    pub changes: usize,
+}
+
+/// Decide what to do with a call that may repeat an earlier one exactly. A failed call is not
+/// run again until something has changed since; a read made twice already gets a nudge.
+pub fn repeat_policy(seen: Option<&Seen>, changes_now: usize, read_only: bool) -> Repeat {
+    match seen {
+        Some(s) if !s.ok && s.changes == changes_now => Repeat::Refuse(format!(
+            "Error: not run again. This exact call already failed: {}. Change the arguments, use another tool, or go on to the next step.",
+            s.summary
+        )),
+        Some(s) if s.ok && read_only && s.count >= 2 => Repeat::RunWithNote(format!(
+            "\n\n(You have made this exact call {} times and the result is the same. Use it and move on.)",
+            s.count + 1
+        )),
+        _ => Repeat::Run,
+    }
 }
 
 /// The prompt when the plan has one step: no plan block, no checklist.
@@ -237,7 +270,7 @@ pub fn step_status(goal: &str, checklist: &[(bool, String)], current: usize) -> 
         list.push_str(&format!("{}. [{mark}] {text}{here}\n", i + 1));
     }
     format!(
-        "[planloop] Goal: {goal}\n\nPlan:\n{list}\nCurrent step {}: {}\nDo this step now with a tool call.",
+        "[planloop] Goal: {goal}\n\nPlan:\n{list}\nCurrent step {}: {}\nDo this step now. Call a tool if it needs one; if it only needs thinking, give the result in your reply.",
         current + 1,
         checklist.get(current).map(|c| c.1.as_str()).unwrap_or("")
     )
@@ -358,6 +391,32 @@ mod tests {
         assert!(!step_system("Friday").contains("Current step"));
         assert!(not_processed("Error: ERROR: 429 Too Many Requests"));
         assert!(!not_processed("Error: ERROR: 503 Service Unavailable"));
+    }
+
+    #[test]
+    fn failed_calls_are_not_repeated_until_something_changes() {
+        let failed = Seen {
+            count: 1,
+            ok: false,
+            summary: "no such file".into(),
+            changes: 0,
+        };
+        assert!(matches!(
+            repeat_policy(Some(&failed), 0, true),
+            Repeat::Refuse(_)
+        ));
+        assert!(matches!(repeat_policy(Some(&failed), 1, true), Repeat::Run));
+        let read = Seen {
+            count: 2,
+            ok: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            repeat_policy(Some(&read), 0, true),
+            Repeat::RunWithNote(_)
+        ));
+        assert!(matches!(repeat_policy(Some(&read), 0, false), Repeat::Run));
+        assert!(matches!(repeat_policy(None, 0, true), Repeat::Run));
         assert!(!lean_prompt("Friday", true).contains("Current step"));
     }
 }
