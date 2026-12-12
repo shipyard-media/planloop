@@ -572,7 +572,7 @@ mod bind_tests {
         // Empty: may be a bind that has not bound yet, so keep it.
         std::fs::create_dir(d.path().join(".bEMPT")).unwrap();
         // Not our format: lowercase, non-Crockford letters, wrong length, a plain file.
-        for n in [".bdead", ".blo12", ".buuuu", ".bXY", ".bABCDE"] {
+        for n in ["._dead", ".blo12", ".buuuu", ".bXY", ".bABCDE"] {
             std::fs::create_dir(d.path().join(n)).unwrap();
             dead_socket(&d.path().join(n).join("s"));
         }
@@ -587,7 +587,7 @@ mod bind_tests {
         assert!(!old.exists(), "0.1.0 leftover kept");
         assert!(live.join("s").exists(), "in-progress bind removed");
         assert!(d.path().join(".bEMPT").exists(), "empty dir removed");
-        for n in [".bdead", ".blo12", ".buuuu", ".bXY", ".bABCDE"] {
+        for n in ["._dead", ".blo12", ".buuuu", ".bXY", ".bABCDE"] {
             assert!(d.path().join(n).join("s").exists(), "{n} removed");
         }
         assert!(d.path().join(".bF11E").exists());
