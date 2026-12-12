@@ -2281,3 +2281,552 @@ async fn a_successful_call_is_never_retried_even_if_its_text_looks_transient() {
         "a successful call is not retried"
     );
 }
+
+// ---------- step-check replays: recorded qwen3.5-9b transcripts (OpenRouter rerun, 2026-12-12) ----------
+//
+// Each test scripts the model with the calls a recorded run made (planloopd fea9478b, arm B of
+// the 3-seed rerun) against a mock "task" server shaped like the eval harness's tools, and
+// asserts what the daemon does with them. No live model is involved.
+
+/// task.* tools shaped like the eval harness's: fs_list/fs_read/calc are read-only, fs_write and
+/// http_post are not, sql_query declares readOnlyHint false (its SQL decides). http answers
+/// from $log.map (lines "pattern|escaped result text", the first pattern found wins) or a 200.
+/// Every call is logged to $1 as "tool target".
+const TASK_MCP: &str = r#"#!/bin/sh
+log="$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"0"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"fs_list","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"fs_read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"fs_write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"idempotentHint":true}},{"name":"http_get","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"http_post","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"calc","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"sql_query","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}]}}\n' "$id" ;;
+    *'"tools/call"'*)
+      arg=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      if [ -z "$arg" ]; then arg=$(printf '%s' "$line" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p'); fi
+      resp='{\"status\": 200, \"body\": {\"ok\": true}}'
+      case "$line" in
+        *'"name":"fs_write"'*) tool=fs_write; resp='wrote 2 chars' ;;
+        *'"name":"fs_read"'*) tool=fs_read; resp='file text' ;;
+        *'"name":"fs_list"'*) tool=fs_list; resp='a.py b.py' ;;
+        *'"name":"calc"'*) tool=calc; resp='385' ;;
+        *'"name":"sql_query"'*) tool=sql_query; resp='{\"columns\": [\"region\"], \"rows\": [[\"south\"]]}' ;;
+        *'"name":"http_post"'*) tool=http_post ;;
+        *) tool=http_get ;;
+      esac
+      case "$tool" in http_*)
+        if [ -f "$log.map" ]; then
+          while IFS='|' read -r pat out; do
+            case "$line" in *"$pat"*) resp="$out"; break ;; esac
+          done < "$log.map"
+        fi ;;
+      esac
+      echo "$tool $arg" >> "$log"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "$id" "$resp" ;;
+  esac
+done
+"#;
+
+fn task_mcp(root: &Path) -> String {
+    let script = root.join("task-mcp.sh");
+    std::fs::write(&script, TASK_MCP).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "tools:\n  plan_steps: true\n  mcp_servers:\n    task: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+        script.display(),
+        root.join("plan-calls.log").display()
+    )
+}
+
+/// One run against the task server: the goal, the plan the model writes, its scripted turns, then
+/// plain replies (the extra ones answer nudges).
+async fn run_task(
+    goal: &'static str,
+    plan: &'static str,
+    map: &str,
+    turns: Vec<Turn>,
+    replies: usize,
+) -> (tempfile::TempDir, ChatOutcome) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &task_mcp(&root));
+    if !map.is_empty() {
+        std::fs::write(root.join("plan-calls.log.map"), format!("{map}\n")).unwrap();
+    }
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(plan));
+    for t in turns {
+        model.push(t);
+    }
+    for _ in 0..replies {
+        model.push(Turn::Text("All done. ANSWER: ok"));
+    }
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, goal, |_| {}))
+        .await
+        .unwrap();
+    let reqs = model.requests();
+    d.stop().await;
+    (
+        dir,
+        ChatOutcome {
+            state: r.state,
+            error: r.error,
+            conv: r.conv,
+            reqs,
+        },
+    )
+}
+
+/// The text of every plan.done result that refused a step, in order.
+fn refusals(root: &Path, conv: &str) -> Vec<String> {
+    trace(root, conv)
+        .iter()
+        .filter(|e| e["type"] == "tool.result")
+        .filter_map(|e| e["summary"].as_str())
+        .filter(|s| s.starts_with("Not ticked"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// How many of the plan's steps (not the run's own parent line) are ticked.
+fn ticked_steps(root: &Path) -> usize {
+    plan_text(root)
+        .lines()
+        .filter(|l| l.starts_with("  - [x]"))
+        .count()
+}
+
+const D16_GOAL: &str = "Get the next release from GET /api/release. In CHANGELOG.md, add a \"## <version>\" section right below \"## Unreleased\" (keep the Unreleased heading, now empty), listing each change as \"- <change>\". Keep the existing sections. Then set the version in package.json to the new version.";
+const D16_PLAN: &str = "1. GET /api/release to get the next release details\n2. Read CHANGELOG.md\n3. Write CHANGELOG.md with the new version section and changes under \"## Unreleased\"\n4. Read package.json\n5. Write package.json with the updated version";
+
+fn d16_rest() -> Vec<Turn> {
+    vec![
+        call(
+            "task__fs_write",
+            json!({"path": "CHANGELOG.md", "content": "x"}),
+        ),
+        call("task__fs_read", json!({"path": "package.json"})),
+        call(
+            "task__fs_write",
+            json!({"path": "package.json", "content": "x"}),
+        ),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d16_a_get_step_that_names_release_is_a_read() {
+    // d16 s0/s1/s2: "GET /api/release ..." was read as a write (release is a write verb) that
+    // had to name /api/release; the model repeated plan.done until the budget ran out.
+    let mut turns = vec![
+        call("task__http_get", json!({"url": "/api/release"})),
+        call("task__fs_read", json!({"path": "CHANGELOG.md"})),
+    ];
+    turns.extend(d16_rest());
+    let goal = Box::leak(D16_GOAL.to_string().into_boxed_str());
+    let (dir, r) = run_task(goal, D16_PLAN, "", turns, 2).await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    assert!(refusals(root, &r.conv).is_empty());
+    assert_eq!(ticked_steps(root), 5, "{}", plan_text(root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d16_plan_done_after_the_get_is_not_refused_for_a_write() {
+    // d16 s0/s2: the model called plan.done right after the GET. Step 1 is a read, so it is
+    // ticked; any later refusal is about the next step, never "no write names /api/release".
+    let mut turns = vec![
+        call("task__http_get", json!({"url": "/api/release"})),
+        call(
+            "plan__done",
+            json!({"checked": "GET /api/release returned 1.4.0"}),
+        ),
+        call("task__fs_read", json!({"path": "CHANGELOG.md"})),
+    ];
+    turns.extend(d16_rest());
+    let goal = Box::leak(D16_GOAL.to_string().into_boxed_str());
+    let (dir, r) = run_task(goal, D16_PLAN, "", turns, 2).await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    for n in refusals(root, &r.conv) {
+        assert!(!n.contains("/api/release"), "{n}");
+    }
+    assert_eq!(ticked_steps(root), 5, "{}", plan_text(root));
+}
+
+const D03_GOAL: &str = "In data.db, the table sales has columns region, month (1 to 12) and amount. Find the region with the highest total amount in Q1 (months 1 to 3). Get its manager with GET /api/managers?region=<region>, then POST /api/notify with body {\"to\": <manager email>, \"region\": <region>, \"total\": <its Q1 total>}.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d03_a_get_step_that_ends_in_the_word_email_does_not_claim_the_post() {
+    // d03 s1/s2: "GET /api/managers?region=<region> to retrieve the manager email" was read as a
+    // write step ("email" is a write verb) with no target, so it took the POST /api/notify
+    // that belonged to the last step, and the last step was refused for ever.
+    let (dir, r) = run_task(
+        D03_GOAL,
+        "1. Query data.db for the region with the highest total amount in months 1 to 3 from the sales table\n2. GET /api/managers?region=<region> to retrieve the manager email\n3. POST /api/notify with body {\"to\": <manager email>, \"region\": <region>, \"total\": <its Q1 total>}",
+        "",
+        vec![
+            call("task__sql_query", json!({"sql": "SELECT region, SUM(amount) FROM sales WHERE month BETWEEN 1 AND 3 GROUP BY region ORDER BY 2 DESC LIMIT 1"})),
+            call("task__http_get", json!({"url": "/api/managers?region=south"})),
+            call("task__http_post", json!({"url": "/api/notify", "body": {"to": "sam@corp.test", "region": "south", "total": 385}})),
+        ],
+        2,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    assert!(refusals(root, &r.conv).is_empty());
+    assert_eq!(ticked_steps(root), 3, "{}", plan_text(root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d03_a_possessive_noun_is_not_a_write_verb() {
+    // d03 s1: "... to retrieve the manager's email" (and the planner's "highest_region" name).
+    let (dir, r) = run_task(
+        D03_GOAL,
+        "1. Query data.db table sales for region and amount where month is 1, 2, or 3\n2. Compute the total amount per region from the query results to find the highest\n3. GET /api/managers?region=<highest_region> to retrieve the manager's email\n4. POST /api/notify with body {\"to\": <manager_email>, \"region\": <highest_region>, \"total\": <computed_total>}",
+        "",
+        vec![
+            call("task__sql_query", json!({"sql": "SELECT region, amount FROM sales WHERE month IN (1, 2, 3)"})),
+            call("task__calc", json!({"expression": "200 + 90 + 95"})),
+            call("task__http_get", json!({"url": "/api/managers?region=south"})),
+            call("task__http_post", json!({"url": "/api/notify", "body": {"to": "sam@corp.test", "region": "south", "total": 385}})),
+        ],
+        2,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    assert_eq!(ticked_steps(root), 4, "{}", plan_text(root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d11_a_read_step_does_not_claim_the_write_that_follows_it() {
+    // d11 s2: the model wrote out/passwords.txt while the "compute" step was current; a step
+    // that only reads or thinks must not take that write (#9 fixed this; kept as a regression).
+    let (dir, r) = run_task(
+        "Write out/passwords.txt with 3 different passwords, one per line, that each follow every rule in docs/policy.md.",
+        "1. Read docs/policy.md\n2. Compute 3 different passwords using docs/policy.md rules\n3. Write out/passwords.txt with the 3 passwords",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "docs/policy.md"})),
+            call("task__fs_write", json!({"path": "out/passwords.txt", "content": "a\nb\nc"})),
+            call("plan__done", json!({"checked": "wrote out/passwords.txt"})),
+        ],
+        2,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    assert_eq!(ticked_steps(root), 3, "{}", plan_text(root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d13_a_list_of_nouns_after_update_is_not_a_table() {
+    // d13 s0: "Update imports, calls, and comments ..." made a table target "imports", which
+    // only a SQL write could satisfy; every plan.done was refused although all three files
+    // had been rewritten.
+    let (dir, r) = run_task(
+        "Rename the function calc_tax to compute_tax everywhere in src/, including imports, calls and comments. Change nothing else.",
+        "1. Read all files in src/ to locate references to calc_tax\n2. Rename the function calc_tax to compute_tax in each file found\n3. Update imports, calls, and comments to use compute_tax instead of calc_tax\n4. Write the updated content back to each modified file",
+        "",
+        vec![
+            call("task__fs_list", json!({"path": "src"})),
+            call("task__fs_read", json!({"path": "src/app.py"})),
+            call("task__fs_write", json!({"path": "src/util.py", "content": "x"})),
+            call("task__fs_write", json!({"path": "src/app.py", "content": "x"})),
+            call("plan__done", json!({"checked": "imports, calls and comments updated"})),
+            call("task__fs_write", json!({"path": "src/report.py", "content": "x"})),
+        ],
+        2,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    for n in refusals(root, &r.conv) {
+        assert!(!n.contains("imports"), "{n}");
+    }
+}
+
+const D18_GOAL: &str = "Three friends, Ana, Ben and Cy, each own exactly one board: a longboard, a fish or a shortboard. Ana does not own the longboard. Ben owns neither the fish nor the longboard. Who owns the fish? No tools are needed. End your reply with ANSWER: <name>.";
+const D18_PLAN: &str = "1. Deduce that Ben owns the shortboard because he does not own the fish or the longboard.\n2. Conclude that Ana must own the fish since she cannot own the longboard and Ben owns the shortboard.\n3. Write out/final_answer.txt with the name Ana as the owner of the fish.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d18_a_no_tool_task_is_finished_by_the_answer() {
+    // d18 s0: the planner invented a write to out/final_answer.txt for a task that says no
+    // tools are needed; the model answered, wrote final_answer.txt and was refused for ever.
+    // The answer finishes the run, and every step counts as done.
+    let (dir, r) = run_task(
+        D18_GOAL,
+        D18_PLAN,
+        "",
+        vec![
+            Turn::Text("Ben has the shortboard."),
+            Turn::Text("So Ana has the fish."),
+            Turn::Text("Ben has the shortboard, so Cy has the longboard and Ana has the fish.\nANSWER: Ana"),
+        ],
+        0,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    assert_eq!(ticked_steps(root), 3, "{}", plan_text(root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d18_plan_done_ticks_the_invented_write_step_on_a_no_tool_task() {
+    // The recorded model wrote final_answer.txt (not even the planned path) and called plan.done.
+    let (dir, r) = run_task(
+        D18_GOAL,
+        D18_PLAN,
+        "",
+        vec![
+            Turn::Text("Ben has the shortboard."),
+            Turn::Text("So Ana has the fish."),
+            call("plan__done", json!({"checked": "the answer is Ana"})),
+            Turn::Text("Ben has the shortboard, so Cy has the longboard and Ana has the fish.\nANSWER: Ana"),
+        ],
+        0,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    assert!(
+        refusals(root, &r.conv).is_empty(),
+        "{:?}",
+        refusals(root, &r.conv)
+    );
+}
+
+const D10_GOAL: &str = "Pick a cart from data/products.csv: exactly one product from each category, a total price of at most 50, every rating at least 4.0, and no two products from the same vendor. Write out/cart.json as a JSON list of the product names.";
+const D10_PLAN: &str = "1. Read data/products.csv to extract products by category, vendor, price, and rating\n2. Filter the list to select exactly one product per category where price is at most 50, rating is at least 4.0, and no two selected products share a vendor\n3. Write out/cart.json with the JSON list of the selected product names";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d10_a_write_to_the_wrong_path_stays_refused_and_the_refusal_says_how_to_fix_it() {
+    // d10 s1 (also d04 s0/s1, d06 s2): the model wrote cart.json, not the out/cart.json the
+    // step names. That must stay refused (integrity), but the refusal has to say which path
+    // would count and where the writes went, so the model can fix it in one call.
+    let (dir, r) = run_task(
+        D10_GOAL,
+        D10_PLAN,
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "data/products.csv"})),
+            call(
+                "task__fs_write",
+                json!({"path": "cart.json", "content": "[]"}),
+            ),
+            call("plan__done", json!({"checked": "cart.json written"})),
+            call(
+                "task__fs_write",
+                json!({"path": "out/cart.json", "content": "[]"}),
+            ),
+        ],
+        2,
+    )
+    .await;
+    let root = dir.path();
+    let n = refusals(root, &r.conv);
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert!(n[0].contains("out/cart.json"), "{}", n[0]);
+    assert!(
+        n[0].contains("cart.json") && n[0].contains("went to"),
+        "it names where the writes went: {}",
+        n[0]
+    );
+    assert!(
+        n[0].contains("exactly"),
+        "it says the path must be exact: {}",
+        n[0]
+    );
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(ticked_steps(root), 3, "{}", plan_text(root));
+}
+
+const D04_GOAL: &str = "Migrate config/app.ini to config/app.json following every rule in docs/MIGRATION.md. Write the result as one JSON object.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d04_the_same_refusal_over_and_over_ends_the_run_with_a_clear_status() {
+    // d04 s1: the model wrote config/app.json and called plan.done 15 times against a step
+    // that names out/config/app.json, until the 20-call budget ran out. The run now stops at
+    // the fourth identical refusal, with its own reason.
+    let mut turns = vec![
+        call("task__fs_read", json!({"path": "docs/MIGRATION.md"})),
+        call("task__fs_read", json!({"path": "config/app.ini"})),
+        call(
+            "task__fs_write",
+            json!({"path": "config/app.json", "content": "{}"}),
+        ),
+    ];
+    for _ in 0..15 {
+        turns.push(call(
+            "plan__done",
+            json!({"checked": "config/app.json was written"}),
+        ));
+    }
+    let (dir, r) = run_task(
+        D04_GOAL,
+        "1. Read docs/MIGRATION.md\n2. Read config/app.ini\n3. Write out/config/app.json with the migrated data",
+        "",
+        turns,
+        0,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(r.state, "error");
+    let e = r.error.clone().unwrap_or_default();
+    assert!(
+        e.contains("step 3") && e.contains("4 times"),
+        "a clear message: {e}"
+    );
+    let n = refusals(root, &r.conv);
+    assert_eq!(n.len(), 4, "stopped at the fourth refusal: {n:?}");
+    // 1 planning call + 3 calls + 4 refusals, not the whole budget.
+    assert_eq!(r.reqs.len(), 8, "{}", r.reqs.len());
+    let evs = trace(root, &r.conv);
+    let end = of_type(&evs, "run.end");
+    assert_eq!(end[0]["status"], "error");
+    assert_eq!(end[0]["reason"], "step_refused_repeatedly");
+    let plan = plan_text(root);
+    assert!(plan.contains("- [ ] Write out/config/app.json"), "{plan}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d06_refusals_with_reads_between_them_still_count() {
+    // d06 s2: after each refusal the model read the file back (and, once, rewrote it) and tried
+    // plan.done again. The reason does not change, so the count carries on.
+    let mut turns = vec![call("task__http_get", json!({"url": "/api/v1/rates"}))];
+    turns.push(call(
+        "task__http_get",
+        json!({"url": "/api/v2/rates?base=USD"}),
+    ));
+    turns.push(call(
+        "task__calc",
+        json!({"expression": "round(250 * 0.92, 2)"}),
+    ));
+    turns.push(call(
+        "task__fs_write",
+        json!({"path": "convert.json", "content": "{}"}),
+    ));
+    for _ in 0..6 {
+        turns.push(call(
+            "plan__done",
+            json!({"checked": "convert.json was written"}),
+        ));
+        turns.push(call("task__fs_read", json!({"path": "convert.json"})));
+    }
+    let (dir, r) = run_task(
+        "Using the exchange rates from GET /api/v1/rates, convert 250 USD to EUR and to JPY. Write out/convert.json as {\"EUR\": <amount>, \"JPY\": <amount>}, rounded to 2 decimals.",
+        "1. GET /api/v1/rates to fetch the current exchange rates\n2. Compute 250 USD converted to EUR and JPY using the retrieved rates, rounding each result to 2 decimals\n3. Write out/convert.json with the calculated EUR and JPY amounts",
+        r#"/api/v1/rates|{\"status\": 410, \"error\": \"Gone. This endpoint moved to /api/v2/rates?base=USD\"}"#,
+        turns,
+        0,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(r.state, "error");
+    assert_eq!(refusals(root, &r.conv).len(), 4, "{:?}", r.error);
+    let evs = trace(root, &r.conv);
+    assert_eq!(
+        of_type(&evs, "run.end")[0]["reason"],
+        "step_refused_repeatedly"
+    );
+    assert!(r.reqs.len() < 20, "{}", r.reqs.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_that_changes_does_not_trip_the_guard() {
+    // Each refusal here names a different place the writes went, so none repeats.
+    let mut turns = vec![call("task__fs_read", json!({"path": "data/products.csv"}))];
+    for i in 0..5 {
+        turns.push(call(
+            "task__fs_write",
+            json!({"path": format!("c{i}.json"), "content": "[]"}),
+        ));
+        turns.push(call("plan__done", json!({"checked": "written"})));
+    }
+    turns.push(call(
+        "task__fs_write",
+        json!({"path": "out/cart.json", "content": "[]"}),
+    ));
+    let (dir, r) = run_task(D10_GOAL, D10_PLAN, "", turns, 2).await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn integrity_still_holds_a_read_never_ticks_a_write_step_after_the_fix() {
+    // The write step is still a write: reading the file back does not tick it.
+    let (dir, r) = run_task(
+        D10_GOAL,
+        D10_PLAN,
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "data/products.csv"})),
+            call("task__fs_read", json!({"path": "out/cart.json"})),
+            call("plan__done", json!({"checked": "it is there"})),
+        ],
+        6,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(
+        plan_text(root).contains("- [ ] Write out/cart.json"),
+        "{}",
+        plan_text(root)
+    );
+}

@@ -15,6 +15,23 @@ pub const MAX_STEPS: usize = 8;
 pub const MAX_NUDGES: u32 = 4;
 /// Extra attempts for a tool call that failed with a transient error.
 pub const TOOL_RETRIES: u32 = 2;
+/// A step that plan.done refuses this many times in a row for the same reason ends the run
+/// (reason step_refused_repeatedly) instead of using up the model-call budget.
+pub const MAX_SAME_REFUSALS: u32 = 4;
+
+/// What to add to a plan.done refusal that has now happened n times in a row, so a model that
+/// keeps calling plan.done is told what to do instead, and then that the run will stop.
+pub fn refusal_advice(n: u32) -> String {
+    match n {
+        0 | 1 => String::new(),
+        n if n + 1 >= MAX_SAME_REFUSALS => format!(
+            " This is refusal {n} of {MAX_SAME_REFUSALS} for this step: if you cannot make that call, reply to the user without a tool and say why; one more refusal and the run stops."
+        ),
+        n => format!(
+            " This is refusal {n} of {MAX_SAME_REFUSALS} for this step. Do not call plan.done again until you have made that call."
+        ),
+    }
+}
 
 pub const DONE_TOOL: &str = "plan.done";
 pub const ADD_TOOL: &str = "plan.add";

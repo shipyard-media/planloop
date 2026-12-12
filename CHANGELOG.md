@@ -14,6 +14,24 @@ added when it is tagged.
   counts as landed, even when the server reported success (`isError: false`), so it cannot tick a
   write step.
 - A tool call that succeeded is never retried, whatever its result text says.
+- Step classification no longer turns a lookup into a write. A step that opens with GET, HEAD,
+  read, list, look up, find, check and the like is a read unless a later clause asks for a
+  change ("read the file, then update it"); a word inside a path or file name never counts as a
+  verb. "GET /api/release to get the next release details" and "GET /api/managers to retrieve the
+  manager email" used to need a write that names /api/release, or took the POST that belonged
+  to the last step, and plan.done was refused until the model ran out of calls.
+- "Update imports, calls, and comments" and "update the changelog" no longer name a SQL table.
+  "update X" and "into X" name a table only in a step that is about a database, and not for a
+  word that ends a list item or names a part of a program.
+- A request that says no tools are needed ("No tools are needed.", "without using tools")
+  ticks its steps on plan.done or the reply, including a made-up "write out/final_answer.txt"
+  step; a step that asks for the reply still needs the reply.
+- A refused plan.done says what would count (a write whose own path, url or table argument is
+  exactly the step's target) and where the model's writes went instead, and after a repeat says
+  what to do next.
+- A step refused for the same reason four times in a row ends the run with status `error` and
+  reason `step_refused_repeatedly`, instead of spending the whole model-call budget on
+  plan.done. Integrity is unchanged: a write to another path still does not tick the step.
 
 ## [0.1.0] - 2026-12-12
 

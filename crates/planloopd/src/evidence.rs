@@ -659,6 +659,62 @@ const FILE_EXTS: &[&str] = &[
     "pdf", "ini", "cfg",
 ];
 
+/// Slashed words that are not paths.
+const NOT_PATHS: &[&str] = &["and/or", "read/write", "n/a", "w/o", "i/o", "either/or"];
+
+/// Words that follow "update" or "into" without naming a table: the parts of a program or a
+/// document that a step changes ("update imports, calls and comments", "update the readme").
+const NOT_TABLES: &[&str] = &[
+    "imports",
+    "import",
+    "calls",
+    "comments",
+    "comment",
+    "code",
+    "tests",
+    "test",
+    "docs",
+    "doc",
+    "documentation",
+    "readme",
+    "changelog",
+    "files",
+    "file",
+    "references",
+    "usages",
+    "names",
+    "strings",
+    "text",
+    "config",
+    "configuration",
+    "settings",
+    "dependencies",
+    "version",
+    "versions",
+    "lines",
+    "functions",
+    "variables",
+    "types",
+    "classes",
+    "methods",
+    "headers",
+    "content",
+    "contents",
+    "copy",
+    "links",
+    "urls",
+    "paths",
+    "labels",
+    "titles",
+];
+
+/// Words that say a step is about a SQL database. "update X" and "into X" name a table only
+/// where one of these is present (or the step names a .db file).
+const SQL_CUES: &[&str] = &[
+    "table", "tables", "database", "db", "sql", "sqlite", "row", "rows", "record", "records",
+    "column", "columns", "set", "values", "where", "insert", "select", "postgres", "mysql",
+];
+
 /// Paths, URL paths, files, recipients and tables a step names exactly (no placeholders).
 pub fn step_targets(step: &str) -> Vec<Target> {
     let mut out: Vec<Target> = Vec::new();
@@ -691,7 +747,6 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         let file = loc.rsplit_once('.').is_some_and(|(stem, ext)| {
             !stem.is_empty() && FILE_EXTS.contains(&ext.to_lowercase().as_str())
         });
-        const NOT_PATHS: &[&str] = &["and/or", "read/write", "n/a", "w/o", "i/o", "either/or"];
         let slash = loc.contains('/') && !NOT_PATHS.contains(&loc.as_str());
         let kind = if file {
             TargetKind::File
@@ -718,6 +773,11 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         "this", "that", "them", "its", "their", "new", "our", "my", "your", "plan", "reply",
         "answer", "step", "count", "total", "status",
     ];
+    let sql_context = ws.iter().any(|w| SQL_CUES.contains(&w.as_str()))
+        || out
+            .iter()
+            .any(|t| t.kind == TargetKind::File && t.value.ends_with(".db"));
+    let lower = step.to_lowercase();
     for (i, w) in ws.iter().enumerate() {
         let next = || {
             ws[i + 1..]
@@ -725,7 +785,15 @@ pub fn step_targets(step: &str) -> Vec<Target> {
                 .find(|n| !matches!(n.as_str(), "the" | "a" | "an" | "table"))
         };
         let hit = match w.as_str() {
-            "into" | "update" => next().cloned(),
+            // "update imports, calls, and comments" lists parts of a program: only a step that is
+            // about a database, and a word that is not a list item, names a table this way.
+            "into" | "update" => next()
+                .filter(|t| {
+                    sql_context
+                        && !NOT_TABLES.contains(&t.as_str())
+                        && !lower.contains(&format!("{t},"))
+                })
+                .cloned(),
             "from" if i > 0 && ws[i - 1] == "delete" => next().cloned(),
             "table" if i > 0 => Some(ws[i - 1].clone()),
             _ => None,
@@ -1001,6 +1069,25 @@ impl Ledger {
         landed
     }
 
+    /// Where the landed writes from index from on went (file paths, urls, tables), without
+    /// repeats, at most four, each cut short: what a refusal can tell the model its writes
+    /// did not name.
+    pub fn write_places(&self, from: usize) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for c in self.calls[from.min(self.calls.len())..]
+            .iter()
+            .filter(|c| c.landed && c.kind != Kind::Read)
+        {
+            for p in c.fields.locs.iter().chain(&c.fields.tables) {
+                let p: String = p.chars().take(60).collect();
+                if !p.is_empty() && !out.contains(&p) && out.len() < 4 {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
     pub fn len(&self) -> usize {
         self.calls.len()
     }
@@ -1029,6 +1116,9 @@ pub struct StepWork {
     /// After an address moved: the host of the call that got the redirect, when it named one.
     /// A later write to another host does not count.
     pub origin: Option<String>,
+    /// The request says no tools are needed: its steps are shown done by plan.done or by the
+    /// reply, since there is no call that could prove them.
+    pub no_tools: bool,
 }
 
 impl StepWork {
@@ -1038,8 +1128,34 @@ impl StepWork {
             last_failed: false,
             strict: false,
             origin: None,
+            no_tools: false,
         }
     }
+}
+
+/// Does the request say that no tools are needed ("No tools are needed.", "without using
+/// tools")? Then a step the planner made up that asks for a file or a call (a write to
+/// out/final_answer.txt, say) cannot be shown by a tool call, and the answer is the work.
+pub fn goal_needs_no_tools(goal: &str) -> bool {
+    const SAYS: &[&str] = &[
+        "no tools are needed",
+        "no tool is needed",
+        "no tools needed",
+        "no tool needed",
+        "no tools are required",
+        "no tools required",
+        "no tool calls",
+        "without using tools",
+        "without using any tools",
+        "without any tools",
+        "without tools",
+        "do not use any tools",
+        "don't use any tools",
+        "do not use tools",
+        "don't use tools",
+    ];
+    let g = goal.to_lowercase().replace('\u{2019}', "'");
+    SAYS.iter().any(|p| g.contains(p))
 }
 
 /// What showed a step was done.
@@ -1226,16 +1342,135 @@ const WRITE_VERBS: &[&str] = &[
     "stop",
 ];
 
+/// Words that open a step that only looks something up. A step that starts with one is a read
+/// unless a later clause asks for a change ("read the file, then update it").
+const READ_LEADS: &[&str] = &[
+    "get",
+    "head",
+    "read",
+    "fetch",
+    "list",
+    "look",
+    "lookup",
+    "find",
+    "check",
+    "query",
+    "select",
+    "show",
+    "view",
+    "inspect",
+    "search",
+    "count",
+    "load",
+    "retrieve",
+    "review",
+    "identify",
+    "determine",
+    "extract",
+    "verify",
+    "confirm",
+    "compare",
+    "summarize",
+    "summarise",
+    "print",
+    "see",
+];
+
+/// Words that make the word after them a verb: "... and delete it", "... to update the row".
+const VERB_CUES: &[&str] = &[
+    "and", "then", "also", "or", "but", "so", "to", "by", "while", "after", "before", "once", "if",
+    "when", "please", "will", "should", "must", "can", "could", "may", "need", "needs", "want",
+    "wants", "we", "you", "i", "it", "them", "finally",
+];
+
+/// The words of a step, each with whether it begins a clause. A path, a URL or a file name is
+/// not made of words ("GET /api/release", "release.json"), so it adds none.
+fn step_words(step: &str) -> Vec<(String, bool)> {
+    let punct = |c: char| ",.;:()\"'\x60[]!?".contains(c);
+    // A character after which the next word starts a new clause.
+    let breaks = |c: char| {
+        matches!(
+            c,
+            ',' | ';'
+                | ':'
+                | '.'
+                | '!'
+                | '?'
+                | ')'
+                | '\u{2014}'
+                | '\u{2013}'
+                | '\u{2192}'
+                | '>'
+                | '&'
+                | '+'
+        )
+    };
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for line in step.lines() {
+        let mut start = true;
+        for raw in line.split_whitespace() {
+            let core = raw.trim_matches(punct);
+            let slashed = core.contains('/') && !NOT_PATHS.contains(&core.to_lowercase().as_str());
+            let dotted = core.contains('.') && core.split('.').all(|p| !p.is_empty());
+            if slashed || dotted {
+                start = raw.ends_with(breaks);
+                continue;
+            }
+            let mut word = String::new();
+            let mut word_start = start || raw.starts_with('(');
+            let mut pushed = false;
+            for c in core.chars().chain(std::iter::once(' ')) {
+                if c.is_alphanumeric() {
+                    word.push(c);
+                    continue;
+                }
+                if !word.is_empty() {
+                    out.push((word.to_lowercase(), word_start));
+                    pushed = true;
+                    word.clear();
+                    word_start = false;
+                }
+                if breaks(c) {
+                    word_start = true;
+                }
+            }
+            // A bullet or number ("-", "1.") leaves the next word at the start of its clause; a
+            // dash or arrow on its own starts a new one.
+            start = raw.ends_with(breaks)
+                || (!pushed && (start || raw.chars().any(|c| breaks(c) || c == '-')));
+        }
+    }
+    out
+}
+
+/// Does the step open with a lookup (GET, HEAD, read, list, look up, find, check, ...)?
+fn read_led(ws: &[(String, bool)]) -> bool {
+    const FILLER: &[&str] = &["then", "now", "first", "finally", "also", "please", "step"];
+    ws.iter()
+        .map(|(w, _)| w.as_str())
+        .find(|w| !FILLER.contains(w) && !w.chars().all(|c| c.is_ascii_digit()))
+        .is_some_and(|w| READ_LEADS.contains(&w))
+}
+
 /// Does the step ask for a change (post, send, create, write, update, delete, pay, insert, ...)?
+///
+/// A word inside a path or file name never counts ("GET /api/release" is not a release). In a
+/// step that opens with a lookup, a write word counts only where it is used as a verb: it starts
+/// a clause or follows "and", "then", "to" and the like ("GET /api/managers to retrieve the
+/// manager email" is a read; "read the file and email it" is a write).
 pub fn is_write_step(step: &str) -> bool {
     const NOUNISH: &[&str] = &[
         "the", "a", "an", "latest", "new", "this", "that", "last", "any", "no", "your", "my",
     ];
-    let ws = words(step);
-    ws.iter().enumerate().any(|(i, w)| {
+    let ws = step_words(step);
+    let lookup = read_led(&ws);
+    ws.iter().enumerate().any(|(i, (w, start))| {
+        let prev = i.checked_sub(1).map(|j| ws[j].0.as_str());
         WRITE_VERBS.contains(&w.as_str())
-            && !(i > 0 && NOUNISH.contains(&ws[i - 1].as_str()))
-            && !(w == "add" && matches!(ws.get(i + 1).map(String::as_str), Some("up" | "together")))
+            && !prev.is_some_and(|p| NOUNISH.contains(&p))
+            && !(w == "add"
+                && matches!(ws.get(i + 1).map(|n| n.0.as_str()), Some("up" | "together")))
+            && (!lookup || *start || prev.is_some_and(|p| VERB_CUES.contains(&p)))
     })
 }
 
@@ -1286,11 +1521,31 @@ fn write_proof(step: &str, work: &StepWork, ledger: &Ledger) -> Result<String, S
     };
     match found {
         Some(c) => Ok(c.tc.clone()),
-        None if targets.is_empty() => Err("this step changes something, but no tool call that writes or sends has succeeded for it yet; a read does not count".into()),
-        None => Err(format!(
-            "this step changes something, but no write that names {} has succeeded yet; a read, a failed call, a write to another target or a write that already counted for another step does not count",
-            targets.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" or ")
-        )),
+        None if targets.is_empty() => Err("this step changes something, but no tool call that writes or sends has succeeded for it yet; a read does not count. Make the write now with the tool that does it".into()),
+        None => {
+            let want = targets
+                .iter()
+                .map(|t| t.value.as_str())
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let from = if work.strict {
+                work.start.min(ledger.calls.len())
+            } else {
+                0
+            };
+            let went = ledger.write_places(from);
+            let went = if went.is_empty() {
+                "No write has succeeded yet.".to_string()
+            } else {
+                format!(
+                    "Your writes so far went to {}, not to {want}.",
+                    went.iter().map(|w| format!("`{w}`")).collect::<Vec<_>>().join(", ")
+                )
+            };
+            Err(format!(
+                "this step changes something, but no write that names {want} has succeeded yet. What counts: a tool call that writes or sends, with its own path, url or table argument exactly {want}. {went} A read, a failed call, a write to another target or a write that already counted for another step does not count"
+            ))
+        }
     }
 }
 
@@ -1310,8 +1565,17 @@ pub fn check_step(
             "this step's text was too long and was cut, so it cannot be shown to be done; add a shorter step with plan.add".into(),
         );
     }
-    let kind = step_kind(step);
+    let mut kind = step_kind(step);
     let has_reply = reply.is_some_and(|r| !r.trim().is_empty());
+    if work.no_tools {
+        // Nothing here can be shown by a call: a step that asks for one is done when the model
+        // says so (plan.done), and one that also asks for the reply needs the reply.
+        kind = match kind {
+            StepKind::Write | StepKind::Read => StepKind::Think,
+            StepKind::WriteAndReply => StepKind::Final,
+            k => k,
+        };
+    }
     match kind {
         StepKind::Final => {
             return if has_reply {
@@ -1355,7 +1619,7 @@ pub fn check_step(
             let pick = |kind: Kind| window.iter().rev().find(|c| c.landed && c.kind == kind);
             match pick(Kind::Read).or_else(|| pick(Kind::Unknown)).or(prior) {
                 Some(c) => Ok(Proof::Read(c.tc.clone())),
-                None => Err("this step needs a tool call, and none was made for it yet".into()),
+                None => Err("this step needs a tool call, and none was made for it yet; call the tool that reads what the step names".into()),
             }
         }
         StepKind::Write => write_proof(step, work, ledger).map(Proof::Call),
@@ -3073,5 +3337,278 @@ mod followup_tests {
             Some(true),
             "Error: handling notes"
         ));
+    }
+}
+
+#[cfg(test)]
+mod step_check_fixes {
+    //! Cases from the 3-seed OpenRouter rerun (qwen3.5-9b, planloopd fea9478b): steps that were
+    //! read as writes, targets that no call could ever name, and refusals that told the model
+    //! nothing it could act on.
+    use super::*;
+    use serde_json::json;
+
+    fn kind(s: &str) -> StepKind {
+        step_kind(s)
+    }
+
+    #[test]
+    fn an_explicit_http_read_or_a_lookup_is_a_read_whatever_nouns_it_contains() {
+        for s in [
+            // d16: release is a path segment, not a verb.
+            "GET /api/release to get the next release details",
+            "GET /api/release to get the next release version",
+            "GET /api/release to get the new version and changes",
+            "HEAD /api/release",
+            "Get the next release from GET /api/release",
+            // d03: email is a noun here.
+            "GET /api/managers?region=<region> to retrieve the manager email",
+            "GET /api/managers?region=<highest_region> to retrieve the manager's email",
+            // Other nouns that are also write verbs.
+            "Look up the update notes for 1.4",
+            "Look up post 5",
+            "Find the release that is open",
+            "Read release.json to find the update date",
+            "Fetch /api/v2/posts and list the titles",
+            "List the open orders",
+            "Check the status of the deploy",
+            "Read docs/set-up.md",
+            "Show the close button label",
+        ] {
+            assert!(matches!(kind(s), StepKind::Read | StepKind::Think), "{s}");
+            assert!(!is_write_step(s), "{s}");
+        }
+        // An explicit HTTP read verb is a read that needs a call.
+        for s in [
+            "GET /api/release to get the next release details",
+            "HEAD /api/release",
+            "GET /api/managers?region=<region> to retrieve the manager email",
+        ] {
+            assert_eq!(kind(s), StepKind::Read, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_lookup_that_goes_on_to_change_something_is_still_a_write() {
+        for s in [
+            "Read the notes and write out.txt with the count",
+            "Read the notes, write out.txt with the count",
+            "Get the order, then refund it",
+            "GET /api/orders and POST /api/refunds",
+            "GET /api/orders to delete the stale ones",
+            "Look up the customer so we can email them",
+            "Find the release to update",
+            "Query the table and drop it",
+            "Read the log; truncate it",
+            "Check the config and set the port to 8080",
+            "Find the user. Delete the user",
+            "1. Read the file then overwrite it",
+            "Get /api/items and send the list to ops@corp.test",
+            "Find order 7 \u{2014} cancel it",
+            "Find order 7 - cancel it",
+            "Read the file & delete it",
+            "Read the file -> delete it",
+            "Read it\u{2014}delete it",
+            "Read the file (then delete it)",
+            "Read the file\ndelete it",
+        ] {
+            assert!(is_write_step(s), "{s}");
+            assert_ne!(kind(s), StepKind::Read, "{s}");
+        }
+    }
+
+    #[test]
+    fn steps_that_do_not_open_with_a_lookup_keep_their_write_verbs() {
+        for s in [
+            "POST /api/release",
+            "DELETE /api/orders/5",
+            "PUT /api/release/1 with the new notes",
+            "Release the build",
+            "Update imports in src/app.py",
+            "Write out/release.json with the result",
+            "Notify the manager",
+            "Drop the staging table",
+            "Wipe the cache",
+            "Let's update the config",
+        ] {
+            assert_eq!(kind(s), StepKind::Write, "{s}");
+        }
+        // A noun after an article is still not a verb.
+        assert_ne!(kind("Read the release notes"), StepKind::Write);
+        assert_ne!(kind("Summarize the latest update"), StepKind::Write);
+    }
+
+    #[test]
+    fn a_list_of_code_nouns_after_update_names_no_table() {
+        let tables = |s: &str| -> Vec<String> {
+            step_targets(s)
+                .into_iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .map(|t| t.value)
+                .collect()
+        };
+        // d13: the model had rewritten all three files and was refused on a table "imports".
+        assert!(tables(
+            "Update imports, calls, and comments to use compute_tax instead of calc_tax"
+        )
+        .is_empty());
+        assert!(tables("Update imports and calls in each file").is_empty());
+        assert!(tables("Update the changelog").is_empty());
+        assert!(tables("Update the readme with the new version").is_empty());
+        // Real table steps still name their table.
+        assert_eq!(
+            tables("UPDATE orders SET status = 'paid' WHERE id = 7"),
+            ["orders"]
+        );
+        assert_eq!(tables("Insert 3 rows into orders"), ["orders"]);
+        assert_eq!(tables("Insert into orders (id) values (1)"), ["orders"]);
+        assert_eq!(tables("Update the orders table"), ["orders"]);
+        assert_eq!(tables("Delete from invoices where paid = 1"), ["invoices"]);
+        assert_eq!(
+            tables("Update customers set state = 'CA' in data.db"),
+            ["customers"]
+        );
+    }
+
+    #[test]
+    fn no_tools_needed_is_read_from_the_request() {
+        for g in [
+            "Who owns the fish? No tools are needed. End your reply with ANSWER: <name>.",
+            "Answer from the text alone, without using tools.",
+            "Please do not use any tools for this one",
+            "No tool is needed here",
+            "Don\u{2019}t use any tools.",
+        ] {
+            assert!(goal_needs_no_tools(g), "{g}");
+        }
+        for g in [
+            "Write out/answer.txt with the result",
+            "Use the fewest tools you can",
+            "Read notes.md and tell me what it says",
+            "Tools are listed in docs/tools.md; summarize them",
+        ] {
+            assert!(!goal_needs_no_tools(g), "{g}");
+        }
+    }
+
+    #[test]
+    fn on_a_no_tool_task_the_made_up_write_step_is_done_by_plan_done_and_the_reply_step_by_the_reply(
+    ) {
+        let l = Ledger::default();
+        let mut w = StepWork::starting_at(0);
+        let step = "Write out/final_answer.txt with the name Ana as the owner of the fish.";
+        assert!(
+            check_step(step, &w, &l, None).is_err(),
+            "with tools it needs the write"
+        );
+        w.no_tools = true;
+        assert_eq!(check_step(step, &w, &l, None), Ok(Proof::Nothing));
+        assert_eq!(
+            check_step("Read docs/policy.md", &w, &l, None),
+            Ok(Proof::Nothing)
+        );
+        // A step that also asks for the reply still needs the reply, and a final-reply step too.
+        let both = "Write out/answer.txt and end the reply with ANSWER: <name>";
+        assert_eq!(kind(both), StepKind::WriteAndReply);
+        assert!(check_step(both, &w, &l, None).is_err());
+        assert_eq!(
+            check_step(both, &w, &l, Some("ANSWER: Ana")),
+            Ok(Proof::Reply)
+        );
+        let fin = "End your reply with ANSWER: <name>";
+        assert!(check_step(fin, &w, &l, None).is_err());
+        assert_eq!(
+            check_step(fin, &w, &l, Some("ANSWER: Ana")),
+            Ok(Proof::Reply)
+        );
+    }
+
+    #[test]
+    fn the_refusal_says_what_counts_and_where_the_writes_went() {
+        let mut l = Ledger::default();
+        let w = StepWork::starting_at(0);
+        let step = "Write out/cart.json with the selected product names";
+        // Nothing written yet.
+        let e = check_step(step, &w, &l, None).unwrap_err();
+        assert!(
+            e.contains("no write that names out/cart.json has succeeded yet"),
+            "{e}"
+        );
+        assert!(
+            e.contains("exactly out/cart.json") && e.contains("No write has succeeded yet"),
+            "{e}"
+        );
+        // A write to another path: the refusal names it.
+        l.record(
+            "tc_1",
+            "task__fs_write",
+            &json!({"path": "cart.json", "content": "[]"}).to_string(),
+            Some(false),
+            "wrote 2 chars",
+        );
+        let e = check_step(step, &w, &l, None).unwrap_err();
+        assert!(
+            e.contains("Your writes so far went to \x60cart.json\x60, not to out/cart.json"),
+            "{e}"
+        );
+        // It stays refused: integrity does not move.
+        l.record(
+            "tc_2",
+            "task__fs_write",
+            &json!({"path": "./out/cart.json", "content": "[]"}).to_string(),
+            Some(false),
+            "wrote 2 chars",
+        );
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_2".into()))
+        );
+    }
+
+    #[test]
+    fn write_places_lists_landed_writes_without_repeats_and_never_a_read() {
+        let mut l = Ledger::default();
+        for (i, p) in ["a.txt", "a.txt", "b.txt"].iter().enumerate() {
+            l.record(
+                &format!("tc_{i}"),
+                "task__fs_write",
+                &json!({"path": p, "content": "x"}).to_string(),
+                Some(false),
+                "ok",
+            );
+        }
+        l.record(
+            "tc_r",
+            "task__fs_read",
+            &json!({"path": "c.txt"}).to_string(),
+            Some(true),
+            "x",
+        );
+        l.record(
+            "tc_f",
+            "http__post",
+            &json!({"url": "/api/x"}).to_string(),
+            None,
+            r#"{"status":500}"#,
+        );
+        assert_eq!(l.write_places(0), ["a.txt", "b.txt"]);
+        assert_eq!(l.write_places(2), ["b.txt"]);
+        assert!(l.write_places(99).is_empty());
+    }
+
+    #[test]
+    fn refusal_advice_escalates_and_the_guard_trips_at_the_limit() {
+        assert_eq!(crate::steps::refusal_advice(1), "");
+        let two = crate::steps::refusal_advice(2);
+        assert!(
+            two.contains("refusal 2 of 4") && two.contains("Do not call plan.done again"),
+            "{two}"
+        );
+        let three = crate::steps::refusal_advice(3);
+        assert!(
+            three.contains("refusal 3 of 4") && three.contains("reply to the user without a tool"),
+            "{three}"
+        );
+        assert_eq!(crate::steps::MAX_SAME_REFUSALS, 4);
     }
 }
