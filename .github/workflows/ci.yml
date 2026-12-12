@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        # The opt-in tests (musterbook_copies_match, exeat_real) are #[ignore]d and show as ignored.
+        run: cargo test --workspace
+
+  # TODO: once exeat PR #6 lands, add a job that checks out exeat at a pinned commit,
+  # builds its planloop_e2e rig (cargo build --release -p exeat-daemon --example planloop_e2e),
+  # and runs the real-egress test:
+  #   EXEAT_E2E_RIG=<exeat>/target/release/examples/planloop_e2e \
+  #     cargo test -p planloopd --test exeat_real -- --ignored
+  # A similar opt-in job could run the Musterbook schema-drift check:
+  #   MUSTERBOOK_DIR=<musterbook> cargo test -p planloop-contract --test musterbook_shared -- --ignored
