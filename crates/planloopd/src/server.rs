@@ -63,22 +63,93 @@ fn bind_0600(sock: &std::path::Path) -> std::io::Result<UnixListener> {
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn bind_via_private_dir(sock: &std::path::Path) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::DirBuilderExt;
-    let parent = sock.parent().unwrap_or(std::path::Path::new("."));
-    // Short on purpose: ".bXXXXXXXX/s" is no longer than "planloop.sock", so the temporary
-    // path stays under the 104-byte sun_path limit that serve() already checked for `sock`.
+    let parent = sock.parent().filter(|p| !p.as_os_str().is_empty());
+    let parent = parent.unwrap_or(std::path::Path::new("."));
+    remove_leftover_bind_dirs(parent);
+    // The temporary socket is "<parent>/.bXXXX/s": ".bXXXX/s" is 8 bytes, so the temporary
+    // path is len(parent) + 9 bytes (or 9 bytes for a bare file name). serve() only checked
+    // the socket path against the 104-byte sun_path limit, so a short socket file name in a
+    // long directory can leave the temporary path too long. There is no fallback that binds
+    // outside the private 0700 directory; fail with a clear error instead.
     let id = ulid::Ulid::new().to_string();
-    let dir = parent.join(format!(".b{}", &id[id.len() - 8..]));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let dir = parent.join(format!(".b{}", &id[id.len() - 4..]));
     let tmp = dir.join("s");
+    if tmp.as_os_str().len() >= 104 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "temporary bind path {} is too long for a Unix socket ({} bytes, limit 103); use a shorter socket directory or a socket file name of at least 8 bytes, e.g. PLANLOOP_SOCKET=<shorter dir>/planloop.sock",
+                tmp.display(),
+                tmp.as_os_str().len()
+            ),
+        ));
+    }
+    // create (not create_all) fails if the directory exists, so this process owns it.
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let mut bound_tmp = false;
     let result = (|| {
         let listener = UnixListener::bind(&tmp)?;
+        bound_tmp = true;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&tmp, sock)?;
+        // hard_link fails with AlreadyExists if the socket path exists, so a socket another
+        // daemon created meanwhile is never replaced (rename would replace it).
+        std::fs::hard_link(&tmp, sock)?;
         Ok(listener)
     })();
-    let _ = std::fs::remove_file(&tmp);
+    // Only remove what this call created: the temporary socket if our bind made it, and our
+    // own directory if it is empty.
+    if bound_tmp {
+        let _ = std::fs::remove_file(&tmp);
+    }
     let _ = std::fs::remove_dir(&dir);
     result
+}
+
+/// Crockford base32, uppercase, as ULID strings use it.
+fn is_crockford_upper(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|c| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&c))
+}
+
+/// Removes bind directories left by a crash between bind and cleanup: ".b" plus exactly 4
+/// uppercase Crockford base32 characters (or 8, from 0.1.0 builds). Only a directory whose
+/// "s" is a socket that refuses connections is removed; a missing "s" may be a bind that has
+/// created its directory but not yet bound, so it is kept. Anything that disappears while
+/// another daemon cleans up at the same time (ENOENT) is ignored.
+fn remove_leftover_bind_dirs(parent: &std::path::Path) {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(".b")) else {
+            continue;
+        };
+        if !((rest.len() == 4 || rest.len() == 8) && is_crockford_upper(rest)) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        let tmp = dir.join("s");
+        match std::fs::symlink_metadata(&tmp) {
+            Ok(m) if m.file_type().is_socket() => {}
+            _ => continue,
+        }
+        match std::os::unix::net::UnixStream::connect(&tmp) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+            _ => continue,
+        }
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => continue,
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
 
 use crate::engine::{ApiError, Engine};
@@ -373,6 +444,16 @@ pub async fn serve(
 #[cfg(test)]
 mod bind_tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
 
     #[tokio::test]
     async fn private_dir_bind_is_0600_and_connectable() {
@@ -382,7 +463,155 @@ mod bind_tests {
         let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
-        let left: Vec<_> = std::fs::read_dir(d.path()).unwrap().collect();
-        assert_eq!(left.len(), 1, "temporary bind directory left behind");
+        assert_eq!(
+            names(d.path()),
+            ["p.sock"],
+            "temporary bind files left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn short_socket_names_do_not_touch_other_files() {
+        // Regression: the removed sibling temp file collided with existing files and deleted them.
+        for name in ["s", "xy"] {
+            let d = tempfile::tempdir().unwrap();
+            let mut preexisting = Vec::new();
+            for c in "0123456789ABCDEFGHJKMNPQRSTVWXYZ".chars() {
+                let p = d.path().join(format!(".{c}"));
+                std::fs::write(&p, "keep").unwrap();
+                preexisting.push(p);
+            }
+            for n in [".a", ".b", ".0", ".Z"] {
+                std::fs::write(d.path().join(n), "keep").unwrap();
+            }
+            let before = names(d.path());
+            let sock = d.path().join(name);
+            let bound = super::bind_via_private_dir(&sock);
+            for p in &preexisting {
+                assert!(p.exists(), "{name}: {} was deleted", p.display());
+            }
+            // Either it bound inside a private dir, or it failed; never a sibling file.
+            if bound.is_ok() {
+                assert!(
+                    std::os::unix::net::UnixStream::connect(&sock).is_ok(),
+                    "{name}"
+                );
+            }
+            let mut expect = before.clone();
+            if sock.exists() {
+                expect.push(name.to_string());
+                expect.sort();
+            }
+            assert_eq!(names(d.path()), expect, "{name}: directory changed");
+        }
+    }
+
+    #[tokio::test]
+    async fn too_long_temporary_path_fails_clearly() {
+        let d = tempfile::tempdir().unwrap();
+        // Make the parent long enough that "<parent>/.bXXXX/s" passes 103 bytes while a
+        // one-byte socket name stays under the limit.
+        let mut parent = d.path().to_path_buf();
+        while parent.as_os_str().len() + 11 <= 100 {
+            parent = parent.join("dddddddddd");
+        }
+        let pad = 98usize.saturating_sub(parent.as_os_str().len());
+        if pad > 0 {
+            parent = parent.join("d".repeat(pad));
+        }
+        std::fs::create_dir_all(&parent).unwrap();
+        let sock = parent.join("s");
+        assert!(sock.as_os_str().len() < 104);
+        assert!(parent.join(".bXXXX/s").as_os_str().len() >= 104);
+        std::fs::write(parent.join(".A"), "keep").unwrap();
+        let before = names(&parent);
+        let err = super::bind_via_private_dir(&sock).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("too long"), "{err}");
+        assert_eq!(names(&parent), before, "directory changed");
+    }
+
+    #[tokio::test]
+    async fn existing_socket_is_not_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("p.sock");
+        let first = UnixListener::bind(&sock).unwrap();
+        let err = super::bind_via_private_dir(&sock).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        // The first listener's socket is still the one at the socket path.
+        let client = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        first.set_nonblocking(true).unwrap();
+        assert!(first.accept().is_ok(), "original socket was replaced");
+        drop(client);
+        assert_eq!(
+            names(d.path()),
+            ["p.sock"],
+            "temporary bind files left behind"
+        );
+    }
+
+    fn dead_socket(path: &std::path::Path) {
+        drop(UnixListener::bind(path).unwrap());
+    }
+
+    #[tokio::test]
+    async fn leftover_bind_dir_from_a_crash_is_removed() {
+        let d = tempfile::tempdir().unwrap();
+        // Crashed after bind: a dead socket inside .bXXXX.
+        let dead = d.path().join(".bDEAD");
+        std::fs::create_dir(&dead).unwrap();
+        dead_socket(&dead.join("s"));
+        // 0.1.0 used 8 characters.
+        let old = d.path().join(".b0DSTY1EZ");
+        std::fs::create_dir(&old).unwrap();
+        dead_socket(&old.join("s"));
+        // A bind in progress elsewhere: its socket still accepts connections, so keep it.
+        let live = d.path().join(".b11VE");
+        std::fs::create_dir(&live).unwrap();
+        let _live_listener = UnixListener::bind(live.join("s")).unwrap();
+        // Empty: may be a bind that has not bound yet, so keep it.
+        std::fs::create_dir(d.path().join(".bEMPT")).unwrap();
+        // Not our format: lowercase, non-Crockford letters, wrong length, a plain file.
+        for n in ["._dead", ".blo12", ".buuuu", ".bXY", ".bABCDE"] {
+            std::fs::create_dir(d.path().join(n)).unwrap();
+            dead_socket(&d.path().join(n).join("s"));
+        }
+        std::fs::write(d.path().join(".bF11E"), "x").unwrap();
+        // Our format, but "s" is a regular file: keep both.
+        std::fs::create_dir(d.path().join(".bREGF")).unwrap();
+        std::fs::write(d.path().join(".bREGF/s"), "x").unwrap();
+
+        let sock = d.path().join("p.sock");
+        let _l = super::bind_via_private_dir(&sock).unwrap();
+        assert!(!dead.exists(), "dead leftover kept");
+        assert!(!old.exists(), "0.1.0 leftover kept");
+        assert!(live.join("s").exists(), "in-progress bind removed");
+        assert!(d.path().join(".bEMPT").exists(), "empty dir removed");
+        for n in ["._dead", ".blo12", ".buuuu", ".bXY", ".bABCDE"] {
+            assert!(d.path().join(n).join("s").exists(), "{n} removed");
+        }
+        assert!(d.path().join(".bF11E").exists());
+        assert!(d.path().join(".bREGF/s").exists(), "regular file s removed");
+    }
+
+    #[tokio::test]
+    async fn concurrent_cleanup_is_harmless() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            let dir = d.path().join(format!(".b{:04}", i));
+            std::fs::create_dir(&dir).unwrap();
+            dead_socket(&dir.join("s"));
+        }
+        let parent = d.path().to_path_buf();
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let p = parent.clone();
+                std::thread::spawn(move || super::remove_leftover_bind_dirs(&p))
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(names(d.path()).is_empty(), "{:?}", names(d.path()));
     }
 }
