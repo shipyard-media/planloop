@@ -20,11 +20,15 @@ id = "generic-api-key"
   paths = ['''(^|/)contract/fixtures/secrets/cases\.json$''', '''(^|/)crates/planloop-contract/src/secrets\.rs$''', '''(^|/)crates/skipper-contract/src/secrets\.rs$''']
 
 # contract/fixtures/trace-replay/invalid/secret-in-args.jsonl holds an obviously fake
-# Anthropic-style test key (sk-ant-api99-..., repeated letters) that the trace replay
-# validator must reject. Allow-list that path for the Anthropic rule only.
+# Anthropic-style test key (sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345) that the trace
+# replay validator must reject. gitleaks 8.21.2 reports it as curl-auth-header. Allow-list
+# only that exact value in that file, so any other key there is still reported.
 [[rules]]
-id = "anthropic-api-key"
+id = "curl-auth-header"
 
   [[rules.allowlists]]
   description = "fake test key in the trace replay fixture"
+  condition = "AND"
+  regexTarget = "secret"
+  regexes = ['''^sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345$''']
   paths = ['''(^|/)contract/fixtures/trace-replay/invalid/secret-in-args\.jsonl$''']

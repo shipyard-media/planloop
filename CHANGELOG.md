@@ -11,13 +11,16 @@ added when it is tagged.
 ### Changed
 
 - macOS socket bind: the socket is linked into place with `hard_link` instead of `rename`, so a
-  socket another daemon created meanwhile is never replaced. A socket file name shorter than 3
-  bytes now binds a short sibling temp file instead of relying on `.bXXXX/s` being shorter.
-  Leftover `.bXXXX` (and 0.1.0 `.bXXXXXXXX`) temp directories from a crash mid-bind are removed
-  on the next bind, unless their socket still accepts connections.
+  socket another daemon created meanwhile is never replaced. The temporary socket is bound in a
+  private 0700 directory `.bXXXX`. If that temporary path would exceed the Unix socket path
+  limit, binding fails with a clear error; nothing is bound outside the private directory, and
+  cleanup only removes what the bind itself created. Leftover `.bXXXX` (and 0.1.0
+  `.bXXXXXXXX`) directories from a crash mid-bind are removed on the next bind only when the
+  name matches that format exactly and the socket inside refuses connections.
 - `.gitleaks.toml`: allow-list the known invented `a8Fk…` test key at its old
-  `crates/skipper-contract/src/secrets.rs` path on the `v0.1` branch, and the trace replay
-  fixture `contract/fixtures/trace-replay/invalid/secret-in-args.jsonl` for the Anthropic rule.
+  `crates/skipper-contract/src/secrets.rs` path on the `v0.1` branch, and the exact fake
+  value in the trace replay fixture `contract/fixtures/trace-replay/invalid/secret-in-args.jsonl`
+  for the `curl-auth-header` rule (gitleaks 8.21.2).
 - CI: GitHub Actions pinned by commit SHA; `timeout-minutes: 30` on the exeat-e2e job.
 
 ## [0.1.0] - Unreleased
