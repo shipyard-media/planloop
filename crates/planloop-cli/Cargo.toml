@@ -3,6 +3,7 @@ name = "planloop-cli"
 description = "The `planloop` CLI (`planloop chat`, `planloop validate`, `planloop init`)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
