@@ -34,3 +34,44 @@ jobs:
   #     cargo test -p planloopd --test exeat_real -- --ignored
   # A similar opt-in job could run the Musterbook schema-drift check:
   #   MUSTERBOOK_DIR=<musterbook> cargo test -p planloop-contract --test musterbook_shared -- --ignored
+
+  exeat-e2e:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require the exeat deploy key
+        env:
+          EXEAT_DEPLOY_KEY: ${{ secrets.EXEAT_DEPLOY_KEY }}
+        run: |
+          if [ -z "$EXEAT_DEPLOY_KEY" ]; then
+            echo "::error::secret EXEAT_DEPLOY_KEY is not set; the exeat-e2e job cannot check out exeat"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check out exeat at the pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: shipyard-media/exeat
+          ref: 7792e656e0d66a513f7045d794758152909fbedf
+          path: exeat
+          ssh-key: ${{ secrets.EXEAT_DEPLOY_KEY }}
+      - name: Build the exeat planloop_e2e rig
+        working-directory: exeat
+        run: cargo build -p exeat-daemon --example planloop_e2e --features test-harness
+      - name: Write placeholder-only exeat policy and secrets
+        # exeat_real.rs writes its own copies into a throwaway HOME; these show the shape it
+        # expects and use placeholder values only, never real keys.
+        run: |
+          mkdir -p exeat-e2e-config
+          printf '%b' "version: 1\ndefault: deny\nclients:\n  planloopd:\n    providers: [anthropic, openai, xai]\n    models: [\"claude-*\", \"gpt-*\", \"grok-*\"]\nsecrets:\n  - id: openai\n    env: OPENAI_API_KEY\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.openai.com]\n    optional: true\n  - id: anthropic\n    env: ANTHROPIC_API_KEY\n    header: x-api-key\n    hosts: [api.anthropic.com]\n    optional: true\n  - id: xai\n    env: XAI_API_KEY\n    header: authorization\n    prefix: \"Bearer \"\n    hosts: [api.x.ai]\n    optional: true\n" > exeat-e2e-config/policy.yaml
+          printf '%b' "OPENAI_API_KEY=exeat-placeholder-openai\nANTHROPIC_API_KEY=exeat-placeholder-anthropic\nXAI_API_KEY=\n" > exeat-e2e-config/secrets.env
+          chmod 600 exeat-e2e-config/secrets.env
+
+      - name: Run the real-exeat egress test
+        run: |
+          rig="$PWD/exeat/target/debug/examples/planloop_e2e"
+          test -x "$rig" || { echo "::error::rig not built at $rig"; exit 1; }
+          EXEAT_E2E_RIG="$rig" cargo test -p planloopd --test exeat_real -- --ignored
