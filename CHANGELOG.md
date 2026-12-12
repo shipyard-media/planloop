@@ -46,6 +46,12 @@ The first release: three crates (`planloop-contract`, `planloopd`, `planloop-cli
 - Minimum Rust is 1.89 (was 1.88), which `rusqlite` 0.41 needs.
 - Time formatting uses `jiff` instead of `chrono`, which is unmaintained (RUSTSEC-2026-0543).
 
+### Fixed
+
+- macOS: `planloopd` no longer changes the process-wide umask to create its 0600 socket, which
+  could race files other threads were creating (it broke the e2e tests on macOS). It binds inside
+  a fresh 0700 directory and renames the socket into place. Linux keeps the thread-local umask.
+
 ### Security
 
 - `rusqlite` 0.41 bundles SQLite 3.54, which fixes RUSTSEC-2026-0459 (uninitialized page-cache

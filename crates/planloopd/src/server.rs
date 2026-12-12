@@ -64,7 +64,10 @@ fn bind_0600(sock: &std::path::Path) -> std::io::Result<UnixListener> {
 fn bind_via_private_dir(sock: &std::path::Path) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::DirBuilderExt;
     let parent = sock.parent().unwrap_or(std::path::Path::new("."));
-    let dir = parent.join(format!(".b{}-{}", std::process::id(), ulid::Ulid::new()));
+    // Short on purpose: ".bXXXXXXXX/s" is no longer than "planloop.sock", so the temporary
+    // path stays under the 104-byte sun_path limit that serve() already checked for `sock`.
+    let id = ulid::Ulid::new().to_string();
+    let dir = parent.join(format!(".b{}", &id[id.len() - 8..]));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let tmp = dir.join("s");
     let result = (|| {
