@@ -46,17 +46,36 @@ fn with_umask<T>(mask: libc::mode_t, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Runs `f` with the process umask set to `mask`, then restores the previous umask.
+/// Binds `sock` so it is 0600 from the start. On Linux: under umask 0177, thread-local (above).
+#[cfg(target_os = "linux")]
+fn bind_0600(sock: &std::path::Path) -> std::io::Result<UnixListener> {
+    with_umask(0o177, || UnixListener::bind(sock))
+}
+
+/// Binds `sock` so it is never reachable by other users. Elsewhere (macOS) umask is process-wide,
+/// and changing it would race files other threads create, so: bind inside a fresh 0700
+/// directory next to `sock`, chmod 0600, then rename the socket into place.
 #[cfg(not(target_os = "linux"))]
-fn with_umask<T>(mask: libc::mode_t, f: impl FnOnce() -> T) -> T {
-    // SAFETY: umask only changes this process's file-creation mask.
-    let old = unsafe { libc::umask(mask) };
-    let out = f();
-    // SAFETY: as above.
-    unsafe {
-        libc::umask(old);
-    }
-    out
+fn bind_0600(sock: &std::path::Path) -> std::io::Result<UnixListener> {
+    bind_via_private_dir(sock)
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn bind_via_private_dir(sock: &std::path::Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = sock.parent().unwrap_or(std::path::Path::new("."));
+    let dir = parent.join(format!(".b{}-{}", std::process::id(), ulid::Ulid::new()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let tmp = dir.join("s");
+    let result = (|| {
+        let listener = UnixListener::bind(&tmp)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp, sock)?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_dir(&dir);
+    result
 }
 
 use crate::engine::{ApiError, Engine};
@@ -326,10 +345,10 @@ pub async fn serve(
         std::fs::remove_file(&sock).map_err(|e| format!("remove stale {}: {e}", sock.display()))?;
     }
     let engine = Engine::open(paths.clone())?;
-    // Create the socket 0600 from the start: bind under umask 0177 (0666 & !0177 = 0600),
-    // so there is no window where it is open to other users. The chmod below stays as
-    // belt-and-braces. See `with_umask` for why this does not disturb other threads.
-    let bound = with_umask(0o177, || UnixListener::bind(&sock));
+    // Create the socket 0600 from the start, so there is no window where it is open to other
+    // users. The chmod below stays as belt-and-braces. See `bind_0600`: neither platform's way
+    // disturbs files other threads create.
+    let bound = bind_0600(&sock);
     let listener = bound.map_err(|e| format!("bind {}: {e}", sock.display()))?;
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("{}: {e}", sock.display()))?;
@@ -346,4 +365,21 @@ pub async fn serve(
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(paths.pid_file());
     result.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn private_dir_bind_is_0600_and_connectable() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("p.sock");
+        let _l = super::bind_via_private_dir(&sock).unwrap();
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+        let left: Vec<_> = std::fs::read_dir(d.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "temporary bind directory left behind");
+    }
 }
