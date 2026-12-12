@@ -69,6 +69,9 @@ pub struct Tools {
     pub max_steps: Option<u32>,
     #[serde(default)]
     pub approval_timeout_secs: Option<u64>,
+    /// Plan first, then work one checked step at a time (default true). Only runs with tools.
+    #[serde(default)]
+    pub plan_steps: Option<bool>,
 }
 
 impl Tools {
@@ -88,6 +91,9 @@ impl Tools {
             (false, Some(p)) => p,
             (false, None) => Policy::Allow,
         }
+    }
+    pub fn plan_steps(&self) -> bool {
+        self.plan_steps.unwrap_or(true)
     }
     pub fn max_steps(&self) -> u32 {
         self.max_steps.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 200)

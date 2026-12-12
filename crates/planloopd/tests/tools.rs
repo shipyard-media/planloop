@@ -167,6 +167,15 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 fn write_config(root: &Path, model: &Model, extra: &str) {
+    // These tests script every model call, so they run the one-step loop; tests/plan_loop.rs
+    // covers the plan loop.
+    let extra = if extra.contains("plan_steps:") {
+        extra.to_string()
+    } else if extra.contains("tools:\n") {
+        extra.replacen("tools:\n", "tools:\n  plan_steps: false\n", 1)
+    } else {
+        format!("{extra}tools:\n  plan_steps: false\n")
+    };
     let text = format!(
         "schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"{}\", model: \"mock-coder\" }}\n{extra}",
         model.base_url
@@ -1065,6 +1074,235 @@ async fn restart_closes_open_tool_calls_and_approvals() {
             "message",
             "run.end"
         ]
+    );
+    d.stop().await;
+}
+
+// ---------- plan loop (tools.plan_steps, on by default) ----------
+
+/// fs.read (readOnlyHint), fs.write, and api.get, which fails twice with a 503 and then
+/// answers with a "moved to" hint. Logs every call to $1.
+const PLAN_MCP: &str = r#"#!/bin/sh
+log="$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"0"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"get","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}\n' "$id" ;;
+    *'"tools/call"'*)
+      case "$line" in
+        *'"name":"read"'*) echo read >> "$log"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"notes: 3 items"}],"isError":false}}\n' "$id" ;;
+        *'"name":"write"'*) echo write >> "$log"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"wrote out.txt"}],"isError":false}}\n' "$id" ;;
+        *'"name":"get"'*)
+          echo get >> "$log"
+          n=$(grep -c get "$log")
+          if [ "$n" -le 2 ]; then
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ERROR: 503 Service Unavailable (temporary)"}],"isError":true}}\n' "$id"
+          else
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"status\\": 410, \\"error\\": \\"Gone. This endpoint moved to /api/v2/items\\"}"}],"isError":false}}\n' "$id"
+          fi ;;
+      esac ;;
+  esac
+done
+"#;
+
+fn plan_mcp(root: &Path) -> String {
+    let script = root.join("plan-mcp.sh");
+    std::fs::write(&script, PLAN_MCP).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "tools:\n  plan_steps: true\n  mcp_servers:\n    fs: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+        script.display(),
+        root.join("plan-calls.log").display()
+    )
+}
+
+fn plan_text(root: &Path) -> String {
+    let dir = root.join("plans");
+    let f = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::read_to_string(f).unwrap()
+}
+
+fn system_of(req: &Value) -> String {
+    req["messages"][0]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_loop_plans_first_checks_before_ticking_and_nudges() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &plan_mcp(&root));
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(
+        "1. Read the notes\n2. Write out.txt with the count",
+    ));
+    model.push(Turn::Text("I will read the notes now.")); // announced, no tool: nudged
+    model.push(call("fs__read", json!({})));
+    model.push(Turn::Text("The notes list 3 items.")); // step 1 checks out: ticked
+    model.push(call("plan__done", json!({"checked": "wrote it"}))); // no write yet: refused
+    model.push(call("fs__write", json!({"text": "3"})));
+    model.push(call("plan__done", json!({"checked": "wrote out.txt"})));
+    model.push(Turn::Text("Wrote out.txt: 3 items."));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "count the notes into out.txt", |_| {}))
+        .await
+        .unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(r.content, "Wrote out.txt: 3 items.");
+
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 8);
+    assert!(
+        reqs[0].get("tools").is_none() || reqs[0]["tools"].as_array().is_some_and(|a| a.is_empty()),
+        "the planning call offers no tools"
+    );
+    assert!(
+        system_of(&reqs[1]).contains("Current step 1: Read the notes"),
+        "{}",
+        system_of(&reqs[1])
+    );
+    assert!(system_of(&reqs[1]).contains("2. [ ] Write out.txt with the count"));
+    let fns: Vec<&str> = reqs[1]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        fns.contains(&"plan__done") && fns.contains(&"fs__read"),
+        "{fns:?}"
+    );
+    let nudge = reqs[2]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(nudge["role"], "user");
+    assert!(
+        nudge["content"]
+            .as_str()
+            .unwrap()
+            .contains("did not call a tool"),
+        "{nudge}"
+    );
+    assert!(
+        system_of(&reqs[4]).contains("Current step 2: Write out.txt"),
+        "step 1 was ticked"
+    );
+    let refused = reqs[5]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(refused.starts_with("Not ticked"), "{refused}");
+
+    let plan = plan_text(&root);
+    assert!(
+        plan.contains("- [x] count the notes into out.txt <!-- step:s1 -->"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("  - [x] Read the notes <!-- step:s2 -->"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("  - [x] Write out.txt with the count <!-- step:s3 -->"),
+        "{plan}"
+    );
+    let evs = trace(&root, &r.conv);
+    let done: Vec<_> = of_type(&evs, "tool.call")
+        .into_iter()
+        .filter(|e| e["tool"] == "plan.done")
+        .collect();
+    assert_eq!(done.len(), 2);
+    let text: String = evs
+        .iter()
+        .map(|e| e.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        validate_trace_replay(&text).is_empty(),
+        "{:?}",
+        validate_trace_replay(&text)
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transient_errors_are_retried_and_moves_become_plan_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &plan_mcp(&root));
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text("1. Get /api/items\n2. Report the count"));
+    model.push(call("fs__get", json!({"url": "/api/items"})));
+    model.push(Turn::Text("The endpoint answered."));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "how many items are at /api/items?", |_| {}))
+        .await
+        .unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let log = mcp_log(&root.join("plan-calls.log"));
+    assert_eq!(
+        log,
+        vec!["get", "get", "get"],
+        "two 503s retried by planloopd, then a result"
+    );
+    let reqs = model.requests();
+    let seen = reqs[2]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        seen.contains("moved to /api/v2/items") && !seen.contains("503"),
+        "{seen}"
+    );
+    let plan = plan_text(&root);
+    assert!(plan.contains("Retry with /api/v2/items instead"), "{plan}");
+    assert!(
+        system_of(&reqs[3]).contains("Current step 2: Retry with /api/v2/items"),
+        "{}",
+        system_of(&reqs[3])
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_step_plans_get_the_lean_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &plan_mcp(&root));
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text("1. Answer the question"));
+    model.push(Turn::Text("42"));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "what is 6 times 7?", |_| {}))
+        .await
+        .unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(r.content, "42");
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 2);
+    let sys = system_of(&reqs[1]);
+    assert!(
+        !sys.contains("<plan>") && !sys.contains("Current step"),
+        "{sys}"
+    );
+    let plan = plan_text(&root);
+    assert!(
+        plan.contains("- [x] what is 6 times 7? <!-- step:s1 -->"),
+        "{plan}"
     );
     d.stop().await;
 }

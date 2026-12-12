@@ -345,7 +345,7 @@ async fn frontier_aliases_through_exeat_egress() {
     // 3. anthropic through the Messages adapter, with a tool round trip
     let mut cfg2 = cfg.clone();
     cfg2.push_str(&format!(
-        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", trust: host }}\n",
+        "tools:\n  plan_steps: false\n  mcp_servers:\n    musterbook: {{ command: \"{}\", trust: host }}\n",
         mcp.display()
     ));
     std::fs::write(root.join("config.yaml"), &cfg2).unwrap();

@@ -164,6 +164,28 @@ impl PlanDoc {
         self.body = lines.join("\n") + "\n";
     }
 
+    /// Insert a step right after the step with id after_id, as a sub-step of a top-level step
+    /// or a sibling of a sub-step. Appends at the end when after_id is gone.
+    pub fn insert_step_after(&mut self, after_id: &str, text: &str, id: &str) {
+        let text = one_line(text, 100)
+            .replace("<!--", "&lt;!--")
+            .replace("-->", "--&gt;");
+        let marker = format!("<!-- step:{after_id} -->");
+        let mut lines: Vec<String> = self.body.lines().map(str::to_string).collect();
+        match lines.iter().position(|l| l.contains(&marker)) {
+            Some(i) => {
+                let indent = lines[i].len() - lines[i].trim_start().len();
+                let pad = if indent == 0 { 2 } else { indent };
+                lines.insert(
+                    i + 1,
+                    format!("{}- [ ] {text} <!-- step:{id} -->", " ".repeat(pad)),
+                );
+                self.body = lines.join("\n") + "\n";
+            }
+            None => self.add_step(&text, id),
+        }
+    }
+
     /// Tick the step with this id. Returns false if a person removed it.
     pub fn tick(&mut self, id: &str) -> bool {
         let marker = format!("<!-- step:{id} -->");
@@ -238,6 +260,19 @@ mod tests {
         assert!(text.contains("- [ ] a human step"), "{text}");
         assert!(text.contains("<!-- step:s2 -->"));
         assert!(validate_front_matter(FrontMatterKind::Plan, &text).is_empty());
+        // Planned sub-steps go under their run's step, in order, and tick like any step.
+        let doc = update(&paths, &doc.rel, |p| {
+            p.insert_step_after("s1", "read the file", "s3");
+            p.insert_step_after("s3", "write the fix", "s4");
+            p.tick("s3");
+        })
+        .unwrap();
+        let text = fs::read_to_string(&doc.path).unwrap();
+        assert!(
+            text.contains("<!-- step:s1 -->\n  - [x] read the file <!-- step:s3 -->\n  - [ ] write the fix <!-- step:s4 -->"),
+            "{text}"
+        );
+        assert_eq!(doc.steps().len(), 5);
         // Second create with the same title gets a new name.
         let again =
             PlanDoc::create(&paths, "conv_01ABCE", "run_01ABCE", "Fix the billing test").unwrap();

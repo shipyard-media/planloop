@@ -29,6 +29,8 @@ pub struct Toolbox {
     /// Servers that failed to start, with the reason (redacted).
     pub problems: Vec<String>,
     pub exeat_projects: Vec<String>,
+    /// Dotted name to the MCP readOnlyHint annotation, for tools that declare it.
+    read_only: HashMap<String, bool>,
 }
 
 pub fn function_name(dotted: &str) -> String {
@@ -55,6 +57,7 @@ impl Toolbox {
             instructions: BTreeMap::new(),
             problems: vec![],
             exeat_projects: vec![],
+            read_only: HashMap::new(),
         }
     }
 
@@ -90,6 +93,9 @@ impl Toolbox {
                             _ => json!({"type": "object"}),
                         };
                         tb.specs.push(json!({"type": "function", "function": {"name": func, "description": desc, "parameters": params}}));
+                        if let Some(ro) = t["annotations"]["readOnlyHint"].as_bool() {
+                            tb.read_only.insert(dotted.clone(), ro);
+                        }
                         tb.names.insert(func, dotted);
                     }
                     if let Some(i) = &s.instructions {
@@ -118,6 +124,26 @@ impl Toolbox {
             return Some(d.clone());
         }
         self.names.values().find(|d| *d == called).cloned()
+    }
+
+    /// True when at least one tool declared readOnlyHint, so writes can be told from reads.
+    pub fn knows_read_only(&self) -> bool {
+        !self.read_only.is_empty()
+    }
+
+    /// Did the tool the model called declare readOnlyHint: true? Unknown tools count as writes.
+    pub fn is_read_only(&self, called: &str) -> bool {
+        self.resolve(called)
+            .and_then(|d| self.read_only.get(&d).copied())
+            .unwrap_or(false)
+    }
+
+    /// The function names the model sees, for the planning prompt.
+    pub fn tool_names(&self) -> Vec<String> {
+        self.specs
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str().map(str::to_string))
+            .collect()
     }
 
     pub fn session(&mut self, server: &str) -> Option<&mut mcp::Session> {

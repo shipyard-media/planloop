@@ -18,6 +18,7 @@ use crate::mcp;
 use crate::model::{self, ModelError};
 use crate::paths::Paths;
 use crate::plan::{self, PlanDoc};
+use crate::steps;
 use crate::tools::{check_exeat_args, redact_value, Toolbox, EXEAT_RUN};
 use crate::trace::TraceFile;
 use crate::util::{fnv_hex, new_id, now_ts, one_line, squash};
@@ -728,21 +729,100 @@ impl Engine {
             Err(ModelError::Connect("no model call".into()));
         let mut steps = 0;
 
-        while steps < max_steps {
+        let today = chrono::Local::now().format("%A, %B %-d, %Y").to_string();
+        let goal = history
+            .last()
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("")
+            .to_string();
+        // The plan loop runs when there are tools to step through (tools.plan_steps, default on).
+        let use_steps =
+            !toolbox.specs.is_empty() && cfg.as_ref().map(|c| c.tools.plan_steps()).unwrap_or(true);
+        let know_ro = toolbox.knows_read_only();
+        let mut run_steps: Vec<(String, String)> = Vec::new(); // (step id, text), this run's
+        let mut cur_id: Option<String> = None;
+        let mut work = steps::StepWork::default();
+        let mut nudges = 0u32;
+        let mut hinted: Vec<String> = Vec::new();
+        let mut failed = false;
+
+        if use_steps && steps < max_steps {
+            // 1. The planning call: no tools, only the request; its steps go into the plan file.
+            steps += 1;
+            let mut msgs = vec![
+                json!({"role": "system", "content": steps::planner_prompt(&today, &toolbox.tool_names())}),
+            ];
+            msgs.extend(history.iter().skip(skip).cloned());
+            match self
+                .call_model(&conv, &run, &chain, &msgs, &[], &cancel, false)
+                .await
+            {
+                Ok((out, _)) => {
+                    totals.input_tokens += out.input_tokens;
+                    totals.output_tokens += out.output_tokens;
+                    let planned = steps::parse_steps(&redact_secrets(&out.content));
+                    if planned.len() >= 2 {
+                        run_steps = self.add_run_steps(&conv, &run, &plan_rel, &step, &planned);
+                    }
+                }
+                Err(e) => {
+                    outcome = Err(e);
+                    failed = true;
+                }
+            }
+        }
+
+        while !failed && steps < max_steps {
             steps += 1;
             // Re-read the plan right before every model call: a person may have edited it.
-            let plan_body = match PlanDoc::load(&self.paths, &plan_rel) {
-                Ok(d) => d.body,
-                Err(e) => format!("(the plan file could not be read: {e})"),
+            let doc = PlanDoc::load(&self.paths, &plan_rel);
+            let file_steps = doc.as_ref().map(|d| d.steps()).unwrap_or_default();
+            let checklist: Vec<(String, bool, String)> = run_steps
+                .iter()
+                .filter_map(|(id, text)| {
+                    file_steps
+                        .iter()
+                        .find(|s| s.id.as_deref() == Some(id.as_str()))
+                        .map(|s| (id.clone(), s.done, text.clone()))
+                })
+                .collect();
+            let current = checklist.iter().position(|c| !c.1);
+            let now_id = current.map(|i| checklist[i].0.clone());
+            if now_id != cur_id {
+                cur_id = now_id;
+                work = steps::StepWork::default();
+            }
+            let stepping = use_steps && checklist.len() >= 2;
+            let (system, tools) = if !use_steps {
+                let plan_body = match &doc {
+                    Ok(d) => d.body.clone(),
+                    Err(e) => format!("(the plan file could not be read: {e})"),
+                };
+                (
+                    system_prompt(&plan_rel, &plan_body, &toolbox),
+                    toolbox.specs.clone(),
+                )
+            } else if let (true, Some(i)) = (stepping, current) {
+                let list: Vec<(bool, String)> =
+                    checklist.iter().map(|c| (c.1, c.2.clone())).collect();
+                let mut tools = toolbox.specs.clone();
+                tools.extend(steps::builtin_specs());
+                (
+                    steps::step_prompt(&today, &goal, &list, i) + &tool_notes(&toolbox),
+                    tools,
+                )
+            } else {
+                (
+                    steps::lean_prompt(&today, true) + &tool_notes(&toolbox),
+                    toolbox.specs.clone(),
+                )
             };
-            let mut messages = vec![
-                json!({"role": "system", "content": system_prompt(&plan_rel, &plan_body, &toolbox)}),
-            ];
+            let mut messages = vec![json!({"role": "system", "content": system})];
             messages.extend(history.iter().skip(skip).cloned());
             messages.extend(turn.iter().cloned());
 
             let out = match self
-                .call_model(&conv, &run, &chain, &messages, &toolbox.specs, &cancel)
+                .call_model(&conv, &run, &chain, &messages, &tools, &cancel, true)
                 .await
             {
                 Ok(o) => o,
@@ -756,8 +836,69 @@ impl Engine {
             totals.output_tokens += out.output_tokens;
             let content = redact_secrets(&out.content);
             if out.tool_calls.is_empty() {
-                outcome = Ok((content, target.alias.clone()));
-                break;
+                // 2. No final answer while steps are open: check the step, tick or nudge.
+                let mut nudge: Option<String> = None;
+                if let (true, Some(i)) = (stepping, current) {
+                    let (id, _, text) = &checklist[i];
+                    match steps::check_step(text, &work, Some(&content), know_ro) {
+                        Ok(()) => {
+                            self.tick_step(&conv, &run, &plan_rel, id);
+                            if let Some((n, next)) = checklist
+                                .iter()
+                                .enumerate()
+                                .skip(i + 1)
+                                .find(|(_, c)| !c.1)
+                                .map(|(n, c)| (n, c.2.clone()))
+                            {
+                                nudge = Some(format!("Step {} is done. Now do step {}: {next}. If you already did it, call plan__done.", i + 1, n + 1));
+                            }
+                        }
+                        Err(why) if nudges < steps::MAX_NUDGES => {
+                            nudges += 1;
+                            nudge = Some(format!(
+                                "Step {} is not done yet: {why}. Do it now by calling a tool: {text}",
+                                i + 1
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                } else if use_steps
+                    && nudges < steps::MAX_NUDGES
+                    && steps::announces_action(&content)
+                {
+                    nudges += 1;
+                    nudge = Some("You said what you will do but did not call a tool. Call the tool now; do not describe it.".into());
+                }
+                match nudge {
+                    Some(n) => {
+                        if !content.trim().is_empty() {
+                            let _ = self.append(
+                                &conv,
+                                &run,
+                                "message",
+                                json!({"role": "assistant", "content": content}),
+                            );
+                            turn.push(json!({"role": "assistant", "content": content}));
+                        }
+                        let _ = self.append(
+                            &conv,
+                            &run,
+                            "message",
+                            json!({"role": "system", "content": redact_secrets(&n)}),
+                        );
+                        turn.push(json!({"role": "user", "content": n}));
+                        if steps == max_steps {
+                            outcome = Err(ModelError::Stream(format!(
+                                "stopped after {max_steps} model calls (tools.max_steps in config.yaml) without a final answer"
+                            )));
+                        }
+                        continue;
+                    }
+                    None => {
+                        outcome = Ok((content, target.alias.clone()));
+                        break;
+                    }
+                }
             }
             // The model asked for tools. Each call gets a tc_ id that is used both in the
             // trace and as the OpenAI tool_call_id.
@@ -781,10 +922,58 @@ impl Engine {
             for (call, tc) in out.tool_calls.iter().zip(&ids) {
                 let text = if cancel.is_cancelled() {
                     "Not run: the run was cancelled.".to_string()
+                } else if stepping && (call.name == steps::DONE_FN || call.name == steps::ADD_FN) {
+                    totals.tool_calls += 1;
+                    let cur = cur_id.as_ref().and_then(|id| {
+                        run_steps
+                            .iter()
+                            .position(|s| &s.0 == id)
+                            .map(|p| (p, id.clone()))
+                    });
+                    self.plan_tool(
+                        &conv,
+                        &run,
+                        tc,
+                        call,
+                        &plan_rel,
+                        &step,
+                        cur,
+                        &mut run_steps,
+                        &work,
+                        know_ro,
+                    )
                 } else {
                     totals.tool_calls += 1;
-                    self.exec_tool(&conv, &run, tc, call, &mut toolbox, cfg.as_ref(), &cancel)
-                        .await
+                    let (text, ok) = self
+                        .exec_tool_retry(&conv, &run, tc, call, &mut toolbox, cfg.as_ref(), &cancel)
+                        .await;
+                    if ok {
+                        work.ok_calls += 1;
+                        if !toolbox.is_read_only(&call.name) {
+                            work.ok_changes += 1;
+                        }
+                        work.last_failed = false;
+                    } else {
+                        work.last_failed = true;
+                    }
+                    // 3. A result that names a new address becomes a plan step.
+                    if stepping {
+                        if let Some(h) = steps::redirect_hint(&text) {
+                            if !hinted.contains(&h) {
+                                hinted.push(h.clone());
+                                let after = cur_id.clone().unwrap_or_else(|| step.clone());
+                                let added = self.add_steps_after(
+                                    &conv,
+                                    &run,
+                                    &plan_rel,
+                                    &after,
+                                    &[format!("Retry with {h} instead (the old address moved)")],
+                                );
+                                insert_after(&mut run_steps, &after, added);
+                            }
+                        }
+                    }
+                    text
                 };
                 turn.push(json!({"role": "tool", "tool_call_id": tc, "content": text}));
             }
@@ -798,6 +987,19 @@ impl Engine {
                 )));
             }
         }
+        let open_steps = PlanDoc::load(&self.paths, &plan_rel)
+            .map(|d| {
+                d.steps()
+                    .iter()
+                    .filter(|s| {
+                        !s.done
+                            && run_steps
+                                .iter()
+                                .any(|r| Some(r.0.as_str()) == s.id.as_deref())
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
         toolbox.stop().await;
 
         let ms = t0.elapsed().as_millis() as u64;
@@ -810,7 +1012,18 @@ impl Engine {
                     json!({"role": "assistant", "content": content}),
                 );
                 self.emit(&conv, &run, json!({"type": "message", "conv": conv, "run": run, "role": "assistant", "content": content}));
-                self.finish_plan(&conv, &run, &plan_rel, &step, "done");
+                if open_steps == 0 {
+                    self.finish_plan(&conv, &run, &plan_rel, &step, "done");
+                } else {
+                    let note = format!("The run ended with {open_steps} plan step(s) still open, so its step is not ticked.");
+                    let _ = self.append(
+                        &conv,
+                        &run,
+                        "message",
+                        json!({"role": "system", "content": note}),
+                    );
+                    self.finish_plan(&conv, &run, &plan_rel, &step, "active");
+                }
                 let _ = self.append(
                     &conv,
                     &run,
@@ -877,6 +1090,8 @@ impl Engine {
     }
 
     /// One model call through the alias chain (fallback only when a server cannot be reached).
+    /// stream: false keeps deltas off the event bus (the planning call is not the answer).
+    #[allow(clippy::too_many_arguments)]
     async fn call_model(
         &self,
         conv: &str,
@@ -885,6 +1100,7 @@ impl Engine {
         messages: &[Value],
         tools: &[Value],
         cancel: &CancellationToken,
+        stream: bool,
     ) -> Result<(model::Outcome, Resolved), ModelError> {
         let mut result: Result<(model::Outcome, Resolved), ModelError> =
             Err(ModelError::Connect("no alias".into()));
@@ -898,6 +1114,9 @@ impl Engine {
             let (c, r) = (conv.to_string(), run.to_string());
             let bus = self.bus.clone();
             let out = model::stream_chat(&self.http, target, messages, tools, cancel, |delta| {
+                if !stream {
+                    return; // the planning call is not the answer
+                }
                 let _ = bus.send(BusEvent {
                     conv: c.clone(),
                     run: r.clone(),
@@ -943,6 +1162,223 @@ impl Engine {
             let _ = self.append(conv, run, "model.response", resp);
         }
         result
+    }
+
+    /// Write planned steps as sub-steps of this run's step, atomically. Returns (id, text).
+    fn add_run_steps(
+        &self,
+        conv: &str,
+        run: &str,
+        plan_rel: &str,
+        step: &str,
+        planned: &[String],
+    ) -> Vec<(String, String)> {
+        let added = self.add_steps_after(conv, run, plan_rel, step, planned);
+        if !added.is_empty() {
+            let list: Vec<String> = added
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("{}. {}", i + 1, s.1))
+                .collect();
+            let _ = self.append(conv, run, "message", json!({"role": "system", "content": redact_secrets(&format!("Plan:\n{}", list.join("\n")))}));
+        }
+        added
+    }
+
+    /// Insert steps right after step after_id (indented under the run's step). Atomic write.
+    fn add_steps_after(
+        &self,
+        conv: &str,
+        run: &str,
+        plan_rel: &str,
+        after_id: &str,
+        texts: &[String],
+    ) -> Vec<(String, String)> {
+        let added = Mutex::new(Vec::new());
+        let r = plan::update(&self.paths, plan_rel, |p| {
+            let mut out = Vec::new();
+            let mut after = after_id.to_string();
+            for t in texts {
+                let id = p.next_step_id();
+                p.insert_step_after(&after, t, &id);
+                out.push((id.clone(), one_line(t, 100)));
+                after = id;
+            }
+            *lock(&added) = out;
+        });
+        match r {
+            Ok(doc) => {
+                let hash = fnv_hex(doc.render().unwrap_or_default().as_bytes());
+                let _ = self.append(
+                    conv,
+                    run,
+                    "file.change",
+                    json!({"path": plan_rel, "hash": hash}),
+                );
+                added.into_inner().unwrap_or_default()
+            }
+            Err(e) => {
+                let _ = self.append(conv, run, "message", json!({"role": "system", "content": redact_secrets(&format!("Could not update the plan: {e}"))}));
+                vec![]
+            }
+        }
+    }
+
+    /// 4. Tick one step (only called after its check passed).
+    fn tick_step(&self, conv: &str, run: &str, plan_rel: &str, id: &str) {
+        match plan::update(&self.paths, plan_rel, |p| {
+            p.tick(id);
+        }) {
+            Ok(doc) => {
+                let hash = fnv_hex(doc.render().unwrap_or_default().as_bytes());
+                let _ = self.append(
+                    conv,
+                    run,
+                    "file.change",
+                    json!({"path": plan_rel, "hash": hash}),
+                );
+            }
+            Err(e) => {
+                let _ = self.append(conv, run, "message", json!({"role": "system", "content": redact_secrets(&format!("Could not update the plan: {e}"))}));
+            }
+        }
+    }
+
+    /// plan.done and plan.add: traced like any tool, but they only touch the plan file.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_tool(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        call: &model::ToolCall,
+        plan_rel: &str,
+        step: &str,
+        cur: Option<(usize, String)>,
+        run_steps: &mut Vec<(String, String)>,
+        work: &steps::StepWork,
+        know_ro: bool,
+    ) -> String {
+        let t0 = Instant::now();
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
+        let args = redact_value(&args);
+        let tool = if call.name == steps::DONE_FN {
+            steps::DONE_TOOL
+        } else {
+            steps::ADD_TOOL
+        };
+        let _ = self.append(
+            conv,
+            run,
+            "tool.call",
+            json!({"tc": tc, "tool": tool, "args": args}),
+        );
+        self.emit(conv, run, json!({"type": "tool", "conv": conv, "run": run, "tc": tc, "tool": tool, "state": "started"}));
+        let (ok, text) = if tool == steps::DONE_TOOL {
+            match cur {
+                None => (
+                    false,
+                    "There is no open step. Reply to the user without calling a tool.".to_string(),
+                ),
+                Some((p, id)) => match steps::check_step(&run_steps[p].1, work, None, know_ro) {
+                    Ok(()) => {
+                        self.tick_step(conv, run, plan_rel, &id);
+                        match run_steps.get(p + 1) {
+                            Some((_, next)) => (true, format!("Ticked step {}. Next step {}: {next}", p + 1, p + 2)),
+                            None => (true, "Ticked. All steps are done. Now reply to the user's request in full, without calling a tool.".to_string()),
+                        }
+                    }
+                    Err(why) => (false, format!("Not ticked: {why}.")),
+                },
+            }
+        } else {
+            let texts: Vec<String> = args["steps"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let room = steps::MAX_STEPS.saturating_sub(run_steps.len()).max(1) * 2;
+            let texts: Vec<String> = texts
+                .into_iter()
+                .filter(|t| t.trim().len() >= 3)
+                .take(room)
+                .collect();
+            if texts.is_empty() {
+                (
+                    false,
+                    "Error: give steps as a list of short strings.".to_string(),
+                )
+            } else {
+                let after = cur.map(|c| c.1).unwrap_or_else(|| step.to_string());
+                let added = self.add_steps_after(conv, run, plan_rel, &after, &texts);
+                let n = added.len();
+                insert_after(run_steps, &after, added);
+                (n > 0, format!("Added {n} step(s) after the current one."))
+            }
+        };
+        let summary = squash(&redact_secrets(&text), 300);
+        let _ = self.append(
+            conv,
+            run,
+            "tool.result",
+            json!({"tc": tc, "ok": ok, "ms": t0.elapsed().as_millis() as u64, "summary": summary}),
+        );
+        self.emit(conv, run, json!({"type": "tool", "conv": conv, "run": run, "tc": tc, "tool": tool, "state": "finished", "ok": ok, "summary": summary}));
+        text
+    }
+
+    /// exec_tool with a bounded retry for transient failures (5xx, 429, EBUSY, timeouts).
+    /// Each attempt is its own tc_ in the trace; the model sees the last result.
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_tool_retry(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        call: &model::ToolCall,
+        toolbox: &mut Toolbox,
+        cfg: Option<&config::Config>,
+        cancel: &CancellationToken,
+    ) -> (String, bool) {
+        let mut text = self
+            .exec_tool(conv, run, tc, call, toolbox, cfg, cancel)
+            .await;
+        let retryable = toolbox.resolve(&call.name).is_some_and(|t| {
+            t != EXEAT_RUN && cfg.is_some_and(|c| c.tools.policy(&t) == config::Policy::Allow)
+        });
+        let mut n = 0;
+        while retryable
+            && n < steps::TOOL_RETRIES
+            && steps::transient_error(&text)
+            && !cancel.is_cancelled()
+        {
+            n += 1;
+            let note = format!(
+                "Transient tool error; retrying ({n} of {}).",
+                steps::TOOL_RETRIES
+            );
+            let _ = self.append(
+                conv,
+                run,
+                "message",
+                json!({"role": "system", "content": note}),
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(400 * u64::from(n))) => {},
+                _ = cancel.cancelled() => break,
+            }
+            let retry_tc = new_id("tc_");
+            text = self
+                .exec_tool(conv, run, &retry_tc, call, toolbox, cfg, cancel)
+                .await;
+        }
+        let ok = !(text.starts_with("Error")
+            || text.starts_with("The user did not approve")
+            || text.starts_with("Not run"));
+        (text, ok)
     }
 
     /// Run one tool call end to end: trace `tool.call`, apply the approval policy, call the
@@ -1522,6 +1958,40 @@ impl Engine {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+}
+
+/// Server notes appended to the lean and step prompts.
+fn tool_notes(tools: &Toolbox) -> String {
+    let mut p = String::new();
+    if tools
+        .specs
+        .iter()
+        .any(|s| s["function"]["name"] == "exeat__run")
+    {
+        p.push_str("\n\nYou cannot run code on this computer yourself; only exeat.run runs code, inside a sandbox.");
+    }
+    for (server, text) in &tools.instructions {
+        p.push_str(&format!(
+            "\n\nNotes from the {server} tools (their names start with {server}__):\n{text}"
+        ));
+    }
+    p
+}
+
+/// Keep run_steps in file order after inserting new steps after after_id.
+fn insert_after(
+    run_steps: &mut Vec<(String, String)>,
+    after_id: &str,
+    added: Vec<(String, String)>,
+) {
+    let at = run_steps
+        .iter()
+        .position(|s| s.0 == after_id)
+        .map(|p| p + 1)
+        .unwrap_or(run_steps.len());
+    for (k, s) in added.into_iter().enumerate() {
+        run_steps.insert(at + k, s);
     }
 }
 
