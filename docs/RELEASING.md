@@ -45,6 +45,12 @@ still works and keeps the order safe if that dev-dependency ever gets a version.
    checks all three instead. The publish workflow dry-runs each crate right before it uploads it,
    when its dependencies are already on crates.io.
 
+`crates/planloopd` and `crates/planloop-contract` set `exclude = ["tests/"]`, so their crate
+tarballs carry no `tests/` directory. The daemon's unit tests replay d08 traces with
+`include_str!` on `crates/planloopd/tests/fixtures/stepcheck/`, so `cargo test` run from an
+unpacked tarball does not compile. Build, install and the publish verify are not affected.
+Run the tests from a checkout of the repository.
+
 ## Tag and GitHub release
 
 5. Tag the release commit on `main` and push the tag:

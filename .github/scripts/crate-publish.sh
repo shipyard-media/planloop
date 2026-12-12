@@ -30,6 +30,20 @@ wait_for_index() {
   return 1
 }
 
+case "$mode" in
+  dry | publish) ;;
+  *)
+    echo "unknown mode: $mode" >&2
+    exit 2
+    ;;
+esac
+
+# Checked before the already-published skip, so a dry run with a token always fails.
+if [ "$mode" = dry ] && [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
+  echo "::error::The dry run must not have the crates.io token."
+  exit 1
+fi
+
 if published "$crate"; then
   echo "$crate $version is already on crates.io; skipping."
   exit 0
@@ -37,10 +51,6 @@ fi
 
 case "$mode" in
   dry)
-    if [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
-      echo "::error::The dry run must not have the crates.io token."
-      exit 1
-    fi
     echo "== dry run: $crate"
     cargo publish -p "$crate" --locked --dry-run
     ;;

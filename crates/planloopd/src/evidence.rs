@@ -448,6 +448,12 @@ pub fn has_error_field(result: &str) -> bool {
     })
 }
 
+/// Does the text begin with an error marker: "Error:" or "Error from "?
+pub fn error_prefixed(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("Error:") || t.starts_with("Error from ")
+}
+
 /// A redirect address from a structured http result of the current call: a 3xx or 410 status,
 /// with a location field or a "moved to ..." message. The address must be a plain path on the
 /// same server, so a result can never plant free text in the plan.
@@ -970,7 +976,12 @@ impl Ledger {
         let class = classify(tool, &args, hint);
         let status = http_status(result);
         // Any error field in a structured result means the call failed, whatever its status.
-        let failed = has_error_field(result);
+        // A server can also report success (isError: false) while its text says "Error: ..." or
+        // "Error from ...". For a write or an unknown call that text means it did not land. A
+        // read's text may legitimately begin that way (a file's first line), so reads keep the
+        // structured signals only.
+        let failed =
+            has_error_field(result) || (class.kind != Kind::Read && error_prefixed(result));
         let landed = !failed
             && match (class.kind, class.via, status) {
                 // A read that answered 404, 5xx or a redirect did not read anything.
@@ -3019,5 +3030,48 @@ mod review_fixes {
             );
             let _ = check_step(&s, &StepWork::starting_at(0), &l, Some(&s));
         }
+    }
+}
+
+#[cfg(test)]
+mod followup_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn error_prefixed_text_does_not_land_a_write_or_unknown_call_but_a_read_is_unaffected() {
+        assert!(error_prefixed("Error: nope"));
+        assert!(error_prefixed("  Error from web.post: nope"));
+        assert!(!error_prefixed("Errors: none"));
+        assert!(!error_prefixed("ok"));
+        let w = StepWork::starting_at(0);
+        for (tool, hint) in [
+            ("web__post", None),
+            ("crm__sync", None),
+            ("db__write", Some(false)),
+        ] {
+            let mut l = Ledger::default();
+            let landed = l.record(
+                "tc_1",
+                tool,
+                &json!({"url": "/api/refunds"}).to_string(),
+                hint,
+                "Error: refund rejected",
+            );
+            assert!(!landed, "{tool}");
+            assert!(
+                check_step("POST /api/refunds for order 77", &w, &l, None).is_err(),
+                "{tool}"
+            );
+        }
+        // A read whose content starts with "Error:" is still a successful read.
+        let mut l = Ledger::default();
+        assert!(l.record(
+            "tc_1",
+            "fs__read",
+            &json!({"path": "notes.md"}).to_string(),
+            Some(true),
+            "Error: handling notes"
+        ));
     }
 }
