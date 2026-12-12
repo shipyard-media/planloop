@@ -1,6 +1,7 @@
 //! Planloop's schema 1 contract, as code.
 //!
-//! The JSON Schemas live in `contract/schemas/` at the workspace root and are embedded here.
+//! The JSON Schemas live in `contract/schemas/` at the workspace root and are embedded here
+//! (through the `schemas` symlink in this crate, so the published package carries them).
 //! This crate validates trace events, whole traces (replay), plan and session front matter,
 //! and `config.yaml`. planloopd uses it to check what it writes; Logbook and other projects can
 //! run the same fixtures in their CI. See SPEC.md for which rules are from the contract page and

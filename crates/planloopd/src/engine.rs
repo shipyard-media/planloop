@@ -1528,7 +1528,7 @@ impl Engine {
 fn system_prompt(plan_rel: &str, plan_body: &str, tools: &Toolbox) -> String {
     let mut p = format!(
         "You are Planloop, a personal agent running on the user's own Mac. Today is {}.\n\nThis conversation's plan is the Markdown file {plan_rel}. The user may edit it at any time: treat ticked boxes and new or reworded steps as instructions.\n\n<plan>\n{}\n</plan>",
-        chrono::Local::now().format("%A, %B %-d, %Y"),
+        jiff::Zoned::now().strftime("%A, %B %-d, %Y"),
         plan_body.trim()
     );
     if tools.specs.is_empty() {

@@ -58,7 +58,7 @@ impl PlanDoc {
         run: &str,
         first_message: &str,
     ) -> Result<Self, String> {
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
         let slug = slugify(first_message);
         let dir = paths.plans();
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

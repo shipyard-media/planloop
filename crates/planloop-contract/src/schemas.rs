@@ -6,11 +6,11 @@ use serde_json::Value;
 use crate::frontmatter::{parse_front_matter, parse_plan_steps};
 use crate::secrets::scan_value_for_secrets;
 
-const COMMON: &str = include_str!("../../../contract/schemas/common.schema.json");
-const TRACE_EVENT: &str = include_str!("../../../contract/schemas/trace-event.schema.json");
-const PLAN: &str = include_str!("../../../contract/schemas/plan.schema.json");
-const SESSION_SUMMARY: &str = include_str!("../../../contract/schemas/session-summary.schema.json");
-const CONFIG: &str = include_str!("../../../contract/schemas/config.schema.json");
+const COMMON: &str = include_str!("../schemas/common.schema.json");
+const TRACE_EVENT: &str = include_str!("../schemas/trace-event.schema.json");
+const PLAN: &str = include_str!("../schemas/plan.schema.json");
+const SESSION_SUMMARY: &str = include_str!("../schemas/session-summary.schema.json");
+const CONFIG: &str = include_str!("../schemas/config.schema.json");
 
 /// Which Markdown front matter schema to check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

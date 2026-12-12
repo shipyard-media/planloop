@@ -11,6 +11,7 @@ use planloop_contract::{
 };
 
 const USAGE: &str = "usage:
+  planloop --version | --help
   planloop chat [--conv ID] [--alias NAME] [MESSAGE...]   one message, or a prompt loop without MESSAGE
   planloop health | conversations | tools | run RUN_ID | cancel RUN_ID
   planloop models                                          aliases, which are usable now, and exeat egress model lists
@@ -57,6 +58,18 @@ fn main() -> ExitCode {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let client = Client::new(default_socket());
     let r = match a.as_slice() {
+        ["--version" | "-V" | "version"] => {
+            println!(
+                "planloop {} (schema {})",
+                env!("CARGO_PKG_VERSION"),
+                planloop_contract::CONTRACT_VERSION
+            );
+            return ExitCode::SUCCESS;
+        }
+        ["--help" | "-h" | "help"] => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
         ["validate", kind, path] => return validate(kind, path),
         ["chat", rest @ ..] => chat(&client, rest),
         ["health"] => print(client.call("GET", "/v1/health", None)),
