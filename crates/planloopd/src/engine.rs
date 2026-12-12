@@ -793,6 +793,7 @@ impl Engine {
                 work = steps::StepWork::default();
             }
             let stepping = use_steps && checklist.len() >= 2;
+            let mut status: Option<String> = None;
             let (system, tools) = if !use_steps {
                 let plan_body = match &doc {
                     Ok(d) => d.body.clone(),
@@ -807,10 +808,8 @@ impl Engine {
                     checklist.iter().map(|c| (c.1, c.2.clone())).collect();
                 let mut tools = toolbox.specs.clone();
                 tools.extend(steps::builtin_specs());
-                (
-                    steps::step_prompt(&today, &goal, &list, i) + &tool_notes(&toolbox),
-                    tools,
-                )
+                status = Some(steps::step_status(&goal, &list, i));
+                (steps::step_system(&today) + &tool_notes(&toolbox), tools)
             } else {
                 (
                     steps::lean_prompt(&today, true) + &tool_notes(&toolbox),
@@ -820,6 +819,9 @@ impl Engine {
             let mut messages = vec![json!({"role": "system", "content": system})];
             messages.extend(history.iter().skip(skip).cloned());
             messages.extend(turn.iter().cloned());
+            if let Some(st) = &status {
+                messages.push(json!({"role": "user", "content": st}));
+            }
 
             let out = match self
                 .call_model(&conv, &run, &chain, &messages, &tools, &cancel, true)
@@ -1349,10 +1351,14 @@ impl Engine {
         let retryable = toolbox.resolve(&call.name).is_some_and(|t| {
             t != EXEAT_RUN && cfg.is_some_and(|c| c.tools.policy(&t) == config::Policy::Allow)
         });
+        // Reads and idempotent tools retry on any transient error; other writes only when the
+        // error says nothing was done (429, EBUSY), so a retry cannot do the work twice.
+        let safe = toolbox.is_read_only(&call.name) || toolbox.is_idempotent(&call.name);
         let mut n = 0;
         while retryable
             && n < steps::TOOL_RETRIES
             && steps::transient_error(&text)
+            && (safe || steps::not_processed(&text))
             && !cancel.is_cancelled()
         {
             n += 1;

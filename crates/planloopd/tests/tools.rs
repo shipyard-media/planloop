@@ -1128,6 +1128,19 @@ fn plan_text(root: &Path) -> String {
     std::fs::read_to_string(f).unwrap()
 }
 
+fn last_of(req: &Value) -> String {
+    before_last_msg_at(req, 1)["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The message n from the end (1 = the last, the step status while stepping).
+fn before_last_msg_at(req: &Value, n: usize) -> Value {
+    let m = req["messages"].as_array().unwrap();
+    m[m.len() - n].clone()
+}
+
 fn system_of(req: &Value) -> String {
     req["messages"][0]["content"]
         .as_str()
@@ -1166,11 +1179,11 @@ async fn plan_loop_plans_first_checks_before_ticking_and_nudges() {
         "the planning call offers no tools"
     );
     assert!(
-        system_of(&reqs[1]).contains("Current step 1: Read the notes"),
+        last_of(&reqs[1]).contains("Current step 1: Read the notes"),
         "{}",
         system_of(&reqs[1])
     );
-    assert!(system_of(&reqs[1]).contains("2. [ ] Write out.txt with the count"));
+    assert!(last_of(&reqs[1]).contains("2. [ ] Write out.txt with the count"));
     let fns: Vec<&str> = reqs[1]["tools"]
         .as_array()
         .unwrap()
@@ -1181,12 +1194,7 @@ async fn plan_loop_plans_first_checks_before_ticking_and_nudges() {
         fns.contains(&"plan__done") && fns.contains(&"fs__read"),
         "{fns:?}"
     );
-    let nudge = reqs[2]["messages"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap()
-        .clone();
+    let nudge = before_last_msg_at(&reqs[2], 2);
     assert_eq!(nudge["role"], "user");
     assert!(
         nudge["content"]
@@ -1196,10 +1204,10 @@ async fn plan_loop_plans_first_checks_before_ticking_and_nudges() {
         "{nudge}"
     );
     assert!(
-        system_of(&reqs[4]).contains("Current step 2: Write out.txt"),
+        last_of(&reqs[4]).contains("Current step 2: Write out.txt"),
         "step 1 was ticked"
     );
-    let refused = reqs[5]["messages"].as_array().unwrap().last().unwrap()["content"]
+    let refused = before_last_msg_at(&reqs[5], 2)["content"]
         .as_str()
         .unwrap()
         .to_string();
@@ -1259,7 +1267,7 @@ async fn transient_errors_are_retried_and_moves_become_plan_steps() {
         "two 503s retried by planloopd, then a result"
     );
     let reqs = model.requests();
-    let seen = reqs[2]["messages"].as_array().unwrap().last().unwrap()["content"]
+    let seen = before_last_msg_at(&reqs[2], 2)["content"]
         .as_str()
         .unwrap()
         .to_string();
@@ -1270,7 +1278,7 @@ async fn transient_errors_are_retried_and_moves_become_plan_steps() {
     let plan = plan_text(&root);
     assert!(plan.contains("Retry with /api/v2/items instead"), "{plan}");
     assert!(
-        system_of(&reqs[3]).contains("Current step 2: Retry with /api/v2/items"),
+        last_of(&reqs[3]).contains("Current step 2: Retry with /api/v2/items"),
         "{}",
         system_of(&reqs[3])
     );

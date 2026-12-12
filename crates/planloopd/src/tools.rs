@@ -31,6 +31,8 @@ pub struct Toolbox {
     pub exeat_projects: Vec<String>,
     /// Dotted name to the MCP readOnlyHint annotation, for tools that declare it.
     read_only: HashMap<String, bool>,
+    /// Dotted name to the MCP idempotentHint annotation.
+    idempotent: HashMap<String, bool>,
 }
 
 pub fn function_name(dotted: &str) -> String {
@@ -58,6 +60,7 @@ impl Toolbox {
             problems: vec![],
             exeat_projects: vec![],
             read_only: HashMap::new(),
+            idempotent: HashMap::new(),
         }
     }
 
@@ -95,6 +98,9 @@ impl Toolbox {
                         tb.specs.push(json!({"type": "function", "function": {"name": func, "description": desc, "parameters": params}}));
                         if let Some(ro) = t["annotations"]["readOnlyHint"].as_bool() {
                             tb.read_only.insert(dotted.clone(), ro);
+                        }
+                        if let Some(i) = t["annotations"]["idempotentHint"].as_bool() {
+                            tb.idempotent.insert(dotted.clone(), i);
                         }
                         tb.names.insert(func, dotted);
                     }
@@ -135,6 +141,13 @@ impl Toolbox {
     pub fn is_read_only(&self, called: &str) -> bool {
         self.resolve(called)
             .and_then(|d| self.read_only.get(&d).copied())
+            .unwrap_or(false)
+    }
+
+    /// Did the tool the model called declare idempotentHint: true?
+    pub fn is_idempotent(&self, called: &str) -> bool {
+        self.resolve(called)
+            .and_then(|d| self.idempotent.get(&d).copied())
             .unwrap_or(false)
     }
 
