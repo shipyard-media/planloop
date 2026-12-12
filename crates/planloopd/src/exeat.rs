@@ -218,11 +218,19 @@ fn dechunk(raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<bool, String> {
             raw.clear();
             return Ok(true);
         }
-        if raw.len() < eol + 2 + size + 2 {
+        // The size comes off the wire: a huge one must not overflow the arithmetic.
+        let data_at = eol + 2;
+        let data_end = data_at
+            .checked_add(size)
+            .ok_or_else(|| format!("bad chunk size {line:?}"))?;
+        let next = data_end
+            .checked_add(2)
+            .ok_or_else(|| format!("bad chunk size {line:?}"))?;
+        if raw.len() < next {
             return Ok(false);
         }
-        out.extend_from_slice(&raw[eol + 2..eol + 2 + size]);
-        raw.drain(..eol + 2 + size + 2);
+        out.extend_from_slice(&raw[data_at..data_end]);
+        raw.drain(..next);
     }
 }
 
@@ -566,5 +574,57 @@ mod tests {
             serde_json::from_str(r#"{"id":"ap_1","session_id":"ses_1","state":"approved"}"#)
                 .unwrap();
         assert!(a.sandbox.is_none());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn a_huge_chunk_size_is_an_error_not_an_overflow() {
+        for line in ["ffffffffffffffff", "fffffffffffffffe", "fffffffffffffffd"] {
+            let mut raw = format!("{line}\r\nabc\r\n").into_bytes();
+            let mut out = Vec::new();
+            assert!(dechunk(&mut raw, &mut out).is_err(), "{line}");
+            assert!(out.is_empty());
+        }
+        // Big but not overflowing: wait for more data, no panic.
+        let mut raw = b"7fffffffffffffff\r\nabc".to_vec();
+        assert_eq!(dechunk(&mut raw, &mut Vec::new()), Ok(false));
+        // Garbage sizes.
+        for line in ["zz", "", "-1", "0x10", "é"] {
+            let mut raw = format!("{line}\r\nabc\r\n").into_bytes();
+            assert!(dechunk(&mut raw, &mut Vec::new()).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn random_bytes_never_panic_dechunk() {
+        let pieces: &[&[u8]] = &[
+            b"\r\n",
+            b"0",
+            b"5",
+            b"ffffffffffffffff",
+            b"7fffffffffffffff",
+            b";ext",
+            b"abc",
+            "é".as_bytes(),
+            &[0xff, 0xfe],
+        ];
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..5000 {
+            let mut raw: Vec<u8> = Vec::new();
+            for _ in 0..(next() % 8) {
+                raw.extend_from_slice(pieces[(next() % pieces.len() as u64) as usize]);
+            }
+            let _ = dechunk(&mut raw, &mut Vec::new());
+        }
     }
 }

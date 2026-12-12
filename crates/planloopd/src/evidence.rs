@@ -72,20 +72,26 @@ fn has_url_key(args: &Value) -> bool {
 /// that is an http verb on a call that names a url. A method that is anything else
 /// ("get_user" on an rpc tool) is not http.
 pub fn http_method(tool: &str, args: &Value) -> Option<String> {
+    http_method_from(tool, args).map(|(m, _)| m)
+}
+
+/// The http method of a call and whether the tool's own name gave it (true) or only a model-chosen
+/// argument did (false).
+fn http_method_from(tool: &str, args: &Value) -> Option<(String, bool)> {
     let (server, b) = split_name(tool);
     if let Some(m) = b.strip_prefix("http") {
         let m = m.trim_matches('_').to_uppercase();
         if HTTP_VERBS.contains(&m.as_str()) {
-            return Some(m);
+            return Some((m, true));
         }
     }
     let up = b.to_uppercase();
     if HTTP_VERBS.contains(&up.as_str()) && HTTP_SERVERS.contains(&server.as_str()) {
-        return Some(up);
+        return Some((up, true));
     }
     let m = args.get("method").and_then(Value::as_str)?.to_uppercase();
     let httpish = has_url_key(args) || matches!(b.as_str(), "fetch" | "request" | "http" | "curl");
-    (HTTP_VERBS.contains(&m.as_str()) && httpish).then_some(m)
+    (HTTP_VERBS.contains(&m.as_str()) && httpish).then_some((m, false))
 }
 
 /// A tool that talks http, by name. Redirect hints are taken only from these.
@@ -326,12 +332,15 @@ fn sql_text(base: &str, args: &Value) -> Option<String> {
 
 /// Classify one call. Tool names that say what they do win (a http_get is a read whatever it
 /// declares). Next a tool that declares readOnlyHint is a read, whatever its arguments say: a
-/// kb query in plain English is not SQL. Only then is SQL parsed (sql_query declares no read-only
-/// hint, but a SELECT is a read).
+/// kb query in plain English is not SQL, and a `method` argument can only downgrade a call to a
+/// read, never turn a read-only tool into an http write. Only then is SQL parsed (sql_query
+/// declares no read-only hint, but a SELECT is a read).
 pub fn classify(tool: &str, args: &Value, hint: Option<bool>) -> Class {
     let (server, b) = split_name(tool);
-    if let Some(m) = http_method(tool, args) {
-        let kind = if matches!(m.as_str(), "GET" | "HEAD" | "OPTIONS") {
+    if let Some((m, from_name)) = http_method_from(tool, args) {
+        let kind = if matches!(m.as_str(), "GET" | "HEAD" | "OPTIONS")
+            || (!from_name && hint == Some(true))
+        {
             Kind::Read
         } else {
             Kind::Write
@@ -387,12 +396,30 @@ pub fn classify(tool: &str, args: &Value, hint: Option<bool>) -> Class {
     }
     let kind = match hint {
         Some(false) => Kind::Write,
+        _ if name_reads(&server, &b) => Kind::Read,
         _ => Kind::Unknown,
     };
     Class {
         kind,
         via: Via::Other,
     }
+}
+
+/// A tool with no hint whose name says it only looks things up (contacts__lookup, search__run,
+/// kb.get_page) is a read, so it can never prove a write step. A name that also carries a change
+/// verb (get_or_create) stays unknown.
+fn name_reads(server: &str, base: &str) -> bool {
+    const READS: &[&str] = &[
+        "get", "list", "lookup", "search", "find", "read", "fetch", "query", "describe", "show",
+        "view", "check", "count", "select", "browse", "inspect", "retrieve", "resolve", "preview",
+        "status", "info", "ls", "cat", "stat", "head", "tail", "grep", "whoami",
+    ];
+    let ws: Vec<&str> = server
+        .split(|c: char| !c.is_alphanumeric())
+        .chain(base.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    ws.iter().any(|w| READS.contains(w)) && !ws.iter().any(|w| WRITE_VERBS.contains(w))
 }
 
 /// The http status of a tool result: a numeric top-level "status" of a JSON object. A string, a
@@ -817,11 +844,12 @@ impl Fields {
     }
 }
 
+/// Does a call's location equal the step's target? Both are normalized (see norm_loc) and must
+/// be equal: /etc/out/a.txt, evil/out/a.txt and ../../out/a.txt are not out/a.txt. A location
+/// with a `..` segment never matches.
 fn loc_matches(arg: &str, t: &Target) -> bool {
-    arg == t.value
-        || (t.kind != TargetKind::Url
-            && !t.value.starts_with('/')
-            && arg.ends_with(&format!("/{}", t.value)))
+    let dotted = |s: &str| s.split('/').any(|seg| seg == "..");
+    !dotted(arg) && !dotted(&t.value) && arg == t.value
 }
 
 // ---------- the ledger ----------
@@ -1008,6 +1036,9 @@ impl StepWork {
 pub enum Proof {
     /// This tool call (tc_ id).
     Call(String),
+    /// This tool call, which only read something. It is shown in the plan file like a Call but
+    /// is never claimed, so it cannot use up a call a later step needs.
+    Read(String),
     /// This tool call, then the final assistant message.
     CallAndReply(String),
     /// The final assistant message.
@@ -1020,7 +1051,7 @@ impl Proof {
     /// The text written after "evidence:" in the plan file.
     pub fn marker(&self) -> Option<String> {
         match self {
-            Proof::Call(tc) => Some(tc.clone()),
+            Proof::Call(tc) | Proof::Read(tc) => Some(tc.clone()),
             Proof::CallAndReply(tc) => Some(format!("{tc},reply")),
             Proof::Reply => Some("reply".into()),
             Proof::Nothing => None,
@@ -1104,75 +1135,94 @@ pub fn is_final_reply(step: &str) -> bool {
     })
 }
 
+/// Verbs that ask for a change (also destructive ones: a step that says drop or wipe is a write).
+const WRITE_VERBS: &[&str] = &[
+    "post",
+    "put",
+    "patch",
+    "send",
+    "submit",
+    "create",
+    "write",
+    "save",
+    "insert",
+    "update",
+    "delete",
+    "remove",
+    "pay",
+    "cancel",
+    "book",
+    "append",
+    "rename",
+    "notify",
+    "email",
+    "upload",
+    "publish",
+    "charge",
+    "refund",
+    "transfer",
+    "fix",
+    "replace",
+    "set",
+    "change",
+    "modify",
+    "edit",
+    "add",
+    "bump",
+    "place",
+    "archive",
+    "deploy",
+    "approve",
+    "reject",
+    "close",
+    "reopen",
+    "invite",
+    "share",
+    "forward",
+    "merge",
+    "move",
+    "assign",
+    "schedule",
+    "enable",
+    "disable",
+    "grant",
+    "revoke",
+    "release",
+    "push",
+    "commit",
+    "rollback",
+    "restart",
+    "subscribe",
+    "unsubscribe",
+    "purchase",
+    "buy",
+    "drop",
+    "truncate",
+    "wipe",
+    "restore",
+    "reset",
+    "kill",
+    "purge",
+    "erase",
+    "destroy",
+    "terminate",
+    "uninstall",
+    "revert",
+    "flush",
+    "overwrite",
+    "clear",
+    "rotate",
+    "stop",
+];
+
 /// Does the step ask for a change (post, send, create, write, update, delete, pay, insert, ...)?
 pub fn is_write_step(step: &str) -> bool {
-    const VERBS: &[&str] = &[
-        "post",
-        "put",
-        "patch",
-        "send",
-        "submit",
-        "create",
-        "write",
-        "save",
-        "insert",
-        "update",
-        "delete",
-        "remove",
-        "pay",
-        "cancel",
-        "book",
-        "append",
-        "rename",
-        "notify",
-        "email",
-        "upload",
-        "publish",
-        "charge",
-        "refund",
-        "transfer",
-        "fix",
-        "replace",
-        "set",
-        "change",
-        "modify",
-        "edit",
-        "add",
-        "bump",
-        "place",
-        "archive",
-        "deploy",
-        "approve",
-        "reject",
-        "close",
-        "reopen",
-        "invite",
-        "share",
-        "forward",
-        "merge",
-        "move",
-        "assign",
-        "schedule",
-        "enable",
-        "disable",
-        "grant",
-        "revoke",
-        "release",
-        "push",
-        "commit",
-        "rollback",
-        "restart",
-        "subscribe",
-        "unsubscribe",
-        "purchase",
-        "buy",
-    ];
     const NOUNISH: &[&str] = &[
         "the", "a", "an", "latest", "new", "this", "that", "last", "any", "no", "your", "my",
     ];
     let ws = words(step);
     ws.iter().enumerate().any(|(i, w)| {
-        VERBS.contains(&w.as_str())
+        WRITE_VERBS.contains(&w.as_str())
             && !(i > 0 && NOUNISH.contains(&ws[i - 1].as_str()))
             && !(w == "add" && matches!(ws.get(i + 1).map(String::as_str), Some("up" | "together")))
     })
@@ -1286,13 +1336,14 @@ pub fn check_step(
             // are often guesses, so otherwise any successful call in the step will do.
             let targets = step_targets(step);
             let window = &ledger.calls[work.start.min(ledger.calls.len())..];
-            let prior = ledger
-                .calls
-                .iter()
-                .rev()
-                .find(|c| c.landed && targets.iter().any(|t| c.touched(t)));
-            match window.iter().rev().find(|c| c.landed).or(prior) {
-                Some(c) => Ok(Proof::Call(c.tc.clone())),
+            // A read step takes a read (an unknown tool only if there is none) and never a
+            // write: a write in the same turn belongs to the write step after it.
+            let prior = ledger.calls.iter().rev().find(|c| {
+                c.landed && c.kind != Kind::Write && targets.iter().any(|t| c.touched(t))
+            });
+            let pick = |kind: Kind| window.iter().rev().find(|c| c.landed && c.kind == kind);
+            match pick(Kind::Read).or_else(|| pick(Kind::Unknown)).or(prior) {
+                Some(c) => Ok(Proof::Read(c.tc.clone())),
                 None => Err("this step needs a tool call, and none was made for it yet".into()),
             }
         }
@@ -1388,7 +1439,10 @@ mod tests {
         }
         assert_eq!(k("crm__lookup", &a, Some(true)), Kind::Read);
         assert_eq!(k("crm__lookup", &a, Some(false)), Kind::Write);
-        assert_eq!(k("crm__lookup", &a, None), Kind::Unknown);
+        // No hint: a name that only looks things up is a read; any other name is unknown.
+        assert_eq!(k("crm__lookup", &a, None), Kind::Read);
+        assert_eq!(k("crm__sync", &a, None), Kind::Unknown);
+        assert_eq!(k("crm__get_or_create", &a, None), Kind::Unknown);
         // A name wins over a wrong hint.
         assert_eq!(k("task.http_get", &a, Some(false)), Kind::Read);
     }
@@ -1398,7 +1452,8 @@ mod tests {
         // Plain English in a query argument is not SQL, and a read-only tool is a read.
         let q = json!({"query": "how do I POST to /api/report and delete the old rows"});
         assert_eq!(classify("kb__query", &q, Some(true)).kind, Kind::Read);
-        assert_eq!(classify("kb__query", &q, None).kind, Kind::Unknown);
+        assert_eq!(classify("kb__query", &q, None).kind, Kind::Read);
+        assert_eq!(classify("kb__ask", &q, None).kind, Kind::Unknown);
         let mut l = Ledger::default();
         l.record("tc_1", "kb__query", &q.to_string(), Some(true), "docs");
         assert!(check_step(
@@ -1413,7 +1468,8 @@ mod tests {
             classify("kb__query", &json!({"query": "DELETE FROM t"}), Some(true)).kind,
             Kind::Read
         );
-        // A SQL tool with a natural-language query is not guessed to be a write.
+        // A SQL tool with a natural-language query is not guessed to be a write; its name says it
+        // looks things up, so it is a read.
         assert_eq!(
             classify(
                 "db__sql_query",
@@ -1421,7 +1477,7 @@ mod tests {
                 None
             )
             .kind,
-            Kind::Unknown
+            Kind::Read
         );
         // method is http only when it is a verb.
         let rpc = json!({"method": "get_user", "id": 7});
@@ -1844,7 +1900,7 @@ mod tests {
         );
         assert_eq!(
             check_step("Get /api/items", &w, &l, None),
-            Ok(Proof::Call("tc_2".into()))
+            Ok(Proof::Read("tc_2".into()))
         );
     }
 
@@ -2144,9 +2200,21 @@ mod tests {
             false,
             "ok",
         );
+        assert!(
+            check_step("Write out/a.txt with the count", &w, &l, None).is_err(),
+            "another directory's out/a.txt is not out/a.txt"
+        );
+        done(
+            &mut l,
+            "tc_3",
+            "task.fs_write",
+            json!({"path": "./out/a.txt", "text": "3"}),
+            false,
+            "ok",
+        );
         assert_eq!(
             check_step("Write out/a.txt with the count", &w, &l, None),
-            Ok(Proof::Call("tc_2".into()))
+            Ok(Proof::Call("tc_3".into()))
         );
         // SQL: the table the statement writes to.
         let mut l = Ledger::default();
@@ -2367,7 +2435,7 @@ mod tests {
         );
         assert_eq!(
             check_step(step, &w, &l, None),
-            Ok(Proof::Call("tc_1".into())),
+            Ok(Proof::Read("tc_1".into())),
             "names in read steps are guesses"
         );
         done(
@@ -2381,7 +2449,7 @@ mod tests {
         let later = StepWork::starting_at(l.len());
         assert_eq!(
             check_step("Read data/users.csv", &later, &l, None),
-            Ok(Proof::Call("tc_2".into()))
+            Ok(Proof::Read("tc_2".into()))
         );
         assert!(check_step("Read data/other.csv", &later, &l, None).is_err());
     }
@@ -2612,6 +2680,344 @@ mod tests {
             }
             // The query step is never satisfied by the POST.
             assert_ne!(r.steps[0].1, post.1, "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod review_fixes {
+    use super::*;
+    use serde_json::json;
+
+    fn rec(
+        l: &mut Ledger,
+        tc: &str,
+        tool: &str,
+        args: Value,
+        hint: Option<bool>,
+        res: &str,
+    ) -> bool {
+        l.record(tc, tool, &args.to_string(), hint, res)
+    }
+
+    #[test]
+    fn a_read_and_a_post_in_one_turn_tick_both_steps() {
+        // Both orders: the read step must take the read, never the POST, so the POST step
+        // is still free (a claimed POST would push the model to post twice).
+        for post_first in [false, true] {
+            let mut l = Ledger::default();
+            let sql = (
+                "task__sql_query",
+                json!({"sql": "SELECT count(*) FROM t"}),
+                Some(true),
+                r#"{"rows":[[3]]}"#,
+            );
+            let post = (
+                "http__post",
+                json!({"url": "/api/report", "body": "x"}),
+                None,
+                r#"{"status":201}"#,
+            );
+            let (a, b) = if post_first { (post, sql) } else { (sql, post) };
+            rec(&mut l, "tc_1", a.0, a.1, a.2, a.3);
+            rec(&mut l, "tc_2", b.0, b.1, b.2, b.3);
+            let read_tc = if post_first { "tc_2" } else { "tc_1" };
+            let post_tc = if post_first { "tc_1" } else { "tc_2" };
+            let p1 = check_step(
+                "Query data.db for the count",
+                &StepWork::starting_at(0),
+                &l,
+                None,
+            )
+            .unwrap();
+            assert_eq!(p1, Proof::Read(read_tc.into()), "post_first={post_first}");
+            l.claim(&p1);
+            assert_eq!(
+                check_step(
+                    "POST /api/report with the count",
+                    &StepWork::starting_at(0),
+                    &l,
+                    None
+                ),
+                Ok(Proof::Call(post_tc.into())),
+                "post_first={post_first}"
+            );
+        }
+        // A write alone never proves a read step.
+        let mut l = Ledger::default();
+        rec(
+            &mut l,
+            "tc_1",
+            "http__post",
+            json!({"url": "/api/report"}),
+            None,
+            r#"{"status":201}"#,
+        );
+        assert!(check_step(
+            "Query data.db for the count",
+            &StepWork::starting_at(0),
+            &l,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn arguments_can_only_downgrade_a_call() {
+        let post = json!({"method": "POST", "url": "/api/report"});
+        // A tool that declares readOnlyHint stays a read whatever the model asks for.
+        let c = classify("web__fetch", &post, Some(true));
+        assert_eq!((c.kind, c.via), (Kind::Read, Via::Http));
+        let mut l = Ledger::default();
+        rec(
+            &mut l,
+            "tc_1",
+            "web__fetch",
+            post.clone(),
+            Some(true),
+            r#"{"status":200}"#,
+        );
+        assert!(check_step("POST /api/report", &StepWork::starting_at(0), &l, None).is_err());
+        let rpc = json!({"method": "DELETE", "url": "/api/report"});
+        assert_eq!(classify("rpc__call", &rpc, Some(true)).kind, Kind::Read);
+        // Downgrades still work, and a tool without a hint is unchanged.
+        let get = json!({"method": "GET", "url": "/api/report"});
+        assert_eq!(classify("web__fetch", &get, Some(false)).kind, Kind::Read);
+        assert_eq!(classify("web__fetch", &post, None).kind, Kind::Write);
+        assert_eq!(classify("web__fetch", &post, Some(false)).kind, Kind::Write);
+        // The tool's own name decides, even if it also declares a read-only hint.
+        assert_eq!(
+            classify("web__http_post", &post, Some(true)).kind,
+            Kind::Write
+        );
+    }
+
+    #[test]
+    fn file_targets_match_exactly_after_normalization() {
+        let step = "Write out/a.txt with the totals";
+        let check = |path: &str| {
+            let mut l = Ledger::default();
+            rec(
+                &mut l,
+                "tc_1",
+                "fs__write_file",
+                json!({"path": path, "content": "x"}),
+                Some(false),
+                r#"{"ok":true}"#,
+            );
+            check_step(step, &StepWork::starting_at(0), &l, None).is_ok()
+        };
+        for ok in ["out/a.txt", "./out/a.txt", "out/a.txt/", "././out/a.txt"] {
+            assert!(check(ok), "{ok} is out/a.txt");
+        }
+        for bad in [
+            "../../out/a.txt",
+            "/etc/out/a.txt",
+            "evil/out/a.txt",
+            "project/out/a.txt",
+            "out/../out/a.txt",
+            "out/a.txt/../b.txt",
+            "/out/a.txt",
+            "out/A.txt",
+            "out/a.txt.bak",
+        ] {
+            assert!(!check(bad), "{bad} is not out/a.txt");
+        }
+    }
+
+    #[test]
+    fn unknown_tools_named_like_lookups_never_prove_a_write() {
+        // Many MCP servers omit annotations; a lookup must not satisfy a write step.
+        let mut l = Ledger::default();
+        rec(
+            &mut l,
+            "tc_1",
+            "contacts__lookup",
+            json!({"email": "ops@x.test"}),
+            None,
+            r#"{"name":"ops"}"#,
+        );
+        assert!(check_step(
+            "Email the summary to ops@x.test",
+            &StepWork::starting_at(0),
+            &l,
+            None
+        )
+        .is_err());
+        let mut l = Ledger::default();
+        rec(
+            &mut l,
+            "tc_1",
+            "search__run",
+            json!({"table": "orders"}),
+            None,
+            r#"{"hits":[]}"#,
+        );
+        assert!(check_step(
+            "Insert a row into the orders table",
+            &StepWork::starting_at(0),
+            &l,
+            None
+        )
+        .is_err());
+        // An unknown tool that does not look things up still counts when it names the target.
+        let mut l = Ledger::default();
+        rec(
+            &mut l,
+            "tc_1",
+            "mail__deliver",
+            json!({"to": "ops@x.test"}),
+            None,
+            r#"{"queued":true}"#,
+        );
+        assert_eq!(
+            check_step(
+                "Email the summary to ops@x.test",
+                &StepWork::starting_at(0),
+                &l,
+                None
+            ),
+            Ok(Proof::Call("tc_1".into()))
+        );
+        // A name with a change verb stays unknown, not a read.
+        assert_eq!(
+            classify("crm__get_or_create", &json!({}), None).kind,
+            Kind::Unknown
+        );
+    }
+
+    #[test]
+    fn destructive_verbs_make_write_steps_never_think_steps() {
+        for s in [
+            "Drop the staging table",
+            "Truncate the logs table",
+            "Wipe the cache",
+            "Restore the backup",
+            "Reset the password for alice",
+            "Kill the worker process",
+            "Purge the old sessions",
+            "Revert the migration",
+        ] {
+            assert_eq!(step_kind(s), StepKind::Write, "{s}");
+            // No call at all, or a read, never ticks it.
+            assert!(
+                check_step(s, &StepWork::starting_at(0), &Ledger::default(), None).is_err(),
+                "{s}"
+            );
+        }
+        // A noun after an article is still not a verb.
+        assert_ne!(step_kind("Read the reset instructions"), StepKind::Write);
+    }
+
+    #[test]
+    fn redirect_parsing_survives_characters_that_change_length_when_lowercased() {
+        // "İ" (2 bytes) lowercases to 3 bytes, so an index into the lowercase copy is not an
+        // index into the text.
+        assert_eq!(
+            crate::steps::redirect_hint("İİİİİİİİİ moved to /é/x").as_deref(),
+            Some("/é/x")
+        );
+        assert_eq!(crate::steps::redirect_hint("İ"), None);
+        assert_eq!(
+            crate::steps::redirect_hint("ǅǅǅǅ MOVED TO /api/x").as_deref(),
+            Some("/api/x")
+        );
+        // From a result: no panic, and a non-ASCII address is refused.
+        assert_eq!(
+            redirect_target(r#"{"status":410,"error":"İİİ moved to /é"}"#),
+            None
+        );
+        assert_eq!(
+            redirect_target(r#"{"status":410,"error":"İİİ moved to /api/v2/x"}"#).as_deref(),
+            Some("/api/v2/x")
+        );
+    }
+
+    /// A small deterministic fuzz: Unicode and punctuation soup through the parsers that read
+    /// untrusted text. Nothing may panic.
+    #[test]
+    fn unicode_soup_never_panics_the_parsers() {
+        const PIECES: &[&str] = &[
+            "İ",
+            "ǅ",
+            "é",
+            "ß",
+            "ǈ",
+            "ﬃ",
+            "日本",
+            "🙂",
+            "\u{0}",
+            "\u{200d}",
+            "\u{301}",
+            "moved to ",
+            "Location: ",
+            "\"location\": \"",
+            "redirected to ",
+            "final reply",
+            "reply with",
+            "answer:",
+            "/",
+            "//",
+            "..",
+            "%2e",
+            "@",
+            ":",
+            "http://",
+            "https://h\\@x/",
+            "?",
+            "#",
+            "{",
+            "}",
+            "\"",
+            "'",
+            " ",
+            "\n",
+            "POST ",
+            "Drop ",
+            "a",
+            "Z",
+            "9",
+            "429",
+            "status",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let n = (next() % 14) as usize;
+            let s: String = (0..n)
+                .map(|_| PIECES[(next() % PIECES.len() as u64) as usize])
+                .collect();
+            let _ = crate::steps::redirect_hint(&s);
+            let _ = crate::steps::needs_tool(&s);
+            let _ = crate::steps::announces_action(&s);
+            let _ = crate::steps::not_processed(&s);
+            let _ = crate::steps::transient_error(&s);
+            let _ = without_reply_cue(&s);
+            let _ = is_final_reply(&s);
+            let _ = step_kind(&s);
+            let _ = step_targets(&s);
+            let _ = norm_loc(&s);
+            let _ = url_host(&s);
+            let _ = looks_like_sql(&s);
+            let _ = sql_is_write(&s);
+            let _ = sql_write_tables(&s);
+            let _ = clean_redirect_path(&s);
+            let j = json!({"status": 410, "error": s.clone(), "location": s.clone()}).to_string();
+            let _ = redirect_target(&j);
+            let mut l = Ledger::default();
+            l.record(
+                "tc_1",
+                "web__fetch",
+                &json!({"url": s.clone(), "method": "POST"}).to_string(),
+                None,
+                &j,
+            );
+            let _ = check_step(&s, &StepWork::starting_at(0), &l, Some(&s));
         }
     }
 }

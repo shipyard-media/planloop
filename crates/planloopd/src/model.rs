@@ -243,6 +243,9 @@ async fn send(
     }
 }
 
+/// The most tool calls one model response may carry (and the highest streamed index plus one).
+const MAX_TOOL_CALLS: usize = 64;
+
 fn apply_chunk(
     v: &Value,
     out: &mut Outcome,
@@ -280,6 +283,12 @@ fn apply_chunk(
             } else {
                 c["index"].as_u64().unwrap_or(n as u64) as usize
             };
+            // The index comes off the wire: a huge one must not grow the vector without bound.
+            if i >= MAX_TOOL_CALLS {
+                return Err(ModelError::Stream(
+                    "tool call index out of range".to_string(),
+                ));
+            }
             while out.tool_calls.len() <= i {
                 out.tool_calls.push(ToolCall::default());
             }
@@ -732,5 +741,50 @@ mod tests {
             matches!(u, ModelError::Status(429, _)),
             "upstream errors pass through"
         );
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn empty() -> Outcome {
+        Outcome {
+            content: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated: true,
+            ms: 0,
+            finish_reason: None,
+            tool_calls: vec![],
+        }
+    }
+
+    fn chunk(index: u64) -> Value {
+        json!({"choices": [{"delta": {"tool_calls": [{"index": index, "function": {"name": "t", "arguments": "{}"}}]}}]})
+    }
+
+    #[test]
+    fn a_streamed_tool_call_index_is_capped() {
+        let mut out = empty();
+        apply_chunk(&chunk(2), &mut out, &mut |_| {}, false).unwrap();
+        assert_eq!(out.tool_calls.len(), 3);
+        apply_chunk(
+            &chunk((MAX_TOOL_CALLS - 1) as u64),
+            &mut out,
+            &mut |_| {},
+            false,
+        )
+        .unwrap();
+        assert_eq!(out.tool_calls.len(), MAX_TOOL_CALLS);
+        for huge in [MAX_TOOL_CALLS as u64, 4_000_000_000, u64::MAX] {
+            let mut out = empty();
+            let e = apply_chunk(&chunk(huge), &mut out, &mut |_| {}, false).unwrap_err();
+            assert!(e.to_string().contains("out of range"), "{e}");
+            assert!(
+                out.tool_calls.is_empty(),
+                "nothing was allocated for {huge}"
+            );
+        }
     }
 }
