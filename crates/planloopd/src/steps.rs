@@ -286,7 +286,8 @@ pub fn not_processed(text: &str) -> bool {
     if status == Some(429) {
         return true;
     }
-    ["errno", "code"].iter().any(|k| {
+    // Only "errno": a bare "code" may echo something the caller sent.
+    ["errno"].iter().any(|k| {
         v.get(*k)
             .and_then(serde_json::Value::as_str)
             .is_some_and(|s| s.eq_ignore_ascii_case("EBUSY") || s.eq_ignore_ascii_case("EAGAIN"))
@@ -371,7 +372,10 @@ mod tests {
         assert!(not_processed(
             r#"Error from fs.write: {"errno": "EBUSY", "path": "out.txt"}"#
         ));
-        assert!(not_processed(r#"Error from fs.write: {"code": "eagain"}"#));
+        assert!(!not_processed(r#"Error from fs.write: {"code": "eagain"}"#));
+        assert!(!not_processed(
+            r#"Error from pay.charge: {"code": "EBUSY", "error": "coupon rejected after capture"}"#
+        ));
         // Untrusted words are not signals: this charge was captured.
         assert!(!not_processed(
             "Error from pay.charge: charge declined ... too many requests for refunds. payment captured"

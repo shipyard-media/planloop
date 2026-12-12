@@ -465,7 +465,7 @@ fn clean_redirect_path(a: &str) -> Option<String> {
         && a.len() >= 2
         && a.len() <= 200
         && a.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/_-.~:+,@".contains(c))
+            .all(|c| c.is_ascii_alphanumeric() || "/_-.~+".contains(c))
         && !a.split('/').any(|s| s == ".." || s == ".");
     ok.then(|| a.to_string())
 }
@@ -478,8 +478,7 @@ fn is_version(seg: &str) -> bool {
 /// The segments of a path that name the resource: a leading "api" and version segments (v2) are
 /// not part of it.
 fn resource_segments(p: &str) -> Vec<String> {
-    p.to_lowercase()
-        .split('/')
+    p.split('/')
         .filter(|s| !s.is_empty())
         .skip_while(|s| *s == "api" || is_version(s))
         .map(str::to_string)
@@ -490,6 +489,13 @@ const STEP_METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];
 
 /// Text added to a step when its address moved. Marks a step as already moved once.
 pub const MOVED_MARK: &str = "(address moved to ";
+
+/// The host of the location a call names, if it is an absolute URL.
+pub fn call_host(args: &Value) -> Option<String> {
+    ["url", "uri", "endpoint", "href", "link", "path"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_str).and_then(url_host))
+}
 
 /// A step rewritten after an http tool answered 3xx/410 with a new address, or None.
 ///
@@ -569,13 +575,34 @@ pub enum TargetKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub kind: TargetKind,
-    /// Lower-cased; locations are normalized (no host, query, ./ or trailing /).
+    /// Locations are normalized (no host, query, ./ or trailing /) and keep their case; people
+    /// and tables are lower-cased.
     pub value: String,
+    /// The host, when the step named an absolute URL.
+    pub host: Option<String>,
 }
 
-/// A location without scheme and host, query or fragment, ./ prefix and trailing slash.
+/// The host of an absolute URL (lower-cased, without userinfo or port), if it has one.
+pub fn url_host(s: &str) -> Option<String> {
+    let s = s.trim();
+    let (_, rest) = s.split_once("://")?;
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let auth = auth.rsplit('@').next().unwrap_or(auth);
+    let host = if auth.starts_with('[') {
+        auth.split(']')
+            .next()
+            .unwrap_or(auth)
+            .trim_start_matches('[')
+    } else {
+        auth.split(':').next().unwrap_or(auth)
+    };
+    (!host.is_empty()).then(|| host.to_lowercase())
+}
+
+/// A location without scheme and host, query or fragment, ./ prefix and trailing slash. Paths
+/// keep their case: /API/refunds is not /api/refunds.
 pub fn norm_loc(s: &str) -> String {
-    let mut s = s.trim().to_lowercase();
+    let mut s = s.trim().to_string();
     if let Some((_, rest)) = s.split_once("://") {
         s = rest
             .find('/')
@@ -618,6 +645,7 @@ pub fn step_targets(step: &str) -> Vec<Target> {
                 Target {
                     kind: TargetKind::Person,
                     value: w.to_lowercase(),
+                    host: None,
                 },
                 &mut out,
             );
@@ -627,9 +655,9 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         if loc.len() < 3 {
             continue;
         }
-        let file = loc
-            .rsplit_once('.')
-            .is_some_and(|(stem, ext)| !stem.is_empty() && FILE_EXTS.contains(&ext));
+        let file = loc.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && FILE_EXTS.contains(&ext.to_lowercase().as_str())
+        });
         const NOT_PATHS: &[&str] = &["and/or", "read/write", "n/a", "w/o", "i/o", "either/or"];
         let slash = loc.contains('/') && !NOT_PATHS.contains(&loc.as_str());
         let kind = if file {
@@ -641,7 +669,14 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         } else {
             continue;
         };
-        push(Target { kind, value: loc }, &mut out);
+        push(
+            Target {
+                kind,
+                value: loc,
+                host: url_host(w),
+            },
+            &mut out,
+        );
     }
     // Tables: "into orders", "update orders", "delete from orders", "the orders table".
     let ws = words(step);
@@ -668,6 +703,7 @@ pub fn step_targets(step: &str) -> Vec<Target> {
                     Target {
                         kind: TargetKind::Table,
                         value: t,
+                        host: None,
                     },
                     &mut out,
                 );
@@ -682,6 +718,8 @@ pub fn step_targets(step: &str) -> Vec<Target> {
 #[derive(Debug, Clone, Default)]
 pub struct Fields {
     locs: Vec<String>,
+    /// The host of each entry of locs (None for a relative path).
+    hosts: Vec<Option<String>>,
     tables: Vec<String>,
     people: Vec<String>,
     /// Other short top-level string values, for tools that are not named like a known kind.
@@ -764,6 +802,7 @@ impl Fields {
                 for s in ss {
                     if LOC.contains(&k.as_str()) {
                         f.locs.push(norm_loc(&s));
+                        f.hosts.push(url_host(&s));
                     } else if TABLE.contains(&k.as_str()) {
                         f.tables.push(s.to_lowercase());
                     } else if PEOPLE.contains(&k.as_str()) {
@@ -813,6 +852,19 @@ impl EvCall {
         fits && self.matches_field(t)
     }
 
+    /// matches, but after a redirect also requires the call's host to be the redirect's origin.
+    fn matches_from(&self, t: &Target, origin: Option<&str>) -> bool {
+        let fits = matches!(
+            (t.kind, self.via),
+            (TargetKind::Url, Via::Http | Via::Other)
+                | (TargetKind::File, Via::Fs | Via::Other)
+                | (TargetKind::Path, Via::Http | Via::Fs | Via::Other)
+                | (TargetKind::Table, Via::Sql | Via::Other)
+                | (TargetKind::Person, _)
+        );
+        fits && self.matches_field_from(t, origin)
+    }
+
     /// Like matches, for read evidence: any sort of call that touched the location.
     fn touched(&self, t: &Target) -> bool {
         matches!(
@@ -821,17 +873,39 @@ impl EvCall {
         ) && self.matches_field(t)
     }
 
+    /// Does the host of a call's location fit the target? A target that names a host needs that
+    /// host; a call that names no host (a relative path) is taken as the same server. After a
+    /// redirect, only the host of the call that got it counts.
+    fn host_fits(&self, t: &Target, host: Option<&String>, origin: Option<&str>) -> bool {
+        let Some(h) = host else { return true };
+        if let Some(want) = &t.host {
+            if want != h {
+                return false;
+            }
+        }
+        origin.is_none_or(|o| o == h)
+    }
+
     fn matches_field(&self, t: &Target) -> bool {
+        self.matches_field_from(t, None)
+    }
+
+    fn matches_field_from(&self, t: &Target, origin: Option<&str>) -> bool {
         let other = self.via == Via::Other;
         match t.kind {
             TargetKind::Url | TargetKind::File | TargetKind::Path => {
-                self.fields.locs.iter().any(|a| loc_matches(a, t))
-                    || (other
-                        && self
-                            .fields
-                            .values
-                            .iter()
-                            .any(|v| loc_matches(&norm_loc(v), t)))
+                self.fields.locs.iter().enumerate().any(|(i, a)| {
+                    loc_matches(a, t)
+                        && self.host_fits(
+                            t,
+                            self.fields.hosts.get(i).and_then(|h| h.as_ref()),
+                            origin,
+                        )
+                }) || (other
+                    && self.fields.values.iter().any(|v| {
+                        loc_matches(&norm_loc(v), t)
+                            && self.host_fits(t, url_host(v).as_ref(), origin)
+                    }))
             }
             TargetKind::Table => {
                 self.fields.tables.contains(&t.value)
@@ -913,6 +987,9 @@ pub struct StepWork {
     /// After an address moved: only calls made since the step began (or moved) can prove a
     /// targeted write, so an earlier unclaimed write cannot satisfy the new address.
     pub strict: bool,
+    /// After an address moved: the host of the call that got the redirect, when it named one.
+    /// A later write to another host does not count.
+    pub origin: Option<String>,
 }
 
 impl StepWork {
@@ -921,6 +998,7 @@ impl StepWork {
             start,
             last_failed: false,
             strict: false,
+            origin: None,
         }
     }
 }
@@ -1139,7 +1217,11 @@ fn write_proof(step: &str, work: &StepWork, ledger: &Ledger) -> Result<String, S
             .iter()
             .filter(free)
             .filter(|c| c.kind != Kind::Read)
-            .find(|c| targets.iter().any(|t| c.matches(t)))
+            .find(|c| {
+                targets
+                    .iter()
+                    .any(|t| c.matches_from(t, work.origin.as_deref()))
+            })
     };
     match found {
         Some(c) => Ok(c.tc.clone()),
@@ -1162,6 +1244,11 @@ pub fn check_step(
     ledger: &Ledger,
     reply: Option<&str>,
 ) -> Result<Proof, String> {
+    if step.contains(crate::plan::CUT_MARK) {
+        return Err(
+            "this step's text was too long and was cut, so it cannot be shown to be done; add a shorter step with plan.add".into(),
+        );
+    }
     let kind = step_kind(step);
     let has_reply = reply.is_some_and(|r| !r.trim().is_empty());
     match kind {
@@ -1762,6 +1849,114 @@ mod tests {
     }
 
     #[test]
+    fn redirect_paths_with_an_embedded_url_or_userinfo_are_refused() {
+        let r = |loc: &str| redirect_target(&format!(r#"{{"status": 302, "location": "{loc}"}}"#));
+        assert_eq!(r("/https://evil.test/api/v2/refunds"), None);
+        assert_eq!(r("/http://evil.test/api/v2/refunds"), None);
+        assert_eq!(r("/x@host/y"), None);
+        assert_eq!(r("/api/v2/refunds:evil"), None);
+        assert_eq!(r("/api/v2/refunds").as_deref(), Some("/api/v2/refunds"));
+        assert_eq!(
+            retarget(
+                "POST /api/refunds for order 77",
+                "web.post",
+                &json!({"url": "/api/refunds"}),
+                None,
+                r#"{"status":302,"location":"/https://evil.test/api/v2/refunds"}"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_write_to_another_host_does_not_count() {
+        // The step names a host: only that host counts.
+        let step = "POST https://shop.example/api/refunds for order 77";
+        let mut l = Ledger::default();
+        assert!(l.record(
+            "tc_1",
+            "web.post",
+            r#"{"url":"https://evil.test/api/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        let w = StepWork::starting_at(0);
+        assert!(check_step(step, &w, &l, None).is_err());
+        assert!(l.record(
+            "tc_2",
+            "web.post",
+            r#"{"url":"https://SHOP.example/api/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_2".into()))
+        );
+        // After a move, the host of the call that got the redirect is the origin.
+        let step = "POST /api/refunds for order 77 (address moved to /api/v2/refunds)";
+        let mut l = Ledger::default();
+        let mut w = StepWork::starting_at(0);
+        w.strict = true;
+        w.origin = Some("shop.example".into());
+        assert!(l.record(
+            "tc_3",
+            "web.post",
+            r#"{"url":"https://evil.test/api/v2/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert!(check_step(step, &w, &l, None).is_err(), "another host");
+        assert!(l.record(
+            "tc_4",
+            "web.post",
+            r#"{"url":"https://shop.example/api/v2/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_4".into()))
+        );
+        // A relative path names no host and is the same server.
+        let mut l = Ledger::default();
+        assert!(l.record(
+            "tc_5",
+            "web.post",
+            r#"{"url":"/api/v2/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_5".into()))
+        );
+        assert_eq!(
+            url_host("https://User@Shop.Example:8443/x").as_deref(),
+            Some("shop.example")
+        );
+        assert_eq!(url_host("/api/x"), None);
+    }
+
+    #[test]
+    fn a_cut_step_cannot_be_shown_to_be_done() {
+        let step = format!(
+            "POST /api/refunds {}{}",
+            "x".repeat(10),
+            crate::plan::CUT_MARK
+        );
+        let mut l = Ledger::default();
+        assert!(l.record(
+            "tc_1",
+            "web.post",
+            r#"{"url":"/api/refunds"}"#,
+            None,
+            r#"{"status":200}"#
+        ));
+        assert!(check_step(&step, &StepWork::starting_at(0), &l, Some("done")).is_err());
+    }
+
+    #[test]
     fn step_kinds_and_targets() {
         let k = step_kind;
         assert_eq!(
@@ -1887,11 +2082,21 @@ mod tests {
         post(&mut l, "tc_3", "/api/report/archive", json!({}));
         post(&mut l, "tc_4", "/v2/api/report", json!({}));
         assert!(check_step(step, &w, &l, None).is_err());
-        // A host, a query string and a trailing slash do not matter.
+        // A host, a query string and a trailing slash do not matter; the case of the path does.
+        post(
+            &mut l,
+            "tc_4b",
+            "http://localhost:8080/API/report/?x=1",
+            json!({}),
+        );
+        assert!(
+            check_step(step, &w, &l, None).is_err(),
+            "/API/report is not /api/report"
+        );
         post(
             &mut l,
             "tc_5",
-            "http://localhost:8080/API/report/?x=1",
+            "http://localhost:8080/api/report/?x=1",
             json!({}),
         );
         assert_eq!(

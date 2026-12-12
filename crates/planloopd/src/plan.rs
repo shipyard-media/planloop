@@ -16,10 +16,37 @@ use serde_yaml_ng::{Mapping, Value as Yaml};
 use crate::paths::Paths;
 use crate::util::{atomic_write, new_id, now_ts, one_line, slugify};
 
+/// The end of a step's checkbox ("- [ ]" or "- [x]") on a line, on a character boundary, or
+/// None if the line has no checkbox. A hand-edited line may have any character after "- [".
+fn box_end(line: &str) -> Option<usize> {
+    let i = line.find("- [")?;
+    let rest = &line[i + 3..];
+    let close = rest.find(']')?;
+    Some(i + 3 + close + 1)
+}
+
+/// Marks a step whose text was longer than STEP_TEXT_MAX and was cut.
+pub const CUT_MARK: &str = " [step text cut]";
+
+/// A step's text as stored, cut only past STEP_TEXT_MAX, and then visibly.
+pub fn step_text(text: &str, max: usize) -> String {
+    let line = one_line(text, usize::MAX);
+    if line.chars().count() <= max {
+        line
+    } else {
+        let mut s: String = line.chars().take(max).collect();
+        s.push_str(CUT_MARK);
+        s
+    }
+}
+
 /// The longest step text kept, in the plan file and in the run's own copy alike. Steps are checked
 /// against their full text (targets, the reply half of a write-and-reply step), so it is not cut
 /// short for display.
 pub const STEP_TEXT_MAX: usize = 1000;
+
+/// The longest moved step: the step, " (address moved to ", a path of up to 200 characters, ")".
+pub const MOVED_TEXT_MAX: usize = STEP_TEXT_MAX + 19 + 200 + 1;
 
 #[derive(Debug, Clone)]
 pub struct PlanDoc {
@@ -149,7 +176,7 @@ impl PlanDoc {
 
     /// Insert a step after the last task-list item, or at the end.
     pub fn add_step(&mut self, text: &str, id: &str) {
-        let text = one_line(text, STEP_TEXT_MAX)
+        let text = step_text(text, STEP_TEXT_MAX)
             .replace("<!--", "&lt;!--")
             .replace("-->", "--&gt;");
         let item = format!("- [ ] {text} <!-- step:{id} -->");
@@ -172,7 +199,7 @@ impl PlanDoc {
     /// Insert a step right after the step with id after_id, as a sub-step of a top-level step
     /// or a sibling of a sub-step. Appends at the end when after_id is gone.
     pub fn insert_step_after(&mut self, after_id: &str, text: &str, id: &str) {
-        let text = one_line(text, STEP_TEXT_MAX)
+        let text = step_text(text, STEP_TEXT_MAX)
             .replace("<!--", "&lt;!--")
             .replace("-->", "--&gt;");
         let marker = format!("<!-- step:{after_id} -->");
@@ -195,7 +222,7 @@ impl PlanDoc {
     /// if the step is gone. Used when a step has to be redirected, so the step stays open and
     /// keeps the evidence rules of its new text.
     pub fn set_step_text(&mut self, id: &str, text: &str) -> bool {
-        let text = one_line(text, STEP_TEXT_MAX + 200)
+        let text = step_text(text, MOVED_TEXT_MAX)
             .replace("<!--", "&lt;!--")
             .replace("-->", "--&gt;");
         let marker = format!("<!-- step:{id} -->");
@@ -205,9 +232,9 @@ impl PlanDoc {
             .lines()
             .map(|l| {
                 if !hit && l.contains(&marker) {
-                    if let Some(i) = l.find("- [") {
+                    if let Some(end) = box_end(l) {
                         hit = true;
-                        return format!("{} {text} {marker}", &l[..i + 5]);
+                        return format!("{} {text} {marker}", &l[..end]);
                     }
                 }
                 l.to_string()
@@ -361,5 +388,41 @@ mod tests {
         let again =
             PlanDoc::create(&paths, "conv_01ABCE", "run_01ABCE", "Fix the billing test").unwrap();
         assert!(again.rel.ends_with("-fix-the-billing-test-2.md"));
+    }
+
+    #[test]
+    fn set_step_text_handles_multibyte_text_after_the_checkbox() {
+        let mut p = PlanDoc {
+            path: PathBuf::new(),
+            rel: String::new(),
+            front: Mapping::new(),
+            body: "  - [é] old text <!-- step:s3 -->\n- [→] other <!-- step:s4 -->\n".into(),
+        };
+        assert!(p.set_step_text("s3", "new text"));
+        assert!(p.set_step_text("s4", "second"));
+        assert_eq!(
+            p.body,
+            "  - [é] new text <!-- step:s3 -->\n- [→] second <!-- step:s4 -->\n"
+        );
+    }
+
+    #[test]
+    fn long_steps_are_cut_visibly_and_moved_steps_fit() {
+        assert_eq!(step_text("short", STEP_TEXT_MAX), "short");
+        let long = "x".repeat(STEP_TEXT_MAX + 5);
+        let cut = step_text(&long, STEP_TEXT_MAX);
+        assert!(cut.ends_with(CUT_MARK));
+        assert_eq!(
+            cut.chars().count(),
+            STEP_TEXT_MAX + CUT_MARK.chars().count()
+        );
+        // Worst case: a 1000-character step, the marker text, a 200-character path.
+        let moved = format!(
+            "{} (address moved to /{})",
+            "y".repeat(STEP_TEXT_MAX),
+            "p".repeat(199)
+        );
+        assert_eq!(step_text(&moved, MOVED_TEXT_MAX), moved);
+        assert!(" (address moved to ".chars().count() == 19);
     }
 }

@@ -1046,7 +1046,31 @@ impl Engine {
                         let at = cur_id
                             .as_ref()
                             .and_then(|id| run_steps.iter().position(|s| &s.0 == id));
-                        let moved = at.and_then(|p| {
+                        // A move must not throw away a write that already landed for this step
+                        // (for example a 200 earlier in the same batch of calls).
+                        // The redirect itself did not land, so ignore that failure here: only
+                        // whether an earlier write already proves the step matters.
+                        let before = evidence::StepWork {
+                            last_failed: false,
+                            ..work.clone()
+                        };
+                        let proven = at.is_some_and(|p| {
+                            evidence::check_step(&run_steps[p].1, &before, &ledger, None).is_ok()
+                                || (evidence::step_kind(&run_steps[p].1)
+                                    == evidence::StepKind::WriteAndReply
+                                    && evidence::check_step(
+                                        &run_steps[p].1,
+                                        &before,
+                                        &ledger,
+                                        Some("reply"),
+                                    )
+                                    .is_ok())
+                        });
+                        if proven {
+                            // The step already has its write; the redirect does not undo it.
+                            work.last_failed = false;
+                        }
+                        let moved = if proven { None } else { at }.and_then(|p| {
                             evidence::retarget(
                                 &run_steps[p].1,
                                 &dotted,
@@ -1059,7 +1083,7 @@ impl Engine {
                         if let Some((p, new_text)) = moved {
                             let id = run_steps[p].0.clone();
                             let old_text = run_steps[p].1.clone();
-                            let new_text = one_line(&new_text, plan::STEP_TEXT_MAX + 200);
+                            let new_text = plan::step_text(&new_text, plan::MOVED_TEXT_MAX);
                             if self.retarget_step(&conv, &run, &plan_rel, &id, &new_text) {
                                 let note = format!(
                                     "Step {} was: {}\nIt now reads: {}",
@@ -1076,6 +1100,7 @@ impl Engine {
                                 run_steps[p].1 = new_text;
                                 work.start = ledger.len();
                                 work.strict = true;
+                                work.origin = evidence::call_host(&args);
                                 work.last_failed = true;
                             }
                         }
@@ -1334,6 +1359,25 @@ impl Engine {
         planned: &[String],
     ) -> Vec<(String, String)> {
         let added = self.add_steps_after(conv, run, plan_rel, step, planned);
+        let cut: Vec<String> = added
+            .iter()
+            .filter(|(_, t)| t.contains(plan::CUT_MARK))
+            .map(|(_, t)| one_line(t, 80))
+            .collect();
+        if !cut.is_empty() {
+            let note = format!(
+                "Plan step text longer than {} characters was cut (marked \"{}\"): {}. A cut step cannot be shown to be done.",
+                plan::STEP_TEXT_MAX,
+                plan::CUT_MARK.trim(),
+                cut.join("; ")
+            );
+            let _ = self.append(
+                conv,
+                run,
+                "message",
+                json!({"role": "system", "content": note}),
+            );
+        }
         if !added.is_empty() {
             let list: Vec<String> = added
                 .iter()
@@ -1361,7 +1405,7 @@ impl Engine {
             for t in texts {
                 let id = p.next_step_id();
                 p.insert_step_after(&after, t, &id);
-                out.push((id.clone(), one_line(t, plan::STEP_TEXT_MAX)));
+                out.push((id.clone(), plan::step_text(t, plan::STEP_TEXT_MAX)));
                 after = id;
             }
             *lock(&added) = out;

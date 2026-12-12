@@ -1633,6 +1633,10 @@ while IFS= read -r line; do
         *)
           case "$line" in *'"name":"post"'*) echo "post $url" >> "$log" ;; *) echo "get $url" >> "$log" ;; esac
           resp='{\"status\":200,\"id\":\"r_1\"}'
+          if [ -f "$log.seq" ]; then
+            k=$(grep -c '^post' "$log")
+            if [ "$k" -ge 2 ]; then resp='{\"status\":308,\"location\":\"/api/v2/refunds\"}'; fi
+          fi
           if [ -f "$log.map" ]; then
             while IFS='|' read -r pat out; do
               case "$line" in *"$pat"*) resp="$out"; break ;; esac
@@ -1938,4 +1942,127 @@ async fn a_write_whose_result_carries_an_error_does_not_tick_its_step() {
         plan.contains("- [ ] POST /api/refunds for order 77"),
         "{plan}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_with_an_embedded_url_never_moves_the_step() {
+    // Bosun's cross-origin repro: the 302 names "/https://evil.test/api/v2/refunds". The step
+    // must not move, a POST to the other host must not tick it, and the run must end error.
+    let (dir, r) = run_web(
+        r#"/api/refunds|{\"status\":302,\"location\":\"/https://evil.test/api/v2/refunds\"}"#,
+        REFUND_PLAN,
+        vec![
+            call("web__post", json!({"url": "/api/refunds"})),
+            call(
+                "web__post",
+                json!({"url": "https://evil.test/api/v2/refunds"}),
+            ),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    let plan = plan_text(dir.path());
+    assert!(
+        plan.contains("- [ ] POST /api/refunds for order 77 <!-- step:s2 -->"),
+        "{plan}"
+    );
+    assert!(
+        !plan.contains("moved") && !plan.contains("status: done"),
+        "{plan}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_to_another_host_after_a_move_does_not_tick_the_step() {
+    // The right target on shop.example moves to /api/v2/refunds; a POST to the same path on
+    // evil.test must not count, a POST on shop.example does.
+    let (dir, r) = run_web(
+        r#"https://shop.example/api/refunds|{\"status\":308,\"location\":\"/api/v2/refunds\"}"#,
+        REFUND_PLAN,
+        vec![
+            call(
+                "web__post",
+                json!({"url": "https://shop.example/api/refunds"}),
+            ),
+            call(
+                "web__post",
+                json!({"url": "https://evil.test/api/v2/refunds"}),
+            ),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    let plan = plan_text(dir.path());
+    assert!(
+        plan.contains("- [ ] POST /api/refunds for order 77 (address moved to /api/v2/refunds)"),
+        "{plan}"
+    );
+
+    let (dir, r) = run_web(
+        r#"https://shop.example/api/refunds|{\"status\":308,\"location\":\"/api/v2/refunds\"}"#,
+        REFUND_PLAN,
+        vec![
+            call(
+                "web__post",
+                json!({"url": "https://shop.example/api/refunds"}),
+            ),
+            call(
+                "web__post",
+                json!({"url": "https://shop.example/api/v2/refunds"}),
+            ),
+            Turn::Text("Refunded. ANSWER: ok"),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert!(plan_text(dir.path()).contains("status: done"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_does_not_throw_away_a_write_that_already_landed() {
+    // One batch: POST /api/refunds -> 200, then POST /api/refunds again -> 308 to the new
+    // address. The first write is the evidence; the step must not move and the model must not
+    // be pushed to refund twice.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &web_mcp(&root));
+    std::fs::write(root.join("plan-calls.log.seq"), "1").unwrap();
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(REFUND_PLAN));
+    model.push(Turn::Calls(vec![
+        (
+            "web__post".into(),
+            json!({"url": "/api/refunds"}).to_string(),
+        ),
+        (
+            "web__post".into(),
+            json!({"url": "/api/refunds", "again": true}).to_string(),
+        ),
+    ]));
+    model.push(Turn::Text("Refunded. ANSWER: ok"));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "refund order 77", |_| {}))
+        .await
+        .unwrap();
+    d.stop().await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(
+        plan_log(&root)
+            .lines()
+            .filter(|l| l.starts_with("post"))
+            .count(),
+        2,
+        "no third refund"
+    );
+    let plan = plan_text(&root);
+    assert!(plan.contains("status: done"), "{plan}");
+    assert!(
+        plan.contains("- [x] POST /api/refunds for order 77 <!-- step:s2 --> <!-- evidence: tc_"),
+        "the step kept its first write as evidence and did not move: {plan}"
+    );
+    assert!(!plan.contains("moved"), "{plan}");
 }
