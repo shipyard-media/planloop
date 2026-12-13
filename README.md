@@ -3,11 +3,15 @@
 [![CI](https://github.com/shipyard-media/planloop/actions/workflows/ci.yml/badge.svg)](https://github.com/shipyard-media/planloop/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-planloop is a thin agent loop and local daemon (`planloopd`) that writes an explicit plan for each task, then works through it one step at a time and checks each step off. The explicit plan-then-loop discipline is meant to help smaller local models (Ollama/MLX) stay on track through long, multi-step tasks. Local and frontier models are reached through one OpenAI-compatible alias.
+planloop is a thin agent loop and local daemon (`planloopd`) that keeps any model, local open-weight or frontier, on the task you gave it. Every task gets an explicit plan file on disk. planloop works through it one step at a time, re-reads it before each model call, and does not tick a step or call a run done unless a tool call shows the step actually happened. Local and frontier models are reached through one OpenAI-compatible alias.
 
 ## What it does and why
 
-Small models lose track of multi-step work. planloop gives every task a plan file the model has to follow, and re-reads that file before each model call, so progress lives on disk instead of in the model's context.
+Models drift on multi-step work in different ways. Small models lose their place. Frontier models declare victory early, skip a step or wander off scope. planloop gives every task a plan file the model has to follow and re-reads it before each model call, so progress lives on disk instead of in the model's context. The model never decides on its own that a step is done: planloopd checks each step against the tool calls in the run's trace.
+
+planloop is the loop at the center of a personal agent setup. [Musterbook](https://github.com/shipyard-media/musterbook) supplies your memory and skills, [exeat](https://github.com/shipyard-media/exeat) sandboxes risky work and holds the approvals, and cronloop runs tasks on a schedule. Each piece works on its own.
+
+- **Done means done.** A step that changes something is ticked only after a write to the target it names has landed. A reply, a read or a failed call does not count. Each ticked step records the call that proved it.
 
 - **Plan files on disk are the source of truth.** Each conversation gets `plans/<date>-<slug>.md`, a Markdown task list written atomically (temp file, then rename). Edit it while a run is going; your edits count.
 - **A local Rust daemon.** `planloopd` listens on a Unix socket (directory 0700, socket 0600) and speaks HTTP/1.1 with JSON and Server-Sent Events. There is no TCP listener.
