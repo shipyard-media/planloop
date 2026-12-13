@@ -2477,7 +2477,7 @@ async fn given_up_d03_manager_email_keeps_mains_write() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn replay_d03_a_possessive_noun_is_not_a_write_verb() {
+async fn given_up_d03_a_query_string_keeps_mains_write() {
     // d03 s1: "... to retrieve the manager's email" (and the planner's "highest_region" name).
     let (dir, r) = run_task(
         D03_GOAL,
@@ -2493,14 +2493,11 @@ async fn replay_d03_a_possessive_noun_is_not_a_write_verb() {
     )
     .await;
     let root = dir.path();
-    assert_eq!(
-        r.state,
-        "success",
-        "{:?} {:?}",
-        r.error,
-        refusals(root, &r.conv)
-    );
-    assert_eq!(ticked_steps(root), 4, "{}", plan_text(root));
+    // Given up in round 8: the query string "?region=<highest_region>" has characters outside
+    // the allowlist of characters that may stand before the verb, so main's rule stands and the
+    // step is a write, as on main.
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(ticked_steps(root) < 4, "{}", plan_text(root));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3648,4 +3645,27 @@ async fn round7_a_sentence_break_before_the_marker_stays_open() {
     assert_eq!(r.state, "success", "{:?}", r.error);
     assert!(pt.contains("- [x] Read config.json"), "{pt}");
     assert!(!pt.contains("Next update"), "{pt}");
+}
+
+// ---- Round 8 of #11: punctuation before the marker keeps main's write ----
+
+/// Review 6317065740: a closer after a terminator, a non-ASCII terminator, a glued "let's" and a
+/// contraction used as a possessive. Each is a write on main, so a read must never tick it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round8_punctuation_before_the_marker_stays_open() {
+    for step in [
+        "Read config.json.\" Next update.",
+        "Read config.json.) Next update",
+        "Read config.json (see docs.) Next update",
+        "Read \"config.json.\" Next update",
+        "Read config.json\u{2026} Next update",
+        "Read config.json\u{3002} Next update",
+        "Read config.json.Let's update",
+        "Read config.json (Let's update",
+        "Read config.json that's update",
+        "Read 'config.json.' Their update.",
+        "Read config.json...Let's update",
+    ] {
+        stays_open_after(step, step, &["config.json"]).await;
+    }
 }

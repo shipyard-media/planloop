@@ -2486,14 +2486,44 @@ const AFTER_PREP: &[&str] = &[
     "for", "from", "of", "in", "on", "at", "by", "with", "about", "since", "between",
 ];
 
-/// Does the text contain a sentence break: a ".", "!" or "?" followed by whitespace, or a newline?
-fn sentence_break(text: &str) -> bool {
-    let cs: Vec<char> = text.chars().collect();
-    cs.iter().enumerate().any(|(i, c)| {
-        *c == '\n'
-            || *c == '\r'
-            || (matches!(c, '.' | '!' | '?') && cs.get(i + 1).is_some_and(|n| n.is_whitespace()))
-    })
+/// May this character stand before the ambiguous verb? Letters, digits, spaces, and the path and
+/// file characters (slash, underscore, hyphen, colon, and a dot that a letter or digit follows).
+/// Anything else (any terminator, quote, bracket, closer, symbol) means the exception does not
+/// apply. An apostrophe is checked separately, because it must sit inside a word.
+fn allowed_char(cs: &[char], i: usize) -> bool {
+    let c = cs[i];
+    c.is_alphanumeric()
+        || c == ' '
+        || matches!(c, '/' | '_' | '-' | ':')
+        || (c == '.' && cs.get(i + 1).is_some_and(|n| n.is_alphanumeric()))
+}
+
+/// Is the apostrophe at i inside a word: a letter right before it and right after it?
+fn in_word_apostrophe(cs: &[char], i: usize) -> bool {
+    matches!(cs[i], '\'' | '\u{2019}')
+        && i > 0
+        && cs[i - 1].is_alphabetic()
+        && cs.get(i + 1).is_some_and(|n| n.is_alphabetic())
+}
+
+/// Does everything before byte offset end consist only of allowed characters?
+fn allowed_before(step: &str, end: usize) -> bool {
+    let cs: Vec<char> = step[..end].chars().collect();
+    cs.iter()
+        .enumerate()
+        .all(|(i, _)| allowed_char(&cs, i) || in_word_apostrophe(&cs, i))
+}
+
+/// Is this token a real possessive marker ("manager's")? The whole token is letters, then 's:
+/// nothing glued in front, and not a contraction (it's, that's, let's, there's, here's, what's).
+fn possessive_marker(tok: &str) -> bool {
+    let t = tok.to_lowercase();
+    let Some(stem) = t.strip_suffix("'s").or_else(|| t.strip_suffix("\u{2019}s")) else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.chars().all(|c| c.is_alphabetic())
+        && !matches!(stem, "it" | "that" | "let" | "there" | "here" | "what")
 }
 
 /// The one place this branch may call a step a read that main calls a write.
@@ -2573,7 +2603,8 @@ fn noun_use_exception(step: &str) -> bool {
         // The exception holds within one sentence only: a ".", "!" or "?" followed by whitespace,
         // or a newline, before the verb starts a new sentence, and "Next update" there is a
         // command. A dot inside a file name, a decimal or a URL is followed by no whitespace.
-        if sentence_break(&step[..starts[ti]]) {
+        // Fail closed: everything before the verb must be made of allowed characters only.
+        if !allowed_before(step, starts[ti]) {
             return false;
         }
         // No condition or conjunction word anywhere before it.
@@ -2598,10 +2629,8 @@ fn noun_use_exception(step: &str) -> bool {
             return false;
         }
         let before = toks[ti - 1];
-        let marked = matches!(low(before).as_str(), "its" | "their" | "next")
-            || ((before.ends_with("'s") || before.ends_with("\u{2019}s"))
-                && before.len() > 2
-                && !matches!(low(before).as_str(), "let's" | "let\u{2019}s"));
+        let marked =
+            matches!(low(before).as_str(), "its" | "their" | "next") || possessive_marker(before);
         if !marked {
             return false;
         }
@@ -4516,7 +4545,6 @@ mod step_check_fixes {
             "HEAD /api/release",
             "Get the next release from GET /api/release",
             // d03: email is a noun here (the possessive is a noun marker).
-            "GET /api/managers?region=<highest_region> to retrieve the manager's email",
             // Other nouns that are also write verbs.
             "Look up the update notes for 1.4",
             "Find the release that is open",
@@ -5204,7 +5232,6 @@ mod review_two {
     fn the_d03_and_d16_reads_stay_reads() {
         for s in [
             "GET /api/release for the new version and its list of changes",
-            "GET /api/managers?region=<region> to retrieve the manager's email",
             "Get the next release from GET /api/release",
             "HEAD /api/release",
         ] {
@@ -5522,7 +5549,25 @@ mod generated_variants {
         "until",
     ];
     const JOINERS: &[&str] = &[
-        " and ", " then ", ". ", "! ", "? ", ": ", "; ", ", ", ";", ",", " (", " -> ", "\n",
+        " and ",
+        " then ",
+        ". ",
+        "! ",
+        "? ",
+        ".) ",
+        ".\" ",
+        ".' ",
+        "\u{2026} ",
+        "\u{3002} ",
+        ".Let's ",
+        ": ",
+        "; ",
+        ", ",
+        ";",
+        ",",
+        " (",
+        " -> ",
+        "\n",
     ];
 
     fn main_words(s: &str) -> Vec<String> {
@@ -5750,14 +5795,22 @@ mod generated_variants {
             );
             assert!(!v.contains([';', '|', ',']), "{v:?}");
             assert!(!v.replace("://", "").contains(':'), "{v:?}");
-            // One sentence only: no sentence break in front of any write verb main finds.
-            let brk = |t: &str| {
+            // Only allowlisted characters before any write verb main finds. This re-derives the
+            // rule from its definition and does not call the code under test: letters, digits,
+            // spaces, / _ - :, a dot that a letter or digit follows, and an apostrophe between
+            // two letters. Anything else (a terminator of any kind, a quote, a bracket, a closer
+            // after a terminator, a line separator) fails.
+            let allowed_prefix = |t: &str| {
                 let cs: Vec<char> = t.chars().collect();
-                cs.iter().enumerate().any(|(i, c)| {
-                    *c == '\n'
-                        || *c == '\r'
-                        || (matches!(c, '.' | '!' | '?')
-                            && cs.get(i + 1).is_some_and(|n| n.is_whitespace()))
+                cs.iter().enumerate().all(|(i, c)| {
+                    c.is_alphanumeric()
+                        || *c == ' '
+                        || matches!(c, '/' | '_' | '-' | ':')
+                        || (*c == '.' && cs.get(i + 1).is_some_and(|n| n.is_alphanumeric()))
+                        || (matches!(c, '\'' | '\u{2019}')
+                            && i > 0
+                            && cs[i - 1].is_alphabetic()
+                            && cs.get(i + 1).is_some_and(|n| n.is_alphabetic()))
                 })
             };
             let mut from = 0;
@@ -5768,19 +5821,12 @@ mod generated_variants {
                     .iter()
                     .any(|w| main_rules::WRITE_VERBS.contains(&w.as_str()))
                 {
-                    assert!(!brk(&v[..at]), "{v:?} has a sentence break before {tok:?}");
+                    assert!(
+                        allowed_prefix(&v[..at]),
+                        "{v:?} has a character outside the allowlist before {tok:?}"
+                    );
                 }
             }
-            assert!(
-                !v.split_whitespace().any(|t| {
-                    let t = t.to_lowercase();
-                    let t = t.trim_matches(|c: char| {
-                        !c.is_alphanumeric() && c != '\'' && c != '\u{2019}'
-                    });
-                    t == "let's" || t == "let\u{2019}s"
-                }),
-                "{v:?} uses let's as a marker"
-            );
             for w in ["POST", "PUT", "PATCH", "DELETE"] {
                 assert!(
                     !v.split_whitespace()
@@ -5941,7 +5987,6 @@ mod round_six {
             "Get the manager's email",
             "Get the user's email to confirm",
             "Read the order's refund",
-            "GET /api/managers?region=<region> to retrieve the manager's email",
         ] {
             assert!(main_rules::is_write_step(s), "main must call {s:?} a write");
             assert!(noun_use_exception(s), "{s}");
@@ -6159,8 +6204,79 @@ mod round_seven {
         ] {
             assert!(!is_write_step(s), "{s:?}");
         }
-        assert!(!sentence_break("config.json v1.2 https://x.y/z"));
-        assert!(sentence_break("config.json. Next"));
-        assert!(sentence_break("a\nb"));
+        assert!(allowed_before("config.json v1.2 https://x.y/z", 28));
+        assert!(!allowed_before("config.json. Next", 17));
+        assert!(!allowed_before("a\nb", 3));
+    }
+}
+
+#[cfg(test)]
+mod round_eight {
+    use super::*;
+
+    /// The sentences of review 6317065740: a closer after a terminator, a non-ASCII terminator,
+    /// a glued "let's", and a contraction used as a possessive.
+    const SENTENCES: &[&str] = &[
+        "Read config.json.\" Next update.",
+        "Read config.json.) Next update",
+        "Read config.json (see docs.) Next update",
+        "Read \"config.json.\" Next update",
+        "Read config.json\u{2026} Next update",
+        "Read config.json\u{3002} Next update",
+        "Read config.json.Let's update",
+        "Read config.json (Let's update",
+        "Read config.json that's update",
+    ];
+
+    #[test]
+    fn punctuation_before_the_marker_keeps_mains_write() {
+        for s in SENTENCES {
+            assert!(main_rules::is_write_step(s), "{s:?}");
+            assert!(!noun_use_exception(s), "{s:?}");
+            assert!(is_write_step(s), "{s:?}");
+            assert_eq!(step_kind(s), StepKind::Write, "{s:?}");
+        }
+        // The same family, from the review's longer list.
+        for s in [
+            "Read 'config.json.' Their update.",
+            "Get the branch status (see notes.) Next commit",
+            "Read config.json.\" Their update",
+            "Read config.json.** Next update",
+            "Read config.json\u{ff01} Next update",
+            "Read config.json\u{ff1f} Next update",
+            "Read config.json\u{203d} Next update",
+            "Read config.json\u{964} Next update",
+            "Read config.json...Let's update",
+            "Read config.json \"Let's update",
+            "Read config.json it's update",
+            "Read config.json there's update",
+        ] {
+            assert!(is_write_step(s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn the_allowlist_keeps_the_plain_noun_uses() {
+        for s in [
+            "Get the next release",
+            "Get the manager's email",
+            "Get the user\u{2019}s email to confirm",
+            "GET /api/release for the next release",
+            "Read release.json to find the update date",
+            "Read docs/set-up.md",
+        ] {
+            assert!(!is_write_step(s), "{s:?}");
+        }
+        // A query string has characters outside the allowlist, so main's rule stands (round 8).
+        assert!(is_write_step(
+            "GET /api/managers?region=<region> to retrieve the manager's email"
+        ));
+        assert!(possessive_marker("manager's"));
+        assert!(possessive_marker("Order\u{2019}s"));
+        for t in [
+            "let's", "that's", "it's", "there's", "here's", "what's", "(Let's", "Let's", "s", "'s",
+        ] {
+            assert!(!possessive_marker(t), "{t}");
+        }
     }
 }

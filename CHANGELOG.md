@@ -10,6 +10,16 @@ added when it is tagged.
 
 ### Fixed
 
+- The noun-use exception now fails closed on the characters before the verb (round 8, review
+  6317065740). Everything before the ambiguous verb must be letters, digits, spaces, the path and
+  file characters / _ - and :, a dot only when a letter or digit follows it, or an apostrophe
+  between two letters. Any other character (a terminator with a closer after it, a non-ASCII
+  terminator, a quote, a bracket, a line separator) makes the exception fall back to main. The
+  's marker must be a real possessive: letters followed by 's, nothing glued in front, and not a
+  contraction. "Read config.json.) Next update", "Read config.json.Let's update" and "Read
+  config.json that's update" are writes, as on main. The change only makes the check stricter.
+  It also gives up "GET /api/managers?region=<region> to retrieve the manager's email" (d03 s1),
+  because a query string has characters outside the allowlist.
 - A sentence break in front of the noun marker no longer lets the noun-use exception through
   (round 7, review 6316983679). The exception now holds within one sentence only: it falls back
   to main when a ".", "!" or "?" followed by whitespace, or a newline, stands before the
