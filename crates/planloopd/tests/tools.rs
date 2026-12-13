@@ -3829,12 +3829,11 @@ enum Run {
     Reply,
     Read,
     Readdone,
-    /// The write `out/a.txt` is made.
-    Write,
     /// The same runs, but the last turn is an empty reply (`Text("")`).
     ReplyEmpty,
     ReadEmpty,
     ReaddoneEmpty,
+    /// The write `out/a.txt` is made, then an empty reply.
     WriteEmpty,
 }
 use Run::{Read, Readdone, Reply};
@@ -4719,7 +4718,8 @@ const PARITY: &[(
         None,
         (Success, 2, 0),
         None,
-    ),    (
+    ),
+    (
         "F1 empty",
         "Read notes.txt and summarize it",
         "- Read notes.txt",
@@ -4911,7 +4911,7 @@ async fn run_parity(goal: &str, plan: &str, run: Run) -> (End, usize, usize) {
     if matches!(run, Readdone | Run::ReaddoneEmpty) {
         turns.push(call("plan__done", json!({"checked": "done"})));
     }
-    if matches!(run, Run::Write | Run::WriteEmpty) {
+    if matches!(run, Run::WriteEmpty) {
         turns.push(call(
             "task__fs_write",
             json!({"path": "out/a.txt", "content": "hello"}),
@@ -4973,13 +4973,16 @@ async fn one_step_plans_end_like_the_equivalent_two_step_plan() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// Main's one-step tool nudge is unchanged: wherever main nudged a one-step plan, this branch
-/// makes the same number of model requests with the same number of nudges. (A check of the
-/// recorded table against itself: the counts are measured in the test above.)
+/// Main's one-step tool nudge is unchanged: wherever main nudged a one-step plan and the run ends
+/// the same way as on main, this branch makes the same number of model requests with the same
+/// number of nudges. A row where main succeeded and this branch fails is the #18 fix (a write
+/// step that only read is no longer done); there the step check keeps nudging, so the counts
+/// differ by design. (A check of the recorded table against itself: the counts are measured in
+/// the test above.)
 #[test]
 fn the_recorded_one_step_nudge_counts_are_mains() {
     for &(src, goal, plan, _, one, _, main_one, _) in PARITY {
-        if main_one.2 > 0 {
+        if main_one.2 > 0 && one.0 == main_one.0 {
             assert_eq!(
                 (one.1, one.2),
                 (main_one.1, main_one.2),
@@ -5077,14 +5080,25 @@ async fn plan_add_does_not_change_the_plan_as_received() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn zz_f1_probe() {
-    let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(std::env::var("F1_CASES").unwrap()).unwrap()).unwrap();
+    let cases: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var("F1_CASES").unwrap()).unwrap())
+            .unwrap();
     let mut out: Vec<Value> = Vec::new();
     for c in cases {
-        let goal: &'static str = Box::leak(c["goal"].as_str().unwrap().to_string().into_boxed_str());
-        let last: &'static str = Box::leak(c["last"].as_str().unwrap_or("Here is the answer.").to_string().into_boxed_str());
+        let goal: &'static str =
+            Box::leak(c["goal"].as_str().unwrap().to_string().into_boxed_str());
+        let last: &'static str = Box::leak(
+            c["last"]
+                .as_str()
+                .unwrap_or("Here is the answer.")
+                .to_string()
+                .into_boxed_str(),
+        );
         let mut res = json!({});
         for key in ["plan", "two"] {
-            let Some(plan) = c[key].as_str() else { continue };
+            let Some(plan) = c[key].as_str() else {
+                continue;
+            };
             let plan: &'static str = Box::leak(plan.to_string().into_boxed_str());
             let mut turns = Vec::new();
             match c["turns"].as_str().unwrap() {
@@ -5093,13 +5107,29 @@ async fn zz_f1_probe() {
                     turns.push(call("task__fs_read", json!({"path": "notes.txt"})));
                     turns.push(call("plan__done", json!({"checked": "done"})));
                 }
-                "write" => turns.push(call("task__fs_write", json!({"path": "out/a.txt", "content": "hello"}))),
+                "write" => turns.push(call(
+                    "task__fs_write",
+                    json!({"path": "out/a.txt", "content": "hello"}),
+                )),
                 _ => {}
             }
             turns.push(Turn::Text(last));
             let (dir, r) = run_task(goal, plan, "", turns, 8).await;
-            let n = r.reqs.iter().filter(|q| { let s = q.to_string(); s.contains("not done yet") || s.contains("needs your tools") || s.contains("did not call a tool") }).count();
-            let ann = r.reqs.iter().filter(|q| q.to_string().contains("did not call a tool")).count();
+            let n = r
+                .reqs
+                .iter()
+                .filter(|q| {
+                    let s = q.to_string();
+                    s.contains("not done yet")
+                        || s.contains("needs your tools")
+                        || s.contains("did not call a tool")
+                })
+                .count();
+            let ann = r
+                .reqs
+                .iter()
+                .filter(|q| q.to_string().contains("did not call a tool"))
+                .count();
             let _ = dir;
             res[key] = json!({"state": r.state, "reqs": r.reqs.len(), "nudges": n, "announce": ann, "err": r.error});
         }
@@ -5107,9 +5137,12 @@ async fn zz_f1_probe() {
         c2["res"] = res;
         out.push(c2);
     }
-    std::fs::write(std::env::var("F1_OUT").unwrap(), serde_json::to_string_pretty(&out).unwrap()).unwrap();
+    std::fs::write(
+        std::env::var("F1_OUT").unwrap(),
+        serde_json::to_string_pretty(&out).unwrap(),
+    )
+    .unwrap();
 }
-
 
 // ---------- TEMPORARY offline replay of recorded runs (not committed) ----------
 const TASK_MCP_REPLAY: &str = r#"#!/bin/sh
@@ -5165,8 +5198,18 @@ async fn offline_replay_recorded_runs() {
         }
         std::fs::write(root.join("plan-calls.log.results"), lines).unwrap();
         let d = Daemon::start(&root).await;
-        let steps: Vec<String> = run["steps"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
-        let plan: String = steps.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect::<Vec<_>>().join("\n");
+        let steps: Vec<String> = run["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect();
+        let plan: String = steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}. {s}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
         let plan: &'static str = Box::leak(plan.into_boxed_str());
         model.push(Turn::Text(plan));
         let mut sent = 0;
@@ -5178,15 +5221,21 @@ async fn offline_replay_recorded_runs() {
                 model.push(Turn::Calls(std::mem::take(&mut batch)));
             }
             batch_turn = t;
-            batch.push((c["fn"].as_str().unwrap().to_string(), c["args"].as_str().unwrap().to_string()));
+            batch.push((
+                c["fn"].as_str().unwrap().to_string(),
+                c["args"].as_str().unwrap().to_string(),
+            ));
             sent += 1;
         }
         if !batch.is_empty() {
             model.push(Turn::Calls(batch));
         }
-        let goal: &'static str = Box::leak(run["goal"].as_str().unwrap().to_string().into_boxed_str());
+        let goal: &'static str =
+            Box::leak(run["goal"].as_str().unwrap().to_string().into_boxed_str());
         let c = d.client();
-        let r = blocking(move || c.chat(None, None, goal, |_| {})).await.unwrap();
+        let r = blocking(move || c.chat(None, None, goal, |_| {}))
+            .await
+            .unwrap();
         let reqs = model.requests().len();
         d.stop().await;
         let evs = trace(&root, &r.conv);
@@ -5198,7 +5247,11 @@ async fn offline_replay_recorded_runs() {
             .count();
         let plan_md = plan_text(&root);
         let ticked = plan_md.lines().filter(|l| l.starts_with("  - [x]")).count();
-        let open: Vec<String> = plan_md.lines().filter(|l| l.starts_with("  - [ ]")).map(|l| l.chars().take(90).collect()).collect();
+        let open: Vec<String> = plan_md
+            .lines()
+            .filter(|l| l.starts_with("  - [ ]"))
+            .map(|l| l.chars().take(90).collect())
+            .collect();
         let end = of_type(&evs, "run.end");
         report.push(json!({
             "name": run["name"], "steps": steps.len(), "ticked": ticked, "open": open,
