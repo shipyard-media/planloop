@@ -1338,9 +1338,10 @@ pub struct StepWork {
     pub goal: String,
     /// The plan has exactly one step.
     pub one_step: bool,
-    /// The one step is a fallback: the planning reply was prose with no step line, or had no
-    /// real step content and the goal text was taken as the step.
+    /// The one step is the planner's prose: the planning reply had no step line.
     pub fallback: bool,
+    /// The one step is the goal text: the planning reply had no real step content.
+    pub goal_as_step: bool,
 }
 
 impl StepWork {
@@ -1354,6 +1355,7 @@ impl StepWork {
             goal: String::new(),
             one_step: false,
             fallback: false,
+            goal_as_step: false,
         }
     }
 }
@@ -1367,12 +1369,31 @@ fn names_concrete_target(text: &str) -> bool {
         .any(|t| t.kind != TargetKind::Table)
 }
 
+/// The sentences of a text. A sentence ends at ".", "!" or "?" followed by whitespace or the
+/// end, or at ";" or a newline. A dot inside a word ("v1.2", "config.json") or after a known
+/// abbreviation ("e.g.", "i.e.", "etc.", "vs.", "cf.") does not end a sentence.
 fn sentences(text: &str) -> Vec<&str> {
+    const ABBREV: &[&str] = &["e.g.", "i.e.", "etc.", "vs.", "cf."];
     let mut out = Vec::new();
     let mut start = 0;
-    for (i, c) in text.char_indices() {
-        if matches!(c, '.' | '!' | '?' | ';' | '\n') {
-            let end = i + c.len_utf8();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    for (k, &(i, c)) in chars.iter().enumerate() {
+        let end = i + c.len_utf8();
+        let next_blank = chars.get(k + 1).is_none_or(|&(_, n)| n.is_whitespace());
+        let brk = match c {
+            ';' | '\n' => true,
+            '!' | '?' => next_blank,
+            '.' => {
+                let word_start = text[..i]
+                    .rfind(char::is_whitespace)
+                    .map(|w| w + 1)
+                    .unwrap_or(0);
+                let word = text[word_start..end].to_lowercase();
+                next_blank && !ABBREV.contains(&word.as_str())
+            }
+            _ => false,
+        };
+        if brk {
             out.push(&text[start..end]);
             start = end;
         }
@@ -1389,61 +1410,192 @@ fn sentences(text: &str) -> Vec<&str> {
 const QUESTION_WORDS: &[&str] = &[
     "how", "what", "why", "when", "where", "which", "who", "whom", "whose",
 ];
+/// Auxiliaries a yes/no question may open with. "do" is left out: "Do the refund?" is an
+/// imperative with a question mark.
 const QUESTION_AUX: &[&str] = &[
-    "is", "are", "was", "were", "do", "does", "did", "has", "have", "had", "should",
+    "is", "are", "was", "were", "does", "did", "has", "have", "had", "should", "can", "could",
+    "would", "will", "may", "might", "must", "shall",
 ];
-const REQUEST_OPENERS: &[&str] = &["can", "could", "would", "will", "please", "go", "kindly"];
+/// The person asked to act: "can you", "will we".
+const YOU: &[&str] = &["you", "u", "we", "ya"];
+/// Words skipped between a conjunction or "you" and a verb: "and then push", "you just delete".
+const FILLER: &[&str] = &[
+    "then",
+    "also",
+    "just",
+    "please",
+    "now",
+    "go",
+    "quickly",
+    "simply",
+    "actually",
+    "really",
+    "kindly",
+    "finally",
+    "immediately",
+];
 
+/// Lower-case words, with the apostrophe kept inside a word and the contractions 's, 're, 'd,
+/// 'll, 've and 'm cut off ("what's" is "what"). "n't" is kept ("don't").
 fn lower_words(s: &str) -> Vec<String> {
     s.to_lowercase()
+        .replace(['\u{2019}', '\u{2018}'], "'")
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|w| w.trim_matches('\''))
         .filter(|w| !w.is_empty())
-        .map(str::to_string)
+        .map(|w| {
+            for suf in ["'s", "'re", "'d", "'ll", "'ve", "'m"] {
+                if let Some(stem) = w.strip_suffix(suf) {
+                    if !stem.is_empty() {
+                        return stem.to_string();
+                    }
+                }
+            }
+            w.to_string()
+        })
         .collect()
 }
 
-/// Is this sentence a question in form? It ends in "?" or opens with a question word.
-fn question_form(s: &str) -> bool {
-    let w = lower_words(s);
-    s.trim_end().ends_with('?')
-        || w.first()
-            .is_some_and(|f| QUESTION_WORDS.contains(&f.as_str()))
+/// Is this word a write verb, by main's verb list or the verbs the branch adds?
+fn is_write_word(w: &str) -> bool {
+    main_rules::WRITE_VERBS.contains(&w) || extra_write(w)
 }
 
-/// Is this sentence a question that asks for information (not for something to be done)?
-/// It must be a question in form, and open with a question word or a question auxiliary, not
-/// with a request form (can you, could you, would you, will you, please, go, I need you to) and
-/// not with a bare imperative ("Update config.json?").
+/// Does the sentence ask someone to act, although it is shaped as a question? Any of these:
+/// it opens with "why not", "why don't/doesn't/won't/wouldn't/can't you", "how about",
+/// "what about" or "what if"; with "can/could/would/will/won't you" (or we); with "please",
+/// "kindly", "go" or "I need/want/would like"; "please" anywhere; "you" (or we) right before a
+/// write verb ("Why don't you just delete", "How do you update"); or a conjunction or comma
+/// right before a write verb, which adds an imperative ("..., and push the branch", "... and
+/// then update it").
+fn asks_to_act(s: &str) -> bool {
+    let w = lower_words(s);
+    let first = w.first().map(String::as_str).unwrap_or("");
+    let second = w.get(1).map(String::as_str).unwrap_or("");
+    let third = w.get(2).map(String::as_str).unwrap_or("");
+    if first == "why"
+        && (second == "not"
+            || (second.ends_with("n't") && YOU.contains(&third))
+            || matches!(second, "dont" | "doesnt" | "wont" | "cant"))
+    {
+        return true;
+    }
+    if matches!(
+        (first, second),
+        ("how", "about") | ("what", "about") | ("what", "if")
+    ) {
+        return true;
+    }
+    if matches!(
+        first,
+        "can" | "could" | "would" | "will" | "won't" | "wont" | "shall"
+    ) && YOU.contains(&second)
+    {
+        return true;
+    }
+    if matches!(first, "please" | "kindly" | "go")
+        || (first == "i" && matches!(second, "need" | "want" | "would"))
+        || w.iter().any(|x| x == "please" || x == "pls")
+    {
+        return true;
+    }
+    // "you" before a write verb, with filler words between.
+    for (i, x) in w.iter().enumerate() {
+        if YOU.contains(&x.as_str()) {
+            let next = w[i + 1..].iter().find(|n| !FILLER.contains(&n.as_str()));
+            if next.is_some_and(|n| is_write_word(n)) {
+                return true;
+            }
+        }
+    }
+    // A conjunction or a comma before a write verb.
+    let spaced = s.to_lowercase().replace(',', " , ");
+    let toks = lower_words(&spaced.replace(" , ", " zzcomma "));
+    for (i, x) in toks.iter().enumerate() {
+        if matches!(
+            x.as_str(),
+            "and" | "then" | "so" | "plus" | "or" | "but" | "zzcomma" | "also"
+        ) {
+            let next = toks[i + 1..]
+                .iter()
+                .find(|n| !FILLER.contains(&n.as_str()) && n.as_str() != "zzcomma");
+            if next.is_some_and(|n| is_write_word(n)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Is this sentence a question that asks for information (not for something to be done)? It
+/// ends in "?", opens with a question word or a question auxiliary, and does not ask someone to
+/// act ([asks_to_act]). "Update config.json?" opens with a bare imperative and is not one.
 fn information_question(s: &str) -> bool {
-    if !question_form(s) {
+    if !s.trim_end().ends_with('?') {
         return false;
     }
     let w = lower_words(s);
     let Some(first) = w.first() else {
         return false;
     };
-    let second = w.get(1).map(String::as_str).unwrap_or("");
-    if REQUEST_OPENERS.contains(&first.as_str()) {
-        return false;
-    }
-    if first == "i" && matches!(second, "need" | "want" | "would") {
-        return false;
-    }
-    QUESTION_WORDS.contains(&first.as_str()) || QUESTION_AUX.contains(&first.as_str())
+    (QUESTION_WORDS.contains(&first.as_str()) || QUESTION_AUX.contains(&first.as_str()))
+        && !asks_to_act(s)
 }
 
-/// Is the goal an information question? It is one, and no sentence after the question asks for
-/// something to be done ("How do I push? Do it.", "What does reset do? Then reset it.").
+/// Is the word a write verb in any of its forms ("updated", "pushing", "deletes", "dropped")?
+fn is_write_form(w: &str) -> bool {
+    if is_write_word(w) {
+        return true;
+    }
+    let mut stems: Vec<String> = Vec::new();
+    for suf in ["ing", "ed", "es", "s", "d"] {
+        if let Some(stem) = w.strip_suffix(suf) {
+            if stem.len() < 2 {
+                continue;
+            }
+            stems.push(stem.to_string());
+            if suf == "ing" || suf == "ed" {
+                stems.push(format!("{stem}e"));
+                let b = stem.as_bytes();
+                if b.len() >= 3 && b[b.len() - 1] == b[b.len() - 2] {
+                    stems.push(stem[..stem.len() - 1].to_string());
+                }
+            }
+        }
+    }
+    stems.iter().any(|st| is_write_word(st))
+}
+
+/// Is the goal a request for a write that is shaped as a question? It is not an information
+/// question, one of its sentences is a question in form (ends in "?" or opens with a question
+/// word or auxiliary), and a write verb is there in any form: "What if you updated the
+/// branch?", "How about pushing it?". Main's rule does not see "updated" or "pushing" as a
+/// write; this makes the one-step write hold see them on such a goal.
+pub fn question_shaped_write_request(goal: &str) -> bool {
+    if goal_is_information_question(goal) {
+        return false;
+    }
+    sentences(goal).iter().any(|s| {
+        let w = lower_words(s);
+        let shaped = s.trim_end().ends_with('?')
+            || w.first().is_some_and(|f| {
+                QUESTION_WORDS.contains(&f.as_str()) || QUESTION_AUX.contains(&f.as_str())
+            });
+        shaped && w.iter().any(|x| is_write_form(x))
+    })
+}
+
+/// Does main's rule, or one of the verbs the branch adds, find a write anywhere in the text?
 pub fn main_rules_is_write(text: &str) -> bool {
     main_writes_anywhere(text)
 }
 
+/// Is the goal an information question? Every sentence of it must be an information question
+/// ([information_question]): a statement that opens with a question word ("When the tests pass,
+/// push the branch.") and a request after the question ("How do I push? Do it.") are not.
 pub fn goal_is_information_question(goal: &str) -> bool {
     let ss = sentences(goal);
-    let Some(first) = ss.first() else {
-        return false;
-    };
-    information_question(first) && ss[1..].iter().all(|s| information_question(s))
+    !ss.is_empty() && ss.iter().all(|s| information_question(s))
 }
 
 const EXPLAIN_VERBS: &[&str] = &[
@@ -1458,10 +1610,13 @@ const EXPLAIN_VERBS: &[&str] = &[
 
 /// May the only step of a one-step plan be finished by the reply, because the goal is an
 /// information question? All of these must hold, otherwise the step is checked as usual:
-/// the plan has one step and the waiver was not used yet; the goal is an information question
-/// and not a request; neither the goal nor the step names a concrete target (a file, path, URL
-/// or person) or a $ amount; and the step leads with an explanatory verb, or is a fallback
-/// step of a question goal.
+/// - the plan has one step;
+/// - the goal is an information question ([goal_is_information_question]);
+/// - neither the goal nor the step names a concrete target (a file, path, URL or person) or a
+///   $ amount;
+/// - the step leads with an explanatory verb; or the step is the planner's own prose (a
+///   planning reply with no step line); or the step is the goal text itself (a planning reply
+///   with no real step content) and the goal has no write verb.
 pub fn question_waiver(goal: &str, step: &str, work: &StepWork) -> bool {
     if !work.one_step {
         return false;
@@ -1478,7 +1633,33 @@ pub fn question_waiver(goal: &str, step: &str, work: &StepWork) -> bool {
     let leads = lower_words(step)
         .first()
         .is_some_and(|f| EXPLAIN_VERBS.contains(&f.as_str()));
-    leads || work.fallback
+    if leads {
+        return true;
+    }
+    if work.goal_as_step {
+        return !main_writes_anywhere(goal) && !extra_write(goal);
+    }
+    work.fallback
+}
+
+/// May a one-step plan on a goal that main calls a write be finished without a write, because
+/// the goal says no tools are needed? Only when every write verb main finds in the goal is
+/// "write" (writing something down, as in "Write a haiku about rain. No tools needed."), no verb
+/// the branch adds is there, and the goal names no target and no $ amount or URL. "Refund order
+/// 77. No tools are needed." keeps its write.
+pub fn no_tools_writing_only(goal: &str) -> bool {
+    if !says_no_tools(goal) || extra_write(goal) {
+        return false;
+    }
+    if !step_targets(goal).is_empty() || goal.contains('$') || goal.contains("://") {
+        return false;
+    }
+    goal.split(['.', '!', '?', ';', '\n'])
+        .chain(std::iter::once(goal))
+        .all(|sentence| {
+            let ws = main_rules::words(sentence);
+            main_rules::hits(&ws).iter().all(|&i| ws[i] == "write")
+        })
 }
 
 /// Does the text say that no tools are needed ("No tools are needed.", "without using tools")?
@@ -2654,6 +2835,17 @@ pub fn check_step(
     // A lookup step that itself says no tool is needed is done by thinking; a step that changes
     // something is never waived by its own words.
     if kind == StepKind::Read && says_no_tools(step) && step_targets(step).is_empty() {
+        kind = StepKind::Think;
+    }
+    // The same for the only step of a one-step plan whose goal says no tools are needed, when
+    // neither names a target ("List three primary colors. No tools are needed."). A read only:
+    // a step that changes something is never waived this way.
+    if kind == StepKind::Read
+        && work.one_step
+        && says_no_tools(&work.goal)
+        && step_targets(step).is_empty()
+        && step_targets(&work.goal).is_empty()
+    {
         kind = StepKind::Think;
     }
     if question_waiver(&work.goal, step, work) {
@@ -6016,15 +6208,27 @@ mod generated_variants {
         }
     }
 
-    /// Question-waiver property. The waiver is asked as if the plan had one step and the step
-    /// were a fallback, which is the most permissive case. It never applies when the goal is a
-    /// request, when the goal names a concrete target (file, path, URL, person) or a $ amount,
-    /// or when the step does. "A target" here means a concrete target: main's table rule reads
-    /// the word after "update" as a table ("update a git branch" gives "git"), and that is the
-    /// thing a how-to question asks about.
+    /// Question goals the waiver is for, used with the corpus below so the checks are not
+    /// vacuous.
+    const WAIVABLE_QUESTIONS: &[&str] = &[
+        "How do I update a git branch?",
+        "What does git push do?",
+        "How do I reset my password?",
+        "What's the best way to update a git branch?",
+        "Can I safely delete merged branches?",
+        "Is it safe to drop a column in production?",
+        "Why does git rebase rewrite history?",
+    ];
+
+    /// Not circular: the waiver is checked against facts it does not compute itself. Over every
+    /// corpus sentence and generated variant, and over the questions above: no waiver when the
+    /// goal or the step names a concrete target or a $ amount, and none for a goal with a
+    /// sentence that does not end in "?" (every sentence of the corpus is a statement or a
+    /// request).
     #[test]
-    fn the_question_waiver_never_applies_to_a_request_or_a_concrete_target() {
-        let set = full_set();
+    fn the_question_waiver_never_applies_to_a_statement_or_a_concrete_target() {
+        let mut set = full_set();
+        set.extend(WAIVABLE_QUESTIONS.iter().map(|s| s.to_string()));
         let steps = [
             "Explain how to do it",
             "Describe it",
@@ -6034,33 +6238,46 @@ mod generated_variants {
             "Write out/a.txt with hello",
             "Explain how to write out/a.txt",
             "Summarize the notes",
+            "Explain how to charge $5",
         ];
-        let one = StepWork {
-            one_step: true,
-            fallback: true,
-            ..Default::default()
-        };
+        let works = [
+            StepWork {
+                one_step: true,
+                fallback: true,
+                ..Default::default()
+            },
+            StepWork {
+                one_step: true,
+                goal_as_step: true,
+                ..Default::default()
+            },
+        ];
         let concrete = |s: &str| names_concrete_target(s) || s.contains('$');
+        let not_all_asked = |g: &str| {
+            g.split(['.', '!', ';', '\n'])
+                .map(str::trim)
+                .any(|p| !p.is_empty() && !p.ends_with('?') && !p.contains('?'))
+                || !g.trim_end().ends_with('?')
+        };
         let (mut waived, mut checked) = (0, 0);
         let mut bad = Vec::new();
         for g in &set {
             for st in steps {
-                checked += 1;
-                if !question_waiver(g, st, &one) {
-                    continue;
-                }
-                waived += 1;
-                let request = !goal_is_information_question(g);
-                let write_and_target =
-                    (main_rules::is_write_step(g) || extra_write(g)) && concrete(g);
-                if request || write_and_target || concrete(g) || concrete(st) {
-                    bad.push(format!("goal {g:?} step {st:?}"));
+                for w in &works {
+                    checked += 1;
+                    if !question_waiver(g, st, w) {
+                        continue;
+                    }
+                    waived += 1;
+                    if concrete(g) || concrete(st) || not_all_asked(g) {
+                        bad.push(format!("goal {g:?} step {st:?}"));
+                    }
                 }
             }
         }
         assert!(
             waived > 0,
-            "the waiver never applied, so the property is vacuous"
+            "the waiver never applied, so the check is vacuous"
         );
         assert!(
             bad.is_empty(),
@@ -6068,6 +6285,161 @@ mod generated_variants {
             bad.len(),
             bad.join("\n")
         );
+    }
+
+    /// Bosun's round 3 goals, and more of the same shapes: a question-shaped request, a
+    /// statement that opens with a question word, a question with an added imperative. None of
+    /// them is an information question, so no step of theirs is waived.
+    const NOT_INFORMATION_QUESTIONS: &[&str] = &[
+        "Why not delete the old logs?",
+        "Why don't you just delete the cache already?",
+        "Why won't you push the branch?",
+        "What if you updated the branch?",
+        "What if we deleted the cache?",
+        "How about pushing it?",
+        "What about deleting the cache?",
+        "What does push do, and push the branch?",
+        "How do I update the branch and then update it?",
+        "What does reset do, then reset it?",
+        "Why not drop the users table?",
+        "When the tests pass, push the branch.",
+        "Where the cache is stale, delete it.",
+        "When the tests pass, push the branch",
+        "How do I push? Do it.",
+        "Can you update the git branch?",
+        "Could we delete the cache?",
+        "Will you push it?",
+        "Would you mind deleting the cache?",
+        "How do you delete the cache?",
+        "Is it fine if you just delete the cache?",
+        "How do I push the branch? Please.",
+        "What is a branch? Push it.",
+        "Please, what does push do?",
+        "Update config.json?",
+        "Do the refund?",
+        "Refund order 77",
+        "Delete the cache.",
+        "Push the branch?",
+    ];
+
+    #[test]
+    fn question_shaped_requests_and_statements_are_not_information_questions() {
+        for g in NOT_INFORMATION_QUESTIONS {
+            assert!(!goal_is_information_question(g), "{g:?}");
+            for w in [
+                StepWork {
+                    one_step: true,
+                    fallback: true,
+                    ..Default::default()
+                },
+                StepWork {
+                    one_step: true,
+                    goal_as_step: true,
+                    ..Default::default()
+                },
+            ] {
+                for st in ["Explain how to do it", "Explain the change", g, "## Plan"] {
+                    assert!(!question_waiver(g, st, &w), "{g:?} {st:?}");
+                }
+            }
+        }
+        for g in WAIVABLE_QUESTIONS {
+            assert!(goal_is_information_question(g), "{g:?}");
+        }
+    }
+
+    /// A goal-as-step (the planning reply had no real step content) is waived only for a
+    /// question with no write verb; the explanatory step and the planner's prose still are.
+    #[test]
+    fn the_goal_as_step_is_waived_only_for_a_question_without_a_write_verb() {
+        let goal_step = StepWork {
+            one_step: true,
+            goal_as_step: true,
+            ..Default::default()
+        };
+        let one = StepWork {
+            one_step: true,
+            ..Default::default()
+        };
+        let g = "How do I update a git branch?";
+        assert!(!question_waiver(g, g, &goal_step));
+        assert!(question_waiver(
+            g,
+            "Explain how to update a git branch",
+            &one
+        ));
+        let g = "What is a monad in Haskell?";
+        assert!(question_waiver(g, g, &goal_step));
+    }
+
+    #[test]
+    fn sentences_split_at_a_terminator_followed_by_a_space() {
+        assert_eq!(
+            sentences("What changed in v1.2? Is it safe?"),
+            vec!["What changed in v1.2?", "Is it safe?"]
+        );
+        assert_eq!(
+            sentences("How do I pin a tool, e.g. ripgrep, in config.yaml?"),
+            vec!["How do I pin a tool, e.g. ripgrep, in config.yaml?"]
+        );
+        assert_eq!(
+            sentences("Is it, i.e. the cache, stale? Push it."),
+            vec!["Is it, i.e. the cache, stale?", "Push it."]
+        );
+        assert_eq!(sentences("Why?!"), vec!["Why?!"]);
+        assert_eq!(sentences("a; b\nc"), vec!["a;", "b", "c"]);
+        assert!(goal_is_information_question("What changed in v1.2?"));
+        assert!(goal_is_information_question(
+            "Which tool, e.g. ripgrep or grep, is faster?"
+        ));
+    }
+
+    #[test]
+    fn a_question_shaped_request_with_any_form_of_a_write_verb_is_a_write_request() {
+        for g in [
+            "What if you updated the branch?",
+            "How about pushing it?",
+            "What about deleting the cache?",
+            "Why not drop the users table?",
+            "Why don't you just delete the cache already?",
+        ] {
+            assert!(question_shaped_write_request(g), "{g:?}");
+        }
+        for g in [
+            "What changed when you updated the branch?",
+            "How do I update a git branch?",
+            "Read notes.txt and summarize it",
+            "List three primary colors",
+        ] {
+            assert!(!question_shaped_write_request(g), "{g:?}");
+        }
+    }
+
+    #[test]
+    fn lower_words_cuts_contractions_but_keeps_nt() {
+        assert_eq!(
+            lower_words("What's the best way? We'd, they're, I'll, don't"),
+            vec!["what", "the", "best", "way", "we", "they", "i", "don't"]
+        );
+        assert_eq!(lower_words("What\u{2019}s it"), vec!["what", "it"]);
+    }
+
+    #[test]
+    fn a_no_tools_goal_waives_the_write_only_for_writing_something_down() {
+        assert!(no_tools_writing_only(
+            "Write a haiku about rain. No tools needed."
+        ));
+        for g in [
+            "Write a haiku about rain.",
+            "Refund order 77. No tools are needed.",
+            "Write out/a.txt with hello. No tools needed.",
+            "Write a haiku and delete the cache. No tools needed.",
+            "Write a haiku and charge $5. No tools needed.",
+            "Write to bob@example.com. No tools needed.",
+            "Drop the users table. No tools needed.",
+        ] {
+            assert!(!no_tools_writing_only(g), "{g:?}");
+        }
     }
 
     #[test]

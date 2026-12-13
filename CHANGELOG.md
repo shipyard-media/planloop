@@ -40,6 +40,25 @@ added when it is tagged.
 - A planning reply with no real step content ("## Plan", "---", "Plan:", "- ok", "- [ ] ",
   "1. ", an empty reply) gives the goal text as the one step, which is then checked like any
   other step.
+- One-step plans, PR #19 round 3 (review 6318217911). A one-step plan whose goal asks for a
+  write is no longer finished by a read: the write hold now also covers the tick right after a
+  successful tool call, so "Write out/a.txt with hello" with "- Read notes.txt", "Refund order
+  77" with "- Look up order 77" and "Update the branch" with prose end in error after a read and
+  a reply, or a read, plan.done and a reply. The hold now says a write is required. Question
+  detection is stricter: every sentence must end in "?"; "why not", "why don't/won't you", "how
+  about", "what about", "what if", "can/could/would/will you" (or we), "please", "you" right
+  before a write verb, and a conjunction or comma before a write verb ("..., and push the
+  branch", "... and then update it") make it a request; a question-shaped request with a write
+  verb in any form ("What if you updated the branch?", "How about pushing it?") counts as a
+  write. "Can I ..." is a question, and contractions are cut ("What's" is "what"). A dot inside
+  a word ("v1.2") or after "e.g."/"i.e." does not end a sentence. The goal-as-step fallback is
+  waived only for a question with no write verb. The one-step holds now respect goals that need
+  no tools: the tool hold is skipped for them, and for every goal it is soft after the
+  nudges, as on main; the
+  only step's read is waived when the goal says no tools are needed and nothing names a target;
+  and the write hold is skipped for a no-tools goal whose only write verb is "write" with no
+  target ("Write a haiku about rain. No tools needed."). A plan.done hold checks that the
+  toolbox knows its read-only tools and counts as a refusal.
 - One-step plans run the step checks, like plans with more steps (fixes #18). Before, the engine added the
   planned steps and checked them only when the plan had two or more steps
   (`planned.len() >= 2` and `checklist.len() >= 2` in engine.rs), so a plan whose only line was

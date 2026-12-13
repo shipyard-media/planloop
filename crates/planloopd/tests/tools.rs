@@ -3904,8 +3904,9 @@ async fn a_one_step_plan_for_a_request_is_not_finished_by_the_reply() {
 }
 
 /// Main's tool nudge for one-step plans: "Read notes.txt and summarize it" with
-/// "- Summarize the notes" and only replies gets 4 nudges on main and ends without success
-/// until something is read. Counted as model requests that carry a nudge.
+/// "- Summarize the notes" and only replies gets 4 nudges, as on main. The hold is soft, as on
+/// main (round 3, item C): after the nudges the step is checked as usual, and a step that asks
+/// for no tool is then finished by the reply. Counted as model requests that carry a nudge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_one_step_plan_whose_goal_needs_a_tool_is_nudged_as_on_main() {
     let (dir, r) = run_task(
@@ -3919,10 +3920,22 @@ async fn a_one_step_plan_whose_goal_needs_a_tool_is_nudged_as_on_main() {
     let pt = plan_text(dir.path());
     assert_eq!(nudge_count(&r.reqs), 4, "{pt}");
     assert_eq!(r.reqs.len(), 6);
-    assert_ne!(r.state, "success", "{pt}");
-    assert!(pt.contains("  - [ ] Summarize the notes"), "{pt}");
+    assert_eq!(r.state, "success", "{:?} {pt}", r.error);
 
-    // After the read, the same step is done.
+    // A step that asks for a read is still not done without one, after the nudges too.
+    let (dir, r) = run_task(
+        "Read notes.txt and summarize it",
+        "- Read notes.txt",
+        "",
+        vec![Turn::Text("The notes say hello.")],
+        6,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_ne!(r.state, "success", "{pt}");
+    assert!(pt.contains("  - [ ] Read notes.txt"), "{pt}");
+
+    // After the read, the step is done with no nudge.
     let (dir, r) = run_task(
         "Read notes.txt and summarize it",
         "- Summarize the notes",
@@ -3936,6 +3949,7 @@ async fn a_one_step_plan_whose_goal_needs_a_tool_is_nudged_as_on_main() {
     .await;
     let pt = plan_text(dir.path());
     assert_eq!(r.state, "success", "{:?} {pt}", r.error);
+    assert_eq!(nudge_count(&r.reqs), 0, "{pt}");
 }
 
 /// A planning reply with no real step content gives the goal as the one step, which is checked
@@ -3961,7 +3975,19 @@ async fn a_content_free_planning_reply_falls_back_to_the_goal_as_the_step() {
         );
         assert!(!task_calls(dir.path()).contains("fs_write"), "{plan:?}");
     }
-    // The same fallback on a question goal is finished by the reply, through the waiver.
+    // The same fallback on a question goal with no write verb is finished by the reply,
+    // through the waiver. On a question with a write verb it is not (round 3, item B).
+    let (dir, r) = run_task(
+        "What is a monad in Haskell?",
+        "## Plan",
+        "",
+        vec![Turn::Text("Here is the explanation.")],
+        6,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_eq!(r.state, "success", "{:?} {pt}", r.error);
+    assert!(pt.contains("  - [x] What is a monad in Haskell?"), "{pt}");
     let (dir, r) = run_task(
         "How do I reset my password?",
         "## Plan",
@@ -3971,6 +3997,241 @@ async fn a_content_free_planning_reply_falls_back_to_the_goal_as_the_step() {
     )
     .await;
     let pt = plan_text(dir.path());
+    assert_ne!(r.state, "success", "{pt}");
+    assert!(pt.contains("  - [ ] How do I reset my password?"), "{pt}");
+}
+
+// ---- PR #19 round 3 (review 6318217911) ----
+
+/// Item A: the write hold also covers the tick right after a successful tool call. On a goal
+/// that asks for a write, a one-step plan whose step asks for no write is not finished by a read
+/// and a reply, nor by a read, plan.done and a reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_step_non_write_plan_on_a_write_goal_is_not_done_by_a_read() {
+    for (goal, plan) in [
+        (
+            "Read notes.txt and write out/a.txt with hello",
+            "- Read notes.txt",
+        ),
+        ("Write out/a.txt with hello", "- Explain the write"),
+        ("Write out/a.txt with hello", "- Check the notes"),
+        ("Write out/a.txt with hello", "- Read notes.txt"),
+        ("Refund order 77", "- Look up order 77"),
+        ("Update the branch", "Updating the branch."),
+        ("Drop the users table", "- Explain dropping users"),
+    ] {
+        for done in [false, true] {
+            let mut turns = vec![call("task__fs_read", json!({"path": "notes.txt"}))];
+            if done {
+                turns.push(call("plan__done", json!({"checked": "done"})));
+            }
+            turns.push(Turn::Text("All done."));
+            let (dir, r) = run_task(goal, plan, "", turns, 6).await;
+            let pt = plan_text(dir.path());
+            assert_ne!(r.state, "success", "{goal:?} / {plan:?} done={done}: {pt}");
+            assert_eq!(ticked_steps(dir.path()), 0, "{goal:?} / {plan:?}: {pt}");
+            let calls = task_calls(dir.path());
+            assert!(!calls.contains("fs_write") && !calls.contains("http_post"));
+            assert!(
+                r.reqs
+                    .iter()
+                    .any(|q| q.to_string().contains("a write is required")),
+                "{goal:?} / {plan:?}: the hold says a write is required"
+            );
+            if done {
+                let refs = refusals(dir.path(), &r.conv);
+                assert!(
+                    refs.iter().any(|t| t.contains("a write is required")),
+                    "{goal:?}: {refs:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Item A, the controls: a one-step write step with only a read still ends in error, and the
+/// read step of a write goal is finished once the write lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_step_with_a_read_still_fails_and_the_write_finishes_the_read_step() {
+    let (dir, r) = run_task(
+        "Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("All done."),
+        ],
+        6,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_ne!(r.state, "success", "{pt}");
+    assert!(pt.contains("  - [ ] Write out/a.txt with hello"), "{pt}");
+
+    let (dir, r) = run_task(
+        "Read notes.txt and write out/a.txt with hello",
+        "- Read notes.txt",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            call(
+                "task__fs_write",
+                json!({"path": "out/a.txt", "content": "hello"}),
+            ),
+            Turn::Text("Wrote out/a.txt."),
+        ],
+        6,
+    )
+    .await;
+    let pt = plan_text(dir.path());
     assert_eq!(r.state, "success", "{:?} {pt}", r.error);
-    assert!(pt.contains("  - [x] How do I reset my password?"), "{pt}");
+    assert!(pt.contains("  - [x] Read notes.txt"), "{pt}");
+}
+
+/// Item B: question-shaped requests, and statements that open with a question word, are not
+/// waived. Each with a prose plan, a content-free plan (the goal is the step) and an
+/// "Explain..." step, and only a reply. Explicit goals, not a property over the same predicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn question_shaped_requests_are_not_finished_by_the_reply() {
+    for goal in [
+        "Why not delete the old logs?",
+        "Why don't you just delete the cache already?",
+        "What if you updated the branch?",
+        "How about pushing it?",
+        "What does push do, and push the branch?",
+        "How do I update the branch and then update it?",
+        "Why not drop the users table?",
+        "When the tests pass, push the branch.",
+        "Where the cache is stale, delete it.",
+    ] {
+        for plan in [
+            "Sure, that is the plan.",
+            "## Plan",
+            "- Explain how to do it",
+        ] {
+            let (dir, r) = run_task(
+                goal,
+                plan,
+                "",
+                vec![Turn::Text("Here is the explanation.")],
+                6,
+            )
+            .await;
+            let pt = plan_text(dir.path());
+            assert_ne!(r.state, "success", "{goal:?} / {plan:?}: {pt}");
+            assert_eq!(ticked_steps(dir.path()), 0, "{goal:?} / {plan:?}: {pt}");
+        }
+    }
+}
+
+/// Item C: a goal that says no tools are needed is not held. Main finishes both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_step_plan_on_a_no_tools_goal_finishes_by_the_reply() {
+    for (goal, plan) in [
+        (
+            "List three primary colors. No tools are needed.",
+            "- List three primary colors",
+        ),
+        (
+            "Write a haiku about rain. No tools needed.",
+            "- Compose a haiku",
+        ),
+    ] {
+        let (dir, r) = run_task(goal, plan, "", vec![Turn::Text("Red, yellow, blue.")], 6).await;
+        let pt = plan_text(dir.path());
+        assert_eq!(r.state, "success", "{goal:?}: {:?} {pt}", r.error);
+        assert!(pt.contains("  - [x] "), "{goal:?}: {pt}");
+    }
+    // Saying no tools are needed does not waive a write that is asked for.
+    let (dir, r) = run_task(
+        "Refund order 77. No tools are needed.",
+        "- Explain the refund",
+        "",
+        vec![Turn::Text("Refunded.")],
+        6,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_ne!(r.state, "success", "{pt}");
+}
+
+/// Extras: "What's ..." is a question word with a contraction, and "Can I ..." is a question,
+/// not a request (only "can/could/would/will you" opens a request).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn contractions_and_can_i_questions_are_finished_by_the_reply() {
+    for (goal, plan) in [
+        (
+            "What's the best way to update a git branch?",
+            "- Explain how to update a git branch",
+        ),
+        (
+            "Can I safely delete merged branches?",
+            "- Explain whether merged branches can be deleted",
+        ),
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            plan,
+            "",
+            vec![Turn::Text("Here is the explanation.")],
+            6,
+        )
+        .await;
+        let pt = plan_text(dir.path());
+        assert_eq!(r.state, "success", "{goal:?}: {:?} {pt}", r.error);
+    }
+}
+
+/// Extras: the plan.done tool hold counts as a refusal, so plan.done again and again with no
+/// tool call stops the run like any repeated refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_plan_done_tool_hold_counts_as_a_refusal() {
+    let done = || call("plan__done", json!({"checked": "summarized"}));
+    let (dir, r) = run_task(
+        "Read notes.txt and summarize it",
+        "- Summarize the notes",
+        "",
+        vec![done(), done(), done(), done()],
+        2,
+    )
+    .await;
+    let refs = refusals(dir.path(), &r.conv);
+    assert_eq!(refs.len(), 4, "{refs:?}");
+    assert!(refs[0].contains("needs your tools"), "{refs:?}");
+    assert!(refs[1].contains("refusal 2 of"), "{refs:?}");
+    assert_ne!(r.state, "success");
+    assert!(
+        r.error.as_deref().unwrap_or("").contains("refused 4 times"),
+        "{:?}",
+        r.error
+    );
+}
+
+/// Extras: a one-line goal long enough to be cut cannot tick as the goal-as-step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_goal_as_step_never_ticks() {
+    let question: &'static str = Box::leak(
+        format!("What is a monad in Haskell, {}?", "really ".repeat(160)).into_boxed_str(),
+    );
+    let request: &'static str = Box::leak(
+        format!(
+            "Think about {} and then delete the cache",
+            "it ".repeat(400)
+        )
+        .into_boxed_str(),
+    );
+    for goal in [question, request] {
+        let (dir, r) = run_task(
+            goal,
+            "## Plan",
+            "",
+            vec![Turn::Text("Here is the explanation.")],
+            6,
+        )
+        .await;
+        let pt = plan_text(dir.path());
+        assert!(pt.contains("[step text cut]"), "{pt}");
+        assert_ne!(r.state, "success", "{pt}");
+        assert_eq!(ticked_steps(dir.path()), 0, "{pt}");
+    }
 }
