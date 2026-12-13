@@ -40,6 +40,15 @@ added when it is tagged.
   write; an ambiguous verb right after a ";" or "," clause start counts ("Read config.json; port
   set to 8080"); a schema-qualified table keeps its table ("insert into public.orders"); and
   "year/month" is a directory, because a date format needs a day part.
+- Fourth review of the step checks: in a lookup step, "next", "its" and the other wider noun
+  markers hide only a verb that is also a noun, never an unambiguous one, and "next" with a break
+  beside it ("Next: refund it", "next, refund it") is a cue. After a path split at ";" or ",", the
+  next word starts a clause ("Read data/a.csv;update data/b.csv"). Brackets, backticks and quotes
+  are stripped before a schema-qualified table is read ("insert into [dbo].[orders]"), a date
+  format needs three parts or a year part ("day/month" is a directory), and a modal before an
+  ambiguous verb makes it a verb ("the port should be set"). A generated test varies every write
+  sentence in the tests by joiner, marker word and case, and checks that each variant main calls
+  a write is still a write.
 - A date format such as `month/day/year` or `mm/dd/yyyy`, and a pair such as `yes/no`, in a step is
   no longer taken for a path. "Rewrite every joined date ... where the format is month/day/year"
   used to need a read of a file called month/day/year and the run ended with unproven steps.

@@ -3373,3 +3373,66 @@ async fn an_ambiguous_verb_after_a_semicolon_and_a_noun_is_still_a_write() {
     )
     .await;
 }
+
+// ---- Review 4 of #11 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn next_before_a_verb_in_a_lookup_does_not_hide_the_write() {
+    for (step, read) in [
+        ("Check the order. Next: refund it", "/api/order"),
+        ("Check the order next, refund it", "/api/order"),
+        ("Check the order and next refund it", "/api/order"),
+        ("Look up the user (next: delete the account)", "/api/user"),
+        ("Check the order next delete it", "/api/order"),
+        ("Check the order, next, refund it", "/api/order"),
+        ("Look up the order; next, charge $5", "/api/order"),
+        ("Look up the order; next email ops@x.test", "/api/order"),
+    ] {
+        stays_open_after(step, step, &[read]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ambiguous_verb_glued_to_a_path_by_a_break_starts_a_clause() {
+    for (step, read) in [
+        ("Read data/a.csv;update data/b.csv", "data/a.csv"),
+        ("Read config.json,set port 8080", "config.json"),
+        ("Read data/a.csv,email ops@x.test", "data/a.csv"),
+        ("Read data/a.csv;post /api/x", "data/a.csv"),
+    ] {
+        stays_open_after(step, step, &[read]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bracketed_schema_tables_and_day_month_directories_keep_their_targets() {
+    for step in [
+        "Insert into [dbo].[orders] values (1)",
+        "insert into [dbo].[orders] (id) values (1)",
+        "Write the notes to day/month",
+        "Write the notes to day/day",
+        "Write the notes to dd/mm",
+        "Write the notes to day/dd",
+    ] {
+        must_stay_open(
+            Box::leak(step.to_string().into_boxed_str()),
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str()),
+            vec![call(
+                "task__fs_write",
+                json!({"path": "scratch.txt", "content": "x"}),
+            )],
+            step,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_modal_before_an_ambiguous_verb_makes_it_a_write() {
+    for step in [
+        "Read config.json; the port should be set",
+        "Read config.json; the port must be set",
+    ] {
+        stays_open_after(step, step, &["config.json"]).await;
+    }
+}

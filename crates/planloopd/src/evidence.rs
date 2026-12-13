@@ -686,7 +686,10 @@ pub(crate) fn not_a_path(w: &str) -> bool {
             .split('/')
             .all(|p| DATE_PARTS.contains(&p) || DATE_LETTERS.contains(&p))
             && w.split('/').any(|p| DATE_PARTS.contains(&p))
-            && w.split('/').any(|p| matches!(p, "day" | "dd" | "d")))
+            && w.split('/').any(|p| matches!(p, "day" | "dd" | "d"))
+            && (w.split('/').count() >= 3
+                || w.split('/')
+                    .any(|p| matches!(p, "year" | "yyyy" | "yy" | "y"))))
 }
 
 /// A slashed token made only of letters ("create/overwrite", "add/update", "docs/guide"): it may
@@ -957,6 +960,9 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         // "orders(id, total)": the name stops at the paren, which is itself a SQL cue.
         let paren = c.contains('(');
         let c = c.split('(').next().unwrap_or("");
+        // "[dbo].[orders]", "\x60public\x60.\x60orders\x60": brackets and quotes are stripped first.
+        let stripped = c.replace(['[', ']', '\x60', '"', '\''], "");
+        let c = stripped.as_str();
         // "public.orders": the table is the part after the last dot.
         let c = match c.rsplit_once('.') {
             Some((schema, table))
@@ -1739,19 +1745,23 @@ fn unglue(line: &str) -> String {
             .replace("->", " ")
             .replace("=>", " ")
     };
+    // The pieces of a cut token are joined by a break, so the word after the cut starts a clause.
     let glued: Vec<String> = line
         .split_whitespace()
         .map(|t| {
             let pathish = t.contains('/') || (t.contains('.') && !t.ends_with('.'));
-            if pathish && arrows(t).split_whitespace().count() > 1 {
-                arrows(t).split_whitespace().collect::<Vec<_>>().join(" ")
+            let glued_break = t
+                .match_indices([';', ','])
+                .any(|(k, _)| k > 0 && k + 1 < t.len());
+            if (pathish || glued_break) && arrows(t).split_whitespace().count() > 1 {
+                arrows(t).split_whitespace().collect::<Vec<_>>().join(" ; ")
             } else {
                 t.to_string()
             }
         })
         .collect();
-    for (n, tok) in glued.iter().enumerate() {
-        let tok = tok.as_str();
+    let line = glued.join(" ");
+    for (n, tok) in line.split_whitespace().enumerate() {
         if n > 0 {
             out.push(' ');
         }
@@ -1783,6 +1793,9 @@ fn unglue(line: &str) -> String {
 /// Stands for a path, URL or file name in [step_words], so the word before a verb is never a stale
 /// word from before the path.
 const PLACE: &str = "\u{1}";
+
+/// Stands for "next" that a break touches: a cue word.
+const NEXT_CUE: &str = "\u{2}next";
 
 /// The words of a step, each with whether it begins a clause. A path, a URL or a file name is
 /// not made of words ("GET /api/release", "release.json"): it adds one placeholder word. A slashed
@@ -1846,6 +1859,43 @@ fn step_words(step: &str) -> Vec<(String, bool)> {
             // dash or arrow on its own starts a new one.
             start = raw.ends_with(breaks)
                 || (!pushed && (start || raw.chars().any(|c| breaks(c) || c == '-')));
+        }
+    }
+    // "next" with a break right before or after it ("Next: refund it", "next, refund it",
+    // "(next: delete ...") starts the next action: it is a cue, not a noun marker.
+    let breaks_at = |c: char| matches!(c, ',' | ':' | ';' | '(' | '.' | ')' | '!' | '?');
+    let toks: Vec<&str> = step.split_whitespace().collect();
+    let mut nexts: Vec<bool> = Vec::new();
+    for (k, raw) in toks.iter().enumerate() {
+        let core = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        if !core.eq_ignore_ascii_case("next") {
+            continue;
+        }
+        let before = raw
+            .chars()
+            .take_while(|c| !c.is_alphanumeric())
+            .any(breaks_at)
+            || k.checked_sub(1)
+                .and_then(|p| toks[p].chars().next_back())
+                .is_some_and(breaks_at);
+        let after = raw
+            .chars()
+            .rev()
+            .take_while(|c| !c.is_alphanumeric())
+            .any(breaks_at)
+            || toks
+                .get(k + 1)
+                .and_then(|n| n.chars().next())
+                .is_some_and(breaks_at);
+        nexts.push(before || after);
+    }
+    let mut n = 0;
+    for w in out.iter_mut() {
+        if w.0 == "next" {
+            if nexts.get(n).copied().unwrap_or(false) {
+                w.0 = NEXT_CUE.into();
+            }
+            n += 1;
         }
     }
     // "let's" is "let us", not a possessive.
@@ -1953,11 +2003,24 @@ const CONDITIONS: &[&str] = &[
 /// between are skipped), has an object after it, or follows a condition within three words.
 fn weak_use(ws: &[(String, bool)], i: usize) -> bool {
     let at = |j: usize| ws.get(j).map(|n| n.0.as_str());
-    if i.checked_sub(1)
-        .and_then(at)
-        .is_some_and(|p| WIDE_NOUNISH.contains(&p))
-    {
-        return false;
+    if let Some(p) = i.checked_sub(1).and_then(at) {
+        let wide_only = WIDE_NOUNISH.contains(&p) && !MAIN_NOUNISH.contains(&p);
+        if MAIN_NOUNISH.contains(&p) {
+            // "and the move it": an article hides the verb unless the verb has a pronoun object
+            // and a cue stands before the article.
+            let pronoun = matches!(at(i + 1), Some("it" | "them" | "this" | "that"));
+            let cue = i >= 2
+                && i.checked_sub(2).is_some_and(|k| {
+                    VERB_CUES.contains(&ws[k].0.as_str())
+                        || CONDITIONS.contains(&ws[k].0.as_str())
+                        || ws[i - 1].1
+                });
+            if !(pronoun && cue) {
+                return false;
+            }
+        } else if wide_only && !cue_before(ws, i - 1) {
+            return false;
+        }
     }
     if ws[i].0 == "make" && matches!(at(i + 1), Some("sure" | "certain" | "sense" | "no" | "any")) {
         return false;
@@ -1970,15 +2033,67 @@ fn weak_use(ws: &[(String, bool)], i: usize) -> bool {
     {
         j -= 1;
     }
+    // A wide marker that is not a determiner here ("to next update") is skipped like an adverb.
+    if j > 1
+        && at(j - 1).is_some_and(|p| WIDE_NOUNISH.contains(&p) && !MAIN_NOUNISH.contains(&p))
+        && cue_before(ws, j - 1)
+    {
+        j -= 1;
+    }
     let opens = ws[j].1
         || j.checked_sub(1)
             .and_then(at)
-            .is_some_and(|p| VERB_CUES.contains(&p));
+            .is_some_and(|p| VERB_CUES.contains(&p) || p == NEXT_CUE);
     // "Read config.json; port set to 8080": after ";" or "," the clause is a statement of what
     // to change, so a noun before the verb does not make it a noun.
-    let after_break = i >= 2 && ws[i - 1].1 && ws[i - 1].0 != PLACE;
-    let after_condition = (1..=3).any(|k| i >= k && CONDITIONS.contains(&ws[i - k].0.as_str()));
-    opens || after_break || after_condition || at(i + 1).is_some_and(|n| OBJECTS.contains(&n))
+    let mut b = i;
+    while b > 0
+        && at(b - 1).is_some_and(|p| {
+            ADVERBS.contains(&p) || (p.len() > 3 && p.ends_with("ly") && !VERB_CUES.contains(&p))
+        })
+    {
+        b -= 1;
+    }
+    // "port next set": the skipped marker does not hide the clause start either.
+    if b > 1
+        && at(b - 1).is_some_and(|p| WIDE_NOUNISH.contains(&p) && !MAIN_NOUNISH.contains(&p))
+        && cue_before(ws, b - 1)
+    {
+        b -= 1;
+    }
+    // "Read config.json and port set to 8080": a joiner ends the lookup clause, so the noun after
+    // it opens the next statement.
+    let after_joiner = b >= 3
+        && at(b - 2).is_some_and(|p| matches!(p, "and" | "then" | "also"))
+        && !READ_LEADS.contains(&ws[b - 1].0.as_str());
+    // the word before the verb (after adverbs and a skipped marker) opens its clause
+    let after_break = b >= 2 && ws[b - 1].1 && ws[b - 1].0 != PLACE || (b >= 3 && after_joiner);
+    // "the port should be set": a modal before the verb, with "be" or "to" between.
+    const MODALS: &[&str] = &[
+        "should", "must", "shall", "will", "needs", "need", "has", "have",
+    ];
+    let after_modal = (1..=4).any(|k| {
+        i >= k
+            && MODALS.contains(&ws[i - k].0.as_str())
+            && ws[i - k + 1..i].iter().all(|m| {
+                matches!(m.0.as_str(), "be" | "to" | "been" | "not")
+                    || ADVERBS.contains(&m.0.as_str())
+                    || (WIDE_NOUNISH.contains(&m.0.as_str())
+                        && !MAIN_NOUNISH.contains(&m.0.as_str()))
+                    || (m.0.len() > 3 && m.0.ends_with("ly"))
+            })
+    });
+    let after_condition = (1..=5).any(|k| i >= k && CONDITIONS.contains(&ws[i - k].0.as_str()));
+    // "get /api/orders post /api/refunds": an HTTP verb between two paths is a request.
+    let http_between_paths = matches!(ws[i].0.as_str(), "post" | "put" | "patch" | "delete")
+        && i.checked_sub(1).and_then(at) == Some(PLACE)
+        && at(i + 1) == Some(PLACE);
+    opens
+        || http_between_paths
+        || after_break
+        || after_modal
+        || after_condition
+        || at(i + 1).is_some_and(|n| OBJECTS.contains(&n))
 }
 
 /// "issue a refund", "make a payment": a light verb and the thing it does, within three words.
@@ -2006,6 +2121,95 @@ fn all_verbs(core: &str) -> bool {
         WRITE_VERBS.contains(&p.to_lowercase().as_str())
             || READ_LEADS.contains(&p.to_lowercase().as_str())
     })
+}
+
+/// Does the step contain an HTTP write verb written in capitals (POST, PUT, PATCH, DELETE)?
+fn capital_http_verb(step: &str) -> bool {
+    let toks: Vec<&str> = step.split_whitespace().collect();
+    toks.iter().enumerate().any(|(k, t)| {
+        let w = t.trim_matches(|c: char| !c.is_alphanumeric());
+        let http = matches!(
+            w.to_ascii_lowercase().as_str(),
+            "post" | "put" | "patch" | "delete"
+        );
+        if !http || !w.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return false;
+        }
+        if w.chars().all(|c| c.is_ascii_uppercase()) {
+            return true;
+        }
+        // "Post": only right after a path or URL
+        k > 0 && (toks[k - 1].contains('/') || toks[k - 1].contains('.'))
+    })
+}
+
+/// "Find the file and the move it": a main marker ("the") in front of a noun-like verb does not
+/// hide it when the verb has a pronoun object and a cue (or the clause start) stands before the
+/// marker. Without a cue, "the update" stays a noun.
+fn main_marker_ignored(ws: &[(String, bool)], i: usize) -> bool {
+    let Some(m) = i.checked_sub(1) else {
+        return false;
+    };
+    if !MAIN_NOUNISH.contains(&ws[m].0.as_str()) {
+        return false;
+    }
+    let w = ws[i].0.as_str();
+    if !(AMBIGUOUS.contains(&w) || NEW_WEAK.contains(&w) || COMPUTE_VERBS.contains(&w)) {
+        return false;
+    }
+    if !matches!(
+        ws.get(i + 1).map(|n| n.0.as_str()),
+        Some("it" | "them" | "this" | "that")
+    ) {
+        return false;
+    }
+    if ws[m].1 {
+        return true;
+    }
+    m.checked_sub(1).is_some_and(|k| {
+        VERB_CUES.contains(&ws[k].0.as_str()) || CONDITIONS.contains(&ws[k].0.as_str())
+    })
+}
+
+/// Is the word at j (a wide noun marker in front of a verb) itself after a cue, a clause start or
+/// an adverb? "and its POST", "then next update", "; next, charge": the marker is not a determiner
+/// there, so it does not hide the verb. "list its update dates" stays a noun.
+fn cue_before(ws: &[(String, bool)], j: usize) -> bool {
+    if ws[j].1 {
+        return true;
+    }
+    let mut k = j;
+    while k > 0 && matches!(ws[k - 1].0.as_str(), "be" | "been" | "not" | "can") {
+        k -= 1;
+    }
+    let Some(p) = k.checked_sub(1).map(|q| ws[q].0.as_str()) else {
+        return true;
+    };
+    if k < j && ws[k].1 {
+        return true;
+    }
+    const MODALS: &[&str] = &[
+        "should", "must", "shall", "will", "needs", "need", "has", "have",
+    ];
+    // "if valid next charge", "unless it is old next push": a condition within three words.
+    let condition_near = (1..=5).any(|d| {
+        j.checked_sub(d)
+            .is_some_and(|q| CONDITIONS.contains(&ws[q].0.as_str()))
+    });
+    // "Read config.json; port next set": the word before the marker opens its clause and is not
+    // itself a lookup verb ("list its update dates" stays a noun).
+    let subject_opens = j
+        .checked_sub(1)
+        .is_some_and(|q| ws[q].1 && q > 0 && !READ_LEADS.contains(&ws[q].0.as_str()));
+    VERB_CUES.contains(&p)
+        || CONDITIONS.contains(&p)
+        || ADVERBS.contains(&p)
+        || MODALS.contains(&p)
+        || p == NEXT_CUE
+        || p == PLACE
+        || condition_near
+        || subject_opens
+        || (p.len() > 3 && p.ends_with("ly"))
 }
 
 /// Does the step ask for a change (post, send, create, write, update, delete, pay, insert, ...)?
@@ -2045,13 +2249,34 @@ pub fn is_write_step(step: &str) -> bool {
                         && names_a_place(step))
             });
     }
+    // "GET /a just POST /b", "GET /api/orders and its POST /api/refunds": an HTTP verb written in
+    // capitals is a command whatever stands before it.
+    if capital_http_verb(step) {
+        return true;
+    }
     sw.iter().enumerate().any(|(i, (w, _))| {
         if !WRITE_VERBS.contains(&w.as_str()) {
             return false;
         }
         let at = |j: usize| sw.get(j).map(|n| n.0.as_str());
         let prev = i.checked_sub(1).and_then(at);
-        if prev.is_some_and(|p| WIDE_NOUNISH.contains(&p)) || add_up(w, at(i + 1)) {
+        let noun_like = AMBIGUOUS.contains(&w.as_str())
+            || NEW_WEAK.contains(&w.as_str())
+            || COMPUTE_VERBS.contains(&w.as_str());
+        // A wide noun marker ("next", "its", "their") hides only a noun-like verb; an
+        // unambiguous verb (refund, delete) keeps main's rule, where only main's markers block it.
+        let wide_only =
+            prev.is_some_and(|p| WIDE_NOUNISH.contains(&p) && !MAIN_NOUNISH.contains(&p));
+        let marker = if noun_like {
+            WIDE_NOUNISH
+        } else {
+            MAIN_NOUNISH
+        };
+        if (prev.is_some_and(|p| marker.contains(&p))
+            && !(noun_like && wide_only && cue_before(&sw, i - 1))
+            && !main_marker_ignored(&sw, i))
+            || add_up(w, at(i + 1))
+        {
             return false;
         }
         if AMBIGUOUS.contains(&w.as_str())
@@ -4270,7 +4495,6 @@ mod fail_closed {
             "Read the file and the release notes",
             "Check the status of the deploy",
             "Find the latest update",
-            "Look up the order's refund",
             "Look up post 5",
             "Show the manager email",
             "Check the next release",
@@ -4459,7 +4683,9 @@ mod review_two {
         ]);
         // Inside a lookup the same words still make a noun.
         assert!(!is_write_step("Check the next release"));
-        assert!(!is_write_step("Look up the order's refund"));
+        // "refund" is not a noun-like verb, so the possessive does not hide it: main counts this
+        // as a write, and so does this rule (review 4).
+        assert!(is_write_step("Look up the order's refund"));
     }
 
     #[test]
@@ -4721,5 +4947,422 @@ mod review_three {
         assert!(step_targets("Format dates as month/day/year").is_empty());
         assert!(step_targets("Format dates as M/D/YYYY").is_empty());
         assert!(is_write_step("Read config.json; port set to 8080"));
+    }
+}
+
+#[cfg(test)]
+mod review_four {
+    use super::*;
+
+    #[test]
+    fn next_hides_only_noun_like_verbs_and_is_a_cue_next_to_a_break() {
+        for s in [
+            "Check the order. Next: refund it",
+            "Check the order next, refund it",
+            "Check the order and next refund it",
+            "Look up the user (next: delete the account)",
+            "Check the order next delete it",
+            "Check the order, next, refund it",
+            "Look up the order; next, charge $5",
+            "Look up the order; next email ops@x.test",
+            "Read the notes and its write out.txt",
+            "Read the notes and their delete the old ones",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+        for s in [
+            "Check the next release",
+            "List the next update",
+            "Read the next post",
+            "GET /api/release for the next release",
+        ] {
+            assert!(!is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_verb_after_a_glued_break_starts_a_clause() {
+        for s in [
+            "Read data/a.csv;update data/b.csv",
+            "Read config.json,set port 8080",
+            "Read data/a.csv,email ops@x.test",
+            "Read data/a.csv;post /api/x",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn brackets_dates_and_modals() {
+        let tables = |s: &str| -> Vec<String> {
+            step_targets(s)
+                .into_iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .map(|t| t.value)
+                .collect()
+        };
+        assert_eq!(tables("Insert into [dbo].[orders] values (1)"), ["orders"]);
+        assert_eq!(
+            tables("insert into \x60public\x60.\x60orders\x60 values (1)"),
+            ["orders"]
+        );
+        for s in ["day/month", "day/day", "dd/mm", "day/dd", "month/day"] {
+            assert_eq!(
+                step_targets(&format!("Write the notes to {s}")).len(),
+                1,
+                "{s}"
+            );
+        }
+        for s in [
+            "month/day/year",
+            "M/D/YYYY",
+            "mm/dd/yyyy",
+            "day/month/year",
+            "dd/mm/yyyy",
+        ] {
+            assert!(
+                step_targets(&format!("Format dates as {s}")).is_empty(),
+                "{s}"
+            );
+        }
+        assert!(is_write_step("Read config.json; the port should be set"));
+        assert!(is_write_step("Read config.json; the port must be set"));
+        // "updated" is a participle, not the verb "update", so the modal rule does not reach it.
+        assert!(!is_write_step("Check the config; it needs to be updated"));
+    }
+}
+
+#[cfg(test)]
+mod generated_variants {
+    //! Structural guard against the whack-a-mole of reviews 1 to 4. Every write sentence in the
+    //! tests of all rounds is varied by swapping its joiner, by putting each marker word (main's
+    //! noun markers, the wider noun markers, the adverbs and the cue words) in front of each
+    //! write verb, and by changing case. A variant that main (84203a5) classifies as a write must
+    //! still be a write here, unless it is on the noun-use allowlist below.
+    use super::*;
+
+    /// Main's write verbs and noun markers (84203a5), so "main says write" is computed, not stored.
+    const MAIN_VERBS: &[&str] = &[
+        "post",
+        "put",
+        "patch",
+        "send",
+        "submit",
+        "create",
+        "write",
+        "save",
+        "insert",
+        "update",
+        "delete",
+        "remove",
+        "pay",
+        "cancel",
+        "book",
+        "append",
+        "rename",
+        "notify",
+        "email",
+        "upload",
+        "publish",
+        "charge",
+        "refund",
+        "transfer",
+        "fix",
+        "replace",
+        "set",
+        "change",
+        "modify",
+        "edit",
+        "add",
+        "bump",
+        "place",
+        "archive",
+        "deploy",
+        "approve",
+        "reject",
+        "close",
+        "reopen",
+        "invite",
+        "share",
+        "forward",
+        "merge",
+        "move",
+        "assign",
+        "schedule",
+        "enable",
+        "disable",
+        "grant",
+        "revoke",
+        "release",
+        "push",
+        "commit",
+        "rollback",
+        "restart",
+        "subscribe",
+        "unsubscribe",
+        "purchase",
+        "buy",
+        "drop",
+        "truncate",
+        "wipe",
+        "restore",
+        "reset",
+        "kill",
+        "purge",
+        "erase",
+        "destroy",
+        "terminate",
+        "uninstall",
+        "revert",
+        "flush",
+        "overwrite",
+        "clear",
+        "rotate",
+        "stop",
+    ];
+    const MAIN_NOUNISH: &[&str] = &[
+        "the", "a", "an", "latest", "new", "this", "that", "last", "any", "no", "your", "my",
+    ];
+
+    /// Marker words put in front of a verb: main's noun markers, the wider ones, the adverbs and
+    /// the cue words.
+    const MARKERS: &[&str] = &[
+        "the",
+        "a",
+        "an",
+        "latest",
+        "new",
+        "this",
+        "that",
+        "last",
+        "any",
+        "no",
+        "your",
+        "my",
+        "next",
+        "its",
+        "their",
+        "our",
+        "his",
+        "her",
+        "same",
+        "s",
+        "just",
+        "simply",
+        "again",
+        "bulk",
+        "re",
+        "now",
+        "first",
+        "soft",
+        "hard",
+        "force",
+        "dry",
+        "and",
+        "then",
+        "also",
+        "or",
+        "but",
+        "so",
+        "to",
+        "by",
+        "while",
+        "after",
+        "before",
+        "once",
+        "if",
+        "when",
+        "please",
+        "will",
+        "should",
+        "must",
+        "can",
+        "could",
+        "may",
+        "need",
+        "needs",
+        "want",
+        "wants",
+        "we",
+        "you",
+        "i",
+        "it",
+        "them",
+        "finally",
+        "whenever",
+        "afterwards",
+        "afterward",
+        "otherwise",
+        "unless",
+        "else",
+        "until",
+    ];
+    const JOINERS: &[&str] = &[
+        " and ", " then ", ". ", ": ", "; ", ", ", ";", ",", " (", " -> ", "\n",
+    ];
+
+    /// Variants that main calls a write but that use the verb as a noun. Each is listed with the
+    /// reason. Nothing else may be excused.
+    const NOUN_USE_ALLOWLIST: &[(&str, &str)] = &[
+        // filled in below if the generator finds noun uses
+    ];
+
+    fn main_words(s: &str) -> Vec<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Main's rule: a write verb anywhere, unless the word before it is a noun marker.
+    fn main_is_write(s: &str) -> bool {
+        let ws = main_words(s);
+        ws.iter().enumerate().any(|(i, w)| {
+            MAIN_VERBS.contains(&w.as_str())
+                && !(i > 0 && MAIN_NOUNISH.contains(&ws[i - 1].as_str()))
+                && !(w == "add"
+                    && matches!(ws.get(i + 1).map(String::as_str), Some("up" | "together")))
+        })
+    }
+
+    /// Byte ranges of the joiners in a sentence: " and ", " then ", ",", ";", ".", ":", "->", "(".
+    fn joiner_spans(s: &str) -> Vec<(usize, usize)> {
+        let b = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            let rest = &s[i..];
+            let mut hit = None;
+            for j in [" and ", " then ", " also ", " or ", " but ", " -> ", "\n"] {
+                if rest.starts_with(j) {
+                    hit = Some(j.len());
+                    break;
+                }
+            }
+            if hit.is_none() {
+                for j in [",", ";", ":", "."] {
+                    if rest.starts_with(j) {
+                        let mut n = 1;
+                        while i + n < b.len() && b[i + n] == b' ' {
+                            n += 1;
+                        }
+                        // A dot inside a file name or a path is not a joiner.
+                        let inside = j == "."
+                            && i > 0
+                            && b[i - 1].is_ascii_alphanumeric()
+                            && i + n < b.len()
+                            && b[i + n].is_ascii_alphanumeric()
+                            && n == 1;
+                        if !inside {
+                            hit = Some(n);
+                        }
+                        break;
+                    }
+                }
+            }
+            if hit.is_none() && rest.starts_with('(') {
+                hit = Some(1);
+            }
+            match hit {
+                Some(n) => {
+                    out.push((i, i + n));
+                    i += n;
+                }
+                None => i += s[i..].chars().next().map_or(1, char::len_utf8),
+            }
+        }
+        out
+    }
+
+    fn variants(base: &str) -> Vec<String> {
+        let mut out = vec![base.to_string()];
+        for (a, z) in joiner_spans(base) {
+            for j in JOINERS {
+                out.push(format!("{}{}{}", &base[..a], j, &base[z..]));
+            }
+        }
+        let chars: Vec<(usize, char)> = base.char_indices().collect();
+        let mut k = 0;
+        let mut words: Vec<(usize, usize)> = Vec::new();
+        while k < chars.len() {
+            if chars[k].1.is_alphabetic() {
+                let start = chars[k].0;
+                while k < chars.len() && chars[k].1.is_alphabetic() {
+                    k += 1;
+                }
+                let end = if k < chars.len() {
+                    chars[k].0
+                } else {
+                    base.len()
+                };
+                words.push((start, end));
+            } else {
+                k += 1;
+            }
+        }
+        for (n, (a, z)) in words.iter().enumerate() {
+            let w = base[*a..*z].to_lowercase();
+            if n == 0 || !MAIN_VERBS.contains(&w.as_str()) {
+                continue;
+            }
+            for m in MARKERS {
+                out.push(format!("{}{} {}", &base[..*a], m, &base[*a..]));
+            }
+            out.push(format!(
+                "{}{}{}",
+                &base[..*a],
+                w.to_uppercase(),
+                &base[*z..]
+            ));
+            let mut c = w.chars();
+            let cap: String = c
+                .next()
+                .map(|f| f.to_uppercase().to_string())
+                .unwrap_or_default()
+                + c.as_str();
+            out.push(format!("{}{}{}", &base[..*a], cap, &base[*z..]));
+        }
+        out.push(base.to_uppercase());
+        out.push(base.to_lowercase());
+        out
+    }
+
+    #[test]
+    fn every_variant_that_main_calls_a_write_is_still_a_write() {
+        let bases: Vec<&str> = include_str!("../tests/data/write_sentences.txt")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        assert!(bases.len() > 200, "bases: {}", bases.len());
+        let mut checked = 0;
+        let mut bad = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for b in &bases {
+            for v in variants(b) {
+                if !seen.insert(v.clone()) || !main_is_write(&v) {
+                    continue;
+                }
+                checked += 1;
+                if !is_write_step(&v) && !NOUN_USE_ALLOWLIST.iter().any(|(a, _)| *a == v) {
+                    bad.push(format!("{:?} (from {:?})", v, b));
+                }
+            }
+        }
+        assert!(checked > 5000, "checked {checked}");
+        assert!(
+            bad.is_empty(),
+            "{} of {checked} variants are writes on main but not here:\n{}",
+            bad.len(),
+            bad.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_allowlist_only_holds_noun_uses() {
+        for (s, why) in NOUN_USE_ALLOWLIST {
+            assert!(!why.is_empty());
+            assert!(main_is_write(s), "{s}");
+        }
     }
 }
