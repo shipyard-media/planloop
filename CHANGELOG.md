@@ -20,53 +20,25 @@ added when it is tagged.
   "Write the answer" name no target and stay the final reply, as on main. A property test
   checks step-kind parity and target parity against main over the corpus and the generated
   variants of every corpus step.
-- One-step plans for information questions are finished by the reply again (PR #19 round 2,
-  review 6318030266). Checking one-step plans made plain how-to questions end in error when
-  their one step contained a write verb ("How do I update a git branch?" with "- Explain how to
-  update a git branch"). The only step of a one-step plan may now be finished by the reply when
-  all of these hold: the goal is an information question and not a request (it is a question in
-  form, opens with a question word or a question auxiliary, does not open with can you, could
-  you, would you, will you, please, go, I need you to or a bare imperative, and no sentence after
-  the question asks for something to be done); neither the goal nor the step names a concrete
-  target (a file, path, URL or person) or a $ amount; and the step leads with an explanatory verb
-  (explain, describe, answer, tell, summarize, outline) or is a fallback step. Tables do not
-  count as targets here, because main's table rule reads the word after "update" as a table
-  ("update a git branch" gives "git"). Also, a one-step plan whose goal asks for a write is not
-  finished by the reply through a step that asks for no write ("Refund order 77" with "- Explain
-  the refund and refund order 77").
-- Main's tool nudge for one-step plans works again. A one-step plan whose goal needs a tool is
-  not ticked by the reply, or by plan.done, while no tool was called, and the model is nudged,
-  as on main.
-- A planning reply with no real step content ("## Plan", "---", "Plan:", "- ok", "- [ ] ",
-  "1. ", an empty reply) gives the goal text as the one step, which is then checked like any
-  other step.
-- One-step plans, PR #19 round 3 (review 6318217911). A one-step plan whose goal asks for a
-  write is no longer finished by a read: the write hold now also covers the tick right after a
-  successful tool call, so "Write out/a.txt with hello" with "- Read notes.txt", "Refund order
-  77" with "- Look up order 77" and "Update the branch" with prose end in error after a read and
-  a reply, or a read, plan.done and a reply. The hold now says a write is required. Question
-  detection is stricter: every sentence must end in "?"; "why not", "why don't/won't you", "how
-  about", "what about", "what if", "can/could/would/will you" (or we), "please", "you" right
-  before a write verb, and a conjunction or comma before a write verb ("..., and push the
-  branch", "... and then update it") make it a request; a question-shaped request with a write
-  verb in any form ("What if you updated the branch?", "How about pushing it?") counts as a
-  write. "Can I ..." is a question, and contractions are cut ("What's" is "what"). A dot inside
-  a word ("v1.2") or after "e.g."/"i.e." does not end a sentence. The goal-as-step fallback is
-  waived only for a question with no write verb. The one-step holds now respect goals that need
-  no tools: the tool hold is skipped for them, and for every goal it is soft after the
-  nudges, as on main; the
-  only step's read is waived when the goal says no tools are needed and nothing names a target;
-  and the write hold is skipped for a no-tools goal whose only write verb is "write" with no
-  target ("Write a haiku about rain. No tools needed."). A plan.done hold checks that the
-  toolbox knows its read-only tools and counts as a refusal.
-- One-step plans run the step checks, like plans with more steps (fixes #18). Before, the engine added the
-  planned steps and checked them only when the plan had two or more steps
+- One-step plans run the step checks, like plans with more steps (fixes #18). Before, the
+  engine added the planned steps and checked them only when the plan had two or more steps
   (`planned.len() >= 2` and `checklist.len() >= 2` in engine.rs), so a plan whose only line was
   "1. Write out/a.txt with hello" ended in `success` after a plain reply or a read, with no
-  write and no step line in the plan. The same happened with "- [ ]", "1)", "*" and a bare
-  line. Main 84203a5 and v0.1.0 have this too. Now every planned step is added and checked,
-  also when there is one, and a non-empty planning reply that yields no step line is taken as
-  one step, the reply itself, so a plan is never left with no step to check.
+  write and no step line in the plan. The same happened with "- [ ]", "1)" and "*". Main
+  84203a5 and v0.1.0 have this too. Now every planned step is added and checked, also when there
+  is one, through the same per-step path as a longer plan, so a one-step plan ends the way the
+  same step followed by "- Reply with the result" ends. Main's tool nudge for plans of fewer
+  than two steps is unchanged (same text, same conditions, soft after four nudges); "fewer than
+  two" is decided from the plan as received. A planning reply with no step line still gives no
+  steps, as on main. PR #19 rounds 2 and 3 added goal-language rules on top (a question waiver,
+  request-opener lists, a write hold keyed on the goal's verbs, no-tools exceptions, a
+  goal-as-step fallback); round 4 removed all of them and scoped the fix to plan-length parity.
+  Plans of any length that leave out a write the goal asks for still finish without it (#20).
+  Called out: a one-step plan whose only step main's rule reads as a write or a lookup now ends
+  in error after only a reply, as the same step does in a longer plan on main. Examples are
+  "- Explain how to update a git branch", "- Write a haiku about rain", "- Write the SQL query",
+  "- Create the regex", and "- List three primary colors" on a goal that says no tools are
+  needed. On main these succeeded only because one-step plans were not checked.
 - The parity oracle reads main's targets from a frozen copy of main's `step_targets` (84203a5),
   not from the live port in main_rules.rs. The target-parity test only guards the union: it
   checks that `step_targets` keeps every target main finds.

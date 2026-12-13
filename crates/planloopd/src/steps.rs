@@ -85,54 +85,6 @@ pub fn parse_steps(reply: &str) -> Vec<String> {
     out
 }
 
-/// The steps a planning reply gives, never none for a non-empty reply: the numbered or bulleted
-/// lines ([parse_steps]), or, when there are none, the whole reply as one step.
-pub fn plan_steps(reply: &str) -> Vec<String> {
-    plan_steps_with_fallback(reply).0
-}
-
-/// Does this step text say anything to do? It needs a word of three or more letters that is not
-/// a heading word ("plan", "steps", "ok", ...). "## Plan", "---", "Plan:", "- ok", "[ ]" and
-/// "1." say nothing.
-pub fn has_step_content(step: &str) -> bool {
-    const HEADINGS: &[&str] = &[
-        "plan",
-        "plans",
-        "step",
-        "steps",
-        "checklist",
-        "todo",
-        "todos",
-        "ok",
-        "okay",
-        "none",
-    ];
-    step.split(|c: char| !c.is_alphabetic())
-        .any(|w| w.chars().count() >= 3 && !HEADINGS.contains(&w.to_lowercase().as_str()))
-}
-
-/// [plan_steps], and whether the steps are a fallback: the reply was prose with no step line, or
-/// had no real step content, in which case there are no steps and the caller takes the goal as
-/// the one step.
-pub fn plan_steps_with_fallback(reply: &str) -> (Vec<String>, bool) {
-    let parsed = parse_steps(reply);
-    if !parsed.is_empty() {
-        if parsed.iter().any(|s| has_step_content(s)) {
-            return (parsed, false);
-        }
-        return (Vec::new(), true);
-    }
-    if !reply.trim().is_empty() && !has_step_content(reply) {
-        return (Vec::new(), true);
-    }
-    let whole = reply.split_whitespace().collect::<Vec<_>>().join(" ");
-    if whole.is_empty() {
-        (Vec::new(), true)
-    } else {
-        (vec![whole], true)
-    }
-}
-
 /// A reply that says what it is about to do instead of doing it ("Next, I will fetch ...").
 pub fn announces_action(reply: &str) -> bool {
     let l = reply.to_lowercase();
@@ -370,54 +322,6 @@ pub fn not_processed(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_non_empty_planning_reply_never_gives_zero_steps() {
-        for reply in [
-            "1. Write out/a.txt with hello",
-            "- [ ] Write out/a.txt with hello",
-            "1) Write out/a.txt with hello",
-            "* Write out/a.txt with hello",
-            "Write out/a.txt with hello",
-            "Here is my plan:\nWrite out/a.txt with hello",
-        ] {
-            assert!(!plan_steps(reply).is_empty(), "{reply:?}");
-        }
-        assert_eq!(
-            plan_steps("Write out/a.txt with hello"),
-            vec!["Write out/a.txt with hello"]
-        );
-        assert_eq!(
-            plan_steps("Here is my plan:\nWrite out/a.txt with hello"),
-            vec!["Here is my plan: Write out/a.txt with hello"]
-        );
-        assert!(plan_steps("  \n ").is_empty());
-        // A reply with no real step content gives no steps: the engine takes the goal instead.
-        for reply in [
-            "Plan:", "## Plan", "---", "- ok", "- [ ] ", "1. ", "", "   ",
-        ] {
-            assert_eq!(
-                plan_steps_with_fallback(reply),
-                (Vec::new(), true),
-                "{reply:?}"
-            );
-        }
-        assert_eq!(
-            plan_steps_with_fallback("To update the branch, run git pull --rebase"),
-            (
-                vec!["To update the branch, run git pull --rebase".to_string()],
-                true
-            )
-        );
-        assert_eq!(
-            plan_steps_with_fallback("- Explain how to reset a password"),
-            (vec!["Explain how to reset a password".to_string()], false)
-        );
-        assert_eq!(
-            plan_steps("- Read a.txt\n- Write b.txt"),
-            vec!["Read a.txt", "Write b.txt"]
-        );
-    }
 
     #[test]
     fn parses_numbered_and_bulleted_plans() {
