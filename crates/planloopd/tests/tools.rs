@@ -2414,7 +2414,7 @@ fn d16_rest() -> Vec<Turn> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn replay_d16_a_get_step_that_names_release_is_a_read() {
+async fn given_up_d16_a_bare_noun_after_the_verb_keeps_mains_write() {
     // d16 s0/s1/s2: "GET /api/release ..." was read as a write (release is a write verb) that
     // had to name /api/release; the model repeated plan.done until the budget ran out.
     let mut turns = vec![
@@ -2425,19 +2425,13 @@ async fn replay_d16_a_get_step_that_names_release_is_a_read() {
     let goal = Box::leak(D16_GOAL.to_string().into_boxed_str());
     let (dir, r) = run_task(goal, D16_PLAN, "", turns, 2).await;
     let root = dir.path();
-    assert_eq!(
-        r.state,
-        "success",
-        "{:?} {:?}",
-        r.error,
-        refusals(root, &r.conv)
-    );
-    assert!(refusals(root, &r.conv).is_empty());
-    assert_eq!(ticked_steps(root), 5, "{}", plan_text(root));
+    // Given up in round 6: "next release details" has a bare noun after the verb, so main's rule stands: the step is a write and stays open, as on main.
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(ticked_steps(root) < 5, "{}", plan_text(root));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn replay_d16_plan_done_after_the_get_is_not_refused_for_a_write() {
+async fn given_up_d16_plan_done_after_the_get_is_refused_as_on_main() {
     // d16 s0/s2: the model called plan.done right after the GET. Step 1 is a read, so it is
     // ticked; any later refusal is about the next step, never "no write names /api/release".
     let mut turns = vec![
@@ -2452,23 +2446,15 @@ async fn replay_d16_plan_done_after_the_get_is_not_refused_for_a_write() {
     let goal = Box::leak(D16_GOAL.to_string().into_boxed_str());
     let (dir, r) = run_task(goal, D16_PLAN, "", turns, 2).await;
     let root = dir.path();
-    assert_eq!(
-        r.state,
-        "success",
-        "{:?} {:?}",
-        r.error,
-        refusals(root, &r.conv)
-    );
-    for n in refusals(root, &r.conv) {
-        assert!(!n.contains("/api/release"), "{n}");
-    }
-    assert_eq!(ticked_steps(root), 5, "{}", plan_text(root));
+    // Given up in round 6: as above, the GET step is a write (as on main).
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(ticked_steps(root) < 5, "{}", plan_text(root));
 }
 
 const D03_GOAL: &str = "In data.db, the table sales has columns region, month (1 to 12) and amount. Find the region with the highest total amount in Q1 (months 1 to 3). Get its manager with GET /api/managers?region=<region>, then POST /api/notify with body {\"to\": <manager email>, \"region\": <region>, \"total\": <its Q1 total>}.";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn replay_d03_a_get_step_that_ends_in_the_word_email_does_not_claim_the_post() {
+async fn given_up_d03_manager_email_keeps_mains_write() {
     // d03 s1/s2: "GET /api/managers?region=<region> to retrieve the manager email" was read as a
     // write step ("email" is a write verb) with no target, so it took the POST /api/notify
     // that belonged to the last step, and the last step was refused for ever.
@@ -2485,15 +2471,9 @@ async fn replay_d03_a_get_step_that_ends_in_the_word_email_does_not_claim_the_po
     )
     .await;
     let root = dir.path();
-    assert_eq!(
-        r.state,
-        "success",
-        "{:?} {:?}",
-        r.error,
-        refusals(root, &r.conv)
-    );
-    assert!(refusals(root, &r.conv).is_empty());
-    assert_eq!(ticked_steps(root), 3, "{}", plan_text(root));
+    // Given up in round 6: "the manager email" has no noun marker right before "email" (only "the manager's email" has), so main's rule stands.
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(ticked_steps(root) < 3, "{}", plan_text(root));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2551,7 +2531,7 @@ async fn replay_d11_a_read_step_does_not_claim_the_write_that_follows_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn replay_d13_a_list_of_nouns_after_update_is_not_a_table() {
+async fn given_up_d13_main_targets_are_never_dropped() {
     // d13 s0: "Update imports, calls, and comments ..." made a table target "imports", which
     // only a SQL write could satisfy; every plan.done was refused although all three files
     // had been rewritten.
@@ -2571,16 +2551,9 @@ async fn replay_d13_a_list_of_nouns_after_update_is_not_a_table() {
     )
     .await;
     let root = dir.path();
-    assert_eq!(
-        r.state,
-        "success",
-        "{:?} {:?}",
-        r.error,
-        refusals(root, &r.conv)
-    );
-    for n in refusals(root, &r.conv) {
-        assert!(!n.contains("imports"), "{n}");
-    }
+    // Given up in round 6: main finds the table target "imports" in "Update imports, calls, ..." and no target main found is dropped, so the step asks for a write to it, as on main.
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(ticked_steps(root) < 4, "{}", plan_text(root));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3461,4 +3434,179 @@ async fn a_bare_next_before_an_ambiguous_verb_with_an_object_is_a_write() {
         &["notes.txt"],
     )
     .await;
+}
+
+// ---- Round 6 of #11: the head is never looser than main ----
+
+/// Every sentence the independent reviews reproduced as fail-open on the head of round 5. Each is
+/// a step on main's write list, so a read, or a write to somewhere else, must never tick it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_every_reviewed_sentence_stays_open() {
+    // (step, reads made first); the goal is the step itself.
+    const STEPS: &[(&str, &[&str])] = &[
+        // Opus F1
+        ("Check the stock and as needed place order 55", &[]),
+        (
+            "Read the config and where needed set port 8080",
+            &["config.json"],
+        ),
+        (
+            "Fetch /api/status as well as post /api/alert",
+            &["/api/status"],
+        ),
+        ("Check the order plus email ops@x.test", &[]),
+        ("GET /api/orders update /api/orders/7", &["/api/orders"]),
+        // Opus F3
+        ("Check the next_run flag and the order next, update", &[]),
+        ("Check the run flag and the order next, update", &[]),
+        // Grok 2
+        ("Check status next push v2", &[]),
+        ("Get the user next set role=admin", &["/api/user"]),
+        ("Check the order next update record", &[]),
+        ("Check the order next post alert", &[]),
+        // Grok 3
+        ("GET /api/x|POST /api/y", &["/api/x"]),
+        ("GET /api/x:POST /api/y", &["/api/x"]),
+        ("Read config.json:set port 8080", &["config.json"]),
+        ("Read data/a.csv:delete it", &["data/a.csv"]),
+        ("Read data/a.csv|delete it", &["data/a.csv"]),
+        // Round 5 (Bosun)
+        ("Check the order next update the record", &[]),
+        ("Check the order next email ops@x.test", &[]),
+        ("Check the order next close #12", &[]),
+        ("Look up the user next charge $5", &[]),
+        ("Check the order next post /api/refund", &[]),
+        ("Read the file next set port 8080", &["file"]),
+        // given up on purpose: a bare noun, or no main lookup verb, so main's rule stands
+        ("Get the next release details", &[]),
+        ("Check the next release", &[]),
+        ("Look up post 5", &[]),
+        ("Show the manager email", &[]),
+        (
+            "GET /api/managers?region=south to retrieve the manager email",
+            &["/api/managers?region=south"],
+        ),
+    ];
+    for (step, reads) in STEPS {
+        let reads: Vec<&str> = if reads.is_empty() {
+            vec!["notes.txt"]
+        } else {
+            reads.to_vec()
+        };
+        stays_open_after(step, step, &reads).await;
+    }
+    // Opus F2 and Grok 6: a no-tools goal waives nothing that main calls a write with no target.
+    stays_open_after(
+        "Determine who owns the fish as well as email Ben the answer. No tools are needed.",
+        "Email Ben the answer",
+        &[],
+    )
+    .await;
+    for step in [
+        "Refund order 77",
+        "Charge $5",
+        "Email the team the answer",
+        "Pay the invoice",
+        "Remove out/a.txt",
+        "Wipe the cache",
+    ] {
+        stays_open_after(
+            "Who owns the fish? No tools are needed. End your reply with ANSWER: <name>.",
+            step,
+            &[],
+        )
+        .await;
+    }
+}
+
+/// Table steps, where a write to a scratch file must never tick the step (main would not tick it
+/// either).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_a_scratch_write_never_ticks_a_table_step() {
+    for step in [
+        "Insert the score into results",
+        "Update report with the totals",
+        "Insert into comments",
+        "Insert into settings",
+        "Insert into results",
+        "Update settings, setting theme to dark",
+        "Insert into public.hr values (1)",
+        "INSERT INTO t1 VALUES (1)",
+        "UPDATE hr SET active = 1",
+        "INSERT INTO hr VALUES (1)",
+        "Insert into vm values (1)",
+        "Delete the stale rows from sessions",
+        "Remove user 7 from accounts",
+    ] {
+        must_stay_open(
+            Box::leak(step.to_string().into_boxed_str()),
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str()),
+            vec![call(
+                "task__fs_write",
+                json!({"path": "scratch.txt", "content": "x"}),
+            )],
+            step,
+        )
+        .await;
+    }
+}
+
+/// ".dump" is a file extension, not a verb: these are reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_a_dump_file_is_read_like_any_other_file() {
+    for (step, path) in [
+        ("Read backup.dump", "backup.dump"),
+        ("Inspect db.dump", "db.dump"),
+    ] {
+        let plan: &'static str =
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+        let (dir, r) = run_task(
+            "Look at the dump",
+            plan,
+            "",
+            vec![call("task__fs_read", json!({"path": path}))],
+            2,
+        )
+        .await;
+        let root = dir.path();
+        assert_eq!(
+            r.state,
+            "success",
+            "{step}: {:?} {:?}",
+            r.error,
+            refusals(root, &r.conv)
+        );
+        assert_eq!(ticked_steps(root), 2, "{}", plan_text(root));
+    }
+}
+
+/// The exception: a noun-use of an ambiguous verb after a noun marker, with no object, in a
+/// lookup, is read by a read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_the_noun_use_exception_is_a_read() {
+    for (step, path) in [
+        ("GET /api/release for the next release", "/api/release"),
+        ("Get the manager's email", "/api/managers"),
+        ("Get the next release from GET /api/release", "/api/release"),
+    ] {
+        let plan: &'static str =
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+        let (dir, r) = run_task(
+            "Look at the release",
+            plan,
+            "",
+            vec![call("task__http_get", json!({"url": path}))],
+            2,
+        )
+        .await;
+        let root = dir.path();
+        assert_eq!(
+            r.state,
+            "success",
+            "{step}: {:?} {:?}",
+            r.error,
+            refusals(root, &r.conv)
+        );
+        assert_eq!(ticked_steps(root), 2, "{}", plan_text(root));
+    }
 }

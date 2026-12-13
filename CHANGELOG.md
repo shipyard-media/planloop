@@ -10,6 +10,25 @@ added when it is tagged.
 
 ### Fixed
 
+- Restructured the step checks so they can never be looser than main (round 6). A step changes
+  something by main's rule, ported unchanged into `evidence/main_rules.rs` (main's word splitter,
+  verb list, noun markers and targets); the earlier piecemeal lookup rules are gone. The one
+  exception: a step that opens with one of main's lookup words (get, head, options, query, fetch,
+  read, list, select) is a read when every write verb main finds in it is an ambiguous noun-verb
+  (email, release, update, post, refund, ...) right after its, their, 's or next, or inside a
+  single path or file token, with no object after it and no ":" "|" ";" "," glue, capital HTTP
+  write verb, or condition or conjunction word before it ("get the next release", "GET
+  /api/release", "get the manager's email"). Anything uncertain is a write, so "Check the stock
+  and as needed place order 55", "GET /api/x|POST /api/y", "Check the order next update record" and
+  "Read config.json:set port 8080" are writes as on main. Given up: a bare noun after the verb
+  ("get the next release details"), "the manager email" with no marker right before the verb,
+  and steps that open with check, look up, find or show. A step's targets are main's and then
+  the branch's, none dropped; a table of two letters in a SQL step ("INSERT INTO hr VALUES"), a
+  table after "delete ... from" or "remove ... from" and the file extensions dump, patch and diff
+  are new. The no-tools waiver needs a request in which main finds no write, no URL, table,
+  recipient or $ amount, and waives only a file step that writes something down, so "Refund
+  order 77", "Email Ben the answer" and "Remove out/a.txt" are never waived. A property test
+  checks every sentence of a 1100-step corpus and its generated variants against main's rule.
 - A write or unknown-kind call whose result text begins with `Error:` or `Error from ` no longer
   counts as landed, even when the server reported success (`isError: false`), so it cannot tick a
   write step.

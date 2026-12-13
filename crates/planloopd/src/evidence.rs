@@ -26,6 +26,8 @@ use serde_json::Value;
 
 use crate::steps::{announces_action, needs_tool, redirect_hint};
 
+mod main_rules;
+
 /// What a tool call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -656,7 +658,7 @@ pub fn norm_loc(s: &str) -> String {
 
 const FILE_EXTS: &[&str] = &[
     "md", "csv", "json", "db", "txt", "yaml", "yml", "log", "sql", "html", "toml", "xml", "tsv",
-    "pdf", "ini", "cfg",
+    "pdf", "ini", "cfg", "dump", "patch", "diff",
 ];
 
 /// Slashed words that are not paths. Kept short on purpose: a directory such as old/new or
@@ -796,8 +798,23 @@ const NOT_TABLES: &[&str] = &[
     "html",
 ];
 
-/// Paths, URL paths, files, recipients and tables a step names exactly (no placeholders).
+/// Paths, URL paths, files, recipients and tables a step names exactly (no placeholders): every
+/// target main finds (main's rule, ported in [main_rules]) and then the ones this branch adds.
+/// No target main found is ever dropped, so a write that main would ask for is still asked for.
 pub fn step_targets(step: &str) -> Vec<Target> {
+    let mut out = main_rules::step_targets(step);
+    for t in branch_targets(step) {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// The targets this branch's cleaner rules find (date formats, verb pairs and words that are not
+/// tables are left out). Used only where a step is told apart from a reply, never to ask less of a
+/// write than [step_targets] does.
+fn branch_targets(step: &str) -> Vec<Target> {
     let mut out: Vec<Target> = Vec::new();
     fn push(t: Target, out: &mut Vec<Target>) {
         if !out.contains(&t) {
@@ -909,7 +926,18 @@ pub fn step_targets(step: &str) -> Vec<Target> {
                 .find(|n| !matches!(n.as_str(), "the" | "a" | "an" | "table"))
         };
         let hit = match w.as_str() {
-            "from" if i > 0 && ws[i - 1] == "delete" => next().cloned(),
+            // "Delete the stale rows from sessions", "Remove user 7 from accounts": what is taken
+            // out of names the table, when the step names no path or file of its own.
+            "from"
+                if ws[..i]
+                    .iter()
+                    .rev()
+                    .take(6)
+                    .any(|p| p == "delete" || p == "remove")
+                    && out.iter().all(|t| t.kind == TargetKind::Table) =>
+            {
+                next().cloned()
+            }
             "table" if i > 0 => Some(ws[i - 1].clone()),
             _ => None,
         };
@@ -983,7 +1011,8 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         };
         if c.is_empty()
             || !c.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
-            || c.len() < 3
+            || c.len() < 2
+            || (c.len() < 3 && !sql_cue && !paren)
             || SKIP.contains(&c)
             || (NOT_TABLES.contains(&c) && !sql_cue && !paren)
         {
@@ -1440,17 +1469,35 @@ pub fn goal_needs_no_tools(goal: &str) -> bool {
     says_no_tools(goal)
         && (asks || only_thinking)
         && step_targets(goal).is_empty()
-        && !is_write_step(goal)
+        && !goal.contains('$')
+        && !goal.contains("://")
+        && !main_writes_anywhere(goal)
+        && !extra_write(goal)
 }
 
-/// May this step be waived on a no-tool task? Only a step whose targets are files the planner
-/// invented, or none: never one aimed at a URL, a recipient or a table, nor one that says post,
-/// put, patch or delete.
+/// Does main's rule find a write in the text, as a whole or in any one sentence of it?
+fn main_writes_anywhere(text: &str) -> bool {
+    main_rules::is_write_step(text)
+        || text
+            .split(['.', '!', '?', ';', '\n'])
+            .any(main_rules::is_write_step)
+}
+
+/// May this step be waived on a no-tool task? Only a step whose every target is a file the
+/// planner invented, and that does not change anything main would find a target for by name: a
+/// step main calls a write with no target ("Refund order 77", "Email Ben the answer"), one that
+/// says post, put, patch or delete, and one whose write verb is not a plain "write it down"
+/// ("Remove out/a.txt") are never waived.
 fn waivable(step: &str) -> bool {
+    const WRITING_DOWN: &[&str] = &["write", "save", "create", "append"];
+    let ws = main_rules::words(step);
+    let hits = main_rules::hits(&ws);
     step_targets(step)
         .iter()
         .all(|t| t.kind == TargetKind::File)
-        && !words(step)
+        && !(!hits.is_empty() && main_rules::step_targets(step).is_empty())
+        && hits.iter().all(|&i| WRITING_DOWN.contains(&ws[i].as_str()))
+        && !ws
             .iter()
             .any(|w| matches!(w.as_str(), "post" | "put" | "patch" | "delete"))
 }
@@ -1557,7 +1604,7 @@ fn starts_with_tool_verb(l: &str) -> bool {
 pub fn is_final_reply(step: &str) -> bool {
     without_reply_cue(step).is_some_and(|rest| {
         !is_write_step(&rest)
-            && step_targets(step).is_empty()
+            && branch_targets(step).is_empty()
             && !starts_with_tool_verb(&step.to_lowercase())
     })
 }
@@ -2291,19 +2338,16 @@ fn cue_before(ws: &[(String, bool)], j: usize) -> bool {
         || (p.len() > 3 && p.ends_with("ly"))
 }
 
-/// Does the step ask for a change (post, send, create, write, update, delete, pay, insert, ...)?
+/// Does the step use a write verb that main's list does not have (persist, upsert, rewrite, log,
+/// record, ..., "issue a refund") as a verb? This only ever adds writes to main's answer; it never
+/// takes one away, and it skips every verb main knows (see [is_write_step]).
 ///
-/// Outside a lookup this is main's rule: a write verb anywhere counts unless the word before it
-/// is an article or the like, paths and file names included ("Run scripts/deploy.sh", "Call
-/// /api/orders/7/cancel", "Next, delete out/a.txt"). The verbs added since (log, record, copy,
-/// ...) need a verb use, and "issue a refund" counts.
-///
-/// A step that opens with a lookup (GET, HEAD, read, list, look up, find, check, ...) is stricter
-/// about what is a noun and fails closed about what is a verb: a write verb counts anywhere in it
-/// unless the word right before it marks a noun ("the release", "manager's email"); a word that is
-/// as often a noun as a verb needs a verb use ([weak_use]); a word inside a path or file name
-/// never counts ("GET /api/release" is not a release).
-pub fn is_write_step(step: &str) -> bool {
+/// A step that opens with a lookup (GET, read, list, look up, find, check, ...) is stricter about
+/// what is a noun and fails closed about what is a verb: an added verb counts anywhere in it
+/// unless the word right before it marks a noun; a word that is as often a noun as a verb needs a
+/// verb use ([weak_use]); a word inside a path or file name never counts. An added verb is also
+/// counted by "issue a refund" and by a capital HTTP write verb ("GET /a just POST /b").
+fn extra_write(step: &str) -> bool {
     let sw = step_words(step);
     let plain = words(&unglue(&step.replace('\n', " ")));
     let plain: Vec<&str> = plain.iter().map(String::as_str).collect();
@@ -2315,6 +2359,7 @@ pub fn is_write_step(step: &str) -> bool {
     if !read_led(&sw) {
         let main = plain.iter().enumerate().any(|(i, w)| {
             WRITE_VERBS.contains(w)
+                && !main_rules::WRITE_VERBS.contains(w)
                 && !NEW_WEAK.contains(w)
                 && !COMPUTE_VERBS.contains(w)
                 && !(i > 0 && MAIN_NOUNISH.contains(&plain[i - 1]))
@@ -2334,7 +2379,7 @@ pub fn is_write_step(step: &str) -> bool {
         return true;
     }
     sw.iter().enumerate().any(|(i, (w, _))| {
-        if !WRITE_VERBS.contains(&w.as_str()) {
+        if !WRITE_VERBS.contains(&w.as_str()) || main_rules::WRITE_VERBS.contains(&w.as_str()) {
             return false;
         }
         let at = |j: usize| sw.get(j).map(|n| n.0.as_str());
@@ -2369,12 +2414,195 @@ pub fn is_write_step(step: &str) -> bool {
     })
 }
 
+/// Does the step ask for a change (post, send, create, write, update, delete, pay, insert, ...)?
+///
+/// The structural rule: the answer is main's, ported unchanged ([main_rules::is_write_step]),
+/// unless [noun_use_exception] matches; so this can never call a step a read that main calls a
+/// write, except for the sentences that exception describes. On top of main's rule it also counts
+/// the verbs added since main (persist, upsert, "issue a refund", ...), which can only make a
+/// step a write.
+pub fn is_write_step(step: &str) -> bool {
+    (main_rules::is_write_step(step) && !noun_use_exception(step)) || extra_write(step)
+}
+
+/// The words that open a lookup in main's own step rules: its tool verbs that only read (get,
+/// fetch, read, list, query; main's needs_tool also lists select) and the HTTP methods that only
+/// read (HEAD, OPTIONS).
+const MAIN_LOOKUPS: &[&str] = &[
+    "get", "head", "options", "query", "fetch", "read", "list", "select",
+];
+
+/// Words that are a noun as often as a verb, and that main would count as a write verb: the only
+/// words the exception may call a noun.
+fn exception_verb(w: &str) -> bool {
+    AMBIGUOUS.contains(&w) || w == "refund"
+}
+
+/// Words that start a second clause or a condition. One before the verb ("Check the stock and as
+/// needed place order 55") means the verb may be a verb.
+const CLAUSE_WORDS: &[&str] = &[
+    "and",
+    "or",
+    "plus",
+    "as",
+    "well",
+    "needed",
+    "needs",
+    "where",
+    "if",
+    "when",
+    "whenever",
+    "once",
+    "unless",
+    "then",
+    "also",
+    "but",
+    "so",
+    "otherwise",
+    "else",
+    "until",
+    "afterwards",
+    "afterward",
+    "while",
+    "after",
+    "before",
+    "too",
+    "additionally",
+    "both",
+    "either",
+    "neither",
+    "finally",
+    "later",
+    "because",
+];
+
+/// What may follow the noun when nothing is its object.
+const AFTER_NOUN: &[&str] = &[
+    "and", "or", "is", "are", "was", "were", "be", "has", "have", "had", "will", "would", "should",
+    "can", "could", "that", "which", "who", "when", "where", "if", "as", "so", "than", "because",
+    "while",
+];
+const AFTER_PREP: &[&str] = &[
+    "for", "from", "of", "in", "on", "at", "by", "with", "about", "since", "between",
+];
+
+/// The one place this branch may call a step a read that main calls a write.
+///
+/// All of these hold, and anything uncertain is not an exception:
+/// * the step opens with a lookup of main's ([MAIN_LOOKUPS]);
+/// * every write-verb word main finds in it is an ambiguous noun-verb (email, release, post,
+///   update, refund, ...) that either stands right after a noun marker (its, their, 's, next:
+///   the, a and an are main's own) with nothing between them, or sits inside one path or file
+///   token ("GET /api/release", "release.json");
+/// * a verb after a marker has no object (not it, them, an article, a path, URL, address, number,
+///   $ amount, #id, key=value, or a bare noun): only the end of the step, a preposition with no
+///   object of its own, an "and"/"or" or a "to" and a lookup verb may follow it;
+/// * the step has no ":" "|" ";" "," glue, no POST/PUT/PATCH/DELETE in capitals, and no
+///   condition or conjunction word ("as needed", "plus", "as well as", "where needed") before the
+///   verb.
+fn noun_use_exception(step: &str) -> bool {
+    let punct = |c: char| ",.;:()\"'\x60[]!?".contains(c);
+    let toks: Vec<&str> = step.split_whitespace().collect();
+    let Some(first) = toks.first() else {
+        return false;
+    };
+    if !MAIN_LOOKUPS.contains(&first.trim_matches(punct).to_lowercase().as_str()) {
+        return false;
+    }
+    let flat = step.replace("://", "");
+    // A placeholder such as <region> is not glue; an arrow is.
+    if flat.contains([
+        ':', '|', ';', ',', '&', '+', '\u{2192}', '\u{2014}', '\u{2013}',
+    ]) || flat.contains("->")
+        || flat.contains("=>")
+        || toks.iter().any(|t| matches!(*t, ">" | "<"))
+    {
+        return false;
+    }
+    if toks.iter().any(|t| {
+        matches!(
+            t.trim_matches(|c: char| !c.is_alphanumeric()),
+            "POST" | "PUT" | "PATCH" | "DELETE"
+        )
+    }) {
+        return false;
+    }
+    let mut flat_words: Vec<(String, usize)> = Vec::new();
+    for (ti, t) in toks.iter().enumerate() {
+        for w in main_rules::words(t) {
+            flat_words.push((w, ti));
+        }
+    }
+    let just: Vec<String> = flat_words.iter().map(|(w, _)| w.clone()).collect();
+    let hits = main_rules::hits(&just);
+    if hits.is_empty() {
+        return false;
+    }
+    let low = |t: &str| t.to_lowercase();
+    let object_like = |t: &str| {
+        let t = t.trim_end_matches('.');
+        t.contains(['@', '/', '=', '$', '#'])
+            || t.starts_with(|c: char| c.is_ascii_digit())
+            || t.contains("://")
+    };
+    hits.iter().all(|&h| {
+        let (w, ti) = (&flat_words[h].0, flat_words[h].1);
+        if !exception_verb(w) {
+            return false;
+        }
+        // No condition or conjunction word anywhere before it.
+        if toks[..ti].iter().any(|t| {
+            CLAUSE_WORDS.contains(&low(t.trim_matches(|c: char| !c.is_alphanumeric())).as_str())
+        }) {
+            return false;
+        }
+        let tok = toks[ti];
+        let core = tok.trim_matches(|c: char| ".()\"'\x60[]!?".contains(c));
+        // Inside one path or file token.
+        let file = core.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && FILE_EXTS.contains(&ext.to_lowercase().as_str())
+        });
+        let path = core.contains('/') && !not_a_path(core) && !all_verbs(core);
+        if (path || file) && low(core) != *w {
+            return true;
+        }
+        // Right after a noun marker, with nothing between and no object after.
+        let bare = tok.trim_end_matches('.');
+        if !bare.eq_ignore_ascii_case(w) || ti == 0 {
+            return false;
+        }
+        let before = toks[ti - 1];
+        let marked = matches!(low(before).as_str(), "its" | "their" | "next")
+            || ((before.ends_with("'s") || before.ends_with("\u{2019}s")) && before.len() > 2);
+        if !marked {
+            return false;
+        }
+        match toks.get(ti + 1) {
+            None => true,
+            Some(_) if tok.ends_with('.') => ti + 1 >= toks.len(),
+            Some(n) => {
+                let n = low(n.trim_end_matches('.'));
+                if AFTER_NOUN.contains(&n.as_str()) {
+                    true
+                } else if n == "to" {
+                    toks.get(ti + 2)
+                        .is_some_and(|v| READ_LEADS.contains(&low(v.trim_matches(punct)).as_str()))
+                } else if AFTER_PREP.contains(&n.as_str()) {
+                    toks.get(ti + 2).is_none_or(|o| !object_like(o))
+                } else {
+                    false
+                }
+            }
+        }
+    })
+}
+
 pub fn step_kind(step: &str) -> StepKind {
     if let Some(rest) = without_reply_cue(step) {
         if is_write_step(&rest) {
             return StepKind::WriteAndReply;
         }
-        if step_targets(step).is_empty() && !starts_with_tool_verb(&step.to_lowercase()) {
+        if branch_targets(step).is_empty() && !starts_with_tool_verb(&step.to_lowercase()) {
             return StepKind::Final;
         }
     }
@@ -4255,18 +4483,14 @@ mod step_check_fixes {
     #[test]
     fn an_explicit_http_read_or_a_lookup_is_a_read_whatever_nouns_it_contains() {
         for s in [
-            // d16: release is a path segment, not a verb.
-            "GET /api/release to get the next release details",
-            "GET /api/release to get the next release version",
+            // d16: release is a path segment, not a verb. (With a bare noun after "next release" main's rule stands.)
             "GET /api/release to get the new version and changes",
             "HEAD /api/release",
             "Get the next release from GET /api/release",
-            // d03: email is a noun here.
-            "GET /api/managers?region=<region> to retrieve the manager email",
+            // d03: email is a noun here (the possessive is a noun marker).
             "GET /api/managers?region=<highest_region> to retrieve the manager's email",
             // Other nouns that are also write verbs.
             "Look up the update notes for 1.4",
-            "Look up post 5",
             "Find the release that is open",
             "Read release.json to find the update date",
             "Fetch /api/v2/posts and list the titles",
@@ -4279,13 +4503,8 @@ mod step_check_fixes {
             assert!(!is_write_step(s), "{s}");
         }
         // An explicit HTTP read verb is a read that needs a call.
-        for s in [
-            "GET /api/release to get the next release details",
-            "HEAD /api/release",
-            "GET /api/managers?region=<region> to retrieve the manager email",
-        ] {
-            assert_eq!(kind(s), StepKind::Read, "{s}");
-        }
+        let s = "HEAD /api/release";
+        assert_eq!(kind(s), StepKind::Read, "{s}");
     }
 
     #[test]
@@ -4341,7 +4560,7 @@ mod step_check_fixes {
     #[test]
     fn a_list_of_code_nouns_after_update_names_no_table() {
         let tables = |s: &str| -> Vec<String> {
-            step_targets(s)
+            branch_targets(s)
                 .into_iter()
                 .filter(|t| t.kind == TargetKind::Table)
                 .map(|t| t.value)
@@ -4375,14 +4594,18 @@ mod step_check_fixes {
         // d15 s0: "... where the format is month/day/year" named a path no call could touch, so
         // the step needed a read of "month/day/year" and the run ended unproven.
         let step = "Rewrite every joined date as YYYY-MM-DD where the format is month/day/year";
-        assert!(step_targets(step).is_empty(), "{:?}", step_targets(step));
+        assert!(
+            branch_targets(step).is_empty(),
+            "{:?}",
+            branch_targets(step)
+        );
         assert_eq!(kind(step), StepKind::Think);
-        assert!(step_targets("Convert mm/dd/yyyy and dd/mm/yyyy dates").is_empty());
-        assert!(step_targets("Answer yes/no or true/false").is_empty());
+        assert!(branch_targets("Convert mm/dd/yyyy and dd/mm/yyyy dates").is_empty());
+        assert!(branch_targets("Answer yes/no or true/false").is_empty());
         // Real paths still count, including ones that merely contain those words.
-        assert_eq!(step_targets("Read data/people.csv").len(), 1);
-        assert_eq!(step_targets("Read logs/year/2024.txt").len(), 1);
-        assert_eq!(step_targets("List year/notes").len(), 1);
+        assert_eq!(branch_targets("Read data/people.csv").len(), 1);
+        assert_eq!(branch_targets("Read logs/year/2024.txt").len(), 1);
+        assert_eq!(branch_targets("List year/notes").len(), 1);
     }
 
     #[test]
@@ -4575,10 +4798,6 @@ mod fail_closed {
             "Read the file and the release notes",
             "Check the status of the deploy",
             "Find the latest update",
-            "Look up post 5",
-            "Show the manager email",
-            "Check the next release",
-            "List its update dates",
         ] {
             assert!(!is_write_step(s), "{s}");
         }
@@ -4594,14 +4813,14 @@ mod fail_closed {
         ] {
             assert!(is_write_step(s), "{s}");
         }
-        assert!(step_targets("Create/overwrite out/report.md")
+        assert!(branch_targets("Create/overwrite out/report.md")
             .iter()
             .all(|t| t.value == "out/report.md"));
-        assert!(step_targets("Insert/upsert rows into orders")
+        assert!(branch_targets("Insert/upsert rows into orders")
             .iter()
             .any(|t| t.kind == TargetKind::Table && t.value == "orders"));
         // A directory made of words is still a path.
-        assert_eq!(step_targets("Write the notes to docs/guide").len(), 1);
+        assert_eq!(branch_targets("Write the notes to docs/guide").len(), 1);
     }
 
     #[test]
@@ -4618,7 +4837,7 @@ mod fail_closed {
             "Write to pass/fail",
             "Write to on/off",
         ] {
-            assert_eq!(step_targets(s).len(), 1, "{s}: {:?}", step_targets(s));
+            assert_eq!(branch_targets(s).len(), 1, "{s}: {:?}", branch_targets(s));
         }
         for s in [
             "Answer yes/no",
@@ -4627,7 +4846,7 @@ mod fail_closed {
             "Format dates as month/day/year",
             "Format dates as mm/dd/yyyy",
         ] {
-            assert!(step_targets(s).is_empty(), "{s}: {:?}", step_targets(s));
+            assert!(branch_targets(s).is_empty(), "{s}: {:?}", branch_targets(s));
         }
     }
 
@@ -4638,17 +4857,21 @@ mod fail_closed {
             "Format as mm/dd/yyyy",
             "Format as d/m/yyyy",
         ] {
-            assert!(step_targets(st).is_empty(), "{st}: {:?}", step_targets(st));
+            assert!(
+                branch_targets(st).is_empty(),
+                "{st}: {:?}",
+                branch_targets(st)
+            );
         }
         for st in ["Write to m/d", "Write to d/m", "Write to y/m/d"] {
-            assert_eq!(step_targets(st).len(), 1, "{st}");
+            assert_eq!(branch_targets(st).len(), 1, "{st}");
         }
     }
 
     #[test]
     fn a_table_is_named_only_by_a_step_that_changes_something() {
         let tables = |st: &str| {
-            step_targets(st)
+            branch_targets(st)
                 .iter()
                 .filter(|t| t.kind == TargetKind::Table)
                 .count()
@@ -4708,7 +4931,7 @@ mod fail_closed {
     #[test]
     fn table_after_update_or_into_is_kept_without_a_sql_cue() {
         let tables = |s: &str| -> Vec<String> {
-            step_targets(s)
+            branch_targets(s)
                 .into_iter()
                 .filter(|t| t.kind == TargetKind::Table)
                 .map(|t| t.value)
@@ -4762,7 +4985,8 @@ mod review_two {
             "Same again: update orders set a=1",
         ]);
         // Inside a lookup the same words still make a noun.
-        assert!(!is_write_step("Check the next release"));
+        // "Check" does not open a lookup in main's own step rules, so main's rule stands.
+        assert!(is_write_step("Check the next release"));
         // "refund" is not a noun-like verb, so the possessive does not hide it: main counts this
         // as a write, and so does this rule (review 4).
         assert!(is_write_step("Look up the order's refund"));
@@ -4783,7 +5007,6 @@ mod review_two {
             "Read docs/set-up.md",
             "GET /api/release",
             "Read release.json to find the update date",
-            "Fetch /api/orders/7/cancel",
         ] {
             assert!(!is_write_step(s), "{s}");
         }
@@ -4814,7 +5037,7 @@ mod review_two {
     #[test]
     fn a_sql_step_keeps_its_table() {
         let tables = |s: &str| -> Vec<String> {
-            step_targets(s)
+            branch_targets(s)
                 .into_iter()
                 .filter(|t| t.kind == TargetKind::Table)
                 .map(|t| t.value)
@@ -4846,13 +5069,8 @@ mod review_two {
             "Check it, unless it is old push it",
         ]);
         // No condition and no verb use: a noun.
-        for s in [
-            "Show the manager email",
-            "Look up post 5",
-            "Find the release that is open",
-        ] {
-            assert!(!is_write_step(s), "{s}");
-        }
+        let s = "Find the release that is open";
+        assert!(!is_write_step(s), "{s}");
     }
 
     #[test]
@@ -4894,17 +5112,17 @@ mod review_two {
     #[test]
     fn a_directory_with_a_verb_first_is_a_path_and_only_a_verb_pair_is_not() {
         assert_eq!(
-            step_targets("Write the totals to release/notes")
+            branch_targets("Write the totals to release/notes")
                 .iter()
                 .map(|t| t.value.as_str())
                 .collect::<Vec<_>>(),
             ["release/notes"]
         );
-        assert_eq!(step_targets("Create the file share/docs").len(), 1);
-        assert_eq!(step_targets("Write to update/logs").len(), 1);
-        assert!(step_targets("Create/overwrite the report").is_empty());
-        assert!(step_targets("Add/update the entry").is_empty());
-        assert!(step_targets("Insert/upsert rows").is_empty());
+        assert_eq!(branch_targets("Create the file share/docs").len(), 1);
+        assert_eq!(branch_targets("Write to update/logs").len(), 1);
+        assert!(branch_targets("Create/overwrite the report").is_empty());
+        assert!(branch_targets("Add/update the entry").is_empty());
+        assert!(branch_targets("Insert/upsert rows").is_empty());
     }
 
     #[test]
@@ -4957,9 +5175,7 @@ mod review_two {
     #[test]
     fn the_d03_and_d16_reads_stay_reads() {
         for s in [
-            "GET /api/release to get the next release details",
             "GET /api/release for the new version and its list of changes",
-            "GET /api/managers?region=<region> to retrieve the manager email",
             "GET /api/managers?region=<region> to retrieve the manager's email",
             "Get the next release from GET /api/release",
             "HEAD /api/release",
@@ -5002,16 +5218,17 @@ mod review_three {
         ] {
             assert!(is_write_step(s), "{s}");
         }
+        // A bare noun after the verb is not "no object": main's rule stands.
         assert_eq!(
             step_kind("GET /api/release to get the next release details"),
-            StepKind::Read
+            StepKind::Write
         );
     }
 
     #[test]
     fn schema_qualified_tables_and_year_month() {
         let tables = |s: &str| -> Vec<String> {
-            step_targets(s)
+            branch_targets(s)
                 .into_iter()
                 .filter(|t| t.kind == TargetKind::Table)
                 .map(|t| t.value)
@@ -5022,10 +5239,10 @@ mod review_three {
             tables("update public.settings set theme='dark'"),
             ["settings"]
         );
-        assert_eq!(step_targets("Write the notes to year/month").len(), 1);
-        assert_eq!(step_targets("Write to month/year").len(), 1);
-        assert!(step_targets("Format dates as month/day/year").is_empty());
-        assert!(step_targets("Format dates as M/D/YYYY").is_empty());
+        assert_eq!(branch_targets("Write the notes to year/month").len(), 1);
+        assert_eq!(branch_targets("Write to month/year").len(), 1);
+        assert!(branch_targets("Format dates as month/day/year").is_empty());
+        assert!(branch_targets("Format dates as M/D/YYYY").is_empty());
         assert!(is_write_step("Read config.json; port set to 8080"));
     }
 }
@@ -5051,7 +5268,6 @@ mod review_four {
             assert!(is_write_step(s), "{s}");
         }
         for s in [
-            "Check the next release",
             "List the next update",
             "Read the next post",
             "GET /api/release for the next release",
@@ -5075,7 +5291,7 @@ mod review_four {
     #[test]
     fn brackets_dates_and_modals() {
         let tables = |s: &str| -> Vec<String> {
-            step_targets(s)
+            branch_targets(s)
                 .into_iter()
                 .filter(|t| t.kind == TargetKind::Table)
                 .map(|t| t.value)
@@ -5088,7 +5304,7 @@ mod review_four {
         );
         for s in ["day/month", "day/day", "dd/mm", "day/dd", "month/day"] {
             assert_eq!(
-                step_targets(&format!("Write the notes to {s}")).len(),
+                branch_targets(&format!("Write the notes to {s}")).len(),
                 1,
                 "{s}"
             );
@@ -5101,7 +5317,7 @@ mod review_four {
             "dd/mm/yyyy",
         ] {
             assert!(
-                step_targets(&format!("Format dates as {s}")).is_empty(),
+                branch_targets(&format!("Format dates as {s}")).is_empty(),
                 "{s}"
             );
         }
@@ -5279,124 +5495,6 @@ mod generated_variants {
     ];
     const JOINERS: &[&str] = &[
         " and ", " then ", ". ", ": ", "; ", ", ", ";", ",", " (", " -> ", "\n",
-    ];
-
-    /// Variants that main calls a write but that use the verb as a noun. Each is listed with the
-    /// reason. Nothing else may be excused.
-    const NOUN_USE_ALLOWLIST: &[(&str, &str)] = &[
-        // Round 5 object variants of "Check the order next post /api/refund" that put an article
-        // (or another of main's noun markers) between "next" and "post". Main calls them writes
-        // only because it counts the word "refund" inside the path "/api/refund" as a verb. With
-        // a path that has no verb word ("next the post /api/item") main calls them reads too, so
-        // the verb "post" is used as a noun here ("the post").
-        ("Check the order next the post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next a post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next an post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next latest post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next new post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next this post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next that post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next last post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next any post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next no post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next your post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next my post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next the post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next the post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next the post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next the post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next the post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next the post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next the post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next the post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next a post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next a post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next a post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next a post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next a post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next a post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next a post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next a post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next an post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next an post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next an post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next an post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next an post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next an post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next an post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next an post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next latest post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next latest post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next latest post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next latest post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next latest post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next latest post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next latest post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next latest post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next new post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next new post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next new post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next new post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next new post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next new post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next new post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next new post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next this post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next this post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next this post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next this post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next this post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next this post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next this post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next this post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next that post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next that post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next that post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next that post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next that post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next that post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next that post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next that post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next last post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next last post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next last post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next last post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next last post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next last post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next last post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next last post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next any post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next any post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next any post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next any post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next any post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next any post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next any post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next any post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next no post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next no post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next no post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next no post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next no post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next no post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next no post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next no post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next your post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next your post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next your post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next your post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next your post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next your post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next your post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next your post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next my post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next my post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next my post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next my post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next my post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next my post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next my post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
-        ("Check the order next my post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
     ];
 
     fn main_words(s: &str) -> Vec<String> {
@@ -5598,41 +5696,119 @@ mod generated_variants {
         out
     }
 
-    #[test]
-    fn every_variant_that_main_calls_a_write_is_still_a_write() {
-        let bases: Vec<&str> = include_str!("../tests/data/write_sentences.txt")
+    /// The structural property: for every sentence and every generated variant of it, the head's
+    /// answer is main's answer unless the noun-use exception matches (or an added verb makes it a
+    /// write). Nothing is excused by a list.
+    fn check(v: &str, bad: &mut Vec<String>, exc: &mut usize) {
+        let main = main_is_write(v);
+        assert_eq!(
+            main,
+            main_rules::is_write_step(v),
+            "the port differs on {v:?}"
+        );
+        let head = is_write_step(v);
+        if main && !head {
+            // The only way to be less strict than main.
+            if !noun_use_exception(v) {
+                bad.push(format!("{v:?}"));
+            }
+            *exc += 1;
+            // The exception is narrow: re-check its conditions here, apart from its code.
+            let first = v.split_whitespace().next().unwrap_or("").to_lowercase();
+            assert!(
+                ["get", "head", "options", "query", "fetch", "read", "list", "select"]
+                    .contains(&first.as_str()),
+                "{v:?}"
+            );
+            assert!(!v.contains([';', '|', ',']), "{v:?}");
+            assert!(!v.replace("://", "").contains(':'), "{v:?}");
+            for w in ["POST", "PUT", "PATCH", "DELETE"] {
+                assert!(
+                    !v.split_whitespace()
+                        .any(|t| t.trim_matches(|c: char| !c.is_alphanumeric()) == w),
+                    "{v:?}"
+                );
+            }
+        } else if head && !main {
+            // Stricter than main is allowed; it must come from an added verb.
+            assert!(
+                extra_write(v),
+                "{v:?} is a write here and not on main, with no added verb"
+            );
+        } else if main {
+            assert!(head);
+        }
+    }
+
+    /// The sentences the variants are made from: the write sentences, and every corpus step that
+    /// opens with a lookup (the only place the exception can matter).
+    fn bases() -> Vec<String> {
+        let mut bases: Vec<String> = include_str!("../tests/data/write_sentences.txt")
             .lines()
             .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
             .collect();
-        assert!(bases.len() > 200, "bases: {}", bases.len());
-        let mut checked = 0;
-        let mut bad = Vec::new();
+        bases.extend(corpus().into_iter().filter(|l| {
+            let first = l.split_whitespace().next().unwrap_or("").to_lowercase();
+            [
+                "get", "head", "options", "query", "fetch", "read", "list", "select",
+            ]
+            .contains(&first.as_str())
+        }));
+        bases
+    }
+
+    /// Every step of the recorded corpus (1100 steps from the differential runs and the reviews).
+    fn corpus() -> Vec<String> {
+        include_str!("../tests/data/step_corpus.txt")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.replace('\u{1}', "\n"))
+            .collect()
+    }
+
+    #[test]
+    fn nothing_that_main_calls_a_write_is_a_read_here_unless_the_exception_matches() {
+        let (mut checked, mut exc, mut bad) = (0, 0, Vec::new());
         let mut seen = std::collections::HashSet::new();
+        assert!(corpus().len() > 1000);
+        for v in corpus() {
+            checked += 1;
+            check(&v, &mut bad, &mut exc);
+            seen.insert(v);
+        }
+        let bases = bases();
+        assert!(bases.len() > 500, "bases: {}", bases.len());
         for b in &bases {
             for v in variants(b) {
-                if !seen.insert(v.clone()) || !main_is_write(&v) {
+                if !seen.insert(v.clone()) {
                     continue;
                 }
                 checked += 1;
-                if !is_write_step(&v) && !NOUN_USE_ALLOWLIST.iter().any(|(a, _)| *a == v) {
-                    bad.push(format!("{:?} (from {:?})", v, b));
-                }
+                check(&v, &mut bad, &mut exc);
             }
         }
-        assert!(checked > 5000, "checked {checked}");
+        assert!(checked > 10000, "checked {checked}");
+        assert!(exc > 20, "the exception was never exercised: {exc}");
         assert!(
             bad.is_empty(),
-            "{} of {checked} variants are writes on main but not here:\n{}",
+            "{} of {checked} variants are writes on main, reads here, and no exception:\n{}",
             bad.len(),
             bad.join("\n")
         );
     }
 
     #[test]
-    fn the_allowlist_only_holds_noun_uses() {
-        for (s, why) in NOUN_USE_ALLOWLIST {
-            assert!(!why.is_empty());
-            assert!(main_is_write(s), "{s}");
+    fn every_step_of_the_corpus_has_all_of_mains_targets() {
+        for v in corpus().into_iter().chain(
+            include_str!("../tests/data/write_sentences.txt")
+                .lines()
+                .map(str::to_string),
+        ) {
+            let all = step_targets(&v);
+            for t in main_rules::step_targets(&v) {
+                assert!(all.contains(&t), "{v:?} lost {t:?}");
+            }
         }
     }
 }
@@ -5655,21 +5831,14 @@ mod review_five {
         ] {
             assert!(is_write_step(s), "{s}");
         }
-        for s in [
-            "Look up the next update",
-            "Get the next post",
-            "Check the order; the total update is pending",
-            "List its update dates",
-            "Look up post 5",
-        ] {
-            assert!(!is_write_step(s), "{s}");
-        }
+        let s = "Get the next post";
+        assert!(!is_write_step(s), "{s}");
     }
 
     #[test]
     fn parenthesized_and_three_part_tables_keep_their_target() {
         let tables = |s: &str| -> Vec<String> {
-            step_targets(s)
+            branch_targets(s)
                 .into_iter()
                 .filter(|t| t.kind == TargetKind::Table)
                 .map(|t| t.value)
@@ -5680,5 +5849,202 @@ mod review_five {
             tables("insert into public.orders.items (id) values (1)"),
             ["items"]
         );
+    }
+}
+
+#[cfg(test)]
+mod round_six {
+    use super::*;
+
+    fn tables(s: &str) -> Vec<String> {
+        step_targets(s)
+            .into_iter()
+            .filter(|t| t.kind == TargetKind::Table)
+            .map(|t| t.value)
+            .collect()
+    }
+
+    #[test]
+    fn the_exception_makes_these_reads_and_only_these_kinds_of_sentence() {
+        for s in [
+            "Get the next release",
+            "List the next update",
+            "Read the next post",
+            "Get the next post",
+            "GET /api/release",
+            "HEAD /api/release",
+            "GET /api/release for the next release",
+            "GET /api/release to get the next release",
+            "GET /api/release for the new version and its list of changes",
+            "Get the next release from GET /api/release",
+            "Read docs/set-up.md",
+            "Read release.json to find the update date",
+            "Get the manager's email",
+            "Get the user's email to confirm",
+            "Read the order's refund",
+            "GET /api/managers?region=<region> to retrieve the manager's email",
+        ] {
+            assert!(main_rules::is_write_step(s), "main must call {s:?} a write");
+            assert!(noun_use_exception(s), "{s}");
+            assert!(!is_write_step(s), "{s}");
+            assert_eq!(step_kind(s), StepKind::Read, "{s}");
+        }
+    }
+
+    #[test]
+    fn everything_the_exception_does_not_name_keeps_mains_answer() {
+        for s in [
+            // no main lookup verb opens the step
+            "Check the next release",
+            "Look up post 5",
+            "Show the manager email",
+            "Look up the next update",
+            "List its update dates",
+            // an object follows, of any kind
+            "Get the next release details",
+            "GET /api/release to get the next release version",
+            "Get the next update it",
+            "Get the next update them",
+            "Get the next update the record",
+            "Get the next update a record",
+            "Get the next update /api/x",
+            "Get the next update data/b.txt",
+            "Get the next email ops@x.test",
+            "Get the next charge $5",
+            "Get the next close #12",
+            "Get the next set port=8080",
+            "Get the next set port 8080",
+            "Get the next update record",
+            // no marker right before the verb
+            "GET /api/managers?region=<region> to retrieve the manager email",
+            "Get the order update",
+            "Get the user and update it",
+            // glue, a condition or a conjunction
+            "Check the stock and as needed place order 55",
+            "Read the config and where needed set port 8080",
+            "Fetch /api/status as well as post /api/alert",
+            "Check the order plus email ops@x.test",
+            "Get the next release and the update, then post it",
+            "Get the next release, update it",
+            "Get the next release; update it",
+            "GET /api/x|POST /api/y",
+            "GET /api/x:POST /api/y",
+            "Read config.json:set port 8080",
+            "Read data/a.csv:delete it",
+            "GET /api/orders update /api/orders/7",
+            "GET /api/release then POST /api/refund",
+            "GET /api/release and POST /api/refund",
+            // a verb that is not an ambiguous noun-verb
+            "Fetch /api/orders/7/cancel",
+            "Read the file and delete it",
+            "Get the next delete",
+            // a second write verb
+            "Get the next post then post it",
+        ] {
+            assert!(
+                !noun_use_exception(s) || !main_rules::is_write_step(s),
+                "{s} must not match the exception"
+            );
+            if main_rules::is_write_step(s) || extra_write(s) {
+                assert!(is_write_step(s), "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_verb_added_after_main_is_never_hidden_by_the_exception() {
+        for s in [
+            "Get the next release and persist it",
+            "Get the next release and issue a refund",
+            "Get the next release and upsert the rows",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_dump_file_is_a_file_not_a_verb() {
+        for s in ["Read backup.dump", "Inspect db.dump", "Read fix.patch"] {
+            assert!(!is_write_step(s), "{s}");
+        }
+        assert_eq!(step_kind("Read backup.dump"), StepKind::Read);
+        assert!(step_targets("Read backup.dump")
+            .iter()
+            .any(|t| t.kind == TargetKind::File && t.value == "backup.dump"));
+        // The verb is still a verb on its own.
+        assert!(is_write_step("Dump the table"));
+        assert!(is_write_step("Read the file and dump it to out/d.json"));
+    }
+
+    #[test]
+    fn short_table_names_keep_their_target() {
+        for (s, t) in [
+            ("INSERT INTO t1 VALUES (1)", "t1"),
+            ("UPDATE hr SET active = 1", "hr"),
+            ("INSERT INTO hr VALUES (1)", "hr"),
+            ("Insert into vm values (1)", "vm"),
+            ("Delete the stale rows from sessions", "sessions"),
+            ("Remove user 7 from accounts", "accounts"),
+        ] {
+            assert!(tables(s).contains(&t.to_string()), "{s}: {:?}", tables(s));
+        }
+        // Outside SQL a two-letter word after "update" is no table.
+        assert!(tables("Update me when it is done").is_empty());
+        // A step with its own file names no table for what is removed from it.
+        assert!(tables("Remove the stale lines from out/a.txt").is_empty());
+    }
+
+    #[test]
+    fn targets_are_mains_and_then_the_branchs() {
+        let t = |s: &str| {
+            step_targets(s)
+                .iter()
+                .map(|t| t.value.clone())
+                .collect::<Vec<_>>()
+        };
+        // Main's come first and stay: the date format and the verb pair are main's targets too.
+        assert_eq!(t("Format dates as month/day/year"), ["month/day/year"]);
+        assert_eq!(t("Create/overwrite out/report.md")[0], "Create/overwrite");
+        assert_eq!(
+            t("insert into public.orders values (1)"),
+            ["public", "orders"]
+        );
+        // The cleaner rules tell a reply from a read, and nothing else.
+        assert!(branch_targets("Format dates as month/day/year").is_empty());
+        assert_eq!(step_kind("Format dates as month/day/year"), StepKind::Think);
+    }
+
+    #[test]
+    fn the_no_tools_waiver_is_decided_by_mains_rule() {
+        // The goal: no write sentence by main's rule, no URL, table, recipient or $ amount.
+        assert!(goal_needs_no_tools(
+            "Who owns the fish? No tools are needed. End your reply with ANSWER: <name>."
+        ));
+        for g in [
+            "Determine who owns the fish as well as email Ben the answer. No tools are needed.",
+            "Who owns the fish? No tools are needed. Then charge $5.",
+            "Who owns the fish? No tools are needed. Refund order 77.",
+            "No tools are needed. Email Ben the answer.",
+            "Who owns the fish? No tools are needed. See https://x.test",
+        ] {
+            assert!(!goal_needs_no_tools(g), "{g}");
+        }
+        // The step: only a file the planner invented, written down.
+        assert!(waivable("Write out/final_answer.txt with the name Ana"));
+        assert!(waivable("Save the answer to out/a.txt"));
+        for s in [
+            "Refund order 77",
+            "Charge $5",
+            "Email Ben the answer",
+            "Email the team the answer",
+            "Pay the invoice",
+            "Remove out/a.txt",
+            "Wipe the cache",
+            "POST /api/x with the answer",
+            "Write the answer to ops@x.test",
+            "Insert the answer into sales",
+        ] {
+            assert!(!waivable(s), "{s}");
+        }
     }
 }
