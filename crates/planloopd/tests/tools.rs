@@ -3109,3 +3109,185 @@ async fn the_fourth_refusal_stops_the_rest_of_the_turn() {
         task_calls(dir.path())
     );
 }
+
+// ---- Review 2 of #11: nothing that was a write on main ticks with no write ----
+
+/// Plan "1. <step>\n2. Reply with the result", with the given reads made first (a path is read
+/// with fs_read, a URL path with http_get). Reads never prove a write, so the run must not
+/// succeed and the step must stay open.
+async fn stays_open_after(goal: &str, step: &str, reads: &[&str]) {
+    let goal: &'static str = Box::leak(goal.to_string().into_boxed_str());
+    let plan: &'static str =
+        Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+    let calls = reads
+        .iter()
+        .map(|p| {
+            if p.starts_with('/') {
+                call("task__http_get", json!({"url": p}))
+            } else {
+                call("task__fs_read", json!({"path": p}))
+            }
+        })
+        .collect();
+    must_stay_open(goal, plan, calls, step).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn next_and_same_do_not_hide_a_write_verb_outside_a_lookup() {
+    // Review 2 item 1: the wider noun list belongs to lookup steps only.
+    for (step, reads) in [
+        ("Next, send the report to ops@corp.test", vec![]),
+        ("Next, delete out/a.txt", vec!["out/a.txt"]),
+        ("Do the same: delete /tmp/x", vec!["/tmp/x"]),
+    ] {
+        stays_open_after(step, step, &reads).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_or_file_name_leaves_no_stale_word_and_verbs_in_paths_count_outside_a_lookup() {
+    // Review 2 item 2.
+    for (step, reads) in [
+        ("Load the data.csv, drop the empty rows", vec!["data.csv"]),
+        ("Take the report.csv, delete row 3", vec!["report.csv"]),
+        ("Execute delete_old.sql", vec!["delete_old.sql"]),
+        ("Call /api/orders/7/cancel", vec!["/api/orders/7/cancel"]),
+        ("Hit /api/refund for order 7", vec!["/api/refund"]),
+        ("Run scripts/deploy.sh", vec!["scripts/deploy.sh"]),
+        (
+            "Call task.fs_write with path out/a.txt",
+            vec!["out/a.txt", "task.fs_write"],
+        ),
+        ("Read the file.delete it", vec!["file"]),
+        ("Read the file.DELETE it", vec!["file"]),
+        ("Check the balance.Refund it and reply with done", vec![]),
+    ] {
+        stays_open_after(step, step, &reads).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sql_step_keeps_its_table_whatever_the_table_is_called() {
+    // Review 2 item 3: NOT_TABLES is for steps with no SQL cue; the name stops at a paren.
+    for step in [
+        "UPDATE settings SET theme='dark'",
+        "INSERT INTO comments (id, body) VALUES (1, 'x')",
+        "Insert the row into results",
+        "Insert into orders(id, total) VALUES (1,2)",
+    ] {
+        must_stay_open(
+            Box::leak(step.to_string().into_boxed_str()),
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str()),
+            vec![call(
+                "task__fs_write",
+                json!({"path": "scratch.txt", "content": "x"}),
+            )],
+            step,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_condition_word_before_an_ambiguous_verb_in_a_lookup_makes_it_a_write() {
+    // Review 2 item 4.
+    for (step, reads) in [
+        ("Check the card; if valid charge $5", vec![]),
+        ("Check stock, if low place order 55", vec![]),
+        ("Read the tickets and when ready close #12", vec!["tickets"]),
+        (
+            "Fetch the config and afterwards set port 8080",
+            vec!["config"],
+        ),
+    ] {
+        stays_open_after(step, step, &reads).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_no_tools_waiver_does_not_reach_a_write_the_goal_hides() {
+    // Review 2 item 5: a verb the list did not know, a URL or table target, or a step with an
+    // HTTP write verb is never waived.
+    for (goal, step) in [
+        (
+            "No tools are needed. Persist the answer.",
+            "Write out/answer.txt with the answer",
+        ),
+        (
+            "No tools are needed. Apply the fix.",
+            "Patch /api/fix with the answer",
+        ),
+        (
+            "No tools are needed. Upsert the answer into sales.",
+            "Update sales with the answer",
+        ),
+        (
+            "No tools are needed. Next, email the team the answer.",
+            "Write out/answer.txt with the answer",
+        ),
+        (
+            "No tools are needed. Memorialize the answer.",
+            "Write out/answer.txt with the answer",
+        ),
+        (
+            "Who owns the fish? No tools are needed. Then POST the answer to /api/answers.",
+            "POST /api/answers with the answer",
+        ),
+    ] {
+        stays_open_after(goal, step, &[]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_whose_first_part_is_a_verb_stays_a_target() {
+    // Review 2 item 6.
+    for step in [
+        "Write the totals to release/notes",
+        "Create the file share/docs",
+    ] {
+        must_stay_open(
+            Box::leak(step.to_string().into_boxed_str()),
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str()),
+            vec![call(
+                "task__fs_write",
+                json!({"path": "scratch.txt", "content": "x"}),
+            )],
+            step,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_verbs_added_in_review_are_writes() {
+    // Review 2 item 7 (and the two gaps from round 1).
+    for (step, reads) in [
+        ("Upsert the rows into sales", vec![]),
+        ("Persist the result", vec![]),
+        ("Apply the patch", vec![]),
+        ("Export the data", vec![]),
+        ("Ping the server", vec![]),
+        ("Text Ana the code", vec![]),
+        ("Mark order 5 as shipped", vec![]),
+        ("Copy a.txt to b.txt", vec!["a.txt"]),
+        ("mv a.txt b.txt", vec!["a.txt"]),
+        ("rm out/a.txt", vec!["out/a.txt"]),
+        ("Nuke the cache", vec![]),
+        ("Scrub the logs", vec![]),
+        ("Discard the draft", vec![]),
+        ("Dump the table", vec![]),
+        ("Log the result", vec![]),
+        ("Record the answer", vec![]),
+        ("Make the file", vec![]),
+        ("Reload the service", vec![]),
+        ("Issue a refund", vec![]),
+        ("Generate out/report.md", vec!["out/report.md"]),
+        ("Rewrite config/app.json", vec!["config/app.json"]),
+        ("Look at the file and make a new one", vec![]),
+        ("Check the config and then reload the service", vec![]),
+        ("Get order 5 and issue a refund", vec![]),
+        ("GET /a POST /b and reply with the id", vec!["/a"]),
+    ] {
+        stays_open_after(step, step, &reads).await;
+    }
+}

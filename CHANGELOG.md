@@ -22,6 +22,18 @@ added when it is tagged.
   write; a table after "update" or "into" is kept without a SQL cue word; old/new, input/output,
   start/end, before/after, m/d and y/m/d are paths again; and the calls after the fourth
   identical refusal in a turn no longer run.
+- Second review of the step checks. The stricter rules now apply to lookup steps only; every
+  other step keeps main's rule again, so these are writes as on main: "Next, send the report to
+  ops@corp.test", "Load the data.csv, drop the empty rows", "Execute delete_old.sql", "Call
+  /api/orders/7/cancel", "Run scripts/deploy.sh". A path leaves a placeholder word, not a stale
+  one; "file.delete" and "file.DELETE" are split like "file.Delete", and the reply cue is cut out
+  before the step is classified. A table keeps its name in a step with a SQL cue ("UPDATE settings
+  SET ...", "INSERT INTO comments (id, body)", "orders(id"). "if", "when", "afterwards",
+  "otherwise" and "unless" make the next ambiguous verb a verb. The no-tools waiver needs a
+  question (or only thinking sentences), no write verb, and covers only a file step. A verb pair
+  ("create/overwrite") is not a path, a directory ("release/notes") is. New write verbs: upsert,
+  rewrite, apply, persist, store, export, ping, text, mark, copy, mv, rm, nuke, scrub, discard,
+  generate, dump, log, record, make, reload, and "issue a refund".
 - A date format such as `month/day/year` or `mm/dd/yyyy`, and a pair such as `yes/no`, in a step is
   no longer taken for a path. "Rewrite every joined date ... where the format is month/day/year"
   used to need a read of a file called month/day/year and the run ended with unproven steps.

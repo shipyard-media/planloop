@@ -698,16 +698,10 @@ fn plain_slashed(core: &str) -> bool {
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
-/// Two verbs joined by a slash ("create/overwrite", "insert/upsert"): the first part is a verb,
-/// so the token names no path.
+/// Two verbs joined by a slash ("create/overwrite", "insert/upsert"): every part is a verb, so the
+/// token names no path. A directory such as release/notes or share/docs is still a path.
 fn verb_alternation(loc: &str) -> bool {
-    if !plain_slashed(loc) {
-        return false;
-    }
-    let first = loc.split('/').next().unwrap_or("").to_lowercase();
-    WRITE_VERBS.contains(&first.as_str())
-        || READ_LEADS.contains(&first.as_str())
-        || matches!(first.as_str(), "upsert" | "overwrite")
+    plain_slashed(loc) && all_verbs(loc)
 }
 
 /// Words that follow "update" or "into" without naming a table: the parts of a program or a
@@ -929,16 +923,26 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         }
     }
     // "update accounts to disable user 7", "insert the row into orders, using ...": the word after
-    // the verb names the table, unless it is a path or a file, a part of a program ("update
-    // imports, calls, and comments") or a plain word.
+    // the verb names the table, unless it is a path or a file, or a part of a program ("update
+    // imports, calls, and comments") in a step that is not about SQL. A step with a SQL cue word
+    // (set, values, where, row, table, a paren after the name, ...) keeps its table whatever it is
+    // called.
     let writes = is_write_step(step);
     let toks: Vec<String> = step
         .split_whitespace()
         .map(|t| {
-            t.trim_matches(|c: char| ",.;:()\"'\x60[]!?".contains(c))
+            t.trim_matches(|c: char| ",.;:)\"'\x60[]!?".contains(c))
                 .to_lowercase()
         })
         .collect();
+    const SQL_CUES: &[&str] = &[
+        "set", "values", "where", "table", "tables", "row", "rows", "record", "records", "column",
+        "columns", "database", "db", "sql", "sqlite", "postgres", "mysql", "select",
+    ];
+    let sql_cue = ws.iter().any(|w| SQL_CUES.contains(&w.as_str()))
+        || out
+            .iter()
+            .any(|t| t.kind == TargetKind::File && t.value.ends_with(".db"));
     for (k, t) in toks.iter().enumerate() {
         if !writes || (t != "into" && t != "update") {
             continue;
@@ -949,17 +953,21 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         else {
             continue;
         };
-        if !c.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        // "orders(id, total)": the name stops at the paren, which is itself a SQL cue.
+        let paren = c.contains('(');
+        let c = c.split('(').next().unwrap_or("");
+        if c.is_empty()
+            || !c.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
             || c.len() < 3
-            || SKIP.contains(&c.as_str())
-            || NOT_TABLES.contains(&c.as_str())
+            || SKIP.contains(&c)
+            || (NOT_TABLES.contains(&c) && !sql_cue && !paren)
         {
             continue;
         }
         push(
             Target {
                 kind: TargetKind::Table,
-                value: c.clone(),
+                value: c.to_string(),
                 host: None,
             },
             &mut out,
@@ -968,7 +976,7 @@ pub fn step_targets(step: &str) -> Vec<Target> {
     out
 }
 
-/// The parsed fields of a call's arguments that a target can match. Only top-level fields count;
+/// The parsed fields of a call's arguments that a target can match.
 /// free text such as a file's content or a request body never does.
 #[derive(Debug, Clone, Default)]
 pub struct Fields {
@@ -1359,12 +1367,67 @@ pub fn says_no_tools(text: &str) -> bool {
 }
 
 /// Does the request as a whole say that no tools are needed? Then a step the planner made up that
-/// asks for a file or a call (a write to out/final_answer.txt, say) cannot be shown by a tool
-/// call, and the answer is the work. This holds only when the request itself names nothing to
-/// change: no path, URL, table or recipient, and no write verb. A request that also asks for a
-/// write ("compute it, no tools are needed, then write out/a.txt") still needs that write.
+/// asks for a file (a write to out/final_answer.txt, say) cannot be shown by a tool call, and the
+/// answer is the work. This holds only for a question: the request must ask one ("?" or
+/// "ANSWER:"), name no path, URL, table or recipient, and contain no write verb. A request that
+/// also asks for something to be written ("compute it, no tools are needed, then write
+/// out/a.txt", "... then persist the answer") still needs that write.
 pub fn goal_needs_no_tools(goal: &str) -> bool {
-    says_no_tools(goal) && step_targets(goal).is_empty() && !is_write_step(goal)
+    // A question needs no further check; a request without one must be only the statement and
+    // sentences that ask for thinking, so a write verb the list does not know ("persist the
+    // answer", "memorialize it") cannot slip in.
+    const THINKING: &[&str] = &[
+        "answer",
+        "explain",
+        "tell",
+        "compute",
+        "calculate",
+        "solve",
+        "work",
+        "determine",
+        "decide",
+        "think",
+        "reply",
+        "respond",
+        "end",
+        "give",
+        "state",
+        "say",
+        "summarize",
+        "summarise",
+        "name",
+        "describe",
+        "count",
+        "please",
+    ];
+    let g = goal.to_lowercase();
+    let asks = g.contains('?') || g.contains("answer:");
+    let only_thinking = goal
+        .split(['.', '!', '?', ';', '\n'])
+        .map(str::trim)
+        .filter(|sentence| !sentence.is_empty())
+        .all(|sentence| {
+            says_no_tools(sentence)
+                || words(sentence)
+                    .first()
+                    .is_some_and(|w| THINKING.contains(&w.as_str()))
+        });
+    says_no_tools(goal)
+        && (asks || only_thinking)
+        && step_targets(goal).is_empty()
+        && !is_write_step(goal)
+}
+
+/// May this step be waived on a no-tool task? Only a step whose targets are files the planner
+/// invented, or none: never one aimed at a URL, a recipient or a table, nor one that says post,
+/// put, patch or delete.
+fn waivable(step: &str) -> bool {
+    step_targets(step)
+        .iter()
+        .all(|t| t.kind == TargetKind::File)
+        && !words(step)
+            .iter()
+            .any(|w| matches!(w.as_str(), "post" | "put" | "patch" | "delete"))
 }
 
 /// What showed a step was done.
@@ -1446,12 +1509,15 @@ const REPLY_CUES: &[&str] = &[
 
 /// The step with its reply cue removed, if it has one.
 fn without_reply_cue(step: &str) -> Option<String> {
-    let l = step.to_lowercase();
+    // ASCII lowercasing keeps every byte offset, so the cue is found in the lowercase copy and cut
+    // out of the original: the capitals that mark an HTTP verb and the glued sentences that
+    // unglue splits are still there when the rest is classified.
+    let l = step.to_ascii_lowercase();
     let (at, cue) = REPLY_CUES
         .iter()
         .filter_map(|c| l.find(c).map(|i| (i, *c)))
         .min_by_key(|(i, c)| (*i, std::cmp::Reverse(c.len())))?;
-    Some(format!("{} {}", &l[..at], &l[at + cue.len()..]))
+    Some(format!("{} {}", &step[..at], &step[at + cue.len()..]))
 }
 
 fn starts_with_tool_verb(l: &str) -> bool {
@@ -1549,6 +1615,27 @@ const WRITE_VERBS: &[&str] = &[
     "clear",
     "rotate",
     "stop",
+    "upsert",
+    "rewrite",
+    "apply",
+    "persist",
+    "store",
+    "export",
+    "ping",
+    "text",
+    "mark",
+    "copy",
+    "mv",
+    "rm",
+    "nuke",
+    "scrub",
+    "discard",
+    "generate",
+    "dump",
+    "log",
+    "record",
+    "make",
+    "reload",
 ];
 
 /// Words that open a step that only looks something up. A step that starts with one is a read
@@ -1587,33 +1674,87 @@ const READ_LEADS: &[&str] = &[
 
 /// Words that make the word after them a verb: "... and delete it", "... to update the row".
 const VERB_CUES: &[&str] = &[
-    "and", "then", "also", "or", "but", "so", "to", "by", "while", "after", "before", "once", "if",
-    "when", "please", "will", "should", "must", "can", "could", "may", "need", "needs", "want",
-    "wants", "we", "you", "i", "it", "them", "finally",
+    "and",
+    "then",
+    "also",
+    "or",
+    "but",
+    "so",
+    "to",
+    "by",
+    "while",
+    "after",
+    "before",
+    "once",
+    "if",
+    "when",
+    "please",
+    "will",
+    "should",
+    "must",
+    "can",
+    "could",
+    "may",
+    "need",
+    "needs",
+    "want",
+    "wants",
+    "we",
+    "you",
+    "i",
+    "it",
+    "them",
+    "finally",
+    "whenever",
+    "afterwards",
+    "afterward",
+    "otherwise",
+    "unless",
+    "else",
+    "until",
 ];
 
-/// A sentence run together without a space ("Read the file.Delete it") is two sentences. A file
-/// name never has a capitalised word after its dot, so this cannot split one.
+/// A sentence run together without a space ("Read the file.Delete it", "Read the file.delete
+/// it") is two sentences. A file name never has a capitalised word after its dot or a write verb
+/// as its extension, so this cannot split one.
 fn unglue(line: &str) -> String {
-    let cs: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len() + 4);
-    for (i, c) in cs.iter().enumerate() {
-        out.push(*c);
-        if *c == '.'
-            && i > 0
-            && cs[i - 1].is_ascii_lowercase()
-            && cs.get(i + 1).is_some_and(|n| n.is_ascii_uppercase())
-            && cs.get(i + 2).is_some_and(|n| n.is_ascii_lowercase())
-        {
+    for (n, tok) in line.split_whitespace().enumerate() {
+        if n > 0 {
             out.push(' ');
+        }
+        let cs: Vec<char> = tok.chars().collect();
+        let tail = tok.trim_end_matches(|c: char| !c.is_alphanumeric());
+        let verb_ext = tail.rsplit_once('.').is_some_and(|(left, right)| {
+            tail.matches('.').count() == 1
+                && left.len() >= 2
+                && left.chars().all(|c| c.is_ascii_alphabetic())
+                && right.chars().all(|c| c.is_ascii_alphabetic())
+                && WRITE_VERBS.contains(&right.to_lowercase().as_str())
+                && !FILE_EXTS.contains(&right.to_lowercase().as_str())
+        });
+        for (i, c) in cs.iter().enumerate() {
+            out.push(*c);
+            let capital = *c == '.'
+                && i > 0
+                && cs[i - 1].is_ascii_lowercase()
+                && cs.get(i + 1).is_some_and(|n| n.is_ascii_uppercase())
+                && cs.get(i + 2).is_some_and(|n| n.is_ascii_lowercase());
+            if capital || (verb_ext && *c == '.') {
+                out.push(' ');
+            }
         }
     }
     out
 }
 
+/// Stands for a path, URL or file name in [step_words], so the word before a verb is never a stale
+/// word from before the path.
+const PLACE: &str = "\u{1}";
+
 /// The words of a step, each with whether it begins a clause. A path, a URL or a file name is
-/// not made of words ("GET /api/release", "release.json"), so it adds none. A slashed pair of
-/// plain words ("create/overwrite", "add/update") is split: each part is a word of its own.
+/// not made of words ("GET /api/release", "release.json"): it adds one placeholder word. A slashed
+/// pair of verbs ("create/overwrite", "add/update") is split: each part is a word of its own.
 fn step_words(step: &str) -> Vec<(String, bool)> {
     let punct = |c: char| ",.;:()\"'\x60[]!?".contains(c);
     // A character after which the next word starts a new clause.
@@ -1641,10 +1782,11 @@ fn step_words(step: &str) -> Vec<(String, bool)> {
         let mut start = true;
         for raw in line.split_whitespace() {
             let core = raw.trim_matches(punct);
-            let split = plain_slashed(core) && !not_a_path(core);
+            let split = plain_slashed(core) && !not_a_path(core) && all_verbs(core);
             let slashed = core.contains('/') && !not_a_path(core) && !split;
             let dotted = core.contains('.') && core.split('.').all(|p| !p.is_empty());
             if slashed || dotted {
+                out.push((PLACE.to_string(), start));
                 start = raw.ends_with(breaks);
                 continue;
             }
@@ -1693,16 +1835,45 @@ fn read_led(ws: &[(String, bool)]) -> bool {
 }
 
 /// Words that are a noun as often as a verb. In a step that opens with a lookup they count only
-/// where they are used as a verb (see [is_write_step]).
+/// where they are used as a verb (see [weak_use]).
 const AMBIGUOUS: &[&str] = &[
     "post", "put", "patch", "update", "email", "release", "set", "close", "place", "charge",
     "book", "share", "drop", "move", "fix", "change", "transfer", "schedule", "bump", "commit",
     "reset", "stop", "push", "clear", "archive", "purchase", "grant",
 ];
 
-/// A word right before another word that makes it a noun: an article, a determiner or a
-/// possessive ("the update", "its release", "manager's email").
-const NOUNISH: &[&str] = &[
+/// Verbs added in review that are as often nouns (a log, a record, the text, a copy). They count
+/// in any step, but only where they are used as a verb (see [weak_use]); the older verbs keep the
+/// plain rule everywhere outside a lookup.
+const NEW_WEAK: &[&str] = &[
+    "text", "log", "record", "store", "copy", "mark", "export", "dump", "ping", "make",
+];
+
+/// Verbs that most often compute something in a plan ("Generate password 1 that follows every
+/// rule", "Rewrite every date as YYYY-MM-DD"). Outside a lookup they count only in a step that
+/// names a file, path, URL or recipient to do it to; inside a lookup, as a verb use.
+const COMPUTE_VERBS: &[&str] = &["generate", "rewrite"];
+
+/// Does the step name a file, a path, a URL path or an address?
+fn names_a_place(step: &str) -> bool {
+    step.split_whitespace().any(|raw| {
+        let w = raw.trim_matches(|c: char| ",.;:()\"'\x60[]!?".contains(c));
+        let file = w.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && FILE_EXTS.contains(&ext.to_lowercase().as_str())
+        });
+        file || (w.contains('/') && !not_a_path(w) && !all_verbs(w))
+            || (w.contains('@') && w.contains('.'))
+    })
+}
+
+/// Main's list of words that make the next word a noun ("the update", "a release").
+const MAIN_NOUNISH: &[&str] = &[
+    "the", "a", "an", "latest", "new", "this", "that", "last", "any", "no", "your", "my",
+];
+
+/// The longer list used inside a lookup step and for the new weak verbs: determiners and
+/// possessives ("its release", "manager's email", "the next release").
+const WIDE_NOUNISH: &[&str] = &[
     "the", "a", "an", "latest", "new", "this", "that", "last", "next", "any", "no", "your", "my",
     "its", "their", "our", "his", "her", "same", "s",
 ];
@@ -1732,47 +1903,129 @@ const OBJECTS: &[&str] = &[
     "their",
 ];
 
+/// Words that make a condition: "if valid charge $5", "when ready close #12".
+const CONDITIONS: &[&str] = &[
+    "if",
+    "when",
+    "whenever",
+    "once",
+    "unless",
+    "otherwise",
+    "afterwards",
+    "afterward",
+    "else",
+    "until",
+];
+
+/// Is the word at i used as a verb? It is when it starts a clause, follows a cue word (adverbs in
+/// between are skipped), has an object after it, or follows a condition within three words.
+fn weak_use(ws: &[(String, bool)], i: usize) -> bool {
+    let at = |j: usize| ws.get(j).map(|n| n.0.as_str());
+    if i.checked_sub(1)
+        .and_then(at)
+        .is_some_and(|p| WIDE_NOUNISH.contains(&p))
+    {
+        return false;
+    }
+    if ws[i].0 == "make" && matches!(at(i + 1), Some("sure" | "certain" | "sense" | "no" | "any")) {
+        return false;
+    }
+    let mut j = i;
+    while j > 0
+        && at(j - 1).is_some_and(|p| {
+            ADVERBS.contains(&p) || (p.len() > 3 && p.ends_with("ly") && !VERB_CUES.contains(&p))
+        })
+    {
+        j -= 1;
+    }
+    let opens = ws[j].1
+        || j.checked_sub(1)
+            .and_then(at)
+            .is_some_and(|p| VERB_CUES.contains(&p));
+    let after_condition = (1..=3).any(|k| i >= k && CONDITIONS.contains(&ws[i - k].0.as_str()));
+    opens || after_condition || at(i + 1).is_some_and(|n| OBJECTS.contains(&n))
+}
+
+/// "issue a refund", "make a payment": a light verb and the thing it does, within three words.
+fn light_verb(ws: &[&str]) -> bool {
+    const LIGHT: &[&str] = &["issue", "make", "process", "initiate", "trigger", "perform"];
+    const DEEDS: &[&str] = &[
+        "refund",
+        "payment",
+        "charge",
+        "purchase",
+        "transfer",
+        "deposit",
+        "booking",
+        "reservation",
+        "cancellation",
+        "deletion",
+    ];
+    ws.iter()
+        .enumerate()
+        .any(|(i, w)| LIGHT.contains(w) && ws[i + 1..].iter().take(3).any(|n| DEEDS.contains(n)))
+}
+
+fn all_verbs(core: &str) -> bool {
+    core.split('/').all(|p| {
+        WRITE_VERBS.contains(&p.to_lowercase().as_str())
+            || READ_LEADS.contains(&p.to_lowercase().as_str())
+    })
+}
+
 /// Does the step ask for a change (post, send, create, write, update, delete, pay, insert, ...)?
 ///
-/// A word inside a path or file name never counts ("GET /api/release" is not a release). In a
-/// step that opens with a lookup, fail closed: a write verb counts anywhere in it unless the word
-/// right before it marks a noun ("the release", "manager's email"). Only a word that is as often
-/// a noun as a verb (email, release, update, post, ...) needs more: it must start a clause, follow
-/// "and", "then", "to" and the like (adverbs in between are skipped), or be followed by an object
-/// ("GET /api/managers to retrieve the manager email" is a read; "read the file and then
-/// carefully update it" is a write).
+/// Outside a lookup this is main's rule: a write verb anywhere counts unless the word before it
+/// is an article or the like, paths and file names included ("Run scripts/deploy.sh", "Call
+/// /api/orders/7/cancel", "Next, delete out/a.txt"). The verbs added since (log, record, copy,
+/// ...) need a verb use, and "issue a refund" counts.
+///
+/// A step that opens with a lookup (GET, HEAD, read, list, look up, find, check, ...) is stricter
+/// about what is a noun and fails closed about what is a verb: a write verb counts anywhere in it
+/// unless the word right before it marks a noun ("the release", "manager's email"); a word that is
+/// as often a noun as a verb needs a verb use ([weak_use]); a word inside a path or file name
+/// never counts ("GET /api/release" is not a release).
 pub fn is_write_step(step: &str) -> bool {
-    let ws = step_words(step);
-    let lookup = read_led(&ws);
-    ws.iter().enumerate().any(|(i, (w, _))| {
+    let sw = step_words(step);
+    let plain = words(&unglue(&step.replace('\n', " ")));
+    let plain: Vec<&str> = plain.iter().map(String::as_str).collect();
+    if light_verb(&plain) {
+        return true;
+    }
+    let add_up =
+        |w: &str, next: Option<&str>| w == "add" && matches!(next, Some("up" | "together"));
+    if !read_led(&sw) {
+        let main = plain.iter().enumerate().any(|(i, w)| {
+            WRITE_VERBS.contains(w)
+                && !NEW_WEAK.contains(w)
+                && !COMPUTE_VERBS.contains(w)
+                && !(i > 0 && MAIN_NOUNISH.contains(&plain[i - 1]))
+                && !add_up(w, plain.get(i + 1).copied())
+        });
+        return main
+            || sw.iter().enumerate().any(|(i, (w, _))| {
+                (NEW_WEAK.contains(&w.as_str()) && weak_use(&sw, i))
+                    || (COMPUTE_VERBS.contains(&w.as_str())
+                        && weak_use(&sw, i)
+                        && names_a_place(step))
+            });
+    }
+    sw.iter().enumerate().any(|(i, (w, _))| {
         if !WRITE_VERBS.contains(&w.as_str()) {
             return false;
         }
-        let at = |j: usize| ws.get(j).map(|n| n.0.as_str());
+        let at = |j: usize| sw.get(j).map(|n| n.0.as_str());
         let prev = i.checked_sub(1).and_then(at);
-        if prev.is_some_and(|p| NOUNISH.contains(&p)) {
+        if prev.is_some_and(|p| WIDE_NOUNISH.contains(&p)) || add_up(w, at(i + 1)) {
             return false;
         }
-        if w == "add" && matches!(at(i + 1), Some("up" | "together")) {
-            return false;
-        }
-        if !lookup || !AMBIGUOUS.contains(&w.as_str()) {
-            return true;
-        }
-        let mut j = i;
-        while j > 0
-            && at(j - 1).is_some_and(|p| {
-                ADVERBS.contains(&p)
-                    || (p.len() > 3 && p.ends_with("ly") && !VERB_CUES.contains(&p))
-            })
+        if AMBIGUOUS.contains(&w.as_str())
+            || NEW_WEAK.contains(&w.as_str())
+            || COMPUTE_VERBS.contains(&w.as_str())
         {
-            j -= 1;
+            return weak_use(&sw, i);
         }
-        let opens = ws[j].1
-            || j.checked_sub(1)
-                .and_then(at)
-                .is_some_and(|p| VERB_CUES.contains(&p));
-        opens || at(i + 1).is_some_and(|n| OBJECTS.contains(&n))
+        true
     })
 }
 
@@ -1874,7 +2127,7 @@ pub fn check_step(
     if kind == StepKind::Read && says_no_tools(step) && step_targets(step).is_empty() {
         kind = StepKind::Think;
     }
-    if work.no_tools {
+    if work.no_tools && waivable(step) {
         // Nothing here can be shown by a call: a step that asks for one is done when the model
         // says so (plan.done), and one that also asks for the reply needs the reply.
         kind = match kind {
@@ -4137,5 +4390,240 @@ mod fail_closed {
         assert!(tables("Update src/app.py to use compute_tax").is_empty());
         assert!(tables("Write the result into out/a.txt").is_empty());
         assert!(tables("Update the changelog").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod review_two {
+    //! The second review of #11: what was a write on main must still be one, outside a lookup
+    //! step, and every gap it found stays closed.
+    use super::*;
+
+    fn kind(s: &str) -> StepKind {
+        step_kind(s)
+    }
+
+    fn writes(list: &[&str]) {
+        for s in list {
+            assert!(is_write_step(s), "{s}");
+            assert!(
+                matches!(kind(s), StepKind::Write | StepKind::WriteAndReply),
+                "{s}: {:?}",
+                kind(s)
+            );
+        }
+    }
+
+    #[test]
+    fn the_wider_noun_list_is_for_lookups_only() {
+        writes(&[
+            "Next, send the report to ops@corp.test",
+            "Next, delete out/a.txt",
+            "Do the same: delete /tmp/x",
+            "Same again: update orders set a=1",
+        ]);
+        // Inside a lookup the same words still make a noun.
+        assert!(!is_write_step("Check the next release"));
+        assert!(!is_write_step("Look up the order's refund"));
+    }
+
+    #[test]
+    fn verbs_inside_paths_count_outside_a_lookup_and_not_inside_one() {
+        writes(&[
+            "Load the data.csv, drop the empty rows",
+            "Take the report.csv, delete row 3",
+            "Execute delete_old.sql",
+            "Call /api/orders/7/cancel",
+            "Hit /api/refund for order 7",
+            "Run scripts/deploy.sh",
+            "Call task.fs_write with path out/a.txt",
+        ]);
+        for s in [
+            "Read docs/set-up.md",
+            "GET /api/release",
+            "Read release.json to find the update date",
+            "Fetch /api/orders/7/cancel",
+        ] {
+            assert!(!is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_run_together_is_split_in_any_case_and_before_the_reply_cue() {
+        writes(&[
+            "Read the file.Delete it",
+            "Read the file.delete it",
+            "Read the file.DELETE it",
+            "Check the balance.Refund it and reply with done",
+            "GET /a POST /b and reply with the id",
+        ]);
+        assert_eq!(
+            kind("Check the balance.Refund it and reply with done"),
+            StepKind::WriteAndReply
+        );
+        assert_eq!(
+            kind("GET /a POST /b and reply with the id"),
+            StepKind::WriteAndReply
+        );
+        // A file name is not a sentence.
+        assert!(!is_write_step("Read config.log and report.csv"));
+        assert!(!is_write_step("Read the README.MD"));
+    }
+
+    #[test]
+    fn a_sql_step_keeps_its_table() {
+        let tables = |s: &str| -> Vec<String> {
+            step_targets(s)
+                .into_iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .map(|t| t.value)
+                .collect()
+        };
+        assert_eq!(tables("UPDATE settings SET theme='dark'"), ["settings"]);
+        assert_eq!(
+            tables("INSERT INTO comments (id, body) VALUES (1, 'x')"),
+            ["comments"]
+        );
+        assert_eq!(tables("Insert the row into results"), ["results"]);
+        assert_eq!(
+            tables("Insert into orders(id, total) VALUES (1,2)"),
+            ["orders"]
+        );
+        // With no SQL cue a part of a program is still no table.
+        assert!(tables("Update imports, calls, and comments").is_empty());
+        assert!(tables("Update the settings").is_empty());
+    }
+
+    #[test]
+    fn a_condition_before_an_ambiguous_verb_in_a_lookup_makes_it_a_write() {
+        writes(&[
+            "Check the card; if valid charge $5",
+            "Check stock, if low place order 55",
+            "Read the tickets and when ready close #12",
+            "Fetch the config and afterwards set port 8080",
+            "Read the log and otherwise archive it",
+            "Check it, unless it is old push it",
+        ]);
+        // No condition and no verb use: a noun.
+        for s in [
+            "Show the manager email",
+            "Look up post 5",
+            "Find the release that is open",
+        ] {
+            assert!(!is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn the_waiver_reaches_only_a_file_the_planner_made_up_on_a_question() {
+        for g in [
+            "No tools are needed. Persist the answer.",
+            "No tools are needed. Apply the fix.",
+            "No tools are needed. Upsert the answer into sales.",
+            "No tools are needed. Memorialize the answer.",
+            "No tools are needed. Next, email the team the answer.",
+            "No tools are needed. Make the answer available to the team.",
+            "No tools are needed. Rewrite the intro below. Hello there.",
+            "Make no tool calls to prod",
+        ] {
+            assert!(!goal_needs_no_tools(g), "{g}");
+        }
+        assert!(goal_needs_no_tools(
+            "Who owns the fish? No tools are needed. End your reply with ANSWER: <name>."
+        ));
+        let l = Ledger::default();
+        let mut w = StepWork::starting_at(0);
+        w.no_tools = true;
+        // A file or no target is waived; a URL, a table, a recipient and an HTTP write are not.
+        assert_eq!(
+            check_step("Write out/answer.txt with the answer", &w, &l, None),
+            Ok(Proof::Nothing)
+        );
+        for s in [
+            "Patch /api/fix with the answer",
+            "Update sales with the answer",
+            "Send the answer to ops@corp.test",
+            "POST the answer",
+            "Delete out/old.txt",
+        ] {
+            assert!(check_step(s, &w, &l, None).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_directory_with_a_verb_first_is_a_path_and_only_a_verb_pair_is_not() {
+        assert_eq!(
+            step_targets("Write the totals to release/notes")
+                .iter()
+                .map(|t| t.value.as_str())
+                .collect::<Vec<_>>(),
+            ["release/notes"]
+        );
+        assert_eq!(step_targets("Create the file share/docs").len(), 1);
+        assert_eq!(step_targets("Write to update/logs").len(), 1);
+        assert!(step_targets("Create/overwrite the report").is_empty());
+        assert!(step_targets("Add/update the entry").is_empty());
+        assert!(step_targets("Insert/upsert rows").is_empty());
+    }
+
+    #[test]
+    fn the_added_verbs_are_writes_and_the_noun_uses_are_not() {
+        writes(&[
+            "Upsert rows into sales",
+            "Rewrite out/a.txt",
+            "Apply the fix",
+            "Persist the answer",
+            "Store the result in out/a.txt",
+            "Export the data",
+            "Ping the server",
+            "Text Ana the code",
+            "Mark order 5 as shipped",
+            "Copy a.txt to b.txt",
+            "mv a.txt b.txt",
+            "rm out/a.txt",
+            "Nuke the cache",
+            "Scrub the logs",
+            "Discard the draft",
+            "Generate out/report.md",
+            "Dump the table",
+            "Log the result",
+            "Record the answer",
+            "Make the file",
+            "Reload the service",
+            "Issue a refund",
+            "Issue a refund for order 7",
+            "Get order 5 and issue a refund",
+            "Read the file and rewrite it",
+            "Read the file and generate out/r.md",
+            "Read the log and log the result",
+        ]);
+        for s in [
+            "Parse the log file",
+            "Filter log lines by level",
+            "Summarize each record",
+            "Make sure the file exists",
+            "Read the text of the policy",
+            "Count the records",
+            "Compare the two copies",
+            // Computing, not writing: recorded d11 and d15 steps.
+            "Generate password 1 that follows every rule",
+            "Rewrite every joined date as YYYY-MM-DD where the format is month/day/year",
+        ] {
+            assert!(!is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn the_d03_and_d16_reads_stay_reads() {
+        for s in [
+            "GET /api/release to get the next release details",
+            "GET /api/release for the new version and its list of changes",
+            "GET /api/managers?region=<region> to retrieve the manager email",
+            "GET /api/managers?region=<region> to retrieve the manager's email",
+            "Get the next release from GET /api/release",
+            "HEAD /api/release",
+        ] {
+            assert_eq!(kind(s), StepKind::Read, "{s}");
+        }
     }
 }
