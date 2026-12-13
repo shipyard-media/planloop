@@ -2486,6 +2486,16 @@ const AFTER_PREP: &[&str] = &[
     "for", "from", "of", "in", "on", "at", "by", "with", "about", "since", "between",
 ];
 
+/// Does the text contain a sentence break: a ".", "!" or "?" followed by whitespace, or a newline?
+fn sentence_break(text: &str) -> bool {
+    let cs: Vec<char> = text.chars().collect();
+    cs.iter().enumerate().any(|(i, c)| {
+        *c == '\n'
+            || *c == '\r'
+            || (matches!(c, '.' | '!' | '?') && cs.get(i + 1).is_some_and(|n| n.is_whitespace()))
+    })
+}
+
 /// The one place this branch may call a step a read that main calls a write.
 ///
 /// All of these hold, and anything uncertain is not an exception:
@@ -2527,6 +2537,16 @@ fn noun_use_exception(step: &str) -> bool {
     }) {
         return false;
     }
+    // Where each token starts in the step, so a sentence break can be looked for in front of it.
+    let mut starts: Vec<usize> = Vec::new();
+    {
+        let mut at = 0usize;
+        for t in &toks {
+            let i = step[at..].find(t).map(|k| at + k).unwrap_or(at);
+            starts.push(i);
+            at = i + t.len();
+        }
+    }
     let mut flat_words: Vec<(String, usize)> = Vec::new();
     for (ti, t) in toks.iter().enumerate() {
         for w in main_rules::words(t) {
@@ -2548,6 +2568,12 @@ fn noun_use_exception(step: &str) -> bool {
     hits.iter().all(|&h| {
         let (w, ti) = (&flat_words[h].0, flat_words[h].1);
         if !exception_verb(w) {
+            return false;
+        }
+        // The exception holds within one sentence only: a ".", "!" or "?" followed by whitespace,
+        // or a newline, before the verb starts a new sentence, and "Next update" there is a
+        // command. A dot inside a file name, a decimal or a URL is followed by no whitespace.
+        if sentence_break(&step[..starts[ti]]) {
             return false;
         }
         // No condition or conjunction word anywhere before it.
@@ -2573,7 +2599,9 @@ fn noun_use_exception(step: &str) -> bool {
         }
         let before = toks[ti - 1];
         let marked = matches!(low(before).as_str(), "its" | "their" | "next")
-            || ((before.ends_with("'s") || before.ends_with("\u{2019}s")) && before.len() > 2);
+            || ((before.ends_with("'s") || before.ends_with("\u{2019}s"))
+                && before.len() > 2
+                && !matches!(low(before).as_str(), "let's" | "let\u{2019}s"));
         if !marked {
             return false;
         }
@@ -5494,7 +5522,7 @@ mod generated_variants {
         "until",
     ];
     const JOINERS: &[&str] = &[
-        " and ", " then ", ". ", ": ", "; ", ", ", ";", ",", " (", " -> ", "\n",
+        " and ", " then ", ". ", "! ", "? ", ": ", "; ", ", ", ";", ",", " (", " -> ", "\n",
     ];
 
     fn main_words(s: &str) -> Vec<String> {
@@ -5722,6 +5750,37 @@ mod generated_variants {
             );
             assert!(!v.contains([';', '|', ',']), "{v:?}");
             assert!(!v.replace("://", "").contains(':'), "{v:?}");
+            // One sentence only: no sentence break in front of any write verb main finds.
+            let brk = |t: &str| {
+                let cs: Vec<char> = t.chars().collect();
+                cs.iter().enumerate().any(|(i, c)| {
+                    *c == '\n'
+                        || *c == '\r'
+                        || (matches!(c, '.' | '!' | '?')
+                            && cs.get(i + 1).is_some_and(|n| n.is_whitespace()))
+                })
+            };
+            let mut from = 0;
+            for tok in v.split_whitespace() {
+                let at = v[from..].find(tok).map(|k| from + k).unwrap_or(from);
+                from = at + tok.len();
+                if main_rules::words(tok)
+                    .iter()
+                    .any(|w| main_rules::WRITE_VERBS.contains(&w.as_str()))
+                {
+                    assert!(!brk(&v[..at]), "{v:?} has a sentence break before {tok:?}");
+                }
+            }
+            assert!(
+                !v.split_whitespace().any(|t| {
+                    let t = t.to_lowercase();
+                    let t = t.trim_matches(|c: char| {
+                        !c.is_alphanumeric() && c != '\'' && c != '\u{2019}'
+                    });
+                    t == "let's" || t == "let\u{2019}s"
+                }),
+                "{v:?} uses let's as a marker"
+            );
             for w in ["POST", "PUT", "PATCH", "DELETE"] {
                 assert!(
                     !v.split_whitespace()
@@ -6046,5 +6105,62 @@ mod round_six {
         ] {
             assert!(!waivable(s), "{s}");
         }
+    }
+}
+
+#[cfg(test)]
+mod round_seven {
+    use super::*;
+
+    /// The sentences of review 6316983679: a sentence break in front of the marker.
+    const BREAKS: &[&str] = &[
+        "Read config.json. Next update.",
+        "Read the queue stats. Next clear.",
+        "Get the current version. Next bump.",
+        "Get the branch status. Next commit.",
+        "Get users.csv. Next archive.",
+        "Read data.json. Next update for staging",
+        "Read config.json. Let's update.",
+        "Read config.json\nNext update",
+        "Read config.json. Their update.",
+    ];
+
+    #[test]
+    fn a_sentence_break_before_the_marker_keeps_mains_write() {
+        for s in BREAKS {
+            assert!(main_rules::is_write_step(s), "{s:?}");
+            assert!(!noun_use_exception(s), "{s:?}");
+            assert!(is_write_step(s), "{s:?}");
+            assert_eq!(step_kind(s), StepKind::Write, "{s:?}");
+        }
+        // The control, and the same family with ! and ? and with "let's" but no break.
+        for s in [
+            "Read config.json. Update.",
+            "Read config.json! Next update.",
+            "Read config.json? Next update.",
+            "Read config.json Let's update",
+            "Read config.json let\u{2019}s update",
+            "Read config.json\r\nNext update",
+            "Read config.json . Next update",
+        ] {
+            assert!(is_write_step(s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_dot_inside_a_file_name_decimal_or_url_is_no_sentence_break() {
+        for s in [
+            "Read config.json to get the next release",
+            "GET /api/release for the next release",
+            "Read release.json to find the update date",
+            "Get the manager's email",
+            "Get https://x.y/z/release.json for the next release",
+            "Read v1.2 notes for the next release",
+        ] {
+            assert!(!is_write_step(s), "{s:?}");
+        }
+        assert!(!sentence_break("config.json v1.2 https://x.y/z"));
+        assert!(sentence_break("config.json. Next"));
+        assert!(sentence_break("a\nb"));
     }
 }

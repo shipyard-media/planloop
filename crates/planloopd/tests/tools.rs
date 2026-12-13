@@ -3610,3 +3610,42 @@ async fn round6_the_noun_use_exception_is_a_read() {
         assert_eq!(ticked_steps(root), 2, "{}", plan_text(root));
     }
 }
+
+// ---- Round 7 of #11: a sentence break in front of the marker keeps main's write ----
+
+/// Review 6316983679: "Next" (or "Their", "Let's") after a sentence break is a command, not a
+/// noun marker. Each of these is a write on main, so a read must never tick it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round7_a_sentence_break_before_the_marker_stays_open() {
+    for (step, reads) in [
+        ("Read config.json. Next update.", vec!["config.json"]),
+        ("Read the queue stats. Next clear.", vec!["notes.txt"]),
+        ("Get the current version. Next bump.", vec!["notes.txt"]),
+        ("Get the branch status. Next commit.", vec!["notes.txt"]),
+        ("Get users.csv. Next archive.", vec!["users.csv"]),
+        ("Read data.json. Next update for staging", vec!["data.json"]),
+        ("Read config.json. Let's update.", vec!["config.json"]),
+        ("Read config.json. Their update.", vec!["config.json"]),
+        // The control.
+        ("Read config.json. Update.", vec!["config.json"]),
+        // "let's" is no noun marker, with or without a break.
+        ("Read config.json Let's update", vec!["config.json"]),
+    ] {
+        stays_open_after(step, step, &reads).await;
+    }
+    // A newline cannot sit inside one step: the plan is read line by line, so the line after the
+    // newline is dropped and "Read config.json" is the whole step, a read. The newline form is
+    // covered by the unit test and the classifier.
+    let (dir, r) = run_task(
+        "Read config.json",
+        "1. Read config.json\nNext update\n2. Reply with the result",
+        "",
+        vec![call("task__fs_read", json!({"path": "config.json"}))],
+        3,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert!(pt.contains("- [x] Read config.json"), "{pt}");
+    assert!(!pt.contains("Next update"), "{pt}");
+}

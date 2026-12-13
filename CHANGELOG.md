@@ -10,6 +10,15 @@ added when it is tagged.
 
 ### Fixed
 
+- A sentence break in front of the noun marker no longer lets the noun-use exception through
+  (round 7, review 6316983679). The exception now holds within one sentence only: it falls back
+  to main when a ".", "!" or "?" followed by whitespace, or a newline, stands before the
+  ambiguous verb, and "let's" is not a noun marker. "Read config.json. Next update.", "Read
+  config.json. Let's update.", "Read config.json. Their update." and the other sentences of the
+  review are writes, as on main. A dot inside a file name, a decimal or a URL is not a break.
+  The change only makes the check stricter. The date-format and verb-pair words that main counts
+  as targets are targets again, because the targets are main's plus the branch's; that is
+  intended, and can only ask for more.
 - Restructured the step checks so they can never be looser than main (round 6). A step changes
   something by main's rule, ported unchanged into `evidence/main_rules.rs` (main's word splitter,
   verb list, noun markers and targets); the earlier piecemeal lookup rules are gone. The one
