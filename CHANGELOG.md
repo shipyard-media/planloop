@@ -10,10 +10,132 @@ added when it is tagged.
 
 ### Fixed
 
+- A step that asks for the reply is the final reply only when the union of main's targets and
+  the branch's is empty (round 10, review 6317431271, fixes #12). `step_kind` and
+  `is_final_reply` decided that with the branch's own targets, which leave out date formats and
+  the table-like words report, output and summary that main counts. So "Write the answer into
+  report", "Write the answer as mm/dd/yyyy", "Write your reply into output", "Write the answer
+  into the summary" and "Write the reply into report" were taken for the reply alone, and a
+  plain reply ticked them with no write. They are writes now, as on main. "Write the reply" and
+  "Write the answer" name no target and stay the final reply, as on main. A property test
+  checks step-kind parity and target parity against main over the corpus and the generated
+  variants of every corpus step.
+- Removed the noun-use exception (round 9). A step is a write whenever main's rule says it is,
+  with no exception, so the branch can never be looser than main on a step's kind. The
+  exception had been the hole in three reviews in a row (a sentence break, punctuation before
+  the marker, a slash-joined token such as "Get the order then/refund it"). Noun uses that the
+  exception made reads ("GET /api/release", "get the next release", "get the manager's email")
+  are writes again, as on main. Everything else from the PR stays: main's classifier ported
+  unchanged, the added write verbs, the union of targets, the stricter no-tools waiver, and the
+  file extensions dump, patch and diff.
+- Superseded by round 9: the noun-use exception this entry describes was removed in round 9.
+- The noun-use exception now fails closed on the characters before the verb (round 8, review
+  6317065740). Everything before the ambiguous verb must be letters, digits, spaces, the path and
+  file characters / _ - and :, a dot only when a letter or digit follows it, or an apostrophe
+  between two letters. Any other character (a terminator with a closer after it, a non-ASCII
+  terminator, a quote, a bracket, a line separator) makes the exception fall back to main. The
+  's marker must be a real possessive: letters followed by 's, nothing glued in front, and not a
+  contraction. "Read config.json.) Next update", "Read config.json.Let's update" and "Read
+  config.json that's update" are writes, as on main. The change only makes the check stricter.
+  It also gives up "GET /api/managers?region=<region> to retrieve the manager's email" (d03 s1),
+  because a query string has characters outside the allowlist.
+- Superseded by round 9: the noun-use exception this entry describes was removed in round 9.
+- A sentence break in front of the noun marker no longer lets the noun-use exception through
+  (round 7, review 6316983679). The exception now holds within one sentence only: it falls back
+  to main when a ".", "!" or "?" followed by whitespace, or a newline, stands before the
+  ambiguous verb, and "let's" is not a noun marker. "Read config.json. Next update.", "Read
+  config.json. Let's update.", "Read config.json. Their update." and the other sentences of the
+  review are writes, as on main. A dot inside a file name, a decimal or a URL is not a break.
+  The change only makes the check stricter. The date-format and verb-pair words that main counts
+  as targets are targets again, because the targets are main's plus the branch's; that is
+  intended, and can only ask for more.
+- Superseded by round 9: the noun-use exception this entry describes was removed in round 9.
+- Restructured the step checks so they can never be looser than main (round 6). A step changes
+  something by main's rule, ported unchanged into `evidence/main_rules.rs` (main's word splitter,
+  verb list, noun markers and targets); the earlier piecemeal lookup rules are gone. The one
+  exception: a step that opens with one of main's lookup words (get, head, options, query, fetch,
+  read, list, select) is a read when every write verb main finds in it is an ambiguous noun-verb
+  (email, release, update, post, refund, ...) right after its, their, 's or next, or inside a
+  single path or file token, with no object after it and no ":" "|" ";" "," glue, capital HTTP
+  write verb, or condition or conjunction word before it ("get the next release", "GET
+  /api/release", "get the manager's email"). Anything uncertain is a write, so "Check the stock
+  and as needed place order 55", "GET /api/x|POST /api/y", "Check the order next update record" and
+  "Read config.json:set port 8080" are writes as on main. Given up: a bare noun after the verb
+  ("get the next release details"), "the manager email" with no marker right before the verb,
+  and steps that open with check, look up, find or show. A step's targets are main's and then
+  the branch's, none dropped; a table of two letters in a SQL step ("INSERT INTO hr VALUES"), a
+  table after "delete ... from" or "remove ... from" and the file extensions dump, patch and diff
+  are new. The no-tools waiver needs a request in which main finds no write, no URL, table,
+  recipient or $ amount, and waives only a file step that writes something down, so "Refund
+  order 77", "Email Ben the answer" and "Remove out/a.txt" are never waived. A property test
+  checks every sentence of a 1100-step corpus and its generated variants against main's rule.
 - A write or unknown-kind call whose result text begins with `Error:` or `Error from ` no longer
   counts as landed, even when the server reported success (`isError: false`), so it cannot tick a
   write step.
+- Review fixes for the step checks (fail closed). In a step that opens with a lookup, a write verb
+  anywhere makes it a write unless the word before it is a noun marker ("check the balance and
+  fully refund the order", "GET /a POST /b", "read the file.Delete it"); a slashed pair of verbs
+  ("create/overwrite", "add/update", "insert/upsert") is split, not dropped as a path; the
+  no-tools rule needs a plain statement ("no tool calls to prod" and "tools other than X" do not
+  count) and applies only when the request names no path, URL, table or recipient and asks for no
+  write; a table after "update" or "into" is kept without a SQL cue word; old/new, input/output,
+  start/end, before/after, m/d and y/m/d are paths again; and the calls after the fourth
+  identical refusal in a turn no longer run.
+- Second review of the step checks. The stricter rules now apply to lookup steps only; every
+  other step keeps main's rule again, so these are writes as on main: "Next, send the report to
+  ops@corp.test", "Load the data.csv, drop the empty rows", "Execute delete_old.sql", "Call
+  /api/orders/7/cancel", "Run scripts/deploy.sh". A path leaves a placeholder word, not a stale
+  one; "file.delete" and "file.DELETE" are split like "file.Delete", and the reply cue is cut out
+  before the step is classified. A table keeps its name in a step with a SQL cue ("UPDATE settings
+  SET ...", "INSERT INTO comments (id, body)", "orders(id"). "if", "when", "afterwards",
+  "otherwise" and "unless" make the next ambiguous verb a verb. The no-tools waiver needs a
+  question (or only thinking sentences), no write verb, and covers only a file step. A verb pair
+  ("create/overwrite") is not a path, a directory ("release/notes") is. New write verbs: upsert,
+  rewrite, apply, persist, store, export, ping, text, mark, copy, mv, rm, nuke, scrub, discard,
+  generate, dump, log, record, make, reload, and "issue a refund".
+- Third review of the step checks: in a lookup step, a bare "then" (or "also", "finally",
+  "please") before an ambiguous verb is a cue again ("check /api/status then post /api/alert");
+  a path glued to the next word by ";", "," or an arrow is split, so "GET /api/x;DELETE /api/y" is a
+  write; an ambiguous verb right after a ";" or "," clause start counts ("Read config.json; port
+  set to 8080"); a schema-qualified table keeps its table ("insert into public.orders"); and
+  "year/month" is a directory, because a date format needs a day part.
+- Fifth review of the step checks: in a lookup step, a wider noun marker ("next", "its", ...)
+  hides an ambiguous verb only when no object follows it, so "Check the order next update the
+  record", "Check the order next post /api/refund" and "Read the file next set port 8080" are
+  writes, while "Look up the next update" and "Get the next post" stay reads. "insert into
+  (orders)" and "insert into public.orders.items" keep a table target. The generated test now
+  also varies the object after each write verb and runs the noun-marker by object cross product.
+- Fourth review of the step checks: in a lookup step, "next", "its" and the other wider noun
+  markers hide only a verb that is also a noun, never an unambiguous one, and "next" with a break
+  beside it ("Next: refund it", "next, refund it") is a cue. After a path split at ";" or ",", the
+  next word starts a clause ("Read data/a.csv;update data/b.csv"). Brackets, backticks and quotes
+  are stripped before a schema-qualified table is read ("insert into [dbo].[orders]"), a date
+  format needs three parts or a year part ("day/month" is a directory), and a modal before an
+  ambiguous verb makes it a verb ("the port should be set"). A generated test varies every write
+  sentence in the tests by joiner, marker word and case, and checks that each variant main calls
+  a write is still a write.
+- A date format such as `month/day/year` or `mm/dd/yyyy`, and a pair such as `yes/no`, in a step is
+  no longer taken for a path. "Rewrite every joined date ... where the format is month/day/year"
+  used to need a read of a file called month/day/year and the run ended with unproven steps.
 - A tool call that succeeded is never retried, whatever its result text says.
+- Step classification no longer turns a lookup into a write. A step that opens with GET, HEAD,
+  read, list, look up, find, check and the like is a read unless a later clause asks for a
+  change ("read the file, then update it"); a word inside a path or file name never counts as a
+  verb. "GET /api/release to get the next release details" and "GET /api/managers to retrieve the
+  manager email" used to need a write that names /api/release, or took the POST that belonged
+  to the last step, and plan.done was refused until the model ran out of calls.
+- "Update imports, calls, and comments" and "update the changelog" no longer name a SQL table.
+  "update X" and "into X" name a table only in a step that is about a database, and not for a
+  word that ends a list item or names a part of a program.
+- A request that says no tools are needed ("No tools are needed.", "without using tools")
+  ticks its steps on plan.done or the reply, including a made-up "write out/final_answer.txt"
+  step; a step that asks for the reply still needs the reply.
+- A refused plan.done says what would count (a write whose own path, url or table argument is
+  exactly the step's target) and where the model's writes went instead, and after a repeat says
+  what to do next.
+- A step refused for the same reason four times in a row ends the run with status `error` and
+  reason `step_refused_repeatedly`, instead of spending the whole model-call budget on
+  plan.done. Integrity is unchanged: a write to another path still does not tick the step.
 
 ## [0.1.0] - 2026-12-12
 

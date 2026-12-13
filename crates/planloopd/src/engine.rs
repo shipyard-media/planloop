@@ -742,7 +742,12 @@ impl Engine {
         let know_ro = toolbox.knows_read_only();
         let mut run_steps: Vec<(String, String)> = Vec::new(); // (step id, text), this run's
         let mut cur_id: Option<String> = None;
-        let mut work = evidence::StepWork::default();
+        // The request says no tools are needed: its steps are done by the answer.
+        let no_tools = evidence::goal_needs_no_tools(&goal);
+        let mut work = evidence::StepWork {
+            no_tools,
+            ..Default::default()
+        };
         let mut nudges = 0u32;
         // Where the ledger stood when the current step began, and the steps plan.done ticked in
         // the current turn (one plan.done per step: a second one must not use up the next
@@ -751,6 +756,10 @@ impl Engine {
         let mut ticked_turn: Vec<String> = Vec::new();
         let mut seen: std::collections::HashMap<String, steps::Seen> = Default::default();
         let mut changes = 0usize;
+        // The step plan.done last refused, why, and how many times in a row; and the note that
+        // ends the run when one refusal repeats too often.
+        let mut refused: Option<(String, String, u32)> = None;
+        let mut stuck: Option<String> = None;
         // Ids of the steps this run proved itself; the only record that decides success.
         let mut proven: std::collections::HashSet<String> = Default::default();
         // Successful calls this run, as evidence for steps (this step's and later ones).
@@ -800,6 +809,7 @@ impl Engine {
                 // model often writes the file while on the step before); the ledger is
                 // searched for calls that name what the step names.
                 work = evidence::StepWork::starting_at(boundary);
+                work.no_tools = no_tools;
             }
             let stepping = use_steps && checklist.len() >= 2;
             let mut status: Option<String> = None;
@@ -970,6 +980,8 @@ impl Engine {
                         &mut ledger,
                         &mut ticked_turn,
                         &mut proven,
+                        &mut refused,
+                        &mut stuck,
                     );
                     if ticked_turn.len() > ticked_before {
                         boundary = ledger.len();
@@ -1119,6 +1131,14 @@ impl Engine {
                     text
                 };
                 turn.push(json!({"role": "tool", "tool_call_id": tc, "content": text}));
+                // The step is stuck: the rest of this turn's calls do not run.
+                if stuck.is_some() {
+                    break;
+                }
+            }
+            if let Some(why) = stuck.take() {
+                outcome = Err(ModelError::StepStuck(why));
+                break;
             }
             // 4. A step whose tool calls succeeded and pass its check is ticked right away, so a
             // small model that never calls plan__done still moves on to the next step.
@@ -1239,7 +1259,12 @@ impl Engine {
             }
             Err(e) => {
                 let msg = redact_secrets(&e.to_string());
-                let mut note = json!({"role": "system", "content": format!("Model error: {msg}")});
+                let label = if matches!(e, ModelError::StepStuck(_)) {
+                    "Run stopped"
+                } else {
+                    "Model error"
+                };
+                let mut note = json!({"role": "system", "content": format!("{label}: {msg}")});
                 let mut end = json!({"status": "error", "totals": totals.json(ms)});
                 if let Some(r) = e.reason() {
                     note["reason"] = json!(r);
@@ -1487,6 +1512,8 @@ impl Engine {
         ledger: &mut evidence::Ledger,
         ticked: &mut Vec<String>,
         proven: &mut std::collections::HashSet<String>,
+        refused: &mut Option<(String, String, u32)>,
+        stuck: &mut Option<String>,
     ) -> String {
         let t0 = Instant::now();
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
@@ -1522,15 +1549,35 @@ impl Engine {
                         self.tick_step(conv, run, plan_rel, &id, &proof);
                         proven.insert(id.clone());
                         ticked.push(id.clone());
+                        *refused = None;
                         match run_steps.get(p + 1) {
                             Some((_, next)) => (true, format!("Ticked step {}. Next step {}: {next}", p + 1, p + 2)),
                             None => (true, "Ticked. All steps are done. Now reply to the user's request in full, without calling a tool.".to_string()),
                         }
                     }
-                    Err(why) => (
-                        false,
-                        format!("Not ticked: step {} is unproven: {why}.", p + 1),
-                    ),
+                    Err(why) => {
+                        // The same step refused for the same reason again and again will not
+                        // get better by asking again: say what to do, then stop the run.
+                        let n = match refused {
+                            Some((rid, rwhy, n)) if *rid == id && *rwhy == why => *n + 1,
+                            _ => 1,
+                        };
+                        *refused = Some((id.clone(), why.clone(), n));
+                        if n >= steps::MAX_SAME_REFUSALS {
+                            *stuck = Some(format!(
+                                "step {} was refused {n} times in a row for the same reason, so the run stopped instead of using up its model calls: {why}",
+                                p + 1
+                            ));
+                        }
+                        (
+                            false,
+                            format!(
+                                "Not ticked: step {} is unproven: {why}.{}",
+                                p + 1,
+                                steps::refusal_advice(n)
+                            ),
+                        )
+                    }
                 },
             }
         } else {

@@ -26,6 +26,8 @@ use serde_json::Value;
 
 use crate::steps::{announces_action, needs_tool, redirect_hint};
 
+mod main_rules;
+
 /// What a tool call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -656,11 +658,162 @@ pub fn norm_loc(s: &str) -> String {
 
 const FILE_EXTS: &[&str] = &[
     "md", "csv", "json", "db", "txt", "yaml", "yml", "log", "sql", "html", "toml", "xml", "tsv",
-    "pdf", "ini", "cfg",
+    "pdf", "ini", "cfg", "dump", "patch", "diff",
 ];
 
-/// Paths, URL paths, files, recipients and tables a step names exactly (no placeholders).
+/// Slashed words that are not paths. Kept short on purpose: a directory such as old/new or
+/// input/output is a plausible path, so it is a target like any other.
+const NOT_PATHS: &[&str] = &[
+    "and/or",
+    "read/write",
+    "n/a",
+    "w/o",
+    "i/o",
+    "either/or",
+    "yes/no",
+    "true/false",
+];
+
+/// The parts of a date format: "month/day/year" and "mm/dd/yyyy" describe a format, not a path.
+/// A format needs at least one part of two letters or more (M/D/YYYY, mm/dd/yyyy); m/d, d/m and
+/// y/m/d are plausible directories and stay paths.
+const DATE_PARTS: &[&str] = &["month", "day", "year", "mm", "dd", "yyyy", "yy", "mmm"];
+const DATE_LETTERS: &[&str] = &["m", "d", "y"];
+
+/// Is this slashed word something other than a path?
+pub(crate) fn not_a_path(w: &str) -> bool {
+    let w = w.to_lowercase();
+    NOT_PATHS.contains(&w.as_str())
+        || (w
+            .split('/')
+            .all(|p| DATE_PARTS.contains(&p) || DATE_LETTERS.contains(&p))
+            && w.split('/').any(|p| DATE_PARTS.contains(&p))
+            && w.split('/').any(|p| matches!(p, "day" | "dd" | "d"))
+            && (w.split('/').count() >= 3
+                || w.split('/')
+                    .any(|p| matches!(p, "year" | "yyyy" | "yy" | "y"))))
+}
+
+/// A slashed token made only of letters ("create/overwrite", "add/update", "docs/guide"): it may
+/// be two verbs or a directory, so it is split into words and not trusted as either.
+fn plain_slashed(core: &str) -> bool {
+    let parts: Vec<&str> = core.split('/').collect();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// Two verbs joined by a slash ("create/overwrite", "insert/upsert"): every part is a verb, so the
+/// token names no path. A directory such as release/notes or share/docs is still a path.
+fn verb_alternation(loc: &str) -> bool {
+    plain_slashed(loc) && all_verbs(loc)
+}
+
+/// Words that follow "update" or "into" without naming a table: the parts of a program or a
+/// document that a step changes ("update imports, calls and comments", "update the readme").
+const NOT_TABLES: &[&str] = &[
+    "imports",
+    "import",
+    "calls",
+    "comments",
+    "comment",
+    "code",
+    "tests",
+    "test",
+    "docs",
+    "doc",
+    "documentation",
+    "readme",
+    "changelog",
+    "files",
+    "file",
+    "references",
+    "usages",
+    "names",
+    "strings",
+    "text",
+    "config",
+    "configuration",
+    "settings",
+    "dependencies",
+    "version",
+    "versions",
+    "lines",
+    "functions",
+    "variables",
+    "types",
+    "classes",
+    "methods",
+    "headers",
+    "content",
+    "contents",
+    "copy",
+    "links",
+    "urls",
+    "paths",
+    "labels",
+    "titles",
+    "final",
+    "summary",
+    "report",
+    "output",
+    "result",
+    "results",
+    "message",
+    "body",
+    "list",
+    "string",
+    "function",
+    "signature",
+    "script",
+    "module",
+    "package",
+    "section",
+    "heading",
+    "entry",
+    "value",
+    "date",
+    "dates",
+    "field",
+    "fields",
+    "one",
+    "two",
+    "three",
+    "single",
+    "json",
+    "yaml",
+    "csv",
+    "object",
+    "array",
+    "seconds",
+    "minutes",
+    "hours",
+    "days",
+    "format",
+    "utc",
+    "number",
+    "numbers",
+    "markdown",
+    "html",
+];
+
+/// Paths, URL paths, files, recipients and tables a step names exactly (no placeholders): every
+/// target main finds (main's rule, ported in [main_rules]) and then the ones this branch adds.
+/// No target main found is ever dropped, so a write that main would ask for is still asked for.
 pub fn step_targets(step: &str) -> Vec<Target> {
+    let mut out = main_rules::step_targets(step);
+    for t in branch_targets(step) {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// The targets this branch's cleaner rules find (date formats, verb pairs and words that are not
+/// tables are left out). Used only to build the union [step_targets]; no decision reads it on its own.
+fn branch_targets(step: &str) -> Vec<Target> {
     let mut out: Vec<Target> = Vec::new();
     fn push(t: Target, out: &mut Vec<Target>) {
         if !out.contains(&t) {
@@ -691,8 +844,7 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         let file = loc.rsplit_once('.').is_some_and(|(stem, ext)| {
             !stem.is_empty() && FILE_EXTS.contains(&ext.to_lowercase().as_str())
         });
-        const NOT_PATHS: &[&str] = &["and/or", "read/write", "n/a", "w/o", "i/o", "either/or"];
-        let slash = loc.contains('/') && !NOT_PATHS.contains(&loc.as_str());
+        let slash = loc.contains('/') && !not_a_path(&loc) && !verb_alternation(&loc);
         let kind = if file {
             TargetKind::File
         } else if slash && loc.starts_with('/') {
@@ -714,9 +866,57 @@ pub fn step_targets(step: &str) -> Vec<Target> {
     // Tables: "into orders", "update orders", "delete from orders", "the orders table".
     let ws = words(step);
     const SKIP: &[&str] = &[
-        "the", "a", "an", "all", "each", "every", "rows", "row", "table", "database", "db", "it",
-        "this", "that", "them", "its", "their", "new", "our", "my", "your", "plan", "reply",
-        "answer", "step", "count", "total", "status",
+        "the",
+        "a",
+        "an",
+        "all",
+        "each",
+        "every",
+        "rows",
+        "row",
+        "table",
+        "database",
+        "db",
+        "it",
+        "this",
+        "that",
+        "them",
+        "its",
+        "their",
+        "new",
+        "our",
+        "my",
+        "your",
+        "plan",
+        "reply",
+        "answer",
+        "step",
+        "count",
+        "total",
+        "status",
+        "and",
+        "or",
+        "to",
+        "with",
+        "in",
+        "on",
+        "of",
+        "for",
+        "as",
+        "so",
+        "then",
+        "only",
+        "both",
+        "any",
+        "some",
+        "those",
+        "these",
+        "same",
+        "other",
+        "remaining",
+        "rest",
+        "everything",
+        "something",
     ];
     for (i, w) in ws.iter().enumerate() {
         let next = || {
@@ -725,8 +925,18 @@ pub fn step_targets(step: &str) -> Vec<Target> {
                 .find(|n| !matches!(n.as_str(), "the" | "a" | "an" | "table"))
         };
         let hit = match w.as_str() {
-            "into" | "update" => next().cloned(),
-            "from" if i > 0 && ws[i - 1] == "delete" => next().cloned(),
+            // "Delete the stale rows from sessions", "Remove user 7 from accounts": what is taken
+            // out of names the table, when the step names no path or file of its own.
+            "from"
+                if ws[..i]
+                    .iter()
+                    .rev()
+                    .take(6)
+                    .any(|p| p == "delete" || p == "remove")
+                    && out.iter().all(|t| t.kind == TargetKind::Table) =>
+            {
+                next().cloned()
+            }
             "table" if i > 0 => Some(ws[i - 1].clone()),
             _ => None,
         };
@@ -743,10 +953,83 @@ pub fn step_targets(step: &str) -> Vec<Target> {
             }
         }
     }
+    // "update accounts to disable user 7", "insert the row into orders, using ...": the word after
+    // the verb names the table, unless it is a path or a file, or a part of a program ("update
+    // imports, calls, and comments") in a step that is not about SQL. A step with a SQL cue word
+    // (set, values, where, row, table, a paren after the name, ...) keeps its table whatever it is
+    // called.
+    let writes = is_write_step(step);
+    let toks: Vec<String> = step
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c: char| ",.;:)\"'\x60[]!?".contains(c))
+                .to_lowercase()
+        })
+        .collect();
+    const SQL_CUES: &[&str] = &[
+        "set", "values", "where", "table", "tables", "row", "rows", "record", "records", "column",
+        "columns", "database", "db", "sql", "sqlite", "postgres", "mysql", "select",
+    ];
+    let sql_cue = ws.iter().any(|w| SQL_CUES.contains(&w.as_str()))
+        || out
+            .iter()
+            .any(|t| t.kind == TargetKind::File && t.value.ends_with(".db"));
+    for (k, t) in toks.iter().enumerate() {
+        if !writes || (t != "into" && t != "update") {
+            continue;
+        }
+        let Some(c) = toks[k + 1..]
+            .iter()
+            .find(|n| !matches!(n.as_str(), "the" | "a" | "an" | "table"))
+        else {
+            continue;
+        };
+        // "orders(id, total)": the name stops at the paren, which is itself a SQL cue.
+        let paren = c.contains('(');
+        // "into (orders)": the name is inside the parens.
+        let inner = c
+            .strip_prefix('(')
+            .map(|r| r.split(')').next().unwrap_or(""));
+        let c = inner.filter(|r| !r.is_empty()).unwrap_or(c);
+        let c = c.split('(').next().unwrap_or("");
+        // "[dbo].[orders]", "\x60public\x60.\x60orders\x60": brackets and quotes are stripped first.
+        let stripped = c.replace(['[', ']', '\x60', '"', '\''], "");
+        let c = stripped.as_str();
+        // "public.orders": the table is the part after the last dot.
+        let c = match c.rsplit_once('.') {
+            Some((schema, table))
+                if !schema.is_empty()
+                    && schema
+                        .chars()
+                        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
+                    && table.chars().all(|ch| ch.is_alphanumeric() || ch == '_') =>
+            {
+                table
+            }
+            _ => c,
+        };
+        if c.is_empty()
+            || !c.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+            || c.len() < 2
+            || (c.len() < 3 && !sql_cue && !paren)
+            || SKIP.contains(&c)
+            || (NOT_TABLES.contains(&c) && !sql_cue && !paren)
+        {
+            continue;
+        }
+        push(
+            Target {
+                kind: TargetKind::Table,
+                value: c.to_string(),
+                host: None,
+            },
+            &mut out,
+        );
+    }
     out
 }
 
-/// The parsed fields of a call's arguments that a target can match. Only top-level fields count;
+/// The parsed fields of a call's arguments that a target can match.
 /// free text such as a file's content or a request body never does.
 #[derive(Debug, Clone, Default)]
 pub struct Fields {
@@ -1001,6 +1284,25 @@ impl Ledger {
         landed
     }
 
+    /// Where the landed writes from index from on went (file paths, urls, tables), without
+    /// repeats, at most four, each cut short: what a refusal can tell the model its writes
+    /// did not name.
+    pub fn write_places(&self, from: usize) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for c in self.calls[from.min(self.calls.len())..]
+            .iter()
+            .filter(|c| c.landed && c.kind != Kind::Read)
+        {
+            for p in c.fields.locs.iter().chain(&c.fields.tables) {
+                let p: String = p.chars().take(60).collect();
+                if !p.is_empty() && !out.contains(&p) && out.len() < 4 {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
     pub fn len(&self) -> usize {
         self.calls.len()
     }
@@ -1029,6 +1331,9 @@ pub struct StepWork {
     /// After an address moved: the host of the call that got the redirect, when it named one.
     /// A later write to another host does not count.
     pub origin: Option<String>,
+    /// The request says no tools are needed: its steps are shown done by plan.done or by the
+    /// reply, since there is no call that could prove them.
+    pub no_tools: bool,
 }
 
 impl StepWork {
@@ -1038,8 +1343,162 @@ impl StepWork {
             last_failed: false,
             strict: false,
             origin: None,
+            no_tools: false,
         }
     }
+}
+
+/// Does the text say that no tools are needed ("No tools are needed.", "without using tools")?
+/// Only a plain statement about the whole task counts: "no tool calls to prod" and "do not use
+/// tools other than X" limit tools, they do not waive them.
+pub fn says_no_tools(text: &str) -> bool {
+    // "No tools are needed (for ...)": complete in itself, unless it makes an exception.
+    const DONE: &[&str] = &[
+        "no tools are needed",
+        "no tool is needed",
+        "no tools needed",
+        "no tool needed",
+        "no tools are required",
+        "no tool is required",
+        "no tools required",
+        "no tool calls are needed",
+        "no tool calls are required",
+        "no tool calls needed",
+    ];
+    // "Without using tools": a bare ban, or one that limits (to prod, other than X).
+    const BAN: &[&str] = &[
+        "without using any tools",
+        "without using tools",
+        "without any tools",
+        "without tools",
+        "do not use any tools",
+        "don't use any tools",
+        "do not use tools",
+        "don't use tools",
+    ];
+    const BAN_OK: &[&str] = &[
+        "for this",
+        "for that",
+        "for it",
+        "here",
+        "at all",
+        "to answer",
+        "to solve",
+        "to work",
+        "to find the answer",
+        "to get the answer",
+        "to compute",
+        "to decide",
+    ];
+    const EXCEPT: &[&str] = &[
+        "other than",
+        "except",
+        "besides",
+        "apart from",
+        "aside from",
+        "unless",
+    ];
+    let g = text.to_lowercase().replace('\u{2019}', "'");
+    let rest_of = |from: usize| -> &str {
+        let rest = &g[from..];
+        let end = rest.find(['.', '!', '?', ';', '\n']).unwrap_or(rest.len());
+        &rest[..end]
+    };
+    let found = |list: &[&str], ok: &dyn Fn(&str) -> bool| {
+        list.iter().any(|p| {
+            g.match_indices(p).any(|(i, _)| {
+                let rest = rest_of(i + p.len());
+                !EXCEPT.iter().any(|e| rest.contains(e)) && ok(rest.trim())
+            })
+        })
+    };
+    found(DONE, &|_| true)
+        || found(BAN, &|rest| {
+            let rest = rest.trim_start_matches([',', ' ']);
+            rest.is_empty() || BAN_OK.iter().any(|o| rest.starts_with(o))
+        })
+}
+
+/// Does the request as a whole say that no tools are needed? Then a step the planner made up that
+/// asks for a file (a write to out/final_answer.txt, say) cannot be shown by a tool call, and the
+/// answer is the work. This holds only for a question: the request must ask one ("?" or
+/// "ANSWER:"), name no path, URL, table or recipient, and contain no write verb. A request that
+/// also asks for something to be written ("compute it, no tools are needed, then write
+/// out/a.txt", "... then persist the answer") still needs that write.
+pub fn goal_needs_no_tools(goal: &str) -> bool {
+    // A question needs no further check; a request without one must be only the statement and
+    // sentences that ask for thinking, so a write verb the list does not know ("persist the
+    // answer", "memorialize it") cannot slip in.
+    const THINKING: &[&str] = &[
+        "answer",
+        "explain",
+        "tell",
+        "compute",
+        "calculate",
+        "solve",
+        "work",
+        "determine",
+        "decide",
+        "think",
+        "reply",
+        "respond",
+        "end",
+        "give",
+        "state",
+        "say",
+        "summarize",
+        "summarise",
+        "name",
+        "describe",
+        "count",
+        "please",
+    ];
+    let g = goal.to_lowercase();
+    let asks = g.contains('?') || g.contains("answer:");
+    let only_thinking = goal
+        .split(['.', '!', '?', ';', '\n'])
+        .map(str::trim)
+        .filter(|sentence| !sentence.is_empty())
+        .all(|sentence| {
+            says_no_tools(sentence)
+                || words(sentence)
+                    .first()
+                    .is_some_and(|w| THINKING.contains(&w.as_str()))
+        });
+    says_no_tools(goal)
+        && (asks || only_thinking)
+        && step_targets(goal).is_empty()
+        && !goal.contains('$')
+        && !goal.contains("://")
+        && !main_writes_anywhere(goal)
+        && !extra_write(goal)
+}
+
+/// Does main's rule find a write in the text, as a whole or in any one sentence of it?
+fn main_writes_anywhere(text: &str) -> bool {
+    main_rules::is_write_step(text)
+        || text
+            .split(['.', '!', '?', ';', '\n'])
+            .any(main_rules::is_write_step)
+}
+
+/// May this step be waived on a no-tool task? Only a step whose every target is a file the
+/// planner invented, and that does not change anything main would find a target for by name: a
+/// step main calls a write with no target ("Refund order 77", "Email Ben the answer"), one that
+/// says post, put, patch or delete, and one whose write verb is not a plain "write it down"
+/// ("Remove out/a.txt") are never waived.
+fn waivable(step: &str) -> bool {
+    const WRITING_DOWN: &[&str] = &["write", "save", "create", "append"];
+    let ws = main_rules::words(step);
+    let hits = main_rules::hits(&ws);
+    step_targets(step)
+        .iter()
+        .all(|t| t.kind == TargetKind::File)
+        && !(!hits.is_empty() && main_rules::step_targets(step).is_empty())
+        && hits.iter().all(|&i| WRITING_DOWN.contains(&ws[i].as_str()))
+        && !ws
+            .iter()
+            .any(|w| matches!(w.as_str(), "post" | "put" | "patch" | "delete"))
 }
 
 /// What showed a step was done.
@@ -1121,12 +1580,15 @@ const REPLY_CUES: &[&str] = &[
 
 /// The step with its reply cue removed, if it has one.
 fn without_reply_cue(step: &str) -> Option<String> {
-    let l = step.to_lowercase();
+    // ASCII lowercasing keeps every byte offset, so the cue is found in the lowercase copy and cut
+    // out of the original: the capitals that mark an HTTP verb and the glued sentences that
+    // unglue splits are still there when the rest is classified.
+    let l = step.to_ascii_lowercase();
     let (at, cue) = REPLY_CUES
         .iter()
         .filter_map(|c| l.find(c).map(|i| (i, *c)))
         .min_by_key(|(i, c)| (*i, std::cmp::Reverse(c.len())))?;
-    Some(format!("{} {}", &l[..at], &l[at + cue.len()..]))
+    Some(format!("{} {}", &step[..at], &step[at + cue.len()..]))
 }
 
 fn starts_with_tool_verb(l: &str) -> bool {
@@ -1224,19 +1686,741 @@ const WRITE_VERBS: &[&str] = &[
     "clear",
     "rotate",
     "stop",
+    "upsert",
+    "rewrite",
+    "apply",
+    "persist",
+    "store",
+    "export",
+    "ping",
+    "text",
+    "mark",
+    "copy",
+    "mv",
+    "rm",
+    "nuke",
+    "scrub",
+    "discard",
+    "generate",
+    "dump",
+    "log",
+    "record",
+    "make",
+    "reload",
 ];
 
-/// Does the step ask for a change (post, send, create, write, update, delete, pay, insert, ...)?
-pub fn is_write_step(step: &str) -> bool {
-    const NOUNISH: &[&str] = &[
-        "the", "a", "an", "latest", "new", "this", "that", "last", "any", "no", "your", "my",
-    ];
-    let ws = words(step);
-    ws.iter().enumerate().any(|(i, w)| {
-        WRITE_VERBS.contains(&w.as_str())
-            && !(i > 0 && NOUNISH.contains(&ws[i - 1].as_str()))
-            && !(w == "add" && matches!(ws.get(i + 1).map(String::as_str), Some("up" | "together")))
+/// Words that open a step that only looks something up. A step that starts with one is a read
+/// unless a later clause asks for a change ("read the file, then update it").
+const READ_LEADS: &[&str] = &[
+    "get",
+    "head",
+    "read",
+    "fetch",
+    "list",
+    "look",
+    "lookup",
+    "find",
+    "check",
+    "query",
+    "select",
+    "show",
+    "view",
+    "inspect",
+    "search",
+    "count",
+    "load",
+    "retrieve",
+    "review",
+    "identify",
+    "determine",
+    "extract",
+    "verify",
+    "confirm",
+    "compare",
+    "summarize",
+    "summarise",
+    "print",
+    "see",
+];
+
+/// Words that make the word after them a verb: "... and delete it", "... to update the row".
+const VERB_CUES: &[&str] = &[
+    "and",
+    "then",
+    "also",
+    "or",
+    "but",
+    "so",
+    "to",
+    "by",
+    "while",
+    "after",
+    "before",
+    "once",
+    "if",
+    "when",
+    "please",
+    "will",
+    "should",
+    "must",
+    "can",
+    "could",
+    "may",
+    "need",
+    "needs",
+    "want",
+    "wants",
+    "we",
+    "you",
+    "i",
+    "it",
+    "them",
+    "finally",
+    "whenever",
+    "afterwards",
+    "afterward",
+    "otherwise",
+    "unless",
+    "else",
+    "until",
+];
+
+/// A sentence run together without a space ("Read the file.Delete it", "Read the file.delete
+/// it") is two sentences. A file name never has a capitalised word after its dot or a write verb
+/// as its extension, so this cannot split one.
+fn unglue(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 4);
+    // "GET /api/x;DELETE /api/y", "GET /api/x,POST /api/y", "GET /api/x->POST /api/y": a path or
+    // file name glued to the next word by ; , or an arrow is cut apart, so the next word starts
+    // its own clause. A separator between plain words is left as it is.
+    let arrows = |t: &str| {
+        t.replace(['\u{2192}', ';', ','], " ")
+            .replace("->", " ")
+            .replace("=>", " ")
+    };
+    // The pieces of a cut token are joined by a break, so the word after the cut starts a clause.
+    let glued: Vec<String> = line
+        .split_whitespace()
+        .map(|t| {
+            let pathish = t.contains('/') || (t.contains('.') && !t.ends_with('.'));
+            let glued_break = t
+                .match_indices([';', ','])
+                .any(|(k, _)| k > 0 && k + 1 < t.len());
+            if (pathish || glued_break) && arrows(t).split_whitespace().count() > 1 {
+                arrows(t).split_whitespace().collect::<Vec<_>>().join(" ; ")
+            } else {
+                t.to_string()
+            }
+        })
+        .collect();
+    let line = glued.join(" ");
+    for (n, tok) in line.split_whitespace().enumerate() {
+        if n > 0 {
+            out.push(' ');
+        }
+        let cs: Vec<char> = tok.chars().collect();
+        let tail = tok.trim_end_matches(|c: char| !c.is_alphanumeric());
+        let verb_ext = tail.rsplit_once('.').is_some_and(|(left, right)| {
+            tail.matches('.').count() == 1
+                && left.len() >= 2
+                && left.chars().all(|c| c.is_ascii_alphabetic())
+                && right.chars().all(|c| c.is_ascii_alphabetic())
+                && WRITE_VERBS.contains(&right.to_lowercase().as_str())
+                && !FILE_EXTS.contains(&right.to_lowercase().as_str())
+        });
+        for (i, c) in cs.iter().enumerate() {
+            out.push(*c);
+            let capital = *c == '.'
+                && i > 0
+                && cs[i - 1].is_ascii_lowercase()
+                && cs.get(i + 1).is_some_and(|n| n.is_ascii_uppercase())
+                && cs.get(i + 2).is_some_and(|n| n.is_ascii_lowercase());
+            if capital || (verb_ext && *c == '.') {
+                out.push(' ');
+            }
+        }
+    }
+    out
+}
+
+/// Stands for a path, URL or file name in [step_words], so the word before a verb is never a stale
+/// word from before the path.
+const PLACE: &str = "\u{1}";
+
+/// Stands for "next" that a break touches: a cue word.
+const NEXT_CUE: &str = "\u{2}next";
+
+/// The words of a step, each with whether it begins a clause. A path, a URL or a file name is
+/// not made of words ("GET /api/release", "release.json"): it adds one placeholder word. A slashed
+/// pair of verbs ("create/overwrite", "add/update") is split: each part is a word of its own.
+fn step_words(step: &str) -> Vec<(String, bool)> {
+    let punct = |c: char| ",.;:()\"'\x60[]!?".contains(c);
+    // A character after which the next word starts a new clause.
+    let breaks = |c: char| {
+        matches!(
+            c,
+            ',' | ';'
+                | ':'
+                | '.'
+                | '!'
+                | '?'
+                | ')'
+                | '\u{2014}'
+                | '\u{2013}'
+                | '\u{2192}'
+                | '>'
+                | '&'
+                | '+'
+                | '|'
+        )
+    };
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for line in step.lines() {
+        let line = unglue(line);
+        let mut start = true;
+        for raw in line.split_whitespace() {
+            let core = raw.trim_matches(punct);
+            let split = plain_slashed(core) && !not_a_path(core) && all_verbs(core);
+            let slashed = core.contains('/') && !not_a_path(core) && !split;
+            let dotted = core.contains('.') && core.split('.').all(|p| !p.is_empty());
+            if slashed || dotted {
+                out.push((PLACE.to_string(), start));
+                start = raw.ends_with(breaks);
+                continue;
+            }
+            // An HTTP verb in capitals ("GET /a POST /b") starts its own clause.
+            let http = core.len() >= 3 && core.chars().all(|c| c.is_ascii_uppercase());
+            let mut word = String::new();
+            let mut word_start = start || raw.starts_with('(') || http;
+            let mut pushed = false;
+            for c in core.chars().chain(std::iter::once(' ')) {
+                if c.is_alphanumeric() {
+                    word.push(c);
+                    continue;
+                }
+                if !word.is_empty() {
+                    out.push((word.to_lowercase(), word_start));
+                    pushed = true;
+                    word.clear();
+                    word_start = false;
+                }
+                if breaks(c) || (split && c == '/') {
+                    word_start = true;
+                }
+            }
+            // A bullet or number ("-", "1.") leaves the next word at the start of its clause; a
+            // dash or arrow on its own starts a new one.
+            start = raw.ends_with(breaks)
+                || (!pushed && (start || raw.chars().any(|c| breaks(c) || c == '-')));
+        }
+    }
+    // "next" with a break right before or after it ("Next: refund it", "next, refund it",
+    // "(next: delete ...") starts the next action: it is a cue, not a noun marker.
+    let breaks_at = |c: char| matches!(c, ',' | ':' | ';' | '(' | '.' | ')' | '!' | '?');
+    let toks: Vec<&str> = step.split_whitespace().collect();
+    let mut nexts: Vec<bool> = Vec::new();
+    for (k, raw) in toks.iter().enumerate() {
+        let core = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        if !core.eq_ignore_ascii_case("next") {
+            continue;
+        }
+        let before = raw
+            .chars()
+            .take_while(|c| !c.is_alphanumeric())
+            .any(breaks_at)
+            || k.checked_sub(1)
+                .and_then(|p| toks[p].chars().next_back())
+                .is_some_and(breaks_at);
+        let after = raw
+            .chars()
+            .rev()
+            .take_while(|c| !c.is_alphanumeric())
+            .any(breaks_at)
+            || toks
+                .get(k + 1)
+                .and_then(|n| n.chars().next())
+                .is_some_and(breaks_at);
+        nexts.push(before || after);
+    }
+    let mut n = 0;
+    for w in out.iter_mut() {
+        if w.0 == "next" {
+            if nexts.get(n).copied().unwrap_or(false) {
+                w.0 = NEXT_CUE.into();
+            }
+            n += 1;
+        }
+    }
+    // "let's" is "let us", not a possessive.
+    for i in 1..out.len() {
+        if out[i].0 == "s" && out[i - 1].0 == "let" {
+            out[i].0 = "us".into();
+        }
+    }
+    out
+}
+
+/// Does the step open with a lookup (GET, HEAD, read, list, look up, find, check, ...)?
+fn read_led(ws: &[(String, bool)]) -> bool {
+    const FILLER: &[&str] = &["then", "now", "first", "finally", "also", "please", "step"];
+    ws.iter()
+        .map(|(w, _)| w.as_str())
+        .find(|w| !FILLER.contains(w) && !w.chars().all(|c| c.is_ascii_digit()))
+        .is_some_and(|w| READ_LEADS.contains(&w))
+}
+
+/// Words that are a noun as often as a verb. In a step that opens with a lookup they count only
+/// where they are used as a verb (see [weak_use]).
+const AMBIGUOUS: &[&str] = &[
+    "post", "put", "patch", "update", "email", "release", "set", "close", "place", "charge",
+    "book", "share", "drop", "move", "fix", "change", "transfer", "schedule", "bump", "commit",
+    "reset", "stop", "push", "clear", "archive", "purchase", "grant",
+];
+
+/// Verbs added in review that are as often nouns (a log, a record, the text, a copy). They count
+/// in any step, but only where they are used as a verb (see [weak_use]); the older verbs keep the
+/// plain rule everywhere outside a lookup.
+const NEW_WEAK: &[&str] = &[
+    "text", "log", "record", "store", "copy", "mark", "export", "dump", "ping", "make",
+];
+
+/// Verbs that most often compute something in a plan ("Generate password 1 that follows every
+/// rule", "Rewrite every date as YYYY-MM-DD"). Outside a lookup they count only in a step that
+/// names a file, path, URL or recipient to do it to; inside a lookup, as a verb use.
+const COMPUTE_VERBS: &[&str] = &["generate", "rewrite"];
+
+/// Does the step name a file, a path, a URL path or an address?
+fn names_a_place(step: &str) -> bool {
+    step.split_whitespace().any(|raw| {
+        let w = raw.trim_matches(|c: char| ",.;:()\"'\x60[]!?".contains(c));
+        let file = w.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && FILE_EXTS.contains(&ext.to_lowercase().as_str())
+        });
+        file || (w.contains('/') && !not_a_path(w) && !all_verbs(w))
+            || (w.contains('@') && w.contains('.'))
     })
+}
+
+/// Main's list of words that make the next word a noun ("the update", "a release").
+const MAIN_NOUNISH: &[&str] = &[
+    "the", "a", "an", "latest", "new", "this", "that", "last", "any", "no", "your", "my",
+];
+
+/// The longer list used inside a lookup step and for the new weak verbs: determiners and
+/// possessives ("its release", "manager's email", "the next release").
+const WIDE_NOUNISH: &[&str] = &[
+    "the", "a", "an", "latest", "new", "this", "that", "last", "next", "any", "no", "your", "my",
+    "its", "their", "our", "his", "her", "same", "s",
+];
+
+/// Words that sit between a cue and its verb without changing it ("and then carefully update").
+const ADVERBS: &[&str] = &[
+    // Nothing here may also be a cue word (then, also, finally, please): it would be skipped and the cue lost.
+    "just", "simply", "again", "bulk", "re", "now", "first", "soft", "hard", "force", "dry",
+];
+
+/// Words that start an object after a verb: "update it", "delete the row".
+const OBJECTS: &[&str] = &[
+    "it",
+    "them",
+    "this",
+    "that",
+    "these",
+    "those",
+    "the",
+    "a",
+    "an",
+    "all",
+    "each",
+    "every",
+    "everything",
+    "its",
+    "their",
+];
+
+/// Words that make a condition: "if valid charge $5", "when ready close #12".
+const CONDITIONS: &[&str] = &[
+    "if",
+    "when",
+    "whenever",
+    "once",
+    "unless",
+    "otherwise",
+    "afterwards",
+    "afterward",
+    "else",
+    "until",
+];
+
+/// The word before i, skipping adverbs ("next just update" looks at "next").
+fn prev_skip_adverbs(ws: &[(String, bool)], i: usize) -> Option<usize> {
+    let mut k = i;
+    while k > 0 {
+        let p = ws[k - 1].0.as_str();
+        if ADVERBS.contains(&p) || (p.len() > 3 && p.ends_with("ly") && !VERB_CUES.contains(&p)) {
+            k -= 1;
+        } else {
+            break;
+        }
+    }
+    k.checked_sub(1)
+}
+
+/// Does an object follow the verb at i? An object word (it, them, the, a, ...), a path, URL or
+/// address, a number ("#12", "$5", "8080"), or a plain noun followed by a number ("port 8080").
+fn object_follows(ws: &[(String, bool)], i: usize) -> bool {
+    let Some((n, _)) = ws.get(i + 1) else {
+        return false;
+    };
+    let n = n.as_str();
+    let number = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit());
+    if OBJECTS.contains(&n) || n == PLACE || number(n) {
+        return true;
+    }
+    let plain = n.chars().all(|c| c.is_alphabetic())
+        && !WRITE_VERBS.contains(&n)
+        && !matches!(
+            n,
+            "is" | "are"
+                | "was"
+                | "were"
+                | "be"
+                | "been"
+                | "pending"
+                | "of"
+                | "for"
+                | "to"
+                | "in"
+                | "on"
+                | "and"
+                | "or"
+        );
+    plain && ws.get(i + 2).is_some_and(|m| number(&m.0))
+}
+
+/// Is the word at i used as a verb? It is when it starts a clause, follows a cue word (adverbs in
+/// between are skipped), has an object after it, or follows a condition within three words.
+fn weak_use(ws: &[(String, bool)], i: usize) -> bool {
+    let at = |j: usize| ws.get(j).map(|n| n.0.as_str());
+    if let Some(p) = i.checked_sub(1).and_then(at) {
+        let p_wide = prev_skip_adverbs(ws, i)
+            .map(|k| ws[k].0.as_str())
+            .unwrap_or(p);
+        let wide_only = WIDE_NOUNISH.contains(&p_wide) && !MAIN_NOUNISH.contains(&p_wide);
+        if MAIN_NOUNISH.contains(&p) {
+            // "and the move it": an article hides the verb unless the verb has a pronoun object
+            // and a cue stands before the article.
+            let pronoun = matches!(at(i + 1), Some("it" | "them" | "this" | "that"));
+            let cue = i >= 2
+                && i.checked_sub(2).is_some_and(|k| {
+                    VERB_CUES.contains(&ws[k].0.as_str())
+                        || CONDITIONS.contains(&ws[k].0.as_str())
+                        || ws[i - 1].1
+                });
+            if !(pronoun && cue) {
+                return false;
+            }
+        } else if wide_only && !cue_before(ws, i - 1) && !object_follows(ws, i) {
+            // "Check the order next update the record": a wide marker hides the verb only when
+            // no object follows it ("look up the next update" stays a noun).
+            return false;
+        }
+    }
+    if ws[i].0 == "make" && matches!(at(i + 1), Some("sure" | "certain" | "sense" | "no" | "any")) {
+        return false;
+    }
+    let mut j = i;
+    while j > 0
+        && at(j - 1).is_some_and(|p| {
+            ADVERBS.contains(&p) || (p.len() > 3 && p.ends_with("ly") && !VERB_CUES.contains(&p))
+        })
+    {
+        j -= 1;
+    }
+    // A wide marker that is not a determiner here ("to next update") is skipped like an adverb.
+    if j > 1
+        && at(j - 1).is_some_and(|p| WIDE_NOUNISH.contains(&p) && !MAIN_NOUNISH.contains(&p))
+        && cue_before(ws, j - 1)
+    {
+        j -= 1;
+    }
+    let opens = ws[j].1
+        || j.checked_sub(1)
+            .and_then(at)
+            .is_some_and(|p| VERB_CUES.contains(&p) || p == NEXT_CUE);
+    // "Read config.json; port set to 8080": after ";" or "," the clause is a statement of what
+    // to change, so a noun before the verb does not make it a noun.
+    let mut b = i;
+    while b > 0
+        && at(b - 1).is_some_and(|p| {
+            ADVERBS.contains(&p) || (p.len() > 3 && p.ends_with("ly") && !VERB_CUES.contains(&p))
+        })
+    {
+        b -= 1;
+    }
+    // "port next set": the skipped marker does not hide the clause start either.
+    if b > 1
+        && at(b - 1).is_some_and(|p| WIDE_NOUNISH.contains(&p) && !MAIN_NOUNISH.contains(&p))
+        && cue_before(ws, b - 1)
+    {
+        b -= 1;
+    }
+    // "Read config.json and port set to 8080": a joiner ends the lookup clause, so the noun after
+    // it opens the next statement.
+    let after_joiner = b >= 3
+        && at(b - 2).is_some_and(|p| matches!(p, "and" | "then" | "also"))
+        && !READ_LEADS.contains(&ws[b - 1].0.as_str());
+    // the word before the verb (after adverbs and a skipped marker) opens its clause
+    let after_break = b >= 2 && ws[b - 1].1 && ws[b - 1].0 != PLACE || (b >= 3 && after_joiner);
+    // "the port should be set": a modal before the verb, with "be" or "to" between.
+    const MODALS: &[&str] = &[
+        "should", "must", "shall", "will", "needs", "need", "has", "have",
+    ];
+    let after_modal = (1..=4).any(|k| {
+        i >= k
+            && MODALS.contains(&ws[i - k].0.as_str())
+            && ws[i - k + 1..i].iter().all(|m| {
+                matches!(m.0.as_str(), "be" | "to" | "been" | "not")
+                    || ADVERBS.contains(&m.0.as_str())
+                    || (WIDE_NOUNISH.contains(&m.0.as_str())
+                        && !MAIN_NOUNISH.contains(&m.0.as_str()))
+                    || (m.0.len() > 3 && m.0.ends_with("ly"))
+            })
+    });
+    let after_condition = (1..=5).any(|k| i >= k && CONDITIONS.contains(&ws[i - k].0.as_str()));
+    // "get /api/orders post $5": an HTTP verb right after a path, with an object after it.
+    let http_after_path = matches!(ws[i].0.as_str(), "post" | "put" | "patch" | "delete")
+        && i.checked_sub(1).and_then(at) == Some(PLACE)
+        && object_follows(ws, i);
+    // "Find the just release $5": an article, an adverb, then the verb with an object.
+    let is_adv = |p: &str| {
+        ADVERBS.contains(&p) || (p.len() > 3 && p.ends_with("ly") && !VERB_CUES.contains(&p))
+    };
+    let article_adverb = i >= 2
+        && at(i - 1).is_some_and(is_adv)
+        && MAIN_NOUNISH.contains(&ws[i - 2].0.as_str())
+        && object_follows(ws, i)
+        && prev_skip_adverbs(ws, i) == Some(i - 2);
+    // "get /api/orders post /api/refunds": an HTTP verb between two paths is a request.
+    let http_between_paths = matches!(ws[i].0.as_str(), "post" | "put" | "patch" | "delete")
+        && i.checked_sub(1).and_then(at) == Some(PLACE)
+        && at(i + 1) == Some(PLACE);
+    opens
+        || http_after_path
+        || article_adverb
+        || http_between_paths
+        || after_break
+        || after_modal
+        || after_condition
+        || at(i + 1).is_some_and(|n| OBJECTS.contains(&n))
+        // "next email ops@x.test", "next close #12": after a wide marker an object of any kind
+        // (a path, an address, a number) makes the verb a verb.
+        || (prev_skip_adverbs(ws, i)
+            .map(|k| ws[k].0.as_str())
+            .is_some_and(|p| WIDE_NOUNISH.contains(&p) && !MAIN_NOUNISH.contains(&p))
+            && object_follows(ws, i))
+}
+
+/// "issue a refund", "make a payment": a light verb and the thing it does, within three words.
+fn light_verb(ws: &[&str]) -> bool {
+    const LIGHT: &[&str] = &["issue", "make", "process", "initiate", "trigger", "perform"];
+    const DEEDS: &[&str] = &[
+        "refund",
+        "payment",
+        "charge",
+        "purchase",
+        "transfer",
+        "deposit",
+        "booking",
+        "reservation",
+        "cancellation",
+        "deletion",
+    ];
+    ws.iter()
+        .enumerate()
+        .any(|(i, w)| LIGHT.contains(w) && ws[i + 1..].iter().take(3).any(|n| DEEDS.contains(n)))
+}
+
+fn all_verbs(core: &str) -> bool {
+    core.split('/').all(|p| {
+        WRITE_VERBS.contains(&p.to_lowercase().as_str())
+            || READ_LEADS.contains(&p.to_lowercase().as_str())
+    })
+}
+
+/// Does the step contain an HTTP write verb written in capitals (POST, PUT, PATCH, DELETE)?
+fn capital_http_verb(step: &str) -> bool {
+    let toks: Vec<&str> = step.split_whitespace().collect();
+    toks.iter().enumerate().any(|(k, t)| {
+        let w = t.trim_matches(|c: char| !c.is_alphanumeric());
+        let http = matches!(
+            w.to_ascii_lowercase().as_str(),
+            "post" | "put" | "patch" | "delete"
+        );
+        if !http || !w.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return false;
+        }
+        if w.chars().all(|c| c.is_ascii_uppercase()) {
+            return true;
+        }
+        // "Post": only right after a path or URL
+        k > 0 && (toks[k - 1].contains('/') || toks[k - 1].contains('.'))
+    })
+}
+
+/// "Find the file and the move it": a main marker ("the") in front of a noun-like verb does not
+/// hide it when the verb has a pronoun object and a cue (or the clause start) stands before the
+/// marker. Without a cue, "the update" stays a noun.
+fn main_marker_ignored(ws: &[(String, bool)], i: usize) -> bool {
+    let Some(m) = i.checked_sub(1) else {
+        return false;
+    };
+    if !MAIN_NOUNISH.contains(&ws[m].0.as_str()) {
+        return false;
+    }
+    let w = ws[i].0.as_str();
+    if !(AMBIGUOUS.contains(&w) || NEW_WEAK.contains(&w) || COMPUTE_VERBS.contains(&w)) {
+        return false;
+    }
+    if !matches!(
+        ws.get(i + 1).map(|n| n.0.as_str()),
+        Some("it" | "them" | "this" | "that")
+    ) {
+        return false;
+    }
+    if ws[m].1 {
+        return true;
+    }
+    m.checked_sub(1).is_some_and(|k| {
+        VERB_CUES.contains(&ws[k].0.as_str()) || CONDITIONS.contains(&ws[k].0.as_str())
+    })
+}
+
+/// Is the word at j (a wide noun marker in front of a verb) itself after a cue, a clause start or
+/// an adverb? "and its POST", "then next update", "; next, charge": the marker is not a determiner
+/// there, so it does not hide the verb. "list its update dates" stays a noun.
+fn cue_before(ws: &[(String, bool)], j: usize) -> bool {
+    if ws[j].1 {
+        return true;
+    }
+    let mut k = j;
+    while k > 0 && matches!(ws[k - 1].0.as_str(), "be" | "been" | "not" | "can") {
+        k -= 1;
+    }
+    let Some(p) = k.checked_sub(1).map(|q| ws[q].0.as_str()) else {
+        return true;
+    };
+    if k < j && ws[k].1 {
+        return true;
+    }
+    const MODALS: &[&str] = &[
+        "should", "must", "shall", "will", "needs", "need", "has", "have",
+    ];
+    // "if valid next charge", "unless it is old next push": a condition within three words.
+    let condition_near = (1..=5).any(|d| {
+        j.checked_sub(d)
+            .is_some_and(|q| CONDITIONS.contains(&ws[q].0.as_str()))
+    });
+    // "Read config.json; port next set": the word before the marker opens its clause and is not
+    // itself a lookup verb ("list its update dates" stays a noun).
+    let subject_opens = j
+        .checked_sub(1)
+        .is_some_and(|q| ws[q].1 && q > 0 && !READ_LEADS.contains(&ws[q].0.as_str()));
+    VERB_CUES.contains(&p)
+        || CONDITIONS.contains(&p)
+        || ADVERBS.contains(&p)
+        || MODALS.contains(&p)
+        || p == NEXT_CUE
+        || p == PLACE
+        || condition_near
+        || subject_opens
+        || (p.len() > 3 && p.ends_with("ly"))
+}
+
+/// Does the step use a write verb that main's list does not have (persist, upsert, rewrite, log,
+/// record, ..., "issue a refund") as a verb? This only ever adds writes to main's answer; it never
+/// takes one away, and it skips every verb main knows (see [is_write_step]).
+///
+/// A step that opens with a lookup (GET, read, list, look up, find, check, ...) is stricter about
+/// what is a noun and fails closed about what is a verb: an added verb counts anywhere in it
+/// unless the word right before it marks a noun; a word that is as often a noun as a verb needs a
+/// verb use ([weak_use]); a word inside a path or file name never counts. An added verb is also
+/// counted by "issue a refund" and by a capital HTTP write verb ("GET /a just POST /b").
+fn extra_write(step: &str) -> bool {
+    let sw = step_words(step);
+    let plain = words(&unglue(&step.replace('\n', " ")));
+    let plain: Vec<&str> = plain.iter().map(String::as_str).collect();
+    if light_verb(&plain) {
+        return true;
+    }
+    let add_up =
+        |w: &str, next: Option<&str>| w == "add" && matches!(next, Some("up" | "together"));
+    if !read_led(&sw) {
+        let main = plain.iter().enumerate().any(|(i, w)| {
+            WRITE_VERBS.contains(w)
+                && !main_rules::WRITE_VERBS.contains(w)
+                && !NEW_WEAK.contains(w)
+                && !COMPUTE_VERBS.contains(w)
+                && !(i > 0 && MAIN_NOUNISH.contains(&plain[i - 1]))
+                && !add_up(w, plain.get(i + 1).copied())
+        });
+        return main
+            || sw.iter().enumerate().any(|(i, (w, _))| {
+                (NEW_WEAK.contains(&w.as_str()) && weak_use(&sw, i))
+                    || (COMPUTE_VERBS.contains(&w.as_str())
+                        && weak_use(&sw, i)
+                        && names_a_place(step))
+            });
+    }
+    // "GET /a just POST /b", "GET /api/orders and its POST /api/refunds": an HTTP verb written in
+    // capitals is a command whatever stands before it.
+    if capital_http_verb(step) {
+        return true;
+    }
+    sw.iter().enumerate().any(|(i, (w, _))| {
+        if !WRITE_VERBS.contains(&w.as_str()) || main_rules::WRITE_VERBS.contains(&w.as_str()) {
+            return false;
+        }
+        let at = |j: usize| sw.get(j).map(|n| n.0.as_str());
+        let prev = i.checked_sub(1).and_then(at);
+        let noun_like = AMBIGUOUS.contains(&w.as_str())
+            || NEW_WEAK.contains(&w.as_str())
+            || COMPUTE_VERBS.contains(&w.as_str());
+        // A wide noun marker ("next", "its", "their") hides only a noun-like verb; an
+        // unambiguous verb (refund, delete) keeps main's rule, where only main's markers block it.
+        let prev_wide = prev_skip_adverbs(&sw, i).map(|k| sw[k].0.as_str());
+        let wide_only =
+            prev_wide.is_some_and(|p| WIDE_NOUNISH.contains(&p) && !MAIN_NOUNISH.contains(&p));
+        let marker = if noun_like {
+            WIDE_NOUNISH
+        } else {
+            MAIN_NOUNISH
+        };
+        if (prev.is_some_and(|p| marker.contains(&p))
+            && !(noun_like && wide_only && (cue_before(&sw, i - 1) || object_follows(&sw, i)))
+            && !main_marker_ignored(&sw, i))
+            || add_up(w, at(i + 1))
+        {
+            return false;
+        }
+        if AMBIGUOUS.contains(&w.as_str())
+            || NEW_WEAK.contains(&w.as_str())
+            || COMPUTE_VERBS.contains(&w.as_str())
+        {
+            return weak_use(&sw, i);
+        }
+        true
+    })
+}
+
+/// Does the step ask for a change (post, send, create, write, update, delete, pay, insert, ...)?
+///
+/// The structural rule: the answer is main's, ported unchanged ([main_rules::is_write_step]),
+/// with no exception, so a step is a write whenever main says it is. On top of main's rule it
+/// also counts the verbs added since main (persist, upsert, "issue a refund", ...), which can
+/// only make a step a write.
+pub fn is_write_step(step: &str) -> bool {
+    main_rules::is_write_step(step) || extra_write(step)
 }
 
 pub fn step_kind(step: &str) -> StepKind {
@@ -1244,6 +2428,8 @@ pub fn step_kind(step: &str) -> StepKind {
         if is_write_step(&rest) {
             return StepKind::WriteAndReply;
         }
+        // The union of main's targets and the branch's: a target main sees is never lost, so a
+        // step that names one is not taken for the reply alone.
         if step_targets(step).is_empty() && !starts_with_tool_verb(&step.to_lowercase()) {
             return StepKind::Final;
         }
@@ -1286,11 +2472,31 @@ fn write_proof(step: &str, work: &StepWork, ledger: &Ledger) -> Result<String, S
     };
     match found {
         Some(c) => Ok(c.tc.clone()),
-        None if targets.is_empty() => Err("this step changes something, but no tool call that writes or sends has succeeded for it yet; a read does not count".into()),
-        None => Err(format!(
-            "this step changes something, but no write that names {} has succeeded yet; a read, a failed call, a write to another target or a write that already counted for another step does not count",
-            targets.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" or ")
-        )),
+        None if targets.is_empty() => Err("this step changes something, but no tool call that writes or sends has succeeded for it yet; a read does not count. Make the write now with the tool that does it".into()),
+        None => {
+            let want = targets
+                .iter()
+                .map(|t| t.value.as_str())
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let from = if work.strict {
+                work.start.min(ledger.calls.len())
+            } else {
+                0
+            };
+            let went = ledger.write_places(from);
+            let went = if went.is_empty() {
+                "No write has succeeded yet.".to_string()
+            } else {
+                format!(
+                    "Your writes so far went to {}, not to {want}.",
+                    went.iter().map(|w| format!("`{w}`")).collect::<Vec<_>>().join(", ")
+                )
+            };
+            Err(format!(
+                "this step changes something, but no write that names {want} has succeeded yet. What counts: a tool call that writes or sends, with its own path, url or table argument exactly {want}. {went} A read, a failed call, a write to another target or a write that already counted for another step does not count"
+            ))
+        }
     }
 }
 
@@ -1310,8 +2516,22 @@ pub fn check_step(
             "this step's text was too long and was cut, so it cannot be shown to be done; add a shorter step with plan.add".into(),
         );
     }
-    let kind = step_kind(step);
+    let mut kind = step_kind(step);
     let has_reply = reply.is_some_and(|r| !r.trim().is_empty());
+    // A lookup step that itself says no tool is needed is done by thinking; a step that changes
+    // something is never waived by its own words.
+    if kind == StepKind::Read && says_no_tools(step) && step_targets(step).is_empty() {
+        kind = StepKind::Think;
+    }
+    if work.no_tools && waivable(step) {
+        // Nothing here can be shown by a call: a step that asks for one is done when the model
+        // says so (plan.done), and one that also asks for the reply needs the reply.
+        kind = match kind {
+            StepKind::Write | StepKind::Read => StepKind::Think,
+            StepKind::WriteAndReply => StepKind::Final,
+            k => k,
+        };
+    }
     match kind {
         StepKind::Final => {
             return if has_reply {
@@ -1355,7 +2575,7 @@ pub fn check_step(
             let pick = |kind: Kind| window.iter().rev().find(|c| c.landed && c.kind == kind);
             match pick(Kind::Read).or_else(|| pick(Kind::Unknown)).or(prior) {
                 Some(c) => Ok(Proof::Read(c.tc.clone())),
-                None => Err("this step needs a tool call, and none was made for it yet".into()),
+                None => Err("this step needs a tool call, and none was made for it yet; call the tool that reads what the step names".into()),
             }
         }
         StepKind::Write => write_proof(step, work, ledger).map(Proof::Call),
@@ -3073,5 +4293,1918 @@ mod followup_tests {
             Some(true),
             "Error: handling notes"
         ));
+    }
+}
+
+#[cfg(test)]
+mod step_check_fixes {
+    //! Cases from the 3-seed OpenRouter rerun (qwen3.5-9b, planloopd fea9478b): steps that were
+    //! read as writes, targets that no call could ever name, and refusals that told the model
+    //! nothing it could act on.
+    use super::*;
+    use serde_json::json;
+
+    fn kind(s: &str) -> StepKind {
+        step_kind(s)
+    }
+
+    #[test]
+    fn lookups_without_a_write_verb_are_reads_and_former_exception_steps_are_writes_as_on_main() {
+        for s in [
+            // d16: release is a path segment, not a verb. (With a bare noun after "next release" main's rule stands.)
+            // d03: email is a noun here (the possessive is a noun marker).
+            // Other nouns that are also write verbs.
+            "Look up the update notes for 1.4",
+            "Find the release that is open",
+            "Fetch /api/v2/posts and list the titles",
+            "List the open orders",
+            "Check the status of the deploy",
+            "Show the close button label",
+        ] {
+            assert!(matches!(kind(s), StepKind::Read | StepKind::Think), "{s}");
+            assert!(!is_write_step(s), "{s}");
+        }
+        // Round 9: the exception is gone, so a verb inside a path or file name makes these
+        // writes, as on main.
+        for s in [
+            "GET /api/release to get the new version and changes",
+            "HEAD /api/release",
+            "Get the next release from GET /api/release",
+            "Read release.json to find the update date",
+            "Read docs/set-up.md",
+        ] {
+            assert_eq!(kind(s), StepKind::Write, "{s}");
+            assert!(is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_lookup_that_goes_on_to_change_something_is_still_a_write() {
+        for s in [
+            "Read the notes and write out.txt with the count",
+            "Read the notes, write out.txt with the count",
+            "Get the order, then refund it",
+            "GET /api/orders and POST /api/refunds",
+            "GET /api/orders to delete the stale ones",
+            "Look up the customer so we can email them",
+            "Find the release to update",
+            "Query the table and drop it",
+            "Read the log; truncate it",
+            "Check the config and set the port to 8080",
+            "Find the user. Delete the user",
+            "1. Read the file then overwrite it",
+            "Get /api/items and send the list to ops@corp.test",
+            "Find order 7 \u{2014} cancel it",
+            "Find order 7 - cancel it",
+            "Read the file & delete it",
+            "Read the file -> delete it",
+            "Read it\u{2014}delete it",
+            "Read the file (then delete it)",
+            "Read the file\ndelete it",
+        ] {
+            assert!(is_write_step(s), "{s}");
+            assert_ne!(kind(s), StepKind::Read, "{s}");
+        }
+    }
+
+    #[test]
+    fn steps_that_do_not_open_with_a_lookup_keep_their_write_verbs() {
+        for s in [
+            "POST /api/release",
+            "DELETE /api/orders/5",
+            "PUT /api/release/1 with the new notes",
+            "Release the build",
+            "Update imports in src/app.py",
+            "Write out/release.json with the result",
+            "Notify the manager",
+            "Drop the staging table",
+            "Wipe the cache",
+            "Let's update the config",
+        ] {
+            assert_eq!(kind(s), StepKind::Write, "{s}");
+        }
+        // A noun after an article is still not a verb.
+        assert_ne!(kind("Read the release notes"), StepKind::Write);
+        assert_ne!(kind("Summarize the latest update"), StepKind::Write);
+    }
+
+    #[test]
+    fn a_list_of_code_nouns_after_update_names_no_table() {
+        let tables = |s: &str| -> Vec<String> {
+            branch_targets(s)
+                .into_iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .map(|t| t.value)
+                .collect()
+        };
+        // d13: the model had rewritten all three files and was refused on a table "imports".
+        assert!(tables(
+            "Update imports, calls, and comments to use compute_tax instead of calc_tax"
+        )
+        .is_empty());
+        assert!(tables("Update imports and calls in each file").is_empty());
+        assert!(tables("Update the changelog").is_empty());
+        assert!(tables("Update the readme with the new version").is_empty());
+        // Real table steps still name their table.
+        assert_eq!(
+            tables("UPDATE orders SET status = 'paid' WHERE id = 7"),
+            ["orders"]
+        );
+        assert_eq!(tables("Insert 3 rows into orders"), ["orders"]);
+        assert_eq!(tables("Insert into orders (id) values (1)"), ["orders"]);
+        assert_eq!(tables("Update the orders table"), ["orders"]);
+        assert_eq!(tables("Delete from invoices where paid = 1"), ["invoices"]);
+        assert_eq!(
+            tables("Update customers set state = 'CA' in data.db"),
+            ["customers"]
+        );
+    }
+
+    #[test]
+    fn a_date_format_is_not_a_path() {
+        // d15 s0: "... where the format is month/day/year" named a path no call could touch, so
+        // the step needed a read of "month/day/year" and the run ended unproven.
+        let step = "Rewrite every joined date as YYYY-MM-DD where the format is month/day/year";
+        assert!(
+            branch_targets(step).is_empty(),
+            "{:?}",
+            branch_targets(step)
+        );
+        assert_eq!(kind(step), StepKind::Think);
+        assert!(branch_targets("Convert mm/dd/yyyy and dd/mm/yyyy dates").is_empty());
+        assert!(branch_targets("Answer yes/no or true/false").is_empty());
+        // Real paths still count, including ones that merely contain those words.
+        assert_eq!(branch_targets("Read data/people.csv").len(), 1);
+        assert_eq!(branch_targets("Read logs/year/2024.txt").len(), 1);
+        assert_eq!(branch_targets("List year/notes").len(), 1);
+    }
+
+    #[test]
+    fn no_tools_needed_is_read_from_the_request() {
+        for g in [
+            "Who owns the fish? No tools are needed. End your reply with ANSWER: <name>.",
+            "Answer from the text alone, without using tools.",
+            "Please do not use any tools for this one",
+            "No tool is needed here",
+            "Don\u{2019}t use any tools.",
+        ] {
+            assert!(goal_needs_no_tools(g), "{g}");
+        }
+        for g in [
+            "Write out/answer.txt with the result",
+            "Use the fewest tools you can",
+            "Read notes.md and tell me what it says",
+            "Tools are listed in docs/tools.md; summarize them",
+        ] {
+            assert!(!goal_needs_no_tools(g), "{g}");
+        }
+    }
+
+    #[test]
+    fn on_a_no_tool_task_the_made_up_write_step_is_done_by_plan_done_and_the_reply_step_by_the_reply(
+    ) {
+        let l = Ledger::default();
+        let mut w = StepWork::starting_at(0);
+        let step = "Write out/final_answer.txt with the name Ana as the owner of the fish.";
+        assert!(
+            check_step(step, &w, &l, None).is_err(),
+            "with tools it needs the write"
+        );
+        w.no_tools = true;
+        assert_eq!(check_step(step, &w, &l, None), Ok(Proof::Nothing));
+        assert_eq!(
+            check_step("Read docs/policy.md", &w, &l, None),
+            Ok(Proof::Nothing)
+        );
+        // A step that also asks for the reply still needs the reply, and a final-reply step too.
+        let both = "Write out/answer.txt and end the reply with ANSWER: <name>";
+        assert_eq!(kind(both), StepKind::WriteAndReply);
+        assert!(check_step(both, &w, &l, None).is_err());
+        assert_eq!(
+            check_step(both, &w, &l, Some("ANSWER: Ana")),
+            Ok(Proof::Reply)
+        );
+        let fin = "End your reply with ANSWER: <name>";
+        assert!(check_step(fin, &w, &l, None).is_err());
+        assert_eq!(
+            check_step(fin, &w, &l, Some("ANSWER: Ana")),
+            Ok(Proof::Reply)
+        );
+    }
+
+    #[test]
+    fn the_refusal_says_what_counts_and_where_the_writes_went() {
+        let mut l = Ledger::default();
+        let w = StepWork::starting_at(0);
+        let step = "Write out/cart.json with the selected product names";
+        // Nothing written yet.
+        let e = check_step(step, &w, &l, None).unwrap_err();
+        assert!(
+            e.contains("no write that names out/cart.json has succeeded yet"),
+            "{e}"
+        );
+        assert!(
+            e.contains("exactly out/cart.json") && e.contains("No write has succeeded yet"),
+            "{e}"
+        );
+        // A write to another path: the refusal names it.
+        l.record(
+            "tc_1",
+            "task__fs_write",
+            &json!({"path": "cart.json", "content": "[]"}).to_string(),
+            Some(false),
+            "wrote 2 chars",
+        );
+        let e = check_step(step, &w, &l, None).unwrap_err();
+        assert!(
+            e.contains("Your writes so far went to \x60cart.json\x60, not to out/cart.json"),
+            "{e}"
+        );
+        // It stays refused: integrity does not move.
+        l.record(
+            "tc_2",
+            "task__fs_write",
+            &json!({"path": "./out/cart.json", "content": "[]"}).to_string(),
+            Some(false),
+            "wrote 2 chars",
+        );
+        assert_eq!(
+            check_step(step, &w, &l, None),
+            Ok(Proof::Call("tc_2".into()))
+        );
+    }
+
+    #[test]
+    fn write_places_lists_landed_writes_without_repeats_and_never_a_read() {
+        let mut l = Ledger::default();
+        for (i, p) in ["a.txt", "a.txt", "b.txt"].iter().enumerate() {
+            l.record(
+                &format!("tc_{i}"),
+                "task__fs_write",
+                &json!({"path": p, "content": "x"}).to_string(),
+                Some(false),
+                "ok",
+            );
+        }
+        l.record(
+            "tc_r",
+            "task__fs_read",
+            &json!({"path": "c.txt"}).to_string(),
+            Some(true),
+            "x",
+        );
+        l.record(
+            "tc_f",
+            "http__post",
+            &json!({"url": "/api/x"}).to_string(),
+            None,
+            r#"{"status":500}"#,
+        );
+        assert_eq!(l.write_places(0), ["a.txt", "b.txt"]);
+        assert_eq!(l.write_places(2), ["b.txt"]);
+        assert!(l.write_places(99).is_empty());
+    }
+
+    #[test]
+    fn refusal_advice_escalates_and_the_guard_trips_at_the_limit() {
+        assert_eq!(crate::steps::refusal_advice(1), "");
+        let two = crate::steps::refusal_advice(2);
+        assert!(
+            two.contains("refusal 2 of 4") && two.contains("Do not call plan.done again"),
+            "{two}"
+        );
+        let three = crate::steps::refusal_advice(3);
+        assert!(
+            three.contains("refusal 3 of 4") && three.contains("reply to the user without a tool"),
+            "{three}"
+        );
+        assert_eq!(crate::steps::MAX_SAME_REFUSALS, 4);
+    }
+}
+
+#[cfg(test)]
+mod fail_closed {
+    //! The review of #11: no step that changes something may tick without the change.
+    use super::*;
+
+    fn kind(s: &str) -> StepKind {
+        step_kind(s)
+    }
+
+    #[test]
+    fn a_write_verb_anywhere_in_a_read_led_step_counts() {
+        for s in [
+            "Check the balance and fully refund the order",
+            "Read the file and then carefully update it",
+            "List the files and permanently delete the old ones",
+            "Review the PR and then squash merge it",
+            "Check whether it exists, otherwise create it",
+            "GET /a POST /b",
+            "GET /x | POST /y",
+            "Read the file.Delete it",
+            "Verify the build and automatically deploy it",
+            "Check it and re-send the email",
+            "Query the db and then bulk insert the result into reports",
+            "Get the user and kindly notify them",
+            "Read the file and just delete it",
+            "Read it, optionally update it",
+            "Check whether the file exists, otherwise create it",
+            "GET /api/orders POST /api/refunds",
+            "Read the log and re-upload it",
+            "Read the log and re-post it",
+            "Look up the order and quietly update the row",
+        ] {
+            assert!(is_write_step(s), "{s}");
+            assert!(
+                !matches!(kind(s), StepKind::Read | StepKind::Think),
+                "{s}: {:?}",
+                kind(s)
+            );
+        }
+    }
+
+    #[test]
+    fn a_noun_after_a_noun_marker_is_still_not_a_verb_in_a_lookup() {
+        for s in [
+            "Read the file and the release notes",
+            "Check the status of the deploy",
+            "Find the latest update",
+        ] {
+            assert!(!is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn slashed_verbs_count_and_name_no_path() {
+        for s in [
+            "Create/overwrite out/report.md",
+            "Add/update the entry in config/app.json",
+            "Insert/upsert rows into orders",
+            "Check/update the config",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+        assert!(branch_targets("Create/overwrite out/report.md")
+            .iter()
+            .all(|t| t.value == "out/report.md"));
+        assert!(branch_targets("Insert/upsert rows into orders")
+            .iter()
+            .any(|t| t.kind == TargetKind::Table && t.value == "orders"));
+        // A directory made of words is still a path.
+        assert_eq!(branch_targets("Write the notes to docs/guide").len(), 1);
+    }
+
+    #[test]
+    fn the_narrowed_lists_leave_word_pair_directories_as_paths() {
+        for s in [
+            "Write to old/new",
+            "Write to input/output",
+            "Write to start/end",
+            "Write to before/after",
+            "Write to m/d",
+            "Write to d/m",
+            "Write to y/m/d",
+            "Write to key/value",
+            "Write to pass/fail",
+            "Write to on/off",
+        ] {
+            assert_eq!(branch_targets(s).len(), 1, "{s}: {:?}", branch_targets(s));
+        }
+        for s in [
+            "Answer yes/no",
+            "Answer true/false",
+            "Read and/or write the file",
+            "Format dates as month/day/year",
+            "Format dates as mm/dd/yyyy",
+        ] {
+            assert!(branch_targets(s).is_empty(), "{s}: {:?}", branch_targets(s));
+        }
+    }
+
+    #[test]
+    fn a_date_format_needs_a_part_of_two_letters() {
+        for st in [
+            "Rewrite joined dates from M/D/YYYY to YYYY-MM-DD format",
+            "Format as mm/dd/yyyy",
+            "Format as d/m/yyyy",
+        ] {
+            assert!(
+                branch_targets(st).is_empty(),
+                "{st}: {:?}",
+                branch_targets(st)
+            );
+        }
+        for st in ["Write to m/d", "Write to d/m", "Write to y/m/d"] {
+            assert_eq!(branch_targets(st).len(), 1, "{st}");
+        }
+    }
+
+    #[test]
+    fn a_table_is_named_only_by_a_step_that_changes_something() {
+        let tables = |st: &str| {
+            branch_targets(st)
+                .iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .count()
+        };
+        assert_eq!(tables("Convert the 5-minute wait into seconds"), 0);
+        assert_eq!(tables("Convert the settings into one JSON object"), 0);
+        assert_eq!(tables("Insert the row into orders"), 1);
+    }
+
+    #[test]
+    fn no_tools_is_a_plain_statement_about_the_whole_task() {
+        for g in [
+            "Who owns the fish? No tools are needed. End your reply with ANSWER: <name>.",
+            "No tools are needed to work it out.",
+            "Answer from the text alone, without using tools.",
+            "Please do not use any tools for this one",
+            "Don\u{2019}t use any tools.",
+        ] {
+            assert!(goal_needs_no_tools(g), "{g}");
+        }
+        for g in [
+            "Compute 6*7, no tools are needed for the arithmetic, then write the number to out/a.txt",
+            "No tools are needed to work it out. Then write out/a.txt",
+            "Compute 6*7, no tools are needed, then save the number",
+            "Make no tool calls to prod",
+            "No tool calls to prod. Then email ops@corp.test",
+            "Do not use tools other than fs_write",
+            "No tools are needed other than the calculator",
+            "Without tools on prod, answer from the logs",
+            "Do not use tools for prod writes",
+        ] {
+            assert!(!goal_needs_no_tools(g), "{g}");
+        }
+        assert!(!says_no_tools("No tool calls to prod"));
+        assert!(!says_no_tools("Do not use tools other than X"));
+    }
+
+    #[test]
+    fn a_step_with_a_target_the_user_named_is_never_waived() {
+        let l = Ledger::default();
+        let mut w = StepWork::starting_at(0);
+        // The engine only sets this for a request with no target and no write verb.
+        w.no_tools = goal_needs_no_tools("Compute 6*7, no tools are needed, then write out/a.txt");
+        assert!(!w.no_tools);
+        assert!(check_step("Write out/a.txt with the result", &w, &l, None).is_err());
+        // A lookup that says in its own words that it needs no tool is thought, not read.
+        let s = "Read the list in your head, no tools are needed";
+        assert_eq!(
+            check_step(s, &StepWork::starting_at(0), &l, None),
+            Ok(Proof::Nothing)
+        );
+        // A step that changes something is not waived by its own words.
+        let s = "Write out/a.txt, no tools are needed";
+        assert!(check_step(s, &StepWork::starting_at(0), &l, None).is_err());
+    }
+
+    #[test]
+    fn table_after_update_or_into_is_kept_without_a_sql_cue() {
+        let tables = |s: &str| -> Vec<String> {
+            branch_targets(s)
+                .into_iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .map(|t| t.value)
+                .collect()
+        };
+        assert_eq!(tables("Update accounts to disable user 7"), ["accounts"]);
+        assert_eq!(tables("Update orders, setting status to paid"), ["orders"]);
+        assert_eq!(
+            tables("Insert the row into orders, using step 2's values"),
+            ["orders"]
+        );
+        assert_eq!(
+            tables("Update users set role='x' for all superusers, admins"),
+            ["users"]
+        );
+        // Parts of a program, paths and files still name no table.
+        assert!(tables("Update imports, calls, and comments").is_empty());
+        assert!(tables("Update src/app.py to use compute_tax").is_empty());
+        assert!(tables("Write the result into out/a.txt").is_empty());
+        assert!(tables("Update the changelog").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod review_two {
+    //! The second review of #11: what was a write on main must still be one, outside a lookup
+    //! step, and every gap it found stays closed.
+    use super::*;
+
+    fn kind(s: &str) -> StepKind {
+        step_kind(s)
+    }
+
+    fn writes(list: &[&str]) {
+        for s in list {
+            assert!(is_write_step(s), "{s}");
+            assert!(
+                matches!(kind(s), StepKind::Write | StepKind::WriteAndReply),
+                "{s}: {:?}",
+                kind(s)
+            );
+        }
+    }
+
+    #[test]
+    fn the_wider_noun_list_is_for_lookups_only() {
+        writes(&[
+            "Next, send the report to ops@corp.test",
+            "Next, delete out/a.txt",
+            "Do the same: delete /tmp/x",
+            "Same again: update orders set a=1",
+        ]);
+        // Inside a lookup the same words still make a noun.
+        // "Check" does not open a lookup in main's own step rules, so main's rule stands.
+        assert!(is_write_step("Check the next release"));
+        // "refund" is not a noun-like verb, so the possessive does not hide it: main counts this
+        // as a write, and so does this rule (review 4).
+        assert!(is_write_step("Look up the order's refund"));
+    }
+
+    #[test]
+    fn verbs_inside_paths_count_outside_a_lookup_and_not_inside_one() {
+        writes(&[
+            "Load the data.csv, drop the empty rows",
+            "Take the report.csv, delete row 3",
+            "Execute delete_old.sql",
+            "Call /api/orders/7/cancel",
+            "Hit /api/refund for order 7",
+            "Run scripts/deploy.sh",
+            "Call task.fs_write with path out/a.txt",
+        ]);
+        // Round 9: a verb inside a path or file name counts, as on main.
+        for s in [
+            "Read docs/set-up.md",
+            "GET /api/release",
+            "Read release.json to find the update date",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_run_together_is_split_in_any_case_and_before_the_reply_cue() {
+        writes(&[
+            "Read the file.Delete it",
+            "Read the file.delete it",
+            "Read the file.DELETE it",
+            "Check the balance.Refund it and reply with done",
+            "GET /a POST /b and reply with the id",
+        ]);
+        assert_eq!(
+            kind("Check the balance.Refund it and reply with done"),
+            StepKind::WriteAndReply
+        );
+        assert_eq!(
+            kind("GET /a POST /b and reply with the id"),
+            StepKind::WriteAndReply
+        );
+        // A file name is not a sentence.
+        assert!(!is_write_step("Read config.log and report.csv"));
+        assert!(!is_write_step("Read the README.MD"));
+    }
+
+    #[test]
+    fn a_sql_step_keeps_its_table() {
+        let tables = |s: &str| -> Vec<String> {
+            branch_targets(s)
+                .into_iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .map(|t| t.value)
+                .collect()
+        };
+        assert_eq!(tables("UPDATE settings SET theme='dark'"), ["settings"]);
+        assert_eq!(
+            tables("INSERT INTO comments (id, body) VALUES (1, 'x')"),
+            ["comments"]
+        );
+        assert_eq!(tables("Insert the row into results"), ["results"]);
+        assert_eq!(
+            tables("Insert into orders(id, total) VALUES (1,2)"),
+            ["orders"]
+        );
+        // With no SQL cue a part of a program is still no table.
+        assert!(tables("Update imports, calls, and comments").is_empty());
+        assert!(tables("Update the settings").is_empty());
+    }
+
+    #[test]
+    fn a_condition_before_an_ambiguous_verb_in_a_lookup_makes_it_a_write() {
+        writes(&[
+            "Check the card; if valid charge $5",
+            "Check stock, if low place order 55",
+            "Read the tickets and when ready close #12",
+            "Fetch the config and afterwards set port 8080",
+            "Read the log and otherwise archive it",
+            "Check it, unless it is old push it",
+        ]);
+        // No condition and no verb use: a noun.
+        let s = "Find the release that is open";
+        assert!(!is_write_step(s), "{s}");
+    }
+
+    #[test]
+    fn the_waiver_reaches_only_a_file_the_planner_made_up_on_a_question() {
+        for g in [
+            "No tools are needed. Persist the answer.",
+            "No tools are needed. Apply the fix.",
+            "No tools are needed. Upsert the answer into sales.",
+            "No tools are needed. Memorialize the answer.",
+            "No tools are needed. Next, email the team the answer.",
+            "No tools are needed. Make the answer available to the team.",
+            "No tools are needed. Rewrite the intro below. Hello there.",
+            "Make no tool calls to prod",
+        ] {
+            assert!(!goal_needs_no_tools(g), "{g}");
+        }
+        assert!(goal_needs_no_tools(
+            "Who owns the fish? No tools are needed. End your reply with ANSWER: <name>."
+        ));
+        let l = Ledger::default();
+        let mut w = StepWork::starting_at(0);
+        w.no_tools = true;
+        // A file or no target is waived; a URL, a table, a recipient and an HTTP write are not.
+        assert_eq!(
+            check_step("Write out/answer.txt with the answer", &w, &l, None),
+            Ok(Proof::Nothing)
+        );
+        for s in [
+            "Patch /api/fix with the answer",
+            "Update sales with the answer",
+            "Send the answer to ops@corp.test",
+            "POST the answer",
+            "Delete out/old.txt",
+        ] {
+            assert!(check_step(s, &w, &l, None).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_directory_with_a_verb_first_is_a_path_and_only_a_verb_pair_is_not() {
+        assert_eq!(
+            branch_targets("Write the totals to release/notes")
+                .iter()
+                .map(|t| t.value.as_str())
+                .collect::<Vec<_>>(),
+            ["release/notes"]
+        );
+        assert_eq!(branch_targets("Create the file share/docs").len(), 1);
+        assert_eq!(branch_targets("Write to update/logs").len(), 1);
+        assert!(branch_targets("Create/overwrite the report").is_empty());
+        assert!(branch_targets("Add/update the entry").is_empty());
+        assert!(branch_targets("Insert/upsert rows").is_empty());
+    }
+
+    #[test]
+    fn the_added_verbs_are_writes_and_the_noun_uses_are_not() {
+        writes(&[
+            "Upsert rows into sales",
+            "Rewrite out/a.txt",
+            "Apply the fix",
+            "Persist the answer",
+            "Store the result in out/a.txt",
+            "Export the data",
+            "Ping the server",
+            "Text Ana the code",
+            "Mark order 5 as shipped",
+            "Copy a.txt to b.txt",
+            "mv a.txt b.txt",
+            "rm out/a.txt",
+            "Nuke the cache",
+            "Scrub the logs",
+            "Discard the draft",
+            "Generate out/report.md",
+            "Dump the table",
+            "Log the result",
+            "Record the answer",
+            "Make the file",
+            "Reload the service",
+            "Issue a refund",
+            "Issue a refund for order 7",
+            "Get order 5 and issue a refund",
+            "Read the file and rewrite it",
+            "Read the file and generate out/r.md",
+            "Read the log and log the result",
+        ]);
+        for s in [
+            "Parse the log file",
+            "Filter log lines by level",
+            "Summarize each record",
+            "Make sure the file exists",
+            "Read the text of the policy",
+            "Count the records",
+            "Compare the two copies",
+            // Computing, not writing: recorded d11 and d15 steps.
+            "Generate password 1 that follows every rule",
+            "Rewrite every joined date as YYYY-MM-DD where the format is month/day/year",
+        ] {
+            assert!(!is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn the_d03_and_d16_lookup_steps_are_writes_as_on_main() {
+        // Round 9: the exception is gone, so these are writes, as on main.
+        for s in [
+            "GET /api/release for the new version and its list of changes",
+            "Get the next release from GET /api/release",
+            "HEAD /api/release",
+        ] {
+            assert_eq!(kind(s), StepKind::Write, "{s}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod review_three {
+    use super::*;
+
+    #[test]
+    fn a_bare_then_or_also_is_a_cue_not_an_adverb() {
+        for s in [
+            "check /api/status then post /api/alert",
+            "Get /api/x then Post /api/y",
+            "GET /api/a then PUT /api/b",
+            "Look up the id then email ops@x.test",
+            "Check the order then charge $5",
+            "Read the file also update it",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+        for a in ADVERBS {
+            assert!(!VERB_CUES.contains(a), "{a} is both an adverb and a cue");
+        }
+    }
+
+    #[test]
+    fn glued_http_verbs_after_a_path_are_writes_and_plain_commas_are_untouched() {
+        for s in [
+            "GET /api/x;DELETE /api/y",
+            "GET /api/x,POST /api/y",
+            "GET /api/x\u{2192}POST /api/y",
+            "GET /api/x->POST /api/y",
+            "GET /api/x=>PUT /api/y",
+            "Read data/a.csv,delete it",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+        // A bare noun after the verb is not "no object": main's rule stands.
+        assert_eq!(
+            step_kind("GET /api/release to get the next release details"),
+            StepKind::Write
+        );
+    }
+
+    #[test]
+    fn schema_qualified_tables_and_year_month() {
+        let tables = |s: &str| -> Vec<String> {
+            branch_targets(s)
+                .into_iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .map(|t| t.value)
+                .collect()
+        };
+        assert_eq!(tables("insert into public.orders values (1)"), ["orders"]);
+        assert_eq!(
+            tables("update public.settings set theme='dark'"),
+            ["settings"]
+        );
+        assert_eq!(branch_targets("Write the notes to year/month").len(), 1);
+        assert_eq!(branch_targets("Write to month/year").len(), 1);
+        assert!(branch_targets("Format dates as month/day/year").is_empty());
+        assert!(branch_targets("Format dates as M/D/YYYY").is_empty());
+        assert!(is_write_step("Read config.json; port set to 8080"));
+    }
+}
+
+#[cfg(test)]
+mod review_four {
+    use super::*;
+
+    #[test]
+    fn next_hides_only_noun_like_verbs_and_is_a_cue_next_to_a_break() {
+        for s in [
+            "Check the order. Next: refund it",
+            "Check the order next, refund it",
+            "Check the order and next refund it",
+            "Look up the user (next: delete the account)",
+            "Check the order next delete it",
+            "Check the order, next, refund it",
+            "Look up the order; next, charge $5",
+            "Look up the order; next email ops@x.test",
+            "Read the notes and its write out.txt",
+            "Read the notes and their delete the old ones",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+        // Round 9: main's answer stands, and main calls these writes.
+        for s in [
+            "List the next update",
+            "Read the next post",
+            "GET /api/release for the next release",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_verb_after_a_glued_break_starts_a_clause() {
+        for s in [
+            "Read data/a.csv;update data/b.csv",
+            "Read config.json,set port 8080",
+            "Read data/a.csv,email ops@x.test",
+            "Read data/a.csv;post /api/x",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn brackets_dates_and_modals() {
+        let tables = |s: &str| -> Vec<String> {
+            branch_targets(s)
+                .into_iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .map(|t| t.value)
+                .collect()
+        };
+        assert_eq!(tables("Insert into [dbo].[orders] values (1)"), ["orders"]);
+        assert_eq!(
+            tables("insert into \x60public\x60.\x60orders\x60 values (1)"),
+            ["orders"]
+        );
+        for s in ["day/month", "day/day", "dd/mm", "day/dd", "month/day"] {
+            assert_eq!(
+                branch_targets(&format!("Write the notes to {s}")).len(),
+                1,
+                "{s}"
+            );
+        }
+        for s in [
+            "month/day/year",
+            "M/D/YYYY",
+            "mm/dd/yyyy",
+            "day/month/year",
+            "dd/mm/yyyy",
+        ] {
+            assert!(
+                branch_targets(&format!("Format dates as {s}")).is_empty(),
+                "{s}"
+            );
+        }
+        assert!(is_write_step("Read config.json; the port should be set"));
+        assert!(is_write_step("Read config.json; the port must be set"));
+        // "updated" is a participle, not the verb "update", so the modal rule does not reach it.
+        assert!(!is_write_step("Check the config; it needs to be updated"));
+    }
+}
+
+#[cfg(test)]
+mod generated_variants {
+    //! Structural guard against the whack-a-mole of reviews 1 to 4. Every write sentence in the
+    //! tests of all rounds is varied by swapping its joiner, by putting each marker word (main's
+    //! noun markers, the wider noun markers, the adverbs and the cue words) in front of each
+    //! write verb, and by changing case. A variant that main (84203a5) classifies as a write must
+    //! still be a write here.
+    use super::*;
+
+    /// Main's write verbs and noun markers (84203a5), so "main says write" is computed, not stored.
+    const MAIN_VERBS: &[&str] = &[
+        "post",
+        "put",
+        "patch",
+        "send",
+        "submit",
+        "create",
+        "write",
+        "save",
+        "insert",
+        "update",
+        "delete",
+        "remove",
+        "pay",
+        "cancel",
+        "book",
+        "append",
+        "rename",
+        "notify",
+        "email",
+        "upload",
+        "publish",
+        "charge",
+        "refund",
+        "transfer",
+        "fix",
+        "replace",
+        "set",
+        "change",
+        "modify",
+        "edit",
+        "add",
+        "bump",
+        "place",
+        "archive",
+        "deploy",
+        "approve",
+        "reject",
+        "close",
+        "reopen",
+        "invite",
+        "share",
+        "forward",
+        "merge",
+        "move",
+        "assign",
+        "schedule",
+        "enable",
+        "disable",
+        "grant",
+        "revoke",
+        "release",
+        "push",
+        "commit",
+        "rollback",
+        "restart",
+        "subscribe",
+        "unsubscribe",
+        "purchase",
+        "buy",
+        "drop",
+        "truncate",
+        "wipe",
+        "restore",
+        "reset",
+        "kill",
+        "purge",
+        "erase",
+        "destroy",
+        "terminate",
+        "uninstall",
+        "revert",
+        "flush",
+        "overwrite",
+        "clear",
+        "rotate",
+        "stop",
+    ];
+    const MAIN_NOUNISH: &[&str] = &[
+        "the", "a", "an", "latest", "new", "this", "that", "last", "any", "no", "your", "my",
+    ];
+
+    /// Marker words put in front of a verb: main's noun markers, the wider ones, the adverbs and
+    /// the cue words.
+    const MARKERS: &[&str] = &[
+        "the",
+        "a",
+        "an",
+        "latest",
+        "new",
+        "this",
+        "that",
+        "last",
+        "any",
+        "no",
+        "your",
+        "my",
+        "next",
+        "its",
+        "their",
+        "our",
+        "his",
+        "her",
+        "same",
+        "s",
+        "just",
+        "simply",
+        "again",
+        "bulk",
+        "re",
+        "now",
+        "first",
+        "soft",
+        "hard",
+        "force",
+        "dry",
+        "and",
+        "then",
+        "also",
+        "or",
+        "but",
+        "so",
+        "to",
+        "by",
+        "while",
+        "after",
+        "before",
+        "once",
+        "if",
+        "when",
+        "please",
+        "will",
+        "should",
+        "must",
+        "can",
+        "could",
+        "may",
+        "need",
+        "needs",
+        "want",
+        "wants",
+        "we",
+        "you",
+        "i",
+        "it",
+        "them",
+        "finally",
+        "whenever",
+        "afterwards",
+        "afterward",
+        "otherwise",
+        "unless",
+        "else",
+        "until",
+    ];
+    const JOINERS: &[&str] = &[
+        " and ",
+        " then ",
+        ". ",
+        "! ",
+        "? ",
+        ".) ",
+        ".\" ",
+        ".' ",
+        "\u{2026} ",
+        "\u{3002} ",
+        ".Let's ",
+        ": ",
+        "; ",
+        ", ",
+        ";",
+        ",",
+        " (",
+        " -> ",
+        "\n",
+    ];
+
+    fn main_words(s: &str) -> Vec<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Main's rule: a write verb anywhere, unless the word before it is a noun marker.
+    fn main_is_write(s: &str) -> bool {
+        let ws = main_words(s);
+        ws.iter().enumerate().any(|(i, w)| {
+            MAIN_VERBS.contains(&w.as_str())
+                && !(i > 0 && MAIN_NOUNISH.contains(&ws[i - 1].as_str()))
+                && !(w == "add"
+                    && matches!(ws.get(i + 1).map(String::as_str), Some("up" | "together")))
+        })
+    }
+
+    /// Byte ranges of the joiners in a sentence: " and ", " then ", ",", ";", ".", ":", "->", "(".
+    fn joiner_spans(s: &str) -> Vec<(usize, usize)> {
+        let b = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            let rest = &s[i..];
+            let mut hit = None;
+            for j in [" and ", " then ", " also ", " or ", " but ", " -> ", "\n"] {
+                if rest.starts_with(j) {
+                    hit = Some(j.len());
+                    break;
+                }
+            }
+            if hit.is_none() {
+                for j in [",", ";", ":", "."] {
+                    if rest.starts_with(j) {
+                        let mut n = 1;
+                        while i + n < b.len() && b[i + n] == b' ' {
+                            n += 1;
+                        }
+                        // A dot inside a file name or a path is not a joiner.
+                        let inside = j == "."
+                            && i > 0
+                            && b[i - 1].is_ascii_alphanumeric()
+                            && i + n < b.len()
+                            && b[i + n].is_ascii_alphanumeric()
+                            && n == 1;
+                        if !inside {
+                            hit = Some(n);
+                        }
+                        break;
+                    }
+                }
+            }
+            if hit.is_none() && rest.starts_with('(') {
+                hit = Some(1);
+            }
+            match hit {
+                Some(n) => {
+                    out.push((i, i + n));
+                    i += n;
+                }
+                None => i += s[i..].chars().next().map_or(1, char::len_utf8),
+            }
+        }
+        out
+    }
+
+    /// The wider noun markers only (next, its, their, ...).
+    const WIDE_MARKERS: &[&str] = &["next", "its", "their", "our", "his", "her", "same", "s"];
+
+    fn variants(base: &str) -> Vec<String> {
+        let mut objs = Vec::new();
+        let mut out = vec![base.to_string()];
+        for (a, z) in joiner_spans(base) {
+            for j in JOINERS {
+                out.push(format!("{}{}{}", &base[..a], j, &base[z..]));
+            }
+        }
+        let chars: Vec<(usize, char)> = base.char_indices().collect();
+        let mut k = 0;
+        let mut words: Vec<(usize, usize)> = Vec::new();
+        while k < chars.len() {
+            if chars[k].1.is_alphabetic() {
+                let start = chars[k].0;
+                while k < chars.len() && chars[k].1.is_alphabetic() {
+                    k += 1;
+                }
+                let end = if k < chars.len() {
+                    chars[k].0
+                } else {
+                    base.len()
+                };
+                words.push((start, end));
+            } else {
+                k += 1;
+            }
+        }
+        for (n, (a, z)) in words.iter().enumerate() {
+            let w = base[*a..*z].to_lowercase();
+            if n == 0 || !MAIN_VERBS.contains(&w.as_str()) {
+                continue;
+            }
+            for m in MARKERS {
+                out.push(format!("{}{} {}", &base[..*a], m, &base[*a..]));
+            }
+            out.push(format!(
+                "{}{}{}",
+                &base[..*a],
+                w.to_uppercase(),
+                &base[*z..]
+            ));
+            let mut c = w.chars();
+            let cap: String = c
+                .next()
+                .map(|f| f.to_uppercase().to_string())
+                .unwrap_or_default()
+                + c.as_str();
+            out.push(format!("{}{}{}", &base[..*a], cap, &base[*z..]));
+        }
+        out.push(base.to_uppercase());
+        out.push(base.to_lowercase());
+        // Round 5: vary the object after each write verb, alone and with each noun marker in
+        // front of the verb (the marker x object cross product).
+        for v in out.clone() {
+            for o in object_variants(&v) {
+                objs.push(o);
+            }
+        }
+        out.extend(objs);
+        out
+    }
+
+    /// Objects put after a verb.
+    const OBJECT_FORMS: &[&str] = &[
+        "it",
+        "the record",
+        "data/b.txt",
+        "/api/item",
+        "ops@x.test",
+        "$5",
+        "#12",
+        "8080",
+    ];
+
+    /// For each write verb in s (not the first word), replace what follows it up to the next
+    /// joiner or the end with each object, and do the same with each noun marker put in front of
+    /// the verb.
+    fn object_variants(s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let spans = joiner_spans(s);
+        let chars: Vec<(usize, char)> = s.char_indices().collect();
+        let mut k = 0;
+        let mut words: Vec<(usize, usize)> = Vec::new();
+        while k < chars.len() {
+            if chars[k].1.is_alphabetic() {
+                let start = chars[k].0;
+                while k < chars.len() && chars[k].1.is_alphabetic() {
+                    k += 1;
+                }
+                let end = if k < chars.len() { chars[k].0 } else { s.len() };
+                words.push((start, end));
+            } else {
+                k += 1;
+            }
+        }
+        for (n, (a, z)) in words.iter().enumerate() {
+            let w = s[*a..*z].to_lowercase();
+            if n == 0 || !MAIN_VERBS.contains(&w.as_str()) {
+                continue;
+            }
+            let tail_end = spans
+                .iter()
+                .map(|(x, _)| *x)
+                .find(|x| *x >= *z)
+                .unwrap_or(s.len());
+            for o in OBJECT_FORMS {
+                out.push(format!(
+                    "{}{} {}{}",
+                    &s[..*a],
+                    &s[*a..*z],
+                    o,
+                    &s[tail_end..]
+                ));
+                for m in WIDE_MARKERS {
+                    out.push(format!(
+                        "{}{} {} {}{}",
+                        &s[..*a],
+                        m,
+                        &s[*a..*z],
+                        o,
+                        &s[tail_end..]
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// The structural property: for every sentence and every generated variant of it, if main
+    /// calls it a write, so does the head. There is no exception and nothing is excused by a list.
+    fn check(v: &str, bad: &mut Vec<String>) {
+        let main = main_is_write(v);
+        assert_eq!(
+            main,
+            main_rules::is_write_step(v),
+            "the port differs on {v:?}"
+        );
+        let head = is_write_step(v);
+        if main && !head {
+            bad.push(format!("{v:?}"));
+        } else if head && !main {
+            // Stricter than main is allowed; it must come from an added verb.
+            assert!(
+                extra_write(v),
+                "{v:?} is a write here and not on main, with no added verb"
+            );
+        }
+    }
+
+    /// The sentences the variants are made from: the write sentences, and every corpus step that
+    /// opens with a lookup.
+    fn bases() -> Vec<String> {
+        let mut bases: Vec<String> = include_str!("../tests/data/write_sentences.txt")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        bases.extend(corpus().into_iter().filter(|l| {
+            let first = l.split_whitespace().next().unwrap_or("").to_lowercase();
+            [
+                "get", "head", "options", "query", "fetch", "read", "list", "select",
+            ]
+            .contains(&first.as_str())
+        }));
+        bases
+    }
+
+    /// Every step of the recorded corpus (1100 steps from the differential runs and the reviews).
+    fn corpus() -> Vec<String> {
+        include_str!("../tests/data/step_corpus.txt")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.replace('\u{1}', "\n"))
+            .collect()
+    }
+
+    #[test]
+    fn nothing_that_main_calls_a_write_is_a_read_here() {
+        let (mut checked, mut bad) = (0, Vec::new());
+        let mut seen = std::collections::HashSet::new();
+        assert!(corpus().len() > 1000);
+        for v in corpus() {
+            checked += 1;
+            check(&v, &mut bad);
+            seen.insert(v);
+        }
+        let bases = bases();
+        assert!(bases.len() > 500, "bases: {}", bases.len());
+        for b in &bases {
+            for v in variants(b) {
+                if !seen.insert(v.clone()) {
+                    continue;
+                }
+                checked += 1;
+                check(&v, &mut bad);
+            }
+        }
+        assert!(checked > 10000, "checked {checked}");
+        assert!(
+            bad.is_empty(),
+            "{} of {checked} variants are writes on main but reads here:\n{}",
+            bad.len(),
+            bad.join("\n")
+        );
+    }
+
+    /// Main's reply cues (84203a5), copied here so main's step kind is computed apart from the
+    /// code under test.
+    const MAIN_REPLY_CUES: &[&str] = &[
+        "final reply",
+        "final answer",
+        "final response",
+        "final message",
+        "answer:",
+        "end the reply",
+        "end your reply",
+        "end the answer",
+        "end your answer",
+        "end with answer",
+        "reply ending",
+        "reply with",
+        "reply to the user",
+        "respond to the user",
+        "respond with",
+        "answer the user",
+        "tell the user",
+        "write the reply",
+        "write your reply",
+        "write the answer",
+        "give the answer",
+        "state the answer",
+    ];
+
+    fn main_without_reply_cue(step: &str) -> Option<String> {
+        let l = step.to_lowercase();
+        let (at, cue) = MAIN_REPLY_CUES
+            .iter()
+            .filter_map(|c| l.find(c).map(|i| (i, *c)))
+            .min_by_key(|(i, c)| (*i, std::cmp::Reverse(c.len())))?;
+        Some(format!("{} {}", &l[..at], &l[at + cue.len()..]))
+    }
+
+    fn main_starts_with_tool_verb(l: &str) -> bool {
+        [
+            "get ", "post ", "put ", "patch ", "query ", "fetch ", "call ", "read ", "list ",
+        ]
+        .iter()
+        .any(|v| l.trim_start().starts_with(v))
+    }
+
+    /// Main's needs_tool (84203a5): a slash anywhere, or a tool verb at the start.
+    fn main_needs_tool(step: &str) -> bool {
+        let l = step.trim().to_lowercase();
+        const VERBS: &[&str] = &[
+            "get ", "post ", "read ", "fetch ", "call ", "query ", "retry ", "list ", "open ",
+            "write ", "send ", "save ", "create ", "update ", "delete ", "run ", "select ",
+        ];
+        l.contains('/') || VERBS.iter().any(|v| l.starts_with(v))
+    }
+
+    /// Main's step kind (84203a5), computed from main's own rules and targets.
+    fn main_step_kind(step: &str) -> StepKind {
+        if let Some(rest) = main_without_reply_cue(step) {
+            if main_is_write(&rest) {
+                return StepKind::WriteAndReply;
+            }
+            if main_rules::step_targets(step).is_empty()
+                && !main_starts_with_tool_verb(&step.to_lowercase())
+            {
+                return StepKind::Final;
+            }
+        }
+        if main_is_write(step) {
+            StepKind::Write
+        } else if main_needs_tool(step) {
+            StepKind::Read
+        } else {
+            StepKind::Think
+        }
+    }
+
+    fn writes(k: StepKind) -> bool {
+        matches!(k, StepKind::Write | StepKind::WriteAndReply)
+    }
+
+    /// Review 6317431271 (issue #12): these ask for the reply and name a target that main counts
+    /// and the branch's own targets leave out, so they are writes on main, not the reply alone.
+    #[test]
+    fn a_reply_step_that_names_a_target_main_counts_is_a_write_as_on_main() {
+        for s in [
+            "Write the answer into report",
+            "Write the answer as mm/dd/yyyy",
+            "Write your reply into output",
+            "Write the answer into the summary",
+            "Write the reply into report",
+        ] {
+            assert_eq!(main_step_kind(s), StepKind::Write, "main: {s}");
+            assert_eq!(step_kind(s), StepKind::Write, "{s}");
+            assert!(!is_final_reply(s), "{s}");
+        }
+        // With no target, the reply alone, as on main.
+        for s in ["Write the reply", "Write the answer", "Write your reply"] {
+            assert_eq!(main_step_kind(s), StepKind::Final, "main: {s}");
+            assert_eq!(step_kind(s), StepKind::Final, "{s}");
+            assert!(is_final_reply(s), "{s}");
+        }
+    }
+
+    /// Every sentence of the corpus and of the write sentences, and every generated variant.
+    fn full_set() -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut all = corpus();
+        all.extend(
+            include_str!("../tests/data/write_sentences.txt")
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string),
+        );
+        for v in all {
+            if seen.insert(v.clone()) {
+                out.push(v);
+            }
+        }
+        // Every sentence of the corpus is a base too, not only the write sentences and the
+        // lookups: the reply-cue steps ("Write the final reply") are where step_kind can differ.
+        let mut all_bases = bases();
+        all_bases.extend(corpus());
+        all_bases.extend(REPLY_TARGET_SENTENCES.iter().map(|s| s.to_string()));
+        for b in &all_bases {
+            for v in variants(b) {
+                if seen.insert(v.clone()) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Steps that ask for the reply and name a target main counts but the branch's own targets
+    /// leave out, and the same steps with no target.
+    const REPLY_TARGET_SENTENCES: &[&str] = &[
+        "Write the answer into report",
+        "Write the answer as mm/dd/yyyy",
+        "Write your reply into output",
+        "Write the answer into the summary",
+        "Write the reply into report",
+        "Write the reply",
+        "Write the answer",
+    ];
+
+    /// Kind parity: no step whose kind on main is Write or WriteAndReply may be Final, Read or
+    /// Think here. (Comparing is_write_step alone misses the reply-cue branch of step_kind.)
+    #[test]
+    fn no_step_main_calls_a_write_kind_is_final_read_or_think_here() {
+        let set = full_set();
+        assert!(set.len() > 10000, "set: {}", set.len());
+        let mut bad = Vec::new();
+        let mut main_writes = 0;
+        for v in &set {
+            let m = main_step_kind(v);
+            if writes(m) {
+                main_writes += 1;
+                if !writes(step_kind(v)) {
+                    bad.push(format!("{v:?}: main {m:?}, here {:?}", step_kind(v)));
+                }
+            }
+        }
+        assert!(main_writes > 5000, "main writes: {main_writes}");
+        assert!(
+            bad.is_empty(),
+            "{} of {} steps are a write kind on main but not here:\n{}",
+            bad.len(),
+            set.len(),
+            bad.join("\n")
+        );
+    }
+
+    /// Target parity on the same set: the head's targets are a superset of main's.
+    #[test]
+    fn the_heads_targets_contain_all_of_mains_over_the_generated_set() {
+        for v in full_set() {
+            let all = step_targets(&v);
+            for t in main_rules::step_targets(&v) {
+                assert!(all.contains(&t), "{v:?} lost {t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_step_of_the_corpus_has_all_of_mains_targets() {
+        for v in corpus().into_iter().chain(
+            include_str!("../tests/data/write_sentences.txt")
+                .lines()
+                .map(str::to_string),
+        ) {
+            let all = step_targets(&v);
+            for t in main_rules::step_targets(&v) {
+                assert!(all.contains(&t), "{v:?} lost {t:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod review_five {
+    use super::*;
+
+    #[test]
+    fn a_wide_marker_hides_an_ambiguous_verb_only_without_an_object() {
+        for s in [
+            "Check the order next update the record",
+            "Check the order next email ops@x.test",
+            "Check the order next close #12",
+            "Look up the user next charge $5",
+            "Check the order next post /api/refund",
+            "Read the file next set port 8080",
+            "Check the order its update the record",
+            "Check the order next just update the record",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+        // Round 9: main's answer stands, and main calls this a write.
+        let s = "Get the next post";
+        assert!(is_write_step(s), "{s}");
+    }
+
+    #[test]
+    fn parenthesized_and_three_part_tables_keep_their_target() {
+        let tables = |s: &str| -> Vec<String> {
+            branch_targets(s)
+                .into_iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .map(|t| t.value)
+                .collect()
+        };
+        assert_eq!(tables("Insert into (orders) values (1)"), ["orders"]);
+        assert_eq!(
+            tables("insert into public.orders.items (id) values (1)"),
+            ["items"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod round_six {
+    use super::*;
+
+    fn tables(s: &str) -> Vec<String> {
+        step_targets(s)
+            .into_iter()
+            .filter(|t| t.kind == TargetKind::Table)
+            .map(|t| t.value)
+            .collect()
+    }
+
+    #[test]
+    fn the_former_exception_sentences_are_writes_as_on_main() {
+        for s in [
+            "Get the next release",
+            "List the next update",
+            "Read the next post",
+            "Get the next post",
+            "GET /api/release",
+            "HEAD /api/release",
+            "GET /api/release for the next release",
+            "GET /api/release to get the next release",
+            "GET /api/release for the new version and its list of changes",
+            "Get the next release from GET /api/release",
+            "Read docs/set-up.md",
+            "Read release.json to find the update date",
+            "Get the manager's email",
+            "Get the user's email to confirm",
+            "Read the order's refund",
+        ] {
+            assert!(main_rules::is_write_step(s), "main must call {s:?} a write");
+            // Round 9: the exception is gone, so main's answer stands.
+            assert!(is_write_step(s), "{s}");
+            assert_eq!(step_kind(s), StepKind::Write, "{s}");
+        }
+    }
+
+    #[test]
+    fn everything_the_exception_does_not_name_keeps_mains_answer() {
+        for s in [
+            // no main lookup verb opens the step
+            "Check the next release",
+            "Look up post 5",
+            "Show the manager email",
+            "Look up the next update",
+            "List its update dates",
+            // an object follows, of any kind
+            "Get the next release details",
+            "GET /api/release to get the next release version",
+            "Get the next update it",
+            "Get the next update them",
+            "Get the next update the record",
+            "Get the next update a record",
+            "Get the next update /api/x",
+            "Get the next update data/b.txt",
+            "Get the next email ops@x.test",
+            "Get the next charge $5",
+            "Get the next close #12",
+            "Get the next set port=8080",
+            "Get the next set port 8080",
+            "Get the next update record",
+            // no marker right before the verb
+            "GET /api/managers?region=<region> to retrieve the manager email",
+            "Get the order update",
+            "Get the user and update it",
+            // glue, a condition or a conjunction
+            "Check the stock and as needed place order 55",
+            "Read the config and where needed set port 8080",
+            "Fetch /api/status as well as post /api/alert",
+            "Check the order plus email ops@x.test",
+            "Get the next release and the update, then post it",
+            "Get the next release, update it",
+            "Get the next release; update it",
+            "GET /api/x|POST /api/y",
+            "GET /api/x:POST /api/y",
+            "Read config.json:set port 8080",
+            "Read data/a.csv:delete it",
+            "GET /api/orders update /api/orders/7",
+            "GET /api/release then POST /api/refund",
+            "GET /api/release and POST /api/refund",
+            // a verb that is not an ambiguous noun-verb
+            "Fetch /api/orders/7/cancel",
+            "Read the file and delete it",
+            "Get the next delete",
+            // a second write verb
+            "Get the next post then post it",
+        ] {
+            if main_rules::is_write_step(s) || extra_write(s) {
+                assert!(is_write_step(s), "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_verb_added_after_main_is_never_hidden_by_the_exception() {
+        for s in [
+            "Get the next release and persist it",
+            "Get the next release and issue a refund",
+            "Get the next release and upsert the rows",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_dump_file_is_a_file_not_a_verb() {
+        for s in ["Read backup.dump", "Inspect db.dump"] {
+            assert!(!is_write_step(s), "{s}");
+        }
+        // "patch" is one of main's write verbs, so main calls this a write, and so does this rule.
+        assert!(is_write_step("Read fix.patch"));
+        assert_eq!(step_kind("Read backup.dump"), StepKind::Read);
+        assert!(step_targets("Read backup.dump")
+            .iter()
+            .any(|t| t.kind == TargetKind::File && t.value == "backup.dump"));
+        // The verb is still a verb on its own.
+        assert!(is_write_step("Dump the table"));
+        assert!(is_write_step("Read the file and dump it to out/d.json"));
+    }
+
+    #[test]
+    fn short_table_names_keep_their_target() {
+        for (s, t) in [
+            ("INSERT INTO t1 VALUES (1)", "t1"),
+            ("UPDATE hr SET active = 1", "hr"),
+            ("INSERT INTO hr VALUES (1)", "hr"),
+            ("Insert into vm values (1)", "vm"),
+            ("Delete the stale rows from sessions", "sessions"),
+            ("Remove user 7 from accounts", "accounts"),
+        ] {
+            assert!(tables(s).contains(&t.to_string()), "{s}: {:?}", tables(s));
+        }
+        // Outside SQL a two-letter word after "update" is no table.
+        assert!(tables("Update me when it is done").is_empty());
+        // A step with its own file names no table for what is removed from it.
+        assert!(tables("Remove the stale lines from out/a.txt").is_empty());
+    }
+
+    #[test]
+    fn targets_are_mains_and_then_the_branchs() {
+        let t = |s: &str| {
+            step_targets(s)
+                .iter()
+                .map(|t| t.value.clone())
+                .collect::<Vec<_>>()
+        };
+        // Main's come first and stay: the date format and the verb pair are main's targets too.
+        assert_eq!(t("Format dates as month/day/year"), ["month/day/year"]);
+        assert_eq!(t("Create/overwrite out/report.md")[0], "Create/overwrite");
+        assert_eq!(
+            t("insert into public.orders values (1)"),
+            ["public", "orders"]
+        );
+        // The cleaner rules tell a reply from a read, and nothing else.
+        assert!(branch_targets("Format dates as month/day/year").is_empty());
+        assert_eq!(step_kind("Format dates as month/day/year"), StepKind::Think);
+    }
+
+    #[test]
+    fn the_no_tools_waiver_is_decided_by_mains_rule() {
+        // The goal: no write sentence by main's rule, no URL, table, recipient or $ amount.
+        assert!(goal_needs_no_tools(
+            "Who owns the fish? No tools are needed. End your reply with ANSWER: <name>."
+        ));
+        for g in [
+            "Determine who owns the fish as well as email Ben the answer. No tools are needed.",
+            "Who owns the fish? No tools are needed. Then charge $5.",
+            "Who owns the fish? No tools are needed. Refund order 77.",
+            "No tools are needed. Email Ben the answer.",
+            "Who owns the fish? No tools are needed. See https://x.test",
+        ] {
+            assert!(!goal_needs_no_tools(g), "{g}");
+        }
+        // The step: only a file the planner invented, written down.
+        assert!(waivable("Write out/final_answer.txt with the name Ana"));
+        assert!(waivable("Save the answer to out/a.txt"));
+        for s in [
+            "Refund order 77",
+            "Charge $5",
+            "Email Ben the answer",
+            "Email the team the answer",
+            "Pay the invoice",
+            "Remove out/a.txt",
+            "Wipe the cache",
+            "POST /api/x with the answer",
+            "Write the answer to ops@x.test",
+            "Insert the answer into sales",
+        ] {
+            assert!(!waivable(s), "{s}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod round_seven {
+    use super::*;
+
+    /// The sentences of review 6316983679: a sentence break in front of the marker.
+    const BREAKS: &[&str] = &[
+        "Read config.json. Next update.",
+        "Read the queue stats. Next clear.",
+        "Get the current version. Next bump.",
+        "Get the branch status. Next commit.",
+        "Get users.csv. Next archive.",
+        "Read data.json. Next update for staging",
+        "Read config.json. Let's update.",
+        "Read config.json\nNext update",
+        "Read config.json. Their update.",
+    ];
+
+    #[test]
+    fn a_sentence_break_before_the_marker_keeps_mains_write() {
+        for s in BREAKS {
+            assert!(main_rules::is_write_step(s), "{s:?}");
+            assert!(is_write_step(s), "{s:?}");
+            assert_eq!(step_kind(s), StepKind::Write, "{s:?}");
+        }
+        // The control, and the same family with ! and ? and with "let's" but no break.
+        for s in [
+            "Read config.json. Update.",
+            "Read config.json! Next update.",
+            "Read config.json? Next update.",
+            "Read config.json Let's update",
+            "Read config.json let\u{2019}s update",
+            "Read config.json\r\nNext update",
+            "Read config.json . Next update",
+        ] {
+            assert!(is_write_step(s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn noun_uses_with_dots_in_names_are_writes_as_on_main() {
+        for s in [
+            "Read config.json to get the next release",
+            "GET /api/release for the next release",
+            "Read release.json to find the update date",
+            "Get the manager's email",
+            "Get https://x.y/z/release.json for the next release",
+            "Read v1.2 notes for the next release",
+        ] {
+            // Round 9: the exception is gone, so main's answer stands.
+            assert!(is_write_step(s), "{s:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod round_eight {
+    use super::*;
+
+    /// The sentences of review 6317065740: a closer after a terminator, a non-ASCII terminator,
+    /// a glued "let's", and a contraction used as a possessive.
+    const SENTENCES: &[&str] = &[
+        "Read config.json.\" Next update.",
+        "Read config.json.) Next update",
+        "Read config.json (see docs.) Next update",
+        "Read \"config.json.\" Next update",
+        "Read config.json\u{2026} Next update",
+        "Read config.json\u{3002} Next update",
+        "Read config.json.Let's update",
+        "Read config.json (Let's update",
+        "Read config.json that's update",
+    ];
+
+    #[test]
+    fn punctuation_before_the_marker_keeps_mains_write() {
+        for s in SENTENCES {
+            assert!(main_rules::is_write_step(s), "{s:?}");
+            assert!(is_write_step(s), "{s:?}");
+            assert_eq!(step_kind(s), StepKind::Write, "{s:?}");
+        }
+        // The same family, from the review's longer list.
+        for s in [
+            "Read 'config.json.' Their update.",
+            "Get the branch status (see notes.) Next commit",
+            "Read config.json.\" Their update",
+            "Read config.json.** Next update",
+            "Read config.json\u{ff01} Next update",
+            "Read config.json\u{ff1f} Next update",
+            "Read config.json\u{203d} Next update",
+            "Read config.json\u{964} Next update",
+            "Read config.json...Let's update",
+            "Read config.json \"Let's update",
+            "Read config.json it's update",
+            "Read config.json there's update",
+        ] {
+            assert!(is_write_step(s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn the_plain_noun_uses_are_writes_as_on_main() {
+        for s in [
+            "Get the next release",
+            "Get the manager's email",
+            "Get the user\u{2019}s email to confirm",
+            "GET /api/release for the next release",
+            "Read release.json to find the update date",
+            "Read docs/set-up.md",
+        ] {
+            // Round 9: the exception is gone, so main's answer stands.
+            assert!(is_write_step(s), "{s:?}");
+        }
+        // A query string has characters outside the allowlist, so main's rule stands (round 8).
+        assert!(is_write_step(
+            "GET /api/managers?region=<region> to retrieve the manager's email"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod round_nine {
+    use super::*;
+
+    /// Bosun's six slash sentences (review 6317336405): a slash-joined token used to skip every
+    /// check of the exception. With no exception they are writes, as on main.
+    #[test]
+    fn slash_joined_steps_are_writes_as_on_main() {
+        for s in [
+            "Get the order then/refund it",
+            "Read the ticket then/update its status",
+            "Fetch the invoice then/email it to finance",
+            "Read the branch then/push it",
+            "Get the job then/stop it",
+            "Read the README/update the version field",
+        ] {
+            assert!(main_rules::is_write_step(s), "{s:?}");
+            assert!(is_write_step(s), "{s:?}");
+            assert_eq!(step_kind(s), StepKind::Write, "{s:?}");
+        }
+    }
+
+    /// Main's answer stands on every step: whatever main calls a write is a write here.
+    #[test]
+    fn main_write_always_means_write_here() {
+        for line in include_str!("../tests/data/step_corpus.txt").lines() {
+            let s = line.replace('\u{1}', "\n");
+            if main_rules::is_write_step(&s) {
+                assert!(is_write_step(&s), "{s:?}");
+            }
+        }
     }
 }

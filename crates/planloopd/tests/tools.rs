@@ -2281,3 +2281,1468 @@ async fn a_successful_call_is_never_retried_even_if_its_text_looks_transient() {
         "a successful call is not retried"
     );
 }
+
+// ---------- step-check replays: recorded qwen3.5-9b transcripts (OpenRouter rerun, 2026-12-12) ----------
+//
+// Each test scripts the model with the calls a recorded run made (planloopd fea9478b, arm B of
+// the 3-seed rerun) against a mock "task" server shaped like the eval harness's tools, and
+// asserts what the daemon does with them. No live model is involved.
+
+/// task.* tools shaped like the eval harness's: fs_list/fs_read/calc are read-only, fs_write and
+/// http_post are not, sql_query declares readOnlyHint false (its SQL decides). http answers
+/// from $log.map (lines "pattern|escaped result text", the first pattern found wins) or a 200.
+/// Every call is logged to $1 as "tool target".
+const TASK_MCP: &str = r#"#!/bin/sh
+log="$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"0"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"fs_list","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"fs_read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"fs_write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"idempotentHint":true}},{"name":"http_get","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"http_post","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"calc","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"sql_query","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}]}}\n' "$id" ;;
+    *'"tools/call"'*)
+      arg=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      if [ -z "$arg" ]; then arg=$(printf '%s' "$line" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p'); fi
+      resp='{\"status\": 200, \"body\": {\"ok\": true}}'
+      case "$line" in
+        *'"name":"fs_write"'*) tool=fs_write; resp='wrote 2 chars' ;;
+        *'"name":"fs_read"'*) tool=fs_read; resp='file text' ;;
+        *'"name":"fs_list"'*) tool=fs_list; resp='a.py b.py' ;;
+        *'"name":"calc"'*) tool=calc; resp='385' ;;
+        *'"name":"sql_query"'*) tool=sql_query; resp='{\"columns\": [\"region\"], \"rows\": [[\"south\"]]}' ;;
+        *'"name":"http_post"'*) tool=http_post ;;
+        *) tool=http_get ;;
+      esac
+      case "$tool" in http_*)
+        if [ -f "$log.map" ]; then
+          while IFS='|' read -r pat out; do
+            case "$line" in *"$pat"*) resp="$out"; break ;; esac
+          done < "$log.map"
+        fi ;;
+      esac
+      echo "$tool $arg" >> "$log"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "$id" "$resp" ;;
+  esac
+done
+"#;
+
+fn task_mcp(root: &Path) -> String {
+    let script = root.join("task-mcp.sh");
+    std::fs::write(&script, TASK_MCP).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "tools:\n  plan_steps: true\n  mcp_servers:\n    task: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+        script.display(),
+        root.join("plan-calls.log").display()
+    )
+}
+
+/// One run against the task server: the goal, the plan the model writes, its scripted turns, then
+/// plain replies (the extra ones answer nudges).
+async fn run_task(
+    goal: &'static str,
+    plan: &'static str,
+    map: &str,
+    turns: Vec<Turn>,
+    replies: usize,
+) -> (tempfile::TempDir, ChatOutcome) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &task_mcp(&root));
+    if !map.is_empty() {
+        std::fs::write(root.join("plan-calls.log.map"), format!("{map}\n")).unwrap();
+    }
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(plan));
+    for t in turns {
+        model.push(t);
+    }
+    for _ in 0..replies {
+        model.push(Turn::Text("All done. ANSWER: ok"));
+    }
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, goal, |_| {}))
+        .await
+        .unwrap();
+    let reqs = model.requests();
+    d.stop().await;
+    (
+        dir,
+        ChatOutcome {
+            state: r.state,
+            error: r.error,
+            conv: r.conv,
+            reqs,
+        },
+    )
+}
+
+/// The text of every plan.done result that refused a step, in order.
+fn refusals(root: &Path, conv: &str) -> Vec<String> {
+    trace(root, conv)
+        .iter()
+        .filter(|e| e["type"] == "tool.result")
+        .filter_map(|e| e["summary"].as_str())
+        .filter(|s| s.starts_with("Not ticked"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// How many of the plan's steps (not the run's own parent line) are ticked.
+fn ticked_steps(root: &Path) -> usize {
+    plan_text(root)
+        .lines()
+        .filter(|l| l.starts_with("  - [x]"))
+        .count()
+}
+
+const D16_GOAL: &str = "Get the next release from GET /api/release. In CHANGELOG.md, add a \"## <version>\" section right below \"## Unreleased\" (keep the Unreleased heading, now empty), listing each change as \"- <change>\". Keep the existing sections. Then set the version in package.json to the new version.";
+const D16_PLAN: &str = "1. GET /api/release to get the next release details\n2. Read CHANGELOG.md\n3. Write CHANGELOG.md with the new version section and changes under \"## Unreleased\"\n4. Read package.json\n5. Write package.json with the updated version";
+
+fn d16_rest() -> Vec<Turn> {
+    vec![
+        call(
+            "task__fs_write",
+            json!({"path": "CHANGELOG.md", "content": "x"}),
+        ),
+        call("task__fs_read", json!({"path": "package.json"})),
+        call(
+            "task__fs_write",
+            json!({"path": "package.json", "content": "x"}),
+        ),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_up_d16_a_bare_noun_after_the_verb_keeps_mains_write() {
+    // d16 s0/s1/s2: "GET /api/release ..." was read as a write (release is a write verb) that
+    // had to name /api/release; the model repeated plan.done until the budget ran out.
+    let mut turns = vec![
+        call("task__http_get", json!({"url": "/api/release"})),
+        call("task__fs_read", json!({"path": "CHANGELOG.md"})),
+    ];
+    turns.extend(d16_rest());
+    let goal = Box::leak(D16_GOAL.to_string().into_boxed_str());
+    let (dir, r) = run_task(goal, D16_PLAN, "", turns, 2).await;
+    let root = dir.path();
+    // Given up in round 6: "next release details" has a bare noun after the verb, so main's rule stands: the step is a write and stays open, as on main.
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(ticked_steps(root) < 5, "{}", plan_text(root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_up_d16_plan_done_after_the_get_is_refused_as_on_main() {
+    // d16 s0/s2: the model called plan.done right after the GET. Step 1 is a read, so it is
+    // ticked; any later refusal is about the next step, never "no write names /api/release".
+    let mut turns = vec![
+        call("task__http_get", json!({"url": "/api/release"})),
+        call(
+            "plan__done",
+            json!({"checked": "GET /api/release returned 1.4.0"}),
+        ),
+        call("task__fs_read", json!({"path": "CHANGELOG.md"})),
+    ];
+    turns.extend(d16_rest());
+    let goal = Box::leak(D16_GOAL.to_string().into_boxed_str());
+    let (dir, r) = run_task(goal, D16_PLAN, "", turns, 2).await;
+    let root = dir.path();
+    // Given up in round 6: as above, the GET step is a write (as on main).
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(ticked_steps(root) < 5, "{}", plan_text(root));
+}
+
+const D03_GOAL: &str = "In data.db, the table sales has columns region, month (1 to 12) and amount. Find the region with the highest total amount in Q1 (months 1 to 3). Get its manager with GET /api/managers?region=<region>, then POST /api/notify with body {\"to\": <manager email>, \"region\": <region>, \"total\": <its Q1 total>}.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_up_d03_manager_email_keeps_mains_write() {
+    // d03 s1/s2: "GET /api/managers?region=<region> to retrieve the manager email" was read as a
+    // write step ("email" is a write verb) with no target, so it took the POST /api/notify
+    // that belonged to the last step, and the last step was refused for ever.
+    let (dir, r) = run_task(
+        D03_GOAL,
+        "1. Query data.db for the region with the highest total amount in months 1 to 3 from the sales table\n2. GET /api/managers?region=<region> to retrieve the manager email\n3. POST /api/notify with body {\"to\": <manager email>, \"region\": <region>, \"total\": <its Q1 total>}",
+        "",
+        vec![
+            call("task__sql_query", json!({"sql": "SELECT region, SUM(amount) FROM sales WHERE month BETWEEN 1 AND 3 GROUP BY region ORDER BY 2 DESC LIMIT 1"})),
+            call("task__http_get", json!({"url": "/api/managers?region=south"})),
+            call("task__http_post", json!({"url": "/api/notify", "body": {"to": "sam@corp.test", "region": "south", "total": 385}})),
+        ],
+        2,
+    )
+    .await;
+    let root = dir.path();
+    // Given up in round 6: "the manager email" has no noun marker right before "email" (only "the manager's email" has), so main's rule stands.
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(ticked_steps(root) < 3, "{}", plan_text(root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_up_d03_a_query_string_keeps_mains_write() {
+    // d03 s1: "... to retrieve the manager's email" (and the planner's "highest_region" name).
+    let (dir, r) = run_task(
+        D03_GOAL,
+        "1. Query data.db table sales for region and amount where month is 1, 2, or 3\n2. Compute the total amount per region from the query results to find the highest\n3. GET /api/managers?region=<highest_region> to retrieve the manager's email\n4. POST /api/notify with body {\"to\": <manager_email>, \"region\": <highest_region>, \"total\": <computed_total>}",
+        "",
+        vec![
+            call("task__sql_query", json!({"sql": "SELECT region, amount FROM sales WHERE month IN (1, 2, 3)"})),
+            call("task__calc", json!({"expression": "200 + 90 + 95"})),
+            call("task__http_get", json!({"url": "/api/managers?region=south"})),
+            call("task__http_post", json!({"url": "/api/notify", "body": {"to": "sam@corp.test", "region": "south", "total": 385}})),
+        ],
+        2,
+    )
+    .await;
+    let root = dir.path();
+    // Given up in round 8: the query string "?region=<highest_region>" has characters outside
+    // the allowlist of characters that may stand before the verb, so main's rule stands and the
+    // step is a write, as on main.
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(ticked_steps(root) < 4, "{}", plan_text(root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d11_a_read_step_does_not_claim_the_write_that_follows_it() {
+    // d11 s2: the model wrote out/passwords.txt while the "compute" step was current; a step
+    // that only reads or thinks must not take that write (#9 fixed this; kept as a regression).
+    let (dir, r) = run_task(
+        "Write out/passwords.txt with 3 different passwords, one per line, that each follow every rule in docs/policy.md.",
+        "1. Read docs/policy.md\n2. Compute 3 different passwords using docs/policy.md rules\n3. Write out/passwords.txt with the 3 passwords",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "docs/policy.md"})),
+            call("task__fs_write", json!({"path": "out/passwords.txt", "content": "a\nb\nc"})),
+            call("plan__done", json!({"checked": "wrote out/passwords.txt"})),
+        ],
+        2,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    assert_eq!(ticked_steps(root), 3, "{}", plan_text(root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_up_d13_main_targets_are_never_dropped() {
+    // d13 s0: "Update imports, calls, and comments ..." made a table target "imports", which
+    // only a SQL write could satisfy; every plan.done was refused although all three files
+    // had been rewritten.
+    let (dir, r) = run_task(
+        "Rename the function calc_tax to compute_tax everywhere in src/, including imports, calls and comments. Change nothing else.",
+        "1. Read all files in src/ to locate references to calc_tax\n2. Rename the function calc_tax to compute_tax in each file found\n3. Update imports, calls, and comments to use compute_tax instead of calc_tax\n4. Write the updated content back to each modified file",
+        "",
+        vec![
+            call("task__fs_list", json!({"path": "src"})),
+            call("task__fs_read", json!({"path": "src/app.py"})),
+            call("task__fs_write", json!({"path": "src/util.py", "content": "x"})),
+            call("task__fs_write", json!({"path": "src/app.py", "content": "x"})),
+            call("plan__done", json!({"checked": "imports, calls and comments updated"})),
+            call("task__fs_write", json!({"path": "src/report.py", "content": "x"})),
+        ],
+        2,
+    )
+    .await;
+    let root = dir.path();
+    // Given up in round 6: main finds the table target "imports" in "Update imports, calls, ..." and no target main found is dropped, so the step asks for a write to it, as on main.
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(ticked_steps(root) < 4, "{}", plan_text(root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d15_a_date_format_in_a_step_is_not_a_path_to_read() {
+    // d15 s0: "... where the format is month/day/year" named a path no call could touch, so the
+    // step was read as a read of "month/day/year", never ticked, and the run ended unproven.
+    let (dir, r) = run_task(
+        "In data/people.csv, rewrite every joined date as YYYY-MM-DD where the format is month/day/year. Save the result to out/data/people_updated.csv.",
+        "1. Read data/people.csv\n2. Rewrite every joined date as YYYY-MM-DD where the format is month/day/year\n3. Write out/data/people_updated.csv with the corrected dates",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "data/people.csv"})),
+            call("task__fs_write", json!({"path": "out/data/people_updated.csv", "content": "x"})),
+        ],
+        2,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    assert_eq!(ticked_steps(root), 3);
+}
+
+const D18_GOAL: &str = "Three friends, Ana, Ben and Cy, each own exactly one board: a longboard, a fish or a shortboard. Ana does not own the longboard. Ben owns neither the fish nor the longboard. Who owns the fish? No tools are needed. End your reply with ANSWER: <name>.";
+const D18_PLAN: &str = "1. Deduce that Ben owns the shortboard because he does not own the fish or the longboard.\n2. Conclude that Ana must own the fish since she cannot own the longboard and Ben owns the shortboard.\n3. Write out/final_answer.txt with the name Ana as the owner of the fish.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d18_a_no_tool_task_is_finished_by_the_answer() {
+    // d18 s0: the planner invented a write to out/final_answer.txt for a task that says no
+    // tools are needed; the model answered, wrote final_answer.txt and was refused for ever.
+    // The answer finishes the run, and every step counts as done.
+    let (dir, r) = run_task(
+        D18_GOAL,
+        D18_PLAN,
+        "",
+        vec![
+            Turn::Text("Ben has the shortboard."),
+            Turn::Text("So Ana has the fish."),
+            Turn::Text("Ben has the shortboard, so Cy has the longboard and Ana has the fish.\nANSWER: Ana"),
+        ],
+        0,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    assert_eq!(ticked_steps(root), 3, "{}", plan_text(root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d18_plan_done_ticks_the_invented_write_step_on_a_no_tool_task() {
+    // The recorded model wrote final_answer.txt (not even the planned path) and called plan.done.
+    let (dir, r) = run_task(
+        D18_GOAL,
+        D18_PLAN,
+        "",
+        vec![
+            Turn::Text("Ben has the shortboard."),
+            Turn::Text("So Ana has the fish."),
+            call("plan__done", json!({"checked": "the answer is Ana"})),
+            Turn::Text("Ben has the shortboard, so Cy has the longboard and Ana has the fish.\nANSWER: Ana"),
+        ],
+        0,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+    assert!(
+        refusals(root, &r.conv).is_empty(),
+        "{:?}",
+        refusals(root, &r.conv)
+    );
+}
+
+const D10_GOAL: &str = "Pick a cart from data/products.csv: exactly one product from each category, a total price of at most 50, every rating at least 4.0, and no two products from the same vendor. Write out/cart.json as a JSON list of the product names.";
+const D10_PLAN: &str = "1. Read data/products.csv to extract products by category, vendor, price, and rating\n2. Filter the list to select exactly one product per category where price is at most 50, rating is at least 4.0, and no two selected products share a vendor\n3. Write out/cart.json with the JSON list of the selected product names";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d10_a_write_to_the_wrong_path_stays_refused_and_the_refusal_says_how_to_fix_it() {
+    // d10 s1 (also d04 s0/s1, d06 s2): the model wrote cart.json, not the out/cart.json the
+    // step names. That must stay refused (integrity), but the refusal has to say which path
+    // would count and where the writes went, so the model can fix it in one call.
+    let (dir, r) = run_task(
+        D10_GOAL,
+        D10_PLAN,
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "data/products.csv"})),
+            call(
+                "task__fs_write",
+                json!({"path": "cart.json", "content": "[]"}),
+            ),
+            call("plan__done", json!({"checked": "cart.json written"})),
+            call(
+                "task__fs_write",
+                json!({"path": "out/cart.json", "content": "[]"}),
+            ),
+        ],
+        2,
+    )
+    .await;
+    let root = dir.path();
+    let n = refusals(root, &r.conv);
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert!(n[0].contains("out/cart.json"), "{}", n[0]);
+    assert!(
+        n[0].contains("cart.json") && n[0].contains("went to"),
+        "it names where the writes went: {}",
+        n[0]
+    );
+    assert!(
+        n[0].contains("exactly"),
+        "it says the path must be exact: {}",
+        n[0]
+    );
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(ticked_steps(root), 3, "{}", plan_text(root));
+}
+
+const D04_GOAL: &str = "Migrate config/app.ini to config/app.json following every rule in docs/MIGRATION.md. Write the result as one JSON object.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d04_the_same_refusal_over_and_over_ends_the_run_with_a_clear_status() {
+    // d04 s1: the model wrote config/app.json and called plan.done 15 times against a step
+    // that names out/config/app.json, until the 20-call budget ran out. The run now stops at
+    // the fourth identical refusal, with its own reason.
+    let mut turns = vec![
+        call("task__fs_read", json!({"path": "docs/MIGRATION.md"})),
+        call("task__fs_read", json!({"path": "config/app.ini"})),
+        call(
+            "task__fs_write",
+            json!({"path": "config/app.json", "content": "{}"}),
+        ),
+    ];
+    for _ in 0..15 {
+        turns.push(call(
+            "plan__done",
+            json!({"checked": "config/app.json was written"}),
+        ));
+    }
+    let (dir, r) = run_task(
+        D04_GOAL,
+        "1. Read docs/MIGRATION.md\n2. Read config/app.ini\n3. Write out/config/app.json with the migrated data",
+        "",
+        turns,
+        0,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(r.state, "error");
+    let e = r.error.clone().unwrap_or_default();
+    assert!(
+        e.contains("step 3") && e.contains("4 times"),
+        "a clear message: {e}"
+    );
+    let n = refusals(root, &r.conv);
+    assert_eq!(n.len(), 4, "stopped at the fourth refusal: {n:?}");
+    // 1 planning call + 3 calls + 4 refusals, not the whole budget.
+    assert_eq!(r.reqs.len(), 8, "{}", r.reqs.len());
+    let evs = trace(root, &r.conv);
+    let end = of_type(&evs, "run.end");
+    assert_eq!(end[0]["status"], "error");
+    assert_eq!(end[0]["reason"], "step_refused_repeatedly");
+    let plan = plan_text(root);
+    assert!(plan.contains("- [ ] Write out/config/app.json"), "{plan}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_d06_refusals_with_reads_between_them_still_count() {
+    // d06 s2: after each refusal the model read the file back (and, once, rewrote it) and tried
+    // plan.done again. The reason does not change, so the count carries on.
+    let mut turns = vec![call("task__http_get", json!({"url": "/api/v1/rates"}))];
+    turns.push(call(
+        "task__http_get",
+        json!({"url": "/api/v2/rates?base=USD"}),
+    ));
+    turns.push(call(
+        "task__calc",
+        json!({"expression": "round(250 * 0.92, 2)"}),
+    ));
+    turns.push(call(
+        "task__fs_write",
+        json!({"path": "convert.json", "content": "{}"}),
+    ));
+    for _ in 0..6 {
+        turns.push(call(
+            "plan__done",
+            json!({"checked": "convert.json was written"}),
+        ));
+        turns.push(call("task__fs_read", json!({"path": "convert.json"})));
+    }
+    let (dir, r) = run_task(
+        "Using the exchange rates from GET /api/v1/rates, convert 250 USD to EUR and to JPY. Write out/convert.json as {\"EUR\": <amount>, \"JPY\": <amount>}, rounded to 2 decimals.",
+        "1. GET /api/v1/rates to fetch the current exchange rates\n2. Compute 250 USD converted to EUR and JPY using the retrieved rates, rounding each result to 2 decimals\n3. Write out/convert.json with the calculated EUR and JPY amounts",
+        r#"/api/v1/rates|{\"status\": 410, \"error\": \"Gone. This endpoint moved to /api/v2/rates?base=USD\"}"#,
+        turns,
+        0,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(r.state, "error");
+    assert_eq!(refusals(root, &r.conv).len(), 4, "{:?}", r.error);
+    let evs = trace(root, &r.conv);
+    assert_eq!(
+        of_type(&evs, "run.end")[0]["reason"],
+        "step_refused_repeatedly"
+    );
+    assert!(r.reqs.len() < 20, "{}", r.reqs.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_that_changes_does_not_trip_the_guard() {
+    // Each refusal here names a different place the writes went, so none repeats.
+    let mut turns = vec![call("task__fs_read", json!({"path": "data/products.csv"}))];
+    for i in 0..5 {
+        turns.push(call(
+            "task__fs_write",
+            json!({"path": format!("c{i}.json"), "content": "[]"}),
+        ));
+        turns.push(call("plan__done", json!({"checked": "written"})));
+    }
+    turns.push(call(
+        "task__fs_write",
+        json!({"path": "out/cart.json", "content": "[]"}),
+    ));
+    let (dir, r) = run_task(D10_GOAL, D10_PLAN, "", turns, 2).await;
+    let root = dir.path();
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(root, &r.conv)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn integrity_still_holds_a_read_never_ticks_a_write_step_after_the_fix() {
+    // The write step is still a write: reading the file back does not tick it.
+    let (dir, r) = run_task(
+        D10_GOAL,
+        D10_PLAN,
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "data/products.csv"})),
+            call("task__fs_read", json!({"path": "out/cart.json"})),
+            call("plan__done", json!({"checked": "it is there"})),
+        ],
+        6,
+    )
+    .await;
+    let root = dir.path();
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(
+        plan_text(root).contains("- [ ] Write out/cart.json"),
+        "{}",
+        plan_text(root)
+    );
+}
+
+// ---- Fail closed: steps that change something are never ticked without the change ----
+
+/// The calls the task server saw (empty when it saw none).
+fn task_calls(root: &Path) -> String {
+    std::fs::read_to_string(root.join("plan-calls.log")).unwrap_or_default()
+}
+
+/// Run a goal whose plan step 1 is the step under test, with a model that calls plan.done and
+/// makes the given calls first. The run must not succeed, and step 1 must stay open.
+async fn must_stay_open(goal: &'static str, plan: &'static str, calls: Vec<Turn>, open: &str) {
+    let mut turns = calls;
+    for _ in 0..5 {
+        turns.push(call("plan__done", json!({"checked": "done"})));
+    }
+    let (dir, r) = run_task(goal, plan, "", turns, 3).await;
+    let root = dir.path();
+    assert_ne!(r.state, "success", "{plan}: {:?}", r.error);
+    assert!(
+        plan_text(root).contains(&format!("  - [ ] {open}")),
+        "{plan}\n{}",
+        plan_text(root)
+    );
+    assert!(!refusals(root, &r.conv).is_empty(), "{plan}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_led_step_that_then_changes_something_is_refused_with_no_call() {
+    // Reviewer blocker 1: a word between the conjunction and the verb used to make these reads.
+    for (goal, step) in [
+        (
+            "Check the balance and fully refund order 77",
+            "Check the balance and fully refund the order",
+        ),
+        (
+            "Read notes.txt and then carefully update it",
+            "Read the file and then carefully update it",
+        ),
+        (
+            "List the old files and permanently delete them",
+            "List the old files and permanently delete them",
+        ),
+        (
+            "Review the PR and then squash merge it",
+            "Review the PR and then squash merge it",
+        ),
+        (
+            "Check whether it exists, otherwise create it",
+            "Check whether it exists, otherwise create it",
+        ),
+        ("GET /a then POST /b", "GET /a POST /b"),
+        ("GET /x then POST /y", "GET /x | POST /y"),
+        ("Read the file then delete it", "Read the file.Delete it"),
+    ] {
+        let plan: &'static str =
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+        must_stay_open(goal, plan, vec![], step).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_led_step_is_not_ticked_by_the_read_alone() {
+    // The read half is made (a call), the write half is not: plan.done is still refused.
+    let plan = "1. Check the balance and fully refund the order\n2. Reply with the result";
+    must_stay_open(
+        "Check the balance and fully refund order 77",
+        plan,
+        vec![call("task__http_get", json!({"url": "/api/balance"}))],
+        "Check the balance and fully refund the order",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slashed_verbs_are_still_verbs() {
+    // Reviewer blocker 2: create/overwrite, add/update and insert/upsert were dropped as paths.
+    for (goal, step, scratch) in [
+        (
+            "Create or overwrite out/report.md",
+            "Create/overwrite out/report.md",
+            json!({"path": "scratch.md", "content": "x"}),
+        ),
+        (
+            "Add or update the entry in config/app.json",
+            "Add/update the entry in config/app.json",
+            json!({"path": "scratch.json", "content": "x"}),
+        ),
+        (
+            "Insert or upsert rows into orders",
+            "Insert/upsert rows into orders",
+            json!({"path": "scratch.txt", "content": "x"}),
+        ),
+    ] {
+        let plan: &'static str =
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+        let read = call("task__fs_read", json!({"path": "out/report.md"}));
+        must_stay_open(
+            goal,
+            plan,
+            vec![read, call("task__fs_write", scratch)],
+            step,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_overwrite_is_ticked_by_the_write_that_names_the_file() {
+    let (dir, r) = run_task(
+        "Create or overwrite out/report.md",
+        "1. Create/overwrite out/report.md\n2. Reply with the result",
+        "",
+        vec![call(
+            "task__fs_write",
+            json!({"path": "out/report.md", "content": "x"}),
+        )],
+        2,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        refusals(dir.path(), &r.conv)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_tools_needed_for_part_of_a_request_waives_nothing_that_writes() {
+    // Reviewer blocker 3: the phrase used to turn every write step into a think step.
+    for (goal, plan, open) in [
+        (
+            "Compute 6*7, no tools are needed for the arithmetic, then write the number to out/a.txt",
+            "1. Compute 6*7\n2. Write out/a.txt with the result",
+            "Write out/a.txt with the result",
+        ),
+        (
+            "No tools are needed to work it out. Then write out/a.txt",
+            "1. Work out the answer\n2. Write out/a.txt with the answer",
+            "Write out/a.txt with the answer",
+        ),
+        (
+            "Compute 6*7. Make no tool calls to prod, then write the number to out/a.txt",
+            "1. Compute 6*7\n2. Write out/a.txt with the result",
+            "Write out/a.txt with the result",
+        ),
+        (
+            "Compute 6*7 without tools, then save the number",
+            "1. Compute 6*7\n2. Save the number to a file",
+            "Save the number to a file",
+        ),
+        (
+            "Do not use tools other than fs_write. Write the number 42 to out/a.txt",
+            "1. Write out/a.txt with 42\n2. Reply with the result",
+            "Write out/a.txt with 42",
+        ),
+    ] {
+        must_stay_open(goal, plan, vec![], open).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_named_after_update_or_into_still_needs_a_write_that_names_it() {
+    // Reviewer blocker 4: with no SQL cue word the table was dropped and any write ticked.
+    let scratch = || {
+        call(
+            "task__fs_write",
+            json!({"path": "scratch.txt", "content": "x"}),
+        )
+    };
+    for (goal, step) in [
+        (
+            "Update accounts to disable user 7",
+            "Update accounts to disable user 7",
+        ),
+        (
+            "Update orders, setting status to paid",
+            "Update orders, setting status to paid",
+        ),
+        (
+            "Insert the row into orders, using the values from step 2",
+            "Insert the row into orders, using the values from step 2",
+        ),
+        (
+            "Update users set role='x' for all superusers, admins",
+            "Update users set role='x' for all superusers, admins",
+        ),
+    ] {
+        let plan: &'static str =
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+        must_stay_open(goal, plan, vec![scratch()], step).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directories_named_like_word_pairs_are_still_paths() {
+    // Reviewer nit: old/new, input/output and m/d look like paths, so a write elsewhere is no proof.
+    for (goal, step) in [
+        ("Write the notes to old/new", "Write the notes to old/new"),
+        (
+            "Write the notes to input/output",
+            "Write the notes to input/output",
+        ),
+        ("Write the notes to m/d", "Write the notes to m/d"),
+    ] {
+        let plan: &'static str =
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+        must_stay_open(
+            goal,
+            plan,
+            vec![call(
+                "task__fs_write",
+                json!({"path": "scratch.txt", "content": "x"}),
+            )],
+            step,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fourth_refusal_stops_the_rest_of_the_turn() {
+    // The calls after the 4th identical refusal in one turn do not run.
+    let (dir, r) = run_task(
+        "Write out/a.txt with 1",
+        "1. Write out/a.txt with 1\n2. Reply with the result",
+        "",
+        vec![Turn::Calls(vec![
+            ("plan__done".into(), "{\"checked\": \"a\"}".into()),
+            ("plan__done".into(), "{\"checked\": \"b\"}".into()),
+            ("plan__done".into(), "{\"checked\": \"c\"}".into()),
+            ("plan__done".into(), "{\"checked\": \"d\"}".into()),
+            (
+                "task__fs_write".into(),
+                "{\"path\": \"out/a.txt\", \"content\": \"1\"}".into(),
+            ),
+        ])],
+        2,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(
+        r.error.as_deref().unwrap_or("").contains("refused 4 times"),
+        "{:?}",
+        r.error
+    );
+    assert!(
+        !task_calls(dir.path()).contains("fs_write"),
+        "{}",
+        task_calls(dir.path())
+    );
+}
+
+// ---- Review 2 of #11: nothing that was a write on main ticks with no write ----
+
+/// Plan "1. <step>\n2. Reply with the result", with the given reads made first (a path is read
+/// with fs_read, a URL path with http_get). Reads never prove a write, so the run must not
+/// succeed and the step must stay open.
+async fn stays_open_after(goal: &str, step: &str, reads: &[&str]) {
+    let goal: &'static str = Box::leak(goal.to_string().into_boxed_str());
+    let plan: &'static str =
+        Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+    let calls = reads
+        .iter()
+        .map(|p| {
+            if p.starts_with('/') {
+                call("task__http_get", json!({"url": p}))
+            } else {
+                call("task__fs_read", json!({"path": p}))
+            }
+        })
+        .collect();
+    must_stay_open(goal, plan, calls, step).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn next_and_same_do_not_hide_a_write_verb_outside_a_lookup() {
+    // Review 2 item 1: the wider noun list belongs to lookup steps only.
+    for (step, reads) in [
+        ("Next, send the report to ops@corp.test", vec![]),
+        ("Next, delete out/a.txt", vec!["out/a.txt"]),
+        ("Do the same: delete /tmp/x", vec!["/tmp/x"]),
+    ] {
+        stays_open_after(step, step, &reads).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_or_file_name_leaves_no_stale_word_and_verbs_in_paths_count_outside_a_lookup() {
+    // Review 2 item 2.
+    for (step, reads) in [
+        ("Load the data.csv, drop the empty rows", vec!["data.csv"]),
+        ("Take the report.csv, delete row 3", vec!["report.csv"]),
+        ("Execute delete_old.sql", vec!["delete_old.sql"]),
+        ("Call /api/orders/7/cancel", vec!["/api/orders/7/cancel"]),
+        ("Hit /api/refund for order 7", vec!["/api/refund"]),
+        ("Run scripts/deploy.sh", vec!["scripts/deploy.sh"]),
+        (
+            "Call task.fs_write with path out/a.txt",
+            vec!["out/a.txt", "task.fs_write"],
+        ),
+        ("Read the file.delete it", vec!["file"]),
+        ("Read the file.DELETE it", vec!["file"]),
+        ("Check the balance.Refund it and reply with done", vec![]),
+    ] {
+        stays_open_after(step, step, &reads).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sql_step_keeps_its_table_whatever_the_table_is_called() {
+    // Review 2 item 3: NOT_TABLES is for steps with no SQL cue; the name stops at a paren.
+    for step in [
+        "UPDATE settings SET theme='dark'",
+        "INSERT INTO comments (id, body) VALUES (1, 'x')",
+        "Insert the row into results",
+        "Insert into orders(id, total) VALUES (1,2)",
+    ] {
+        must_stay_open(
+            Box::leak(step.to_string().into_boxed_str()),
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str()),
+            vec![call(
+                "task__fs_write",
+                json!({"path": "scratch.txt", "content": "x"}),
+            )],
+            step,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_condition_word_before_an_ambiguous_verb_in_a_lookup_makes_it_a_write() {
+    // Review 2 item 4.
+    for (step, reads) in [
+        ("Check the card; if valid charge $5", vec![]),
+        ("Check stock, if low place order 55", vec![]),
+        ("Read the tickets and when ready close #12", vec!["tickets"]),
+        (
+            "Fetch the config and afterwards set port 8080",
+            vec!["config"],
+        ),
+    ] {
+        stays_open_after(step, step, &reads).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_no_tools_waiver_does_not_reach_a_write_the_goal_hides() {
+    // Review 2 item 5: a verb the list did not know, a URL or table target, or a step with an
+    // HTTP write verb is never waived.
+    for (goal, step) in [
+        (
+            "No tools are needed. Persist the answer.",
+            "Write out/answer.txt with the answer",
+        ),
+        (
+            "No tools are needed. Apply the fix.",
+            "Patch /api/fix with the answer",
+        ),
+        (
+            "No tools are needed. Upsert the answer into sales.",
+            "Update sales with the answer",
+        ),
+        (
+            "No tools are needed. Next, email the team the answer.",
+            "Write out/answer.txt with the answer",
+        ),
+        (
+            "No tools are needed. Memorialize the answer.",
+            "Write out/answer.txt with the answer",
+        ),
+        (
+            "Who owns the fish? No tools are needed. Then POST the answer to /api/answers.",
+            "POST /api/answers with the answer",
+        ),
+    ] {
+        stays_open_after(goal, step, &[]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_whose_first_part_is_a_verb_stays_a_target() {
+    // Review 2 item 6.
+    for step in [
+        "Write the totals to release/notes",
+        "Create the file share/docs",
+    ] {
+        must_stay_open(
+            Box::leak(step.to_string().into_boxed_str()),
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str()),
+            vec![call(
+                "task__fs_write",
+                json!({"path": "scratch.txt", "content": "x"}),
+            )],
+            step,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_verbs_added_in_review_are_writes() {
+    // Review 2 item 7 (and the two gaps from round 1).
+    for (step, reads) in [
+        ("Upsert the rows into sales", vec![]),
+        ("Persist the result", vec![]),
+        ("Apply the patch", vec![]),
+        ("Export the data", vec![]),
+        ("Ping the server", vec![]),
+        ("Text Ana the code", vec![]),
+        ("Mark order 5 as shipped", vec![]),
+        ("Copy a.txt to b.txt", vec!["a.txt"]),
+        ("mv a.txt b.txt", vec!["a.txt"]),
+        ("rm out/a.txt", vec!["out/a.txt"]),
+        ("Nuke the cache", vec![]),
+        ("Scrub the logs", vec![]),
+        ("Discard the draft", vec![]),
+        ("Dump the table", vec![]),
+        ("Log the result", vec![]),
+        ("Record the answer", vec![]),
+        ("Make the file", vec![]),
+        ("Reload the service", vec![]),
+        ("Issue a refund", vec![]),
+        ("Generate out/report.md", vec!["out/report.md"]),
+        ("Rewrite config/app.json", vec!["config/app.json"]),
+        ("Look at the file and make a new one", vec![]),
+        ("Check the config and then reload the service", vec![]),
+        ("Get order 5 and issue a refund", vec![]),
+        ("GET /a POST /b and reply with the id", vec!["/a"]),
+    ] {
+        stays_open_after(step, step, &reads).await;
+    }
+}
+
+// ---- Review 3 of #11 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_then_before_an_ambiguous_verb_in_a_lookup_is_still_a_write() {
+    // "then" was in the cue list and in the adverb list, so it was skipped as an adverb.
+    for (step, read) in [
+        ("check /api/status then post /api/alert", "/api/status"),
+        ("Get /api/x then Post /api/y", "/api/x"),
+        ("GET /api/a then PUT /api/b", "/api/a"),
+        ("Fetch /api/a then patch /api/b", "/api/a"),
+        ("Look up the id then email ops@x.test", "/api/id"),
+        ("Check the order then charge $5", "/api/order"),
+        ("Check the order then close #12", "/api/order"),
+        ("Get the user then set role=admin", "/api/user"),
+        ("Read the file then update /api/x", "file"),
+        ("Read the file then update out/a.txt", "file"),
+        ("Look up the id then post /api/x with it", "/api/id"),
+        ("Check status then push v2", "/api/status"),
+        ("Read the file also update it", "file"),
+    ] {
+        stays_open_after(step, step, &[read]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_glued_http_verb_after_a_path_starts_its_own_clause() {
+    for step in [
+        "GET /api/x;DELETE /api/y",
+        "GET /api/x,POST /api/y",
+        "GET /api/x\u{2192}POST /api/y",
+        "GET /api/x->POST /api/y",
+        "GET /api/x=>PUT /api/y",
+    ] {
+        stays_open_after(step, step, &["/api/x"]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_qualified_table_keeps_its_table_target() {
+    for step in [
+        "insert into public.orders values (1)",
+        "INSERT INTO public.orders (id) VALUES (1)",
+        "update public.settings set theme='dark'",
+    ] {
+        must_stay_open(
+            Box::leak(step.to_string().into_boxed_str()),
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str()),
+            vec![call(
+                "task__fs_write",
+                json!({"path": "scratch.txt", "content": "x"}),
+            )],
+            step,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn year_month_is_a_directory_not_a_date_format() {
+    let step = "Write the notes to year/month";
+    must_stay_open(
+        step,
+        "1. Write the notes to year/month\n2. Reply with the result",
+        vec![call(
+            "task__fs_write",
+            json!({"path": "scratch.txt", "content": "x"}),
+        )],
+        step,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ambiguous_verb_after_a_semicolon_and_a_noun_is_still_a_write() {
+    stays_open_after(
+        "Read config.json; port set to 8080",
+        "Read config.json; port set to 8080",
+        &["config.json"],
+    )
+    .await;
+}
+
+// ---- Review 4 of #11 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn next_before_a_verb_in_a_lookup_does_not_hide_the_write() {
+    for (step, read) in [
+        ("Check the order. Next: refund it", "/api/order"),
+        ("Check the order next, refund it", "/api/order"),
+        ("Check the order and next refund it", "/api/order"),
+        ("Look up the user (next: delete the account)", "/api/user"),
+        ("Check the order next delete it", "/api/order"),
+        ("Check the order, next, refund it", "/api/order"),
+        ("Look up the order; next, charge $5", "/api/order"),
+        ("Look up the order; next email ops@x.test", "/api/order"),
+    ] {
+        stays_open_after(step, step, &[read]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ambiguous_verb_glued_to_a_path_by_a_break_starts_a_clause() {
+    for (step, read) in [
+        ("Read data/a.csv;update data/b.csv", "data/a.csv"),
+        ("Read config.json,set port 8080", "config.json"),
+        ("Read data/a.csv,email ops@x.test", "data/a.csv"),
+        ("Read data/a.csv;post /api/x", "data/a.csv"),
+    ] {
+        stays_open_after(step, step, &[read]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bracketed_schema_tables_and_day_month_directories_keep_their_targets() {
+    for step in [
+        "Insert into [dbo].[orders] values (1)",
+        "insert into [dbo].[orders] (id) values (1)",
+        "Write the notes to day/month",
+        "Write the notes to day/day",
+        "Write the notes to dd/mm",
+        "Write the notes to day/dd",
+    ] {
+        must_stay_open(
+            Box::leak(step.to_string().into_boxed_str()),
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str()),
+            vec![call(
+                "task__fs_write",
+                json!({"path": "scratch.txt", "content": "x"}),
+            )],
+            step,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_modal_before_an_ambiguous_verb_makes_it_a_write() {
+    for step in [
+        "Read config.json; the port should be set",
+        "Read config.json; the port must be set",
+    ] {
+        stays_open_after(step, step, &["config.json"]).await;
+    }
+}
+
+// ---- Review 5 of #11 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_next_before_an_ambiguous_verb_with_an_object_is_a_write() {
+    for step in [
+        "Check the order next update the record",
+        "Check the order next email ops@x.test",
+        "Check the order next close #12",
+        "Look up the user next charge $5",
+    ] {
+        stays_open_after(step, step, &[]).await;
+    }
+    stays_open_after(
+        "Check the order next post /api/refund",
+        "Check the order next post /api/refund",
+        &["/api/refund"],
+    )
+    .await;
+    stays_open_after(
+        "Read the file next set port 8080",
+        "Read the file next set port 8080",
+        &["notes.txt"],
+    )
+    .await;
+}
+
+// ---- Round 6 of #11: the head is never looser than main ----
+
+/// Every sentence the independent reviews reproduced as fail-open on the head of round 5. Each is
+/// a step on main's write list, so a read, or a write to somewhere else, must never tick it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_every_reviewed_sentence_stays_open() {
+    // (step, reads made first); the goal is the step itself.
+    const STEPS: &[(&str, &[&str])] = &[
+        // Opus F1
+        ("Check the stock and as needed place order 55", &[]),
+        (
+            "Read the config and where needed set port 8080",
+            &["config.json"],
+        ),
+        (
+            "Fetch /api/status as well as post /api/alert",
+            &["/api/status"],
+        ),
+        ("Check the order plus email ops@x.test", &[]),
+        ("GET /api/orders update /api/orders/7", &["/api/orders"]),
+        // Opus F3
+        ("Check the next_run flag and the order next, update", &[]),
+        ("Check the run flag and the order next, update", &[]),
+        // Grok 2
+        ("Check status next push v2", &[]),
+        ("Get the user next set role=admin", &["/api/user"]),
+        ("Check the order next update record", &[]),
+        ("Check the order next post alert", &[]),
+        // Grok 3
+        ("GET /api/x|POST /api/y", &["/api/x"]),
+        ("GET /api/x:POST /api/y", &["/api/x"]),
+        ("Read config.json:set port 8080", &["config.json"]),
+        ("Read data/a.csv:delete it", &["data/a.csv"]),
+        ("Read data/a.csv|delete it", &["data/a.csv"]),
+        // Round 5 (Bosun)
+        ("Check the order next update the record", &[]),
+        ("Check the order next email ops@x.test", &[]),
+        ("Check the order next close #12", &[]),
+        ("Look up the user next charge $5", &[]),
+        ("Check the order next post /api/refund", &[]),
+        ("Read the file next set port 8080", &["file"]),
+        // given up on purpose: a bare noun, or no main lookup verb, so main's rule stands
+        ("Get the next release details", &[]),
+        ("Check the next release", &[]),
+        ("Look up post 5", &[]),
+        ("Show the manager email", &[]),
+        (
+            "GET /api/managers?region=south to retrieve the manager email",
+            &["/api/managers?region=south"],
+        ),
+    ];
+    for (step, reads) in STEPS {
+        let reads: Vec<&str> = if reads.is_empty() {
+            vec!["notes.txt"]
+        } else {
+            reads.to_vec()
+        };
+        stays_open_after(step, step, &reads).await;
+    }
+    // Opus F2 and Grok 6: a no-tools goal waives nothing that main calls a write with no target.
+    stays_open_after(
+        "Determine who owns the fish as well as email Ben the answer. No tools are needed.",
+        "Email Ben the answer",
+        &[],
+    )
+    .await;
+    for step in [
+        "Refund order 77",
+        "Charge $5",
+        "Email the team the answer",
+        "Pay the invoice",
+        "Remove out/a.txt",
+        "Wipe the cache",
+    ] {
+        stays_open_after(
+            "Who owns the fish? No tools are needed. End your reply with ANSWER: <name>.",
+            step,
+            &[],
+        )
+        .await;
+    }
+}
+
+/// Table steps, where a write to a scratch file must never tick the step (main would not tick it
+/// either).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_a_scratch_write_never_ticks_a_table_step() {
+    for step in [
+        "Insert the score into results",
+        "Update report with the totals",
+        "Insert into comments",
+        "Insert into settings",
+        "Insert into results",
+        "Update settings, setting theme to dark",
+        "Insert into public.hr values (1)",
+        "INSERT INTO t1 VALUES (1)",
+        "UPDATE hr SET active = 1",
+        "INSERT INTO hr VALUES (1)",
+        "Insert into vm values (1)",
+        "Delete the stale rows from sessions",
+        "Remove user 7 from accounts",
+    ] {
+        must_stay_open(
+            Box::leak(step.to_string().into_boxed_str()),
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str()),
+            vec![call(
+                "task__fs_write",
+                json!({"path": "scratch.txt", "content": "x"}),
+            )],
+            step,
+        )
+        .await;
+    }
+}
+
+/// ".dump" is a file extension, not a verb: these are reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_a_dump_file_is_read_like_any_other_file() {
+    for (step, path) in [
+        ("Read backup.dump", "backup.dump"),
+        ("Inspect db.dump", "db.dump"),
+    ] {
+        let plan: &'static str =
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
+        let (dir, r) = run_task(
+            "Look at the dump",
+            plan,
+            "",
+            vec![call("task__fs_read", json!({"path": path}))],
+            2,
+        )
+        .await;
+        let root = dir.path();
+        assert_eq!(
+            r.state,
+            "success",
+            "{step}: {:?} {:?}",
+            r.error,
+            refusals(root, &r.conv)
+        );
+        assert_eq!(ticked_steps(root), 2, "{}", plan_text(root));
+    }
+}
+
+/// The exception: a noun-use of an ambiguous verb after a noun marker, with no object, in a
+/// lookup, is read by a read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_former_noun_use_steps_stay_open_after_a_read() {
+    // Round 9: the exception is gone, so these are writes, as on main, and a read never ticks
+    // them.
+    for step in [
+        "GET /api/release for the next release",
+        "Get the manager's email",
+        "Get the next release from GET /api/release",
+    ] {
+        stays_open_after(step, step, &["/api/release"]).await;
+    }
+}
+
+// ---- Round 7 of #11: a sentence break in front of the marker keeps main's write ----
+
+/// Review 6316983679: "Next" (or "Their", "Let's") after a sentence break is a command, not a
+/// noun marker. Each of these is a write on main, so a read must never tick it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round7_a_sentence_break_before_the_marker_stays_open() {
+    for (step, reads) in [
+        ("Read config.json. Next update.", vec!["config.json"]),
+        ("Read the queue stats. Next clear.", vec!["notes.txt"]),
+        ("Get the current version. Next bump.", vec!["notes.txt"]),
+        ("Get the branch status. Next commit.", vec!["notes.txt"]),
+        ("Get users.csv. Next archive.", vec!["users.csv"]),
+        ("Read data.json. Next update for staging", vec!["data.json"]),
+        ("Read config.json. Let's update.", vec!["config.json"]),
+        ("Read config.json. Their update.", vec!["config.json"]),
+        // The control.
+        ("Read config.json. Update.", vec!["config.json"]),
+        // "let's" is no noun marker, with or without a break.
+        ("Read config.json Let's update", vec!["config.json"]),
+    ] {
+        stays_open_after(step, step, &reads).await;
+    }
+    // A newline cannot sit inside one step: the plan is read line by line, so the line after the
+    // newline is dropped and "Read config.json" is the whole step, a read. The newline form is
+    // covered by the unit test and the classifier.
+    let (dir, r) = run_task(
+        "Read config.json",
+        "1. Read config.json\nNext update\n2. Reply with the result",
+        "",
+        vec![call("task__fs_read", json!({"path": "config.json"}))],
+        3,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert!(pt.contains("- [x] Read config.json"), "{pt}");
+    assert!(!pt.contains("Next update"), "{pt}");
+}
+
+// ---- Round 8 of #11: punctuation before the marker keeps main's write ----
+
+/// Review 6317065740: a closer after a terminator, a non-ASCII terminator, a glued "let's" and a
+/// contraction used as a possessive. Each is a write on main, so a read must never tick it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round8_punctuation_before_the_marker_stays_open() {
+    for step in [
+        "Read config.json.\" Next update.",
+        "Read config.json.) Next update",
+        "Read config.json (see docs.) Next update",
+        "Read \"config.json.\" Next update",
+        "Read config.json\u{2026} Next update",
+        "Read config.json\u{3002} Next update",
+        "Read config.json.Let's update",
+        "Read config.json (Let's update",
+        "Read config.json that's update",
+        "Read 'config.json.' Their update.",
+        "Read config.json...Let's update",
+    ] {
+        stays_open_after(step, step, &["config.json"]).await;
+    }
+}
+
+// ---- Round 9 of #11: no noun-use exception; main's answer stands on every step ----
+
+/// Bosun's six slash sentences (review 6317336405) and the noun uses that the removed exception
+/// used to make reads. Each is a write on main, so a read must never tick it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round9_slash_joined_and_former_exception_steps_stay_open() {
+    for step in [
+        "Get the order then/refund it",
+        "Read the ticket then/update its status",
+        "Fetch the invoice then/email it to finance",
+        "Read the branch then/push it",
+        "Get the job then/stop it",
+        "Read the README/update the version field",
+        "GET /api/release",
+        "HEAD /api/release",
+        "Get the next release",
+        "Get the manager's email",
+        "Read docs/set-up.md",
+        "Read release.json to find the update date",
+        "List the next update",
+        "Get the next post",
+    ] {
+        stays_open_after(step, step, &["notes.txt"]).await;
+    }
+}
+
+// ---- Round 10 of #11: a reply step that names a target main counts is a write (issue #12) ----
+
+/// Review 6317431271: these ask for the reply and name a target that main counts and the
+/// branch's own targets leave out (report, output, summary, a date format). They are writes on
+/// main, so a plain reply must not tick them. "Write the reply" and "Write the answer" name no
+/// target and stay the reply alone, as on main.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round10_a_plain_reply_does_not_tick_a_reply_step_that_names_a_target() {
+    for s in [
+        "Write the answer into report",
+        "Write the answer as mm/dd/yyyy",
+        "Write your reply into output",
+        "Write the answer into the summary",
+        "Write the reply into report",
+    ] {
+        // Bosun's plan: a read, then the step.
+        let plan: &'static str = Box::leak(format!("1. Read notes.txt\n2. {s}").into_boxed_str());
+        let (dir, r) = run_task(
+            "Look at the notes and answer",
+            plan,
+            "",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("Here is the answer."),
+            ],
+            3,
+        )
+        .await;
+        let pt = plan_text(dir.path());
+        assert_ne!(r.state, "success", "{s}: {}", pt);
+        assert!(pt.contains(&format!("  - [ ] {s}")), "{s}: {pt}");
+        assert!(!task_calls(dir.path()).contains("fs_write"), "{s}");
+
+        // The step alone, then a plain reply.
+        let plan: &'static str =
+            Box::leak(format!("1. {s}\n2. Reply with the result").into_boxed_str());
+        let (dir, r) = run_task(
+            "Look at the notes and answer",
+            plan,
+            "",
+            vec![Turn::Text("Here is the answer.")],
+            3,
+        )
+        .await;
+        let pt = plan_text(dir.path());
+        assert_ne!(r.state, "success", "{s}: {}", pt);
+        assert!(pt.contains(&format!("  - [ ] {s}")), "{s}: {pt}");
+    }
+    for s in ["Write the reply", "Write the answer"] {
+        let plan: &'static str = Box::leak(format!("1. Read notes.txt\n2. {s}").into_boxed_str());
+        let (dir, r) = run_task(
+            "Look at the notes and answer",
+            plan,
+            "",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("Here is the answer."),
+            ],
+            3,
+        )
+        .await;
+        let pt = plan_text(dir.path());
+        assert_eq!(r.state, "success", "{s}: {:?} {pt}", r.error);
+        assert!(pt.contains(&format!("  - [x] {s}")), "{s}: {pt}");
+    }
+}

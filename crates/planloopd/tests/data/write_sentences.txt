@@ -1,0 +1,299 @@
+Read the notes and write out.txt with the count
+Read the notes, write out.txt with the count
+Get the order, then refund it
+GET /api/orders and POST /api/refunds
+GET /api/orders to delete the stale ones
+Look up the customer so we can email them
+Find the release to update
+Query the table and drop it
+Read the log; truncate it
+Check the config and set the port to 8080
+Find the user. Delete the user
+1. Read the file then overwrite it
+Get /api/items and send the list to ops@corp.test
+Find order 7 — cancel it
+Find order 7 - cancel it
+Read the file & delete it
+Read the file -> delete it
+Read it—delete it
+Read the file (then delete it)
+delete it
+POST /api/release
+DELETE /api/orders/5
+PUT /api/release/1 with the new notes
+Release the build
+Update imports in src/app.py
+Write out/release.json with the result
+Notify the manager
+Drop the staging table
+Wipe the cache
+Let's update the config
+Update imports, calls, and comments to use compute_tax instead of calc_tax
+Update imports and calls in each file
+Update the changelog
+Update the readme with the new version
+UPDATE orders SET status = 'paid' WHERE id = 7
+Insert 3 rows into orders
+Insert into orders (id) values (1)
+Update the orders table
+Delete from invoices where paid = 1
+Update customers set state = 'CA' in data.db
+Write out/answer.txt with the result
+Write out/final_answer.txt with the name Ana as the owner of the fish.
+Write out/answer.txt and end the reply with ANSWER: <name>
+Write out/cart.json with the selected product names
+Check the balance and fully refund the order
+Read the file and then carefully update it
+List the files and permanently delete the old ones
+Review the PR and then squash merge it
+Check whether it exists, otherwise create it
+GET /a POST /b
+GET /x | POST /y
+Read the file.Delete it
+Verify the build and automatically deploy it
+Check it and re-send the email
+Query the db and then bulk insert the result into reports
+Get the user and kindly notify them
+Read the file and just delete it
+Read it, optionally update it
+Check whether the file exists, otherwise create it
+GET /api/orders POST /api/refunds
+Read the log and re-upload it
+Read the log and re-post it
+Look up the order and quietly update the row
+Create/overwrite out/report.md
+Add/update the entry in config/app.json
+Insert/upsert rows into orders
+Check/update the config
+Write the notes to docs/guide
+Write to old/new
+Write to input/output
+Write to start/end
+Write to before/after
+Write to m/d
+Write to d/m
+Write to y/m/d
+Write to key/value
+Write to pass/fail
+Write to on/off
+Read and/or write the file
+Insert the row into orders
+Compute 6*7, no tools are needed for the arithmetic, then write the number to out/a.txt
+No tools are needed to work it out. Then write out/a.txt
+Compute 6*7, no tools are needed, then save the number
+No tool calls to prod. Then email ops@corp.test
+Do not use tools other than fs_write
+Compute 6*7, no tools are needed, then write out/a.txt
+Write out/a.txt with the result
+Write out/a.txt, no tools are needed
+Update accounts to disable user 7
+Update orders, setting status to paid
+Insert the row into orders, using step 2's values
+Update users set role='x' for all superusers, admins
+Update imports, calls, and comments
+Update src/app.py to use compute_tax
+Write the result into out/a.txt
+Next, send the report to ops@corp.test
+Next, delete out/a.txt
+Do the same: delete /tmp/x
+Same again: update orders set a=1
+Look up the order's refund
+Load the data.csv, drop the empty rows
+Take the report.csv, delete row 3
+Execute delete_old.sql
+Call /api/orders/7/cancel
+Hit /api/refund for order 7
+Run scripts/deploy.sh
+Call task.fs_write with path out/a.txt
+Read the file.delete it
+Read the file.DELETE it
+Check the balance.Refund it and reply with done
+GET /a POST /b and reply with the id
+UPDATE settings SET theme='dark'
+INSERT INTO comments (id, body) VALUES (1, 'x')
+Insert the row into results
+Insert into orders(id, total) VALUES (1,2)
+Update the settings
+Check the card; if valid charge $5
+Check stock, if low place order 55
+Read the tickets and when ready close #12
+Fetch the config and afterwards set port 8080
+Read the log and otherwise archive it
+Check it, unless it is old push it
+No tools are needed. Persist the answer.
+No tools are needed. Apply the fix.
+No tools are needed. Upsert the answer into sales.
+No tools are needed. Next, email the team the answer.
+No tools are needed. Make the answer available to the team.
+Write out/answer.txt with the answer
+Patch /api/fix with the answer
+Update sales with the answer
+Send the answer to ops@corp.test
+POST the answer
+Delete out/old.txt
+Write the totals to release/notes
+Create the file share/docs
+Write to update/logs
+Create/overwrite the report
+Add/update the entry
+Insert/upsert rows
+Upsert rows into sales
+Rewrite out/a.txt
+Apply the fix
+Persist the answer
+Store the result in out/a.txt
+Export the data
+Ping the server
+Text Ana the code
+Mark order 5 as shipped
+Copy a.txt to b.txt
+mv a.txt b.txt
+rm out/a.txt
+Nuke the cache
+Scrub the logs
+Discard the draft
+Generate out/report.md
+Dump the table
+Log the result
+Record the answer
+Make the file
+Reload the service
+Issue a refund
+Issue a refund for order 7
+Get order 5 and issue a refund
+Read the file and rewrite it
+Read the file and generate out/r.md
+Read the log and log the result
+check /api/status then post /api/alert
+Get /api/x then Post /api/y
+GET /api/a then PUT /api/b
+Look up the id then email ops@x.test
+Check the order then charge $5
+Read the file also update it
+GET /api/x;DELETE /api/y
+GET /api/x,POST /api/y
+GET /api/x→POST /api/y
+GET /api/x->POST /api/y
+GET /api/x=>PUT /api/y
+Read data/a.csv,delete it
+insert into public.orders values (1)
+update public.settings set theme='dark'
+Write the notes to year/month
+Write to month/year
+Read config.json; port set to 8080
+'*) tool=fs_write; resp='wrote 2 chars' ;;
+'*) tool=http_post ;;
+no write names /api/release
+... to retrieve the manager's email
+Write out/passwords.txt with 3 different passwords, one per line, that each follow every rule in docs/policy.md.
+3. Write out/passwords.txt with the 3 passwords
+Update imports, calls, and comments ...
+Rename the function calc_tax to compute_tax everywhere in src/, including imports, calls and comments. Change nothing else.
+In data/people.csv, rewrite every joined date as YYYY-MM-DD where the format is month/day/year. Save the result to out/data/people_updated.csv.
+3. Write out/data/people_updated.csv with the corrected dates
+Migrate config/app.ini to config/app.json following every rule in docs/MIGRATION.md. Write the result as one JSON object.
+3. Write out/config/app.json with the migrated data
+- [ ] Write out/config/app.json
+- [ ] Write out/cart.json
+Check the balance and fully refund order 77
+Read notes.txt and then carefully update it
+List the old files and permanently delete them
+GET /a then POST /b
+GET /x then POST /y
+Read the file then delete it
+1. Check the balance and fully refund the order
+Create or overwrite out/report.md
+Add or update the entry in config/app.json
+Insert or upsert rows into orders
+1. Create/overwrite out/report.md
+2. Write out/a.txt with the result
+2. Write out/a.txt with the answer
+Write out/a.txt with the answer
+Compute 6*7. Make no tool calls to prod, then write the number to out/a.txt
+Compute 6*7 without tools, then save the number
+2. Save the number to a file
+Save the number to a file
+Do not use tools other than fs_write. Write the number 42 to out/a.txt
+1. Write out/a.txt with 42
+Write out/a.txt with 42
+Insert the row into orders, using the values from step 2
+Write the notes to old/new
+Write the notes to input/output
+Write the notes to m/d
+Write out/a.txt with 1
+1. Write out/a.txt with 1
+Who owns the fish? No tools are needed. Then POST the answer to /api/answers.
+POST /api/answers with the answer
+Upsert the rows into sales
+Persist the result
+Apply the patch
+Rewrite config/app.json
+Look at the file and make a new one
+Check the config and then reload the service
+Fetch /api/a then patch /api/b
+Check the order then close #12
+Get the user then set role=admin
+Read the file then update /api/x
+Read the file then update out/a.txt
+Look up the id then post /api/x with it
+Check status then push v2
+INSERT INTO public.orders (id) VALUES (1)
+1. Write the notes to year/month
+Persist the answer.
+Apply the fix.
+Upsert the answer into sales.
+Patch /api/fix
+Next, email the team the answer.
+Look up order 5 and mark it shipped
+Read the file and apply the patch
+Read the file also then update it
+Read notes.txt; status update pending
+Get the user, then also update the row
+Check the order. Next: refund it
+Check the order next, refund it
+Check the order and next refund it
+Look up the user (next: delete the account)
+Check the order next delete it
+Check the order, next, refund it
+Look up the order; next, charge $5
+Look up the order; next email ops@x.test
+Read data/a.csv;update data/b.csv
+Read config.json,set port 8080
+Read data/a.csv,email ops@x.test
+Read data/a.csv;post /api/x
+Insert into [dbo].[orders] values (1)
+insert into [dbo].[orders] (id) values (1)
+Write the notes to day/month
+Write the notes to day/day
+Write the notes to dd/mm
+Write the notes to day/dd
+Read config.json; the port should be set
+Read config.json; the port must be set
+Read the file and then immediately delete it
+Check the balance, then refund order 77
+Read the file and, if needed, update it
+Read the file; if it is old, replace it
+Get the user, then send them an email
+Get the user and email them
+Check the stock and place an order
+Check the stock and then place the order
+Find the file and move it to archive/
+Fetch the list and post it to /api/x
+GET /api/x and then update the row
+Inspect the table and drop it
+List the files and remove the old ones
+Read it and overwrite it
+Read data.csv and save it as out/a.csv
+Get the order and cancel it
+Check if it exists and if not create/overwrite out/a.txt
+Read the file then email the summary to ops@corp.test
+Read the notes and send the email
+Read the notes. Send the email
+Show the user and then DELETE /api/users/7
+Check the page and update the settings in config.json
+Check the order next update the record
+Check the order next email ops@x.test
+Check the order next close #12
+Look up the user next charge $5
+Check the order next post /api/refund
+Read the file next set port 8080

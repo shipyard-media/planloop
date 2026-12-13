@@ -61,6 +61,8 @@ pub enum ModelError {
         code: String,
         message: String,
     },
+    /// plan.done refused the same step for the same reason too many times in a row.
+    StepStuck(String),
 }
 
 impl ModelError {
@@ -70,6 +72,7 @@ impl ModelError {
             Self::EgressDenied { code, .. } => Some(format!("egress_denied:{code}")),
             Self::CapReached { code, .. } => Some(format!("egress_cap_exceeded:{code}")),
             Self::Upstream { code, .. } => Some(format!("egress_upstream:{code}")),
+            Self::StepStuck(_) => Some("step_refused_repeatedly".into()),
             _ => None,
         }
     }
@@ -80,6 +83,7 @@ impl std::fmt::Display for ModelError {
         match self {
             Self::Connect(e) => write!(f, "cannot reach the model server: {e}"),
             Self::Status(s, b) => write!(f, "model server answered {s}: {b}"),
+            Self::StepStuck(e) => write!(f, "{e}"),
             Self::Stream(e) => write!(f, "model stream failed: {e}"),
             Self::Cancelled => write!(f, "cancelled"),
             Self::EgressDenied { code, message } => {
