@@ -3829,6 +3829,13 @@ enum Run {
     Reply,
     Read,
     Readdone,
+    /// The write `out/a.txt` is made.
+    Write,
+    /// The same runs, but the last turn is an empty reply (`Text("")`).
+    ReplyEmpty,
+    ReadEmpty,
+    ReaddoneEmpty,
+    WriteEmpty,
 }
 use Run::{Read, Readdone, Reply};
 
@@ -3839,7 +3846,9 @@ use Run::{Read, Readdone, Reply};
 /// equivalent two-step plan (the same step and "- Reply with the result"; prose becomes a
 /// bulleted step; "## Plan" has no step and so no two-step form), main (276fb7b) with the
 /// one-step plan, and main with the two-step plan. The main columns were measured by running
-/// the same harness on main; they are recorded here, not computed.
+/// the same harness on main; they are recorded here, not computed. Rows whose run is `*Empty`
+/// end with an empty reply, which counts as announcing an action; they cover the
+/// announce-nudge after a one-step plan's step was ticked (review 6318457433, F1).
 #[allow(clippy::type_complexity)]
 const PARITY: &[(
     &str,
@@ -4710,6 +4719,175 @@ const PARITY: &[(
         None,
         (Success, 2, 0),
         None,
+    ),    (
+        "F1 empty",
+        "Read notes.txt and summarize it",
+        "- Read notes.txt",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and summarize it",
+        "- Read notes.txt",
+        Run::ReaddoneEmpty,
+        (Success, 5, 1),
+        Some(Success),
+        (Success, 5, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and summarize it",
+        "- Summarize the notes",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and write out/a.txt with hello",
+        "- Read notes.txt",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and write out/a.txt with hello",
+        "- Read notes.txt",
+        Run::ReaddoneEmpty,
+        (Success, 5, 1),
+        Some(Success),
+        (Success, 5, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "- Read notes.txt",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "- Read notes.txt",
+        Run::ReaddoneEmpty,
+        (Success, 5, 1),
+        Some(Success),
+        (Success, 5, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+        Run::WriteEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+        Run::ReadEmpty,
+        (Failure, 7, 4),
+        Some(Failure),
+        (Success, 4, 1),
+        Some(Failure),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+        Run::ReplyEmpty,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt",
+        "- Read notes.txt",
+        Run::ReplyEmpty,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and summarize it",
+        "- Read notes.txt",
+        Run::ReplyEmpty,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "Here is the plan:\n- Write out/a.txt with hello",
+        Run::ReplyEmpty,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "F1 empty",
+        "Update the branch",
+        "Updating the branch.",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "## Plan",
+        Run::ReplyEmpty,
+        (Success, 6, 4),
+        None,
+        (Success, 6, 4),
+        None,
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "## Plan",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        None,
+        (Success, 4, 1),
+        None,
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and summarize it",
+        "- Read notes.txt\n- Summarize the notes",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
     ),
 ];
 
@@ -4727,13 +4905,26 @@ async fn run_parity(goal: &str, plan: &str, run: Run) -> (End, usize, usize) {
     let goal: &'static str = Box::leak(goal.to_string().into_boxed_str());
     let plan: &'static str = Box::leak(plan.to_string().into_boxed_str());
     let mut turns = Vec::new();
-    if matches!(run, Read | Readdone) {
+    if matches!(run, Read | Readdone | Run::ReadEmpty | Run::ReaddoneEmpty) {
         turns.push(call("task__fs_read", json!({"path": "notes.txt"})));
     }
-    if matches!(run, Readdone) {
+    if matches!(run, Readdone | Run::ReaddoneEmpty) {
         turns.push(call("plan__done", json!({"checked": "done"})));
     }
-    turns.push(Turn::Text("Here is the answer."));
+    if matches!(run, Run::Write | Run::WriteEmpty) {
+        turns.push(call(
+            "task__fs_write",
+            json!({"path": "out/a.txt", "content": "hello"}),
+        ));
+    }
+    if matches!(
+        run,
+        Run::ReplyEmpty | Run::ReadEmpty | Run::ReaddoneEmpty | Run::WriteEmpty
+    ) {
+        turns.push(Turn::Text(""));
+    } else {
+        turns.push(Turn::Text("Here is the answer."));
+    }
     let (_dir, r) = run_task(goal, plan, "", turns, 8).await;
     let end = if r.state == "success" {
         Success
@@ -4880,4 +5071,141 @@ async fn plan_add_does_not_change_the_plan_as_received() {
     .await;
     let pt = plan_text(dir.path());
     assert_eq!(r.state, "success", "{:?} {pt}", r.error);
+}
+
+// ---------- TEMPORARY F1 parity probe (not committed) ----------
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn zz_f1_probe() {
+    let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(std::env::var("F1_CASES").unwrap()).unwrap()).unwrap();
+    let mut out: Vec<Value> = Vec::new();
+    for c in cases {
+        let goal: &'static str = Box::leak(c["goal"].as_str().unwrap().to_string().into_boxed_str());
+        let last: &'static str = Box::leak(c["last"].as_str().unwrap_or("Here is the answer.").to_string().into_boxed_str());
+        let mut res = json!({});
+        for key in ["plan", "two"] {
+            let Some(plan) = c[key].as_str() else { continue };
+            let plan: &'static str = Box::leak(plan.to_string().into_boxed_str());
+            let mut turns = Vec::new();
+            match c["turns"].as_str().unwrap() {
+                "read" => turns.push(call("task__fs_read", json!({"path": "notes.txt"}))),
+                "readdone" => {
+                    turns.push(call("task__fs_read", json!({"path": "notes.txt"})));
+                    turns.push(call("plan__done", json!({"checked": "done"})));
+                }
+                "write" => turns.push(call("task__fs_write", json!({"path": "out/a.txt", "content": "hello"}))),
+                _ => {}
+            }
+            turns.push(Turn::Text(last));
+            let (dir, r) = run_task(goal, plan, "", turns, 8).await;
+            let n = r.reqs.iter().filter(|q| { let s = q.to_string(); s.contains("not done yet") || s.contains("needs your tools") || s.contains("did not call a tool") }).count();
+            let ann = r.reqs.iter().filter(|q| q.to_string().contains("did not call a tool")).count();
+            let _ = dir;
+            res[key] = json!({"state": r.state, "reqs": r.reqs.len(), "nudges": n, "announce": ann, "err": r.error});
+        }
+        let mut c2 = c.clone();
+        c2["res"] = res;
+        out.push(c2);
+    }
+    std::fs::write(std::env::var("F1_OUT").unwrap(), serde_json::to_string_pretty(&out).unwrap()).unwrap();
+}
+
+
+// ---------- TEMPORARY offline replay of recorded runs (not committed) ----------
+const TASK_MCP_REPLAY: &str = r#"#!/bin/sh
+log="$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"0"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"fs_list","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"fs_read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"fs_write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"idempotentHint":true}},{"name":"http_get","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"http_post","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"calc","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"sql_query","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}]}}\n' "$id" ;;
+    *'"tools/call"'*)
+      n=$(wc -l < "$log" 2>/dev/null | tr -d ' ')
+      n=$((n+1))
+      rline=$(sed -n "$n"p "$log.results")
+      ok=$(printf '%s' "$rline" | cut -d'|' -f1)
+      text=$(printf '%s' "$rline" | cut -d'|' -f2-)
+      arg=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      if [ -z "$arg" ]; then arg=$(printf '%s' "$line" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p'); fi
+      echo "call $arg" >> "$log"
+      if [ "$ok" = "0" ]; then iserr=true; else iserr=false; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}],"isError":%s}}\n' "$id" "$text" "$iserr" ;;
+  esac
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn offline_replay_recorded_runs() {
+    let path = std::env::var("PLANLOOP_REPLAY").expect("PLANLOOP_REPLAY");
+    let out = std::env::var("PLANLOOP_REPLAY_OUT").expect("PLANLOOP_REPLAY_OUT");
+    let runs: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut report: Vec<Value> = Vec::new();
+    for run in runs {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let model = start_model().await;
+        let script = root.join("task-mcp.sh");
+        std::fs::write(&script, TASK_MCP_REPLAY).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = format!(
+            "tools:\n  plan_steps: true\n  mcp_servers:\n    task: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+            script.display(),
+            root.join("plan-calls.log").display()
+        );
+        write_config(&root, &model, &cfg);
+        let mut lines = String::new();
+        for c in run["calls"].as_array().unwrap() {
+            if c.get("plan").is_some() || c.get("norun").is_some() {
+                continue;
+            }
+            let ok = if c["ok"].as_bool().unwrap() { 1 } else { 0 };
+            let text = serde_json::to_string(c["text"].as_str().unwrap()).unwrap();
+            lines.push_str(&format!("{ok}|{}\n", &text[1..text.len() - 1]));
+        }
+        std::fs::write(root.join("plan-calls.log.results"), lines).unwrap();
+        let d = Daemon::start(&root).await;
+        let steps: Vec<String> = run["steps"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+        let plan: String = steps.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect::<Vec<_>>().join("\n");
+        let plan: &'static str = Box::leak(plan.into_boxed_str());
+        model.push(Turn::Text(plan));
+        let mut sent = 0;
+        let mut batch: Vec<(String, String)> = Vec::new();
+        let mut batch_turn = -1i64;
+        for c in run["calls"].as_array().unwrap() {
+            let t = c["turn"].as_i64().unwrap();
+            if t != batch_turn && !batch.is_empty() {
+                model.push(Turn::Calls(std::mem::take(&mut batch)));
+            }
+            batch_turn = t;
+            batch.push((c["fn"].as_str().unwrap().to_string(), c["args"].as_str().unwrap().to_string()));
+            sent += 1;
+        }
+        if !batch.is_empty() {
+            model.push(Turn::Calls(batch));
+        }
+        let goal: &'static str = Box::leak(run["goal"].as_str().unwrap().to_string().into_boxed_str());
+        let c = d.client();
+        let r = blocking(move || c.chat(None, None, goal, |_| {})).await.unwrap();
+        let reqs = model.requests().len();
+        d.stop().await;
+        let evs = trace(&root, &r.conv);
+        let refused = evs
+            .iter()
+            .filter(|e| e["type"] == "tool.result")
+            .filter_map(|e| e["summary"].as_str())
+            .filter(|s| s.starts_with("Not ticked"))
+            .count();
+        let plan_md = plan_text(&root);
+        let ticked = plan_md.lines().filter(|l| l.starts_with("  - [x]")).count();
+        let open: Vec<String> = plan_md.lines().filter(|l| l.starts_with("  - [ ]")).map(|l| l.chars().take(90).collect()).collect();
+        let end = of_type(&evs, "run.end");
+        report.push(json!({
+            "name": run["name"], "steps": steps.len(), "ticked": ticked, "open": open,
+            "refusals": refused, "recorded_calls": sent, "model_calls": reqs,
+            "state": r.state, "reason": end[0].get("reason").cloned().unwrap_or(Value::Null),
+            "error": r.error,
+        }));
+    }
+    std::fs::write(out, serde_json::to_string_pretty(&report).unwrap()).unwrap();
 }

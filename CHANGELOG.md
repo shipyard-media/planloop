@@ -25,7 +25,7 @@ added when it is tagged.
   (`planned.len() >= 2` and `checklist.len() >= 2` in engine.rs), so a plan whose only line was
   "1. Write out/a.txt with hello" ended in `success` after a plain reply or a read, with no
   write and no step line in the plan. The same happened with "- [ ]", "1)" and "*". Main
-  84203a5 and v0.1.0 have this too. Now every planned step is added and checked, also when there
+  276fb7b and v0.1.0 have this too. Now every planned step is added and checked, also when there
   is one, through the same per-step path as a longer plan, so a one-step plan ends the way the
   same step followed by "- Reply with the result" ends. Main's tool nudge for plans of fewer
   than two steps is unchanged (same text, same conditions, soft after four nudges); "fewer than
@@ -38,28 +38,62 @@ added when it is tagged.
   in error after only a reply, as the same step does in a longer plan on main. Examples are
   "- Explain how to update a git branch", "- Write a haiku about rain", "- Write the SQL query",
   "- Create the regex", and "- List three primary colors" on a goal that says no tools are
-  needed. On main these succeeded only because one-step plans were not checked.
+  needed. On main these succeeded only because one-step plans were not checked. Also, a
+  one-step read plan with no read ("Read notes.txt" with "- Read notes.txt", reply only) and
+  "Here is the plan:\n- Write out/a.txt with hello" with a reply only now end in error, as the
+  two-step form does.
 - The parity oracle reads main's targets from a frozen copy of main's `step_targets` (84203a5),
   not from the live port in main_rules.rs. The target-parity test only guards the union: it
   checks that `step_targets` keeps every target main finds.
 - Removed the noun-use exception (round 9). A step is a write whenever main's rule says it is,
-  with no exception, so `step_kind` is never looser than main's: no step is a write on main and
-  not here. That is about `step_kind` only. The one deliberate exception to "never looser than
-  main" in the checks themselves is the no-tools waiver: on a request that says no tools are
-  needed, a write step that only writes a file down can be ticked by the answer, without a
-  write. Earlier rounds (6 to 8) tried a noun-use exception and narrowed it after each review (a
-  sentence break before the marker, then the characters before the verb); round 9 removed it,
-  and those entries are folded into this one. The exception had been the hole in three reviews in a row (a sentence break, punctuation before
+  with no exception, so the branch can never be looser than main on a step's kind. The
+  exception had been the hole in three reviews in a row (a sentence break, punctuation before
   the marker, a slash-joined token such as "Get the order then/refund it"). Noun uses that the
   exception made reads ("GET /api/release", "get the next release", "get the manager's email")
   are writes again, as on main. Everything else from the PR stays: main's classifier ported
   unchanged, the added write verbs, the union of targets, the stricter no-tools waiver, and the
   file extensions dump, patch and diff.
-  Intended changes from Read to Think, which only change how a read step is finished and never
-  turn a write into a read: a lookup step that itself says no tools are needed is done by
-  thinking; and `needs_tool` no longer takes a date format or a yes/no word for a path, so
-  "Reply with the dates in month/day/year" and "Answer yes/no or true/false" are Think here and
-  Read on main.
+- Superseded by round 9: the noun-use exception this entry describes was removed in round 9.
+- The noun-use exception now fails closed on the characters before the verb (round 8, review
+  6317065740). Everything before the ambiguous verb must be letters, digits, spaces, the path and
+  file characters / _ - and :, a dot only when a letter or digit follows it, or an apostrophe
+  between two letters. Any other character (a terminator with a closer after it, a non-ASCII
+  terminator, a quote, a bracket, a line separator) makes the exception fall back to main. The
+  's marker must be a real possessive: letters followed by 's, nothing glued in front, and not a
+  contraction. "Read config.json.) Next update", "Read config.json.Let's update" and "Read
+  config.json that's update" are writes, as on main. The change only makes the check stricter.
+  It also gives up "GET /api/managers?region=<region> to retrieve the manager's email" (d03 s1),
+  because a query string has characters outside the allowlist.
+- Superseded by round 9: the noun-use exception this entry describes was removed in round 9.
+- A sentence break in front of the noun marker no longer lets the noun-use exception through
+  (round 7, review 6316983679). The exception now holds within one sentence only: it falls back
+  to main when a ".", "!" or "?" followed by whitespace, or a newline, stands before the
+  ambiguous verb, and "let's" is not a noun marker. "Read config.json. Next update.", "Read
+  config.json. Let's update.", "Read config.json. Their update." and the other sentences of the
+  review are writes, as on main. A dot inside a file name, a decimal or a URL is not a break.
+  The change only makes the check stricter. The date-format and verb-pair words that main counts
+  as targets are targets again, because the targets are main's plus the branch's; that is
+  intended, and can only ask for more.
+- Superseded by round 9: the noun-use exception this entry describes was removed in round 9.
+- Restructured the step checks so they can never be looser than main (round 6). A step changes
+  something by main's rule, ported unchanged into `evidence/main_rules.rs` (main's word splitter,
+  verb list, noun markers and targets); the earlier piecemeal lookup rules are gone. The one
+  exception: a step that opens with one of main's lookup words (get, head, options, query, fetch,
+  read, list, select) is a read when every write verb main finds in it is an ambiguous noun-verb
+  (email, release, update, post, refund, ...) right after its, their, 's or next, or inside a
+  single path or file token, with no object after it and no ":" "|" ";" "," glue, capital HTTP
+  write verb, or condition or conjunction word before it ("get the next release", "GET
+  /api/release", "get the manager's email"). Anything uncertain is a write, so "Check the stock
+  and as needed place order 55", "GET /api/x|POST /api/y", "Check the order next update record" and
+  "Read config.json:set port 8080" are writes as on main. Given up: a bare noun after the verb
+  ("get the next release details"), "the manager email" with no marker right before the verb,
+  and steps that open with check, look up, find or show. A step's targets are main's and then
+  the branch's, none dropped; a table of two letters in a SQL step ("INSERT INTO hr VALUES"), a
+  table after "delete ... from" or "remove ... from" and the file extensions dump, patch and diff
+  are new. The no-tools waiver needs a request in which main finds no write, no URL, table,
+  recipient or $ amount, and waives only a file step that writes something down, so "Refund
+  order 77", "Email Ben the answer" and "Remove out/a.txt" are never waived. A property test
+  checks every sentence of a 1100-step corpus and its generated variants against main's rule.
 - A write or unknown-kind call whose result text begins with `Error:` or `Error from ` no longer
   counts as landed, even when the server reported success (`isError: false`), so it cannot tick a
   write step.

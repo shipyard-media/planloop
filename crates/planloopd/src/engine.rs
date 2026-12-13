@@ -908,7 +908,7 @@ impl Engine {
                     }
                 } else if use_steps
                     && nudges < steps::MAX_NUDGES
-                    && !(stepping && current.is_none())
+                    && !(planned_len >= 2 && current.is_none())
                     && steps::announces_action(&content)
                 {
                     nudges += 1;
