@@ -106,6 +106,8 @@ Continue a conversation with `planloop chat --conv conv_…`, pick a model with 
 4. When the model calls a tool, planloop checks the approval policy, calls it, and feeds the result back, up to `tools.max_steps` model calls (25).
 5. It appends each step to `sessions/<conv_id>/trace.jsonl`, then ticks the plan step.
 
+Each planned step starts with a tag that says what evidence it needs: `(read)` a successful tool call, `(change)` a write that landed on the file, URL or table the step names, `(reply)` the final answer, `(think)` nothing. planloop checks the step against that, not against the model's say-so. The planner writes the tags, and you can write them in steps you add. A step with no tag is judged from its wording, as before. If a step's wording reads like a change but its tag asks for less, planloop follows the tag and adds a note to the trace so you can check that step.
+
 If `planloopd` dies mid-run, the next start closes that run with `run.end` `error`.
 
 ## Configuration

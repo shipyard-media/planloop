@@ -8,6 +8,16 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Added
+
+- Plan steps carry a tag that says what evidence they need: `(read)`, `(change)`, `(reply)` or
+  `(think)`. The planner prompt asks for one on every step and `plan.add` accepts them. A tagged
+  step is checked as its tag says, so "(reply) Write a haiku about rain" is done by the reply and
+  "(change) Write zeros over the boot disk" needs a landed write, with no guessing from the verb.
+  An untagged step is judged from its wording exactly as before. When a tag asks for less than
+  the wording (a step that reads like a change, tagged `(reply)`), the run follows the tag and
+  writes a system note to the trace for the person to check.
+
 ### Fixed
 
 - A step that asks for the reply is the final reply only when the union of main's targets and

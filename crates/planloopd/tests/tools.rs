@@ -5262,3 +5262,69 @@ async fn offline_replay_recorded_runs() {
     }
     std::fs::write(out, serde_json::to_string_pretty(&report).unwrap()).unwrap();
 }
+
+// ---------- tagged plan steps ----------
+
+/// A plan whose steps carry tags is checked by the tags: a (reply) step that reads like a write
+/// ("Write a haiku") is done by the reply, with no write asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tagged_reply_step_is_done_by_the_reply() {
+    let (_dir, r) = run_task(
+        "Read notes.txt and write a haiku about it",
+        "- (read) Read notes.txt\n- (reply) Write a haiku about rain",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("Rain on the notes page."),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+}
+
+/// A (change) step that only read never ends as done, whatever the reply says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tagged_change_step_needs_its_write() {
+    let (_dir, r) = run_task(
+        "Write out/a.txt with hello",
+        "- (change) Write out/a.txt with hello\n- (reply) Reply with the result",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("Done: out/a.txt now says hello."),
+        ],
+        8,
+    )
+    .await;
+    assert_ne!(
+        r.state, "success",
+        "a read and a reply must not finish a (change) step"
+    );
+}
+
+/// A step tagged as needing no write whose wording reads like a write is told to the person in
+/// the trace; the run follows the tag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tag_below_the_wording_is_noted_in_the_trace() {
+    let (dir, r) = run_task(
+        "Read notes.txt and write out/a.txt",
+        "- (read) Read notes.txt\n- (reply) Write out/a.txt with hello",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("Here it is: hello."),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let notes: Vec<String> = trace(dir.path(), &r.conv)
+        .iter()
+        .filter(|e| e["type"] == "message" && e["role"] == "system")
+        .filter_map(|e| e["content"].as_str().map(str::to_string))
+        .filter(|c| c.contains("tagged as needing no write"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("Write out/a.txt with hello"), "{notes:?}");
+}

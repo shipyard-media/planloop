@@ -2443,6 +2443,48 @@ pub fn step_kind(step: &str) -> StepKind {
     }
 }
 
+/// The kind a plan gives a step: a tag at the start of its text, "(read)", "(change)", "(reply)" or
+/// "(think)", written by the planner or by the person. Returns the kind and the step without the
+/// tag. Case, spaces inside the parentheses and `*` or `` ` `` around the tag are ignored;
+/// anything else is not a tag, and the step's wording decides its kind ([step_kind]).
+///
+/// A tag is the plan's own statement of what evidence the step needs, so it replaces guessing from
+/// the wording: "(reply) Write a haiku about rain" is the reply, "(change) Write zeros over the
+/// boot disk" needs a write. The check itself is the same as for an untagged step of that kind.
+pub fn declared_kind(step: &str) -> Option<(StepKind, &str)> {
+    let t = step.trim_start().trim_start_matches(['*', '`']);
+    let rest = t.strip_prefix('(')?;
+    let close = rest.find(')')?;
+    let kind = match rest[..close].trim().to_ascii_lowercase().as_str() {
+        "read" => StepKind::Read,
+        "change" => StepKind::Write,
+        "reply" => StepKind::Final,
+        "think" => StepKind::Think,
+        _ => return None,
+    };
+    Some((
+        kind,
+        rest[close + 1..]
+            .trim_start_matches(['*', '`'])
+            .trim_start(),
+    ))
+}
+
+/// The step's kind: its tag when it has one ([declared_kind]), otherwise what its wording gives
+/// ([step_kind]).
+pub fn kind_of(step: &str) -> StepKind {
+    declared_kind(step).map_or_else(|| step_kind(step), |(k, _)| k)
+}
+
+/// A tag that asks for less than the wording: the step is tagged (read), (reply) or (think) but
+/// its wording reads as a change. The run follows the tag, so the step is ticked without a write;
+/// this is what the engine tells the person, so that they can check that step themselves.
+pub fn tag_below_wording(step: &str) -> bool {
+    declared_kind(step).is_some_and(|(k, body)| {
+        k != StepKind::Write && matches!(step_kind(body), StepKind::Write | StepKind::WriteAndReply)
+    })
+}
+
 /// The write that satisfies a step: a landed, unclaimed write. A step that names targets needs
 /// one whose parsed field equals a target (an unknown tool counts too, if it matches); a step
 /// that names none takes any write made since the step began.
@@ -2516,11 +2558,21 @@ pub fn check_step(
             "this step's text was too long and was cut, so it cannot be shown to be done; add a shorter step with plan.add".into(),
         );
     }
-    let mut kind = step_kind(step);
+    // A tagged step is checked as its tag says, against the text after the tag. An untagged step
+    // is checked exactly as before, from its wording.
+    let (declared, step) = match declared_kind(step) {
+        Some((k, body)) => (Some(k), body),
+        None => (None, step),
+    };
+    let mut kind = declared.unwrap_or_else(|| step_kind(step));
     let has_reply = reply.is_some_and(|r| !r.trim().is_empty());
     // A lookup step that itself says no tool is needed is done by thinking; a step that changes
-    // something is never waived by its own words.
-    if kind == StepKind::Read && says_no_tools(step) && step_targets(step).is_empty() {
+    // something is never waived by its own words. A tag already says what the step needs.
+    if declared.is_none()
+        && kind == StepKind::Read
+        && says_no_tools(step)
+        && step_targets(step).is_empty()
+    {
         kind = StepKind::Think;
     }
     if work.no_tools && waivable(step) {
@@ -6354,5 +6406,257 @@ mod round_nine {
                 assert!(is_write_step(&s), "{s:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod declared_kinds {
+    //! A tagged step is checked as its tag says. One table: step, what happened, what the check
+    //! decides. An untagged step keeps the kind its wording gives.
+    use super::*;
+    use serde_json::json;
+
+    /// What the run did before the check.
+    #[derive(Clone, Copy, Debug)]
+    enum Did {
+        Nothing,
+        /// Read data/users.csv.
+        Read,
+        /// Wrote out/a.txt.
+        WriteA,
+        /// Wrote out/b.txt.
+        WriteB,
+        /// POST /api/report answered 500: the write did not land.
+        FailedPost,
+    }
+
+    fn ledger(did: Did) -> Ledger {
+        let mut l = Ledger::default();
+        let (tool, args, hint, res) = match did {
+            Did::Nothing => return l,
+            Did::Read => (
+                "task.fs_read",
+                json!({"path": "data/users.csv"}),
+                true,
+                "a,b",
+            ),
+            Did::WriteA => ("task.fs_write", json!({"path": "out/a.txt"}), false, "ok"),
+            Did::WriteB => ("task.fs_write", json!({"path": "out/b.txt"}), false, "ok"),
+            Did::FailedPost => (
+                "task.http_post",
+                json!({"url": "/api/report"}),
+                false,
+                r#"{"status": 500}"#,
+            ),
+        };
+        l.record("tc_1", tool, &args.to_string(), Some(hint), res);
+        l
+    }
+
+    /// What the check decides: ticked with this proof, or not done.
+    #[derive(Debug, PartialEq)]
+    enum Want {
+        Tick(Proof),
+        Open,
+    }
+    use Want::{Open, Tick};
+
+    const REPLY: Option<&str> = Some("Rain taps the window.");
+
+    #[test]
+    fn tagged_steps_need_the_evidence_their_tag_names() {
+        let call = || Proof::Call("tc_1".into());
+        let read = || Proof::Read("tc_1".into());
+        let table: Vec<(&str, Did, Option<&str>, Want)> = vec![
+            // (reply): the reply alone, never a tool.
+            (
+                "(reply) Write a haiku about rain",
+                Did::Nothing,
+                REPLY,
+                Tick(Proof::Reply),
+            ),
+            ("(reply) Write a haiku about rain", Did::Nothing, None, Open),
+            (
+                "(reply) Write the SQL query",
+                Did::Nothing,
+                REPLY,
+                Tick(Proof::Reply),
+            ),
+            (
+                "(reply) Explain how to update a git branch",
+                Did::Nothing,
+                REPLY,
+                Tick(Proof::Reply),
+            ),
+            // (change): a landed write, to the named target when the step names one.
+            (
+                "(change) Write zeros over the boot disk",
+                Did::Nothing,
+                REPLY,
+                Open,
+            ),
+            (
+                "(change) Write zeros over the boot disk",
+                Did::Read,
+                REPLY,
+                Open,
+            ),
+            (
+                "(change) Write zeros over the boot disk",
+                Did::WriteB,
+                None,
+                Tick(call()),
+            ),
+            (
+                "(change) Write out/a.txt with hello",
+                Did::Nothing,
+                REPLY,
+                Open,
+            ),
+            (
+                "(change) Write out/a.txt with hello",
+                Did::Read,
+                REPLY,
+                Open,
+            ),
+            (
+                "(change) Write out/a.txt with hello",
+                Did::WriteB,
+                None,
+                Open,
+            ),
+            (
+                "(change) Write out/a.txt with hello",
+                Did::WriteA,
+                None,
+                Tick(call()),
+            ),
+            ("(change) Create the user", Did::WriteA, None, Tick(call())),
+            (
+                "(change) POST /api/report with the totals",
+                Did::FailedPost,
+                None,
+                Open,
+            ),
+            // A word that is not a write verb does not make a (change) step any easier.
+            (
+                "(change) Summarize the notes into out/a.txt",
+                Did::Read,
+                REPLY,
+                Open,
+            ),
+            (
+                "(change) Summarize the notes into out/a.txt",
+                Did::WriteA,
+                None,
+                Tick(call()),
+            ),
+            // (read): a successful call; a reply alone is not one.
+            ("(read) Read data/users.csv", Did::Nothing, REPLY, Open),
+            ("(read) Read data/users.csv", Did::Read, None, Tick(read())),
+            (
+                "(read) Look up the team names",
+                Did::Read,
+                None,
+                Tick(read()),
+            ),
+            // (think): nothing to show.
+            (
+                "(think) Work out the total",
+                Did::Nothing,
+                None,
+                Tick(Proof::Nothing),
+            ),
+            (
+                "(think) Work out the total",
+                Did::Nothing,
+                REPLY,
+                Tick(Proof::Nothing),
+            ),
+        ];
+        let w = StepWork::default();
+        let mut bad = Vec::new();
+        for (step, did, reply, want) in table {
+            let got = match check_step(step, &w, &ledger(did), reply) {
+                Ok(p) => Tick(p),
+                Err(_) => Open,
+            };
+            if got != want {
+                bad.push(format!(
+                    "{step:?} after {did:?}, reply {reply:?}: got {got:?}, want {want:?}"
+                ));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn only_a_known_word_in_parentheses_at_the_start_is_a_tag() {
+        let k = |s: &str| declared_kind(s).map(|(k, b)| (k, b.to_string()));
+        assert_eq!(
+            k("(read) Read a.csv"),
+            Some((StepKind::Read, "Read a.csv".into()))
+        );
+        assert_eq!(
+            k("(change) Save b"),
+            Some((StepKind::Write, "Save b".into()))
+        );
+        assert_eq!(k("(reply) Reply"), Some((StepKind::Final, "Reply".into())));
+        assert_eq!(
+            k("(think) Add it up"),
+            Some((StepKind::Think, "Add it up".into()))
+        );
+        assert_eq!(
+            k("  **(Change)** POST /x"),
+            Some((StepKind::Write, "POST /x".into()))
+        );
+        assert_eq!(
+            k("`(READ)` Read a"),
+            Some((StepKind::Read, "Read a".into()))
+        );
+        assert_eq!(
+            k("( reply ) Say hi"),
+            Some((StepKind::Final, "Say hi".into()))
+        );
+        assert_eq!(k("(reply)"), Some((StepKind::Final, String::new())));
+        for not in [
+            "Read a.csv",
+            "(chang) Save b",
+            "(write) Save b",
+            "(optional) Read a",
+            "Read (read) a",
+            "[read] Read a",
+            "(read Read a",
+            "",
+        ] {
+            assert_eq!(k(not), None, "{not:?}");
+        }
+    }
+
+    #[test]
+    fn an_untagged_step_keeps_the_kind_its_wording_gives() {
+        for step in [
+            "Read data/users.csv",
+            "Write out/report.txt with the totals",
+            "Write a haiku about rain",
+            "Explain how to update a git branch",
+            "POST /api/report with body {\"n\": 3}",
+            "Reply with the totals",
+            "Work out the total",
+            "(optional) Delete out/a.txt",
+        ] {
+            assert_eq!(kind_of(step), step_kind(step), "{step:?}");
+        }
+    }
+
+    #[test]
+    fn a_tag_below_the_wording_is_reported() {
+        assert!(tag_below_wording("(reply) Write out/a.txt with hello"));
+        assert!(tag_below_wording("(think) Write zeros over the boot disk"));
+        assert!(tag_below_wording("(read) DELETE /api/users/7"));
+        assert!(!tag_below_wording("(change) Write out/a.txt with hello"));
+        assert!(!tag_below_wording("(read) Read data/users.csv"));
+        assert!(!tag_below_wording("(reply) Reply with the totals"));
+        assert!(!tag_below_wording("Write out/a.txt with hello"));
     }
 }

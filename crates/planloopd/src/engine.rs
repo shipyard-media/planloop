@@ -1094,7 +1094,7 @@ impl Engine {
                                 let proven_already =
                                     evidence::check_step(&run_steps[p].1, &before, &ledger, None)
                                         .is_ok()
-                                        || (evidence::step_kind(&run_steps[p].1)
+                                        || (evidence::kind_of(&run_steps[p].1)
                                             == evidence::StepKind::WriteAndReply
                                             && evidence::check_step(
                                                 &run_steps[p].1,
@@ -1452,7 +1452,22 @@ impl Engine {
                     "file.change",
                     json!({"path": plan_rel, "hash": hash}),
                 );
-                added.into_inner().unwrap_or_default()
+                let added = added.into_inner().unwrap_or_default();
+                // The run follows each step's tag. A tag that asks for less than the wording (a
+                // step that reads like a change, tagged as the reply) is told to the person.
+                for (_, text) in added.iter().filter(|(_, t)| evidence::tag_below_wording(t)) {
+                    let note = format!(
+                        "The step \"{}\" is tagged as needing no write, but its wording reads like a change. planloop follows the tag and will tick it without a write; check that step's result yourself.",
+                        one_line(text, 120)
+                    );
+                    let _ = self.append(
+                        conv,
+                        run,
+                        "message",
+                        json!({"role": "system", "content": redact_secrets(&note)}),
+                    );
+                }
+                added
             }
             Err(e) => {
                 let _ = self.append(conv, run, "message", json!({"role": "system", "content": redact_secrets(&format!("Could not update the plan: {e}"))}));
