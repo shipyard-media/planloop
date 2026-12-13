@@ -812,8 +812,7 @@ pub fn step_targets(step: &str) -> Vec<Target> {
 }
 
 /// The targets this branch's cleaner rules find (date formats, verb pairs and words that are not
-/// tables are left out). Used only where a step is told apart from a reply, never to ask less of a
-/// write than [step_targets] does.
+/// tables are left out). Used only to build the union [step_targets]; no decision reads it on its own.
 fn branch_targets(step: &str) -> Vec<Target> {
     let mut out: Vec<Target> = Vec::new();
     fn push(t: Target, out: &mut Vec<Target>) {
@@ -1604,7 +1603,7 @@ fn starts_with_tool_verb(l: &str) -> bool {
 pub fn is_final_reply(step: &str) -> bool {
     without_reply_cue(step).is_some_and(|rest| {
         !is_write_step(&rest)
-            && branch_targets(step).is_empty()
+            && step_targets(step).is_empty()
             && !starts_with_tool_verb(&step.to_lowercase())
     })
 }
@@ -2429,7 +2428,9 @@ pub fn step_kind(step: &str) -> StepKind {
         if is_write_step(&rest) {
             return StepKind::WriteAndReply;
         }
-        if branch_targets(step).is_empty() && !starts_with_tool_verb(&step.to_lowercase()) {
+        // The union of main's targets and the branch's: a target main sees is never lost, so a
+        // step that names one is not taken for the reply alone.
+        if step_targets(step).is_empty() && !starts_with_tool_verb(&step.to_lowercase()) {
             return StepKind::Final;
         }
     }
@@ -4308,7 +4309,7 @@ mod step_check_fixes {
     }
 
     #[test]
-    fn an_explicit_http_read_or_a_lookup_is_a_read_whatever_nouns_it_contains() {
+    fn lookups_without_a_write_verb_are_reads_and_former_exception_steps_are_writes_as_on_main() {
         for s in [
             // d16: release is a path segment, not a verb. (With a bare noun after "next release" main's rule stands.)
             // d03: email is a noun here (the possessive is a noun marker).
@@ -5004,7 +5005,7 @@ mod review_two {
     }
 
     #[test]
-    fn the_d03_and_d16_reads_stay_reads() {
+    fn the_d03_and_d16_lookup_steps_are_writes_as_on_main() {
         // Round 9: the exception is gone, so these are writes, as on main.
         for s in [
             "GET /api/release for the new version and its list of changes",
@@ -5166,7 +5167,7 @@ mod generated_variants {
     //! tests of all rounds is varied by swapping its joiner, by putting each marker word (main's
     //! noun markers, the wider noun markers, the adverbs and the cue words) in front of each
     //! write verb, and by changing case. A variant that main (84203a5) classifies as a write must
-    //! still be a write here, unless it is on the noun-use allowlist below.
+    //! still be a write here.
     use super::*;
 
     /// Main's write verbs and noun markers (84203a5), so "main says write" is computed, not stored.
@@ -5568,7 +5569,7 @@ mod generated_variants {
     }
 
     /// The sentences the variants are made from: the write sentences, and every corpus step that
-    /// opens with a lookup (the only place the exception can matter).
+    /// opens with a lookup.
     fn bases() -> Vec<String> {
         let mut bases: Vec<String> = include_str!("../tests/data/write_sentences.txt")
             .lines()
@@ -5622,6 +5623,189 @@ mod generated_variants {
             bad.len(),
             bad.join("\n")
         );
+    }
+
+    /// Main's reply cues (84203a5), copied here so main's step kind is computed apart from the
+    /// code under test.
+    const MAIN_REPLY_CUES: &[&str] = &[
+        "final reply",
+        "final answer",
+        "final response",
+        "final message",
+        "answer:",
+        "end the reply",
+        "end your reply",
+        "end the answer",
+        "end your answer",
+        "end with answer",
+        "reply ending",
+        "reply with",
+        "reply to the user",
+        "respond to the user",
+        "respond with",
+        "answer the user",
+        "tell the user",
+        "write the reply",
+        "write your reply",
+        "write the answer",
+        "give the answer",
+        "state the answer",
+    ];
+
+    fn main_without_reply_cue(step: &str) -> Option<String> {
+        let l = step.to_lowercase();
+        let (at, cue) = MAIN_REPLY_CUES
+            .iter()
+            .filter_map(|c| l.find(c).map(|i| (i, *c)))
+            .min_by_key(|(i, c)| (*i, std::cmp::Reverse(c.len())))?;
+        Some(format!("{} {}", &l[..at], &l[at + cue.len()..]))
+    }
+
+    fn main_starts_with_tool_verb(l: &str) -> bool {
+        [
+            "get ", "post ", "put ", "patch ", "query ", "fetch ", "call ", "read ", "list ",
+        ]
+        .iter()
+        .any(|v| l.trim_start().starts_with(v))
+    }
+
+    /// Main's needs_tool (84203a5): a slash anywhere, or a tool verb at the start.
+    fn main_needs_tool(step: &str) -> bool {
+        let l = step.trim().to_lowercase();
+        const VERBS: &[&str] = &[
+            "get ", "post ", "read ", "fetch ", "call ", "query ", "retry ", "list ", "open ",
+            "write ", "send ", "save ", "create ", "update ", "delete ", "run ", "select ",
+        ];
+        l.contains('/') || VERBS.iter().any(|v| l.starts_with(v))
+    }
+
+    /// Main's step kind (84203a5), computed from main's own rules and targets.
+    fn main_step_kind(step: &str) -> StepKind {
+        if let Some(rest) = main_without_reply_cue(step) {
+            if main_is_write(&rest) {
+                return StepKind::WriteAndReply;
+            }
+            if main_rules::step_targets(step).is_empty()
+                && !main_starts_with_tool_verb(&step.to_lowercase())
+            {
+                return StepKind::Final;
+            }
+        }
+        if main_is_write(step) {
+            StepKind::Write
+        } else if main_needs_tool(step) {
+            StepKind::Read
+        } else {
+            StepKind::Think
+        }
+    }
+
+    fn writes(k: StepKind) -> bool {
+        matches!(k, StepKind::Write | StepKind::WriteAndReply)
+    }
+
+    /// Review 6317431271 (issue #12): these ask for the reply and name a target that main counts
+    /// and the branch's own targets leave out, so they are writes on main, not the reply alone.
+    #[test]
+    fn a_reply_step_that_names_a_target_main_counts_is_a_write_as_on_main() {
+        for s in [
+            "Write the answer into report",
+            "Write the answer as mm/dd/yyyy",
+            "Write your reply into output",
+            "Write the answer into the summary",
+            "Write the reply into report",
+        ] {
+            assert_eq!(main_step_kind(s), StepKind::Write, "main: {s}");
+            assert_eq!(step_kind(s), StepKind::Write, "{s}");
+            assert!(!is_final_reply(s), "{s}");
+        }
+        // With no target, the reply alone, as on main.
+        for s in ["Write the reply", "Write the answer", "Write your reply"] {
+            assert_eq!(main_step_kind(s), StepKind::Final, "main: {s}");
+            assert_eq!(step_kind(s), StepKind::Final, "{s}");
+            assert!(is_final_reply(s), "{s}");
+        }
+    }
+
+    /// Every sentence of the corpus and of the write sentences, and every generated variant.
+    fn full_set() -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut all = corpus();
+        all.extend(
+            include_str!("../tests/data/write_sentences.txt")
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string),
+        );
+        for v in all {
+            if seen.insert(v.clone()) {
+                out.push(v);
+            }
+        }
+        // Every sentence of the corpus is a base too, not only the write sentences and the
+        // lookups: the reply-cue steps ("Write the final reply") are where step_kind can differ.
+        let mut all_bases = bases();
+        all_bases.extend(corpus());
+        all_bases.extend(REPLY_TARGET_SENTENCES.iter().map(|s| s.to_string()));
+        for b in &all_bases {
+            for v in variants(b) {
+                if seen.insert(v.clone()) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Steps that ask for the reply and name a target main counts but the branch's own targets
+    /// leave out, and the same steps with no target.
+    const REPLY_TARGET_SENTENCES: &[&str] = &[
+        "Write the answer into report",
+        "Write the answer as mm/dd/yyyy",
+        "Write your reply into output",
+        "Write the answer into the summary",
+        "Write the reply into report",
+        "Write the reply",
+        "Write the answer",
+    ];
+
+    /// Kind parity: no step whose kind on main is Write or WriteAndReply may be Final, Read or
+    /// Think here. (Comparing is_write_step alone misses the reply-cue branch of step_kind.)
+    #[test]
+    fn no_step_main_calls_a_write_kind_is_final_read_or_think_here() {
+        let set = full_set();
+        assert!(set.len() > 10000, "set: {}", set.len());
+        let mut bad = Vec::new();
+        let mut main_writes = 0;
+        for v in &set {
+            let m = main_step_kind(v);
+            if writes(m) {
+                main_writes += 1;
+                if !writes(step_kind(v)) {
+                    bad.push(format!("{v:?}: main {m:?}, here {:?}", step_kind(v)));
+                }
+            }
+        }
+        assert!(main_writes > 5000, "main writes: {main_writes}");
+        assert!(
+            bad.is_empty(),
+            "{} of {} steps are a write kind on main but not here:\n{}",
+            bad.len(),
+            set.len(),
+            bad.join("\n")
+        );
+    }
+
+    /// Target parity on the same set: the head's targets are a superset of main's.
+    #[test]
+    fn the_heads_targets_contain_all_of_mains_over_the_generated_set() {
+        for v in full_set() {
+            let all = step_targets(&v);
+            for t in main_rules::step_targets(&v) {
+                assert!(all.contains(&t), "{v:?} lost {t:?}");
+            }
+        }
     }
 
     #[test]

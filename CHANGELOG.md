@@ -10,6 +10,16 @@ added when it is tagged.
 
 ### Fixed
 
+- A step that asks for the reply is the final reply only when the union of main's targets and
+  the branch's is empty (round 10, review 6317431271, fixes #12). `step_kind` and
+  `is_final_reply` decided that with the branch's own targets, which leave out date formats and
+  the table-like words report, output and summary that main counts. So "Write the answer into
+  report", "Write the answer as mm/dd/yyyy", "Write your reply into output", "Write the answer
+  into the summary" and "Write the reply into report" were taken for the reply alone, and a
+  plain reply ticked them with no write. They are writes now, as on main. "Write the reply" and
+  "Write the answer" name no target and stay the final reply, as on main. A property test
+  checks step-kind parity and target parity against main over the corpus and the generated
+  variants of every corpus step.
 - Removed the noun-use exception (round 9). A step is a write whenever main's rule says it is,
   with no exception, so the branch can never be looser than main on a step's kind. The
   exception had been the hole in three reviews in a row (a sentence break, punctuation before
@@ -18,6 +28,7 @@ added when it is tagged.
   are writes again, as on main. Everything else from the PR stays: main's classifier ported
   unchanged, the added write verbs, the union of targets, the stricter no-tools waiver, and the
   file extensions dump, patch and diff.
+- Superseded by round 9: the noun-use exception this entry describes was removed in round 9.
 - The noun-use exception now fails closed on the characters before the verb (round 8, review
   6317065740). Everything before the ambiguous verb must be letters, digits, spaces, the path and
   file characters / _ - and :, a dot only when a letter or digit follows it, or an apostrophe
@@ -28,6 +39,7 @@ added when it is tagged.
   config.json that's update" are writes, as on main. The change only makes the check stricter.
   It also gives up "GET /api/managers?region=<region> to retrieve the manager's email" (d03 s1),
   because a query string has characters outside the allowlist.
+- Superseded by round 9: the noun-use exception this entry describes was removed in round 9.
 - A sentence break in front of the noun marker no longer lets the noun-use exception through
   (round 7, review 6316983679). The exception now holds within one sentence only: it falls back
   to main when a ".", "!" or "?" followed by whitespace, or a newline, stands before the
@@ -37,6 +49,7 @@ added when it is tagged.
   The change only makes the check stricter. The date-format and verb-pair words that main counts
   as targets are targets again, because the targets are main's plus the branch's; that is
   intended, and can only ask for more.
+- Superseded by round 9: the noun-use exception this entry describes was removed in round 9.
 - Restructured the step checks so they can never be looser than main (round 6). A step changes
   something by main's rule, ported unchanged into `evidence/main_rules.rs` (main's word splitter,
   verb list, noun markers and targets); the earlier piecemeal lookup rules are gone. The one

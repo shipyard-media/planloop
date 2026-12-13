@@ -3580,7 +3580,7 @@ async fn round6_a_dump_file_is_read_like_any_other_file() {
 /// The exception: a noun-use of an ambiguous verb after a noun marker, with no object, in a
 /// lookup, is read by a read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn round6_the_noun_use_exception_is_a_read() {
+async fn round6_former_noun_use_steps_stay_open_after_a_read() {
     // Round 9: the exception is gone, so these are writes, as on main, and a read never ticks
     // them.
     for step in [
@@ -3677,5 +3677,72 @@ async fn round9_slash_joined_and_former_exception_steps_stay_open() {
         "Get the next post",
     ] {
         stays_open_after(step, step, &["notes.txt"]).await;
+    }
+}
+
+// ---- Round 10 of #11: a reply step that names a target main counts is a write (issue #12) ----
+
+/// Review 6317431271: these ask for the reply and name a target that main counts and the
+/// branch's own targets leave out (report, output, summary, a date format). They are writes on
+/// main, so a plain reply must not tick them. "Write the reply" and "Write the answer" name no
+/// target and stay the reply alone, as on main.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round10_a_plain_reply_does_not_tick_a_reply_step_that_names_a_target() {
+    for s in [
+        "Write the answer into report",
+        "Write the answer as mm/dd/yyyy",
+        "Write your reply into output",
+        "Write the answer into the summary",
+        "Write the reply into report",
+    ] {
+        // Bosun's plan: a read, then the step.
+        let plan: &'static str = Box::leak(format!("1. Read notes.txt\n2. {s}").into_boxed_str());
+        let (dir, r) = run_task(
+            "Look at the notes and answer",
+            plan,
+            "",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("Here is the answer."),
+            ],
+            3,
+        )
+        .await;
+        let pt = plan_text(dir.path());
+        assert_ne!(r.state, "success", "{s}: {}", pt);
+        assert!(pt.contains(&format!("  - [ ] {s}")), "{s}: {pt}");
+        assert!(!task_calls(dir.path()).contains("fs_write"), "{s}");
+
+        // The step alone, then a plain reply.
+        let plan: &'static str =
+            Box::leak(format!("1. {s}\n2. Reply with the result").into_boxed_str());
+        let (dir, r) = run_task(
+            "Look at the notes and answer",
+            plan,
+            "",
+            vec![Turn::Text("Here is the answer.")],
+            3,
+        )
+        .await;
+        let pt = plan_text(dir.path());
+        assert_ne!(r.state, "success", "{s}: {}", pt);
+        assert!(pt.contains(&format!("  - [ ] {s}")), "{s}: {pt}");
+    }
+    for s in ["Write the reply", "Write the answer"] {
+        let plan: &'static str = Box::leak(format!("1. Read notes.txt\n2. {s}").into_boxed_str());
+        let (dir, r) = run_task(
+            "Look at the notes and answer",
+            plan,
+            "",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("Here is the answer."),
+            ],
+            3,
+        )
+        .await;
+        let pt = plan_text(dir.path());
+        assert_eq!(r.state, "success", "{s}: {:?} {pt}", r.error);
+        assert!(pt.contains(&format!("  - [x] {s}")), "{s}: {pt}");
     }
 }

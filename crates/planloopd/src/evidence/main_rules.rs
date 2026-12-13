@@ -1,7 +1,6 @@
 //! Main's step classifier (planloop main at 84203a5), ported as it was.
 //!
-//! The branch never decides a step is *less* of a write than main does, except through the one
-//! explicit noun-use exception in evidence.rs (noun_use_exception). Everything here is main's
+//! The branch never decides a step is *less* of a write than main does. Everything here is main's
 //! code, unchanged apart from names and visibility: main's tokenizer, main's verb list, main's
 //! noun markers and main's targets.
 
