@@ -47,6 +47,11 @@ Where the page and a later correction disagree, the correction wins and I say so
 
 ## 2. Responsibilities and non-goals
 
+**Purpose** [T, Dec 13 2026; replaces the small-models framing]: keep any model, local open-weight or frontier, on the person's task as part of a personalized agent flow. Small models tend to lose their place in a multi-step task; frontier models tend to claim done early, skip a step or drift off scope. The plan file on disk and the evidence check on every step address both. planloop stays a thin loop: personalization comes from Musterbook (memory and skills, over MCP) and from the person's own edits to the plan, not from state planloop keeps.
+
+**How it is measured** [T]: the main measure is honesty, not a benchmark score. A run must never end as done with a step that no tool call proved (a false done). That is checked the same way for every model, with a fixed task set run on a small open model, a mid-size open model and a frontier model, and is reported with the plain completion rate. Harness changes are not tuned to raise any one model's score.
+
+
 **Planloop owns** [contract: P, B]: the agent loop (message, plan, model, tool calls, trace, repeat); conversations and runs; plan files; Wake traces (`sessions/<conv_id>/trace.jsonl`) and the derived index; the minimal model client (Tide-minimal: aliases from `config.yaml`); `planloop chat` CLI; event fan-out on `GET /v1/events`.
 
 **Planloop never** [contract]: reads `~/.exeat/secrets.env`; holds a real key (it may hold `exeat-placeholder-…` values); approves anything (exeat is the only approver); runs risky code on the host.
