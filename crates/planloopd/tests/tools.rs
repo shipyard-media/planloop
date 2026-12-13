@@ -3812,3 +3812,165 @@ async fn a_one_step_reply_plan_still_finishes_and_a_one_step_write_finishes_by_i
     assert_eq!(r.state, "success", "{:?} {pt}", r.error);
     assert!(pt.contains("  - [x] Write out/a.txt with hello"), "{pt}");
 }
+
+// ---- PR #19 round 2: question goals, main's one-step tool nudge, content-free plans ----
+
+fn nudge_count(reqs: &[Value]) -> usize {
+    reqs.iter()
+        .filter(|q| {
+            let s = q.to_string();
+            s.contains("not done yet")
+                || s.contains("needs your tools")
+                || s.contains("did not call a tool")
+        })
+        .count()
+}
+
+/// Bosun's four question cases (review 6318030266) succeed again, finished by the reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_step_plan_for_an_information_question_is_finished_by_the_reply() {
+    for (goal, plan) in [
+        (
+            "How do I update a git branch?",
+            "- Explain how to update a git branch",
+        ),
+        ("What does git push do?", "- Explain what git push does"),
+        (
+            "How do I reset my password?",
+            "- Explain how to reset a password",
+        ),
+        (
+            "How do I update a git branch?",
+            "To update the branch, run git pull --rebase",
+        ),
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            plan,
+            "",
+            vec![Turn::Text("Here is the explanation.")],
+            6,
+        )
+        .await;
+        let pt = plan_text(dir.path());
+        assert_eq!(
+            r.state, "success",
+            "{goal:?} / {plan:?}: {:?} {pt}",
+            r.error
+        );
+        assert!(pt.contains("  - [x] "), "{goal:?}: {pt}");
+    }
+}
+
+/// Requests, and questions followed by a request, still fail closed after only a reply, also
+/// when the step only explains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_step_plan_for_a_request_is_not_finished_by_the_reply() {
+    for (goal, plan) in [
+        ("Can you update the git branch?", "- Update the git branch"),
+        (
+            "How do I refund order 77? Do it now.",
+            "- Explain the refund",
+        ),
+        (
+            "Refund order 77",
+            "- Explain the refund and refund order 77",
+        ),
+        ("What does git push do? Push it.", "- Explain and push"),
+        (
+            "Please reset my password",
+            "- Explain how to reset a password",
+        ),
+        ("Update config.json?", "- Explain the update"),
+        // A question that names a file is not waived.
+        (
+            "How do I write out/a.txt?",
+            "- Explain how to write out/a.txt",
+        ),
+        ("How do I charge $5?", "- Explain how to charge $5"),
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            plan,
+            "",
+            vec![Turn::Text("Here is the explanation.")],
+            6,
+        )
+        .await;
+        let pt = plan_text(dir.path());
+        assert_ne!(r.state, "success", "{goal:?} / {plan:?}: {pt}");
+        assert!(pt.contains("  - [ ] "), "{goal:?}: {pt}");
+    }
+}
+
+/// Main's tool nudge for one-step plans: "Read notes.txt and summarize it" with
+/// "- Summarize the notes" and only replies gets 4 nudges on main and ends without success
+/// until something is read. Counted as model requests that carry a nudge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_step_plan_whose_goal_needs_a_tool_is_nudged_as_on_main() {
+    let (dir, r) = run_task(
+        "Read notes.txt and summarize it",
+        "- Summarize the notes",
+        "",
+        vec![Turn::Text("The notes say hello.")],
+        6,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_eq!(nudge_count(&r.reqs), 4, "{pt}");
+    assert_eq!(r.reqs.len(), 6);
+    assert_ne!(r.state, "success", "{pt}");
+    assert!(pt.contains("  - [ ] Summarize the notes"), "{pt}");
+
+    // After the read, the same step is done.
+    let (dir, r) = run_task(
+        "Read notes.txt and summarize it",
+        "- Summarize the notes",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("The notes say hello."),
+        ],
+        6,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_eq!(r.state, "success", "{:?} {pt}", r.error);
+}
+
+/// A planning reply with no real step content gives the goal as the one step, which is checked
+/// like any other step: a write goal is not done by a reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_content_free_planning_reply_falls_back_to_the_goal_as_the_step() {
+    for plan in [
+        "## Plan", "---", "Plan:", "- ok", "- [ ] ", "1. ", "", "   ",
+    ] {
+        let (dir, r) = run_task(
+            "Write out/a.txt with hello",
+            plan,
+            "",
+            vec![Turn::Text("All done.")],
+            6,
+        )
+        .await;
+        let pt = plan_text(dir.path());
+        assert_ne!(r.state, "success", "{plan:?}: {pt}");
+        assert!(
+            pt.contains("  - [ ] Write out/a.txt with hello"),
+            "{plan:?}: the goal is the step\n{pt}"
+        );
+        assert!(!task_calls(dir.path()).contains("fs_write"), "{plan:?}");
+    }
+    // The same fallback on a question goal is finished by the reply, through the waiver.
+    let (dir, r) = run_task(
+        "How do I reset my password?",
+        "## Plan",
+        "",
+        vec![Turn::Text("Here is the explanation.")],
+        6,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_eq!(r.state, "success", "{:?} {pt}", r.error);
+    assert!(pt.contains("  - [x] How do I reset my password?"), "{pt}");
+}

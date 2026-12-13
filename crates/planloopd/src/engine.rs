@@ -746,8 +746,11 @@ impl Engine {
         let no_tools = evidence::goal_needs_no_tools(&goal);
         let mut work = evidence::StepWork {
             no_tools,
+            goal: goal.clone(),
             ..Default::default()
         };
+        // The one step is a fallback (prose, or a planning reply with no real step content).
+        let mut fallback = false;
         let mut nudges = 0u32;
         // Where the ledger stood when the current step began, and the steps plan.done ticked in
         // the current turn (one plan.done per step: a second one must not use up the next
@@ -781,7 +784,15 @@ impl Engine {
                     // Every planned step is checked, also when the plan has only one. A
                     // non-empty planning reply that yields no step line is one step, the reply
                     // itself, so a plan is never left with no step to check.
-                    let planned = steps::plan_steps(&redact_secrets(&out.content));
+                    let (mut planned, fb) =
+                        steps::plan_steps_with_fallback(&redact_secrets(&out.content));
+                    fallback = fb;
+                    // A planning reply with no real step content ("## Plan", "---", "Plan:",
+                    // "- ok", an empty reply) gives the goal as the one step, which is then
+                    // checked like any other step.
+                    if planned.is_empty() && !goal.trim().is_empty() {
+                        planned = vec![goal.split_whitespace().collect::<Vec<_>>().join(" ")];
+                    }
                     if !planned.is_empty() {
                         run_steps = self.add_run_steps(&conv, &run, &plan_rel, &step, &planned);
                     }
@@ -813,7 +824,10 @@ impl Engine {
                 // searched for calls that name what the step names.
                 work = evidence::StepWork::starting_at(boundary);
                 work.no_tools = no_tools;
+                work.goal = goal.clone();
             }
+            work.one_step = run_steps.len() == 1;
+            work.fallback = fallback;
             let stepping = use_steps && !checklist.is_empty();
             let mut status: Option<String> = None;
             let (system, tools) = if !use_steps {
@@ -864,7 +878,23 @@ impl Engine {
                 let mut nudge: Option<String> = None;
                 if let (true, Some(i)) = (stepping, current) {
                     let (id, _, text) = &checklist[i];
-                    match evidence::check_step(text, &work, &ledger, Some(&content)) {
+                    // Main's tool nudge for one-step plans: a goal that needs a tool gets no
+                    // step ticked by the reply alone while no tool was called.
+                    let hold_for_tool = checklist.len() < 2
+                        && know_ro
+                        && ledger.calls.is_empty()
+                        && steps::needs_tool(&goal);
+                    // A one-step plan whose goal asks for a write (a request, not an
+                    // information question, that main calls a write) is not finished by the
+                    // reply alone through a step that asks for no write ("Explain the refund").
+                    let hold_for_write =
+                        checklist.len() < 2 && holds_for_write(&goal, text, &ledger);
+                    let checked = if hold_for_tool || hold_for_write {
+                        Err("this request needs your tools, and none was called yet; call a tool to look at the files or URLs it names".to_string())
+                    } else {
+                        evidence::check_step(text, &work, &ledger, Some(&content))
+                    };
+                    match checked {
                         Ok(proof) => {
                             ledger.claim(&proof);
                             self.tick_step(&conv, &run, &plan_rel, id, &proof);
@@ -1546,6 +1576,21 @@ impl Engine {
                         p + 1
                     ),
                 ),
+                Some((p, _id))
+                    if run_steps.len() == 1
+                        && ((ledger.calls.is_empty() && steps::needs_tool(&work.goal))
+                            || holds_for_write(&work.goal, &run_steps[p].1, ledger)) =>
+                {
+                    // Main's tool nudge for one-step plans: plan.done does not tick the only
+                    // step while the goal needs a tool and no tool was called.
+                    (
+                        false,
+                        format!(
+                            "Not ticked: step {} is unproven: this request needs your tools, and none was called yet; call a tool to look at the files or URLs it names.",
+                            p + 1
+                        ),
+                    )
+                }
                 Some((p, id)) => match evidence::check_step(&run_steps[p].1, work, ledger, None) {
                     Ok(proof) => {
                         ledger.claim(&proof);
@@ -2265,6 +2310,22 @@ impl Engine {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
+}
+
+/// Is the only step of a one-step plan held because the goal asks for a write (a request, not an
+/// information question, that main calls a write) while the step asks for no write and no write
+/// landed? Then plan.done or the reply alone does not finish it.
+fn holds_for_write(goal: &str, step: &str, ledger: &evidence::Ledger) -> bool {
+    !evidence::goal_is_information_question(goal)
+        && (evidence::main_rules_is_write(goal) || evidence::is_write_step(goal))
+        && !matches!(
+            evidence::step_kind(step),
+            evidence::StepKind::Write | evidence::StepKind::WriteAndReply
+        )
+        && !ledger
+            .calls
+            .iter()
+            .any(|c| c.landed && c.kind == evidence::Kind::Write)
 }
 
 /// Server notes appended to the lean and step prompts.

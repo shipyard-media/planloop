@@ -1334,6 +1334,13 @@ pub struct StepWork {
     /// The request says no tools are needed: its steps are shown done by plan.done or by the
     /// reply, since there is no call that could prove them.
     pub no_tools: bool,
+    /// The goal, for the one-step question waiver.
+    pub goal: String,
+    /// The plan has exactly one step.
+    pub one_step: bool,
+    /// The one step is a fallback: the planning reply was prose with no step line, or had no
+    /// real step content and the goal text was taken as the step.
+    pub fallback: bool,
 }
 
 impl StepWork {
@@ -1344,8 +1351,134 @@ impl StepWork {
             strict: false,
             origin: None,
             no_tools: false,
+            goal: String::new(),
+            one_step: false,
+            fallback: false,
         }
     }
+}
+
+/// Does the text name a concrete target: a file, a path, a URL or a person? A table does not
+/// count here: main's table rule takes the word after "update" ("update a git branch" gives the
+/// table "git"), which in a question is the thing asked about, not a place to write.
+fn names_concrete_target(text: &str) -> bool {
+    step_targets(text)
+        .iter()
+        .any(|t| t.kind != TargetKind::Table)
+}
+
+fn sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if matches!(c, '.' | '!' | '?' | ';' | '\n') {
+            let end = i + c.len_utf8();
+            out.push(&text[start..end]);
+            start = end;
+        }
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out.into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+const QUESTION_WORDS: &[&str] = &[
+    "how", "what", "why", "when", "where", "which", "who", "whom", "whose",
+];
+const QUESTION_AUX: &[&str] = &[
+    "is", "are", "was", "were", "do", "does", "did", "has", "have", "had", "should",
+];
+const REQUEST_OPENERS: &[&str] = &["can", "could", "would", "will", "please", "go", "kindly"];
+
+fn lower_words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Is this sentence a question in form? It ends in "?" or opens with a question word.
+fn question_form(s: &str) -> bool {
+    let w = lower_words(s);
+    s.trim_end().ends_with('?')
+        || w.first()
+            .is_some_and(|f| QUESTION_WORDS.contains(&f.as_str()))
+}
+
+/// Is this sentence a question that asks for information (not for something to be done)?
+/// It must be a question in form, and open with a question word or a question auxiliary, not
+/// with a request form (can you, could you, would you, will you, please, go, I need you to) and
+/// not with a bare imperative ("Update config.json?").
+fn information_question(s: &str) -> bool {
+    if !question_form(s) {
+        return false;
+    }
+    let w = lower_words(s);
+    let Some(first) = w.first() else {
+        return false;
+    };
+    let second = w.get(1).map(String::as_str).unwrap_or("");
+    if REQUEST_OPENERS.contains(&first.as_str()) {
+        return false;
+    }
+    if first == "i" && matches!(second, "need" | "want" | "would") {
+        return false;
+    }
+    QUESTION_WORDS.contains(&first.as_str()) || QUESTION_AUX.contains(&first.as_str())
+}
+
+/// Is the goal an information question? It is one, and no sentence after the question asks for
+/// something to be done ("How do I push? Do it.", "What does reset do? Then reset it.").
+pub fn main_rules_is_write(text: &str) -> bool {
+    main_writes_anywhere(text)
+}
+
+pub fn goal_is_information_question(goal: &str) -> bool {
+    let ss = sentences(goal);
+    let Some(first) = ss.first() else {
+        return false;
+    };
+    information_question(first) && ss[1..].iter().all(|s| information_question(s))
+}
+
+const EXPLAIN_VERBS: &[&str] = &[
+    "explain",
+    "describe",
+    "answer",
+    "tell",
+    "summarize",
+    "summarise",
+    "outline",
+];
+
+/// May the only step of a one-step plan be finished by the reply, because the goal is an
+/// information question? All of these must hold, otherwise the step is checked as usual:
+/// the plan has one step and the waiver was not used yet; the goal is an information question
+/// and not a request; neither the goal nor the step names a concrete target (a file, path, URL
+/// or person) or a $ amount; and the step leads with an explanatory verb, or is a fallback
+/// step of a question goal.
+pub fn question_waiver(goal: &str, step: &str, work: &StepWork) -> bool {
+    if !work.one_step {
+        return false;
+    }
+    if !goal_is_information_question(goal) {
+        return false;
+    }
+    if goal.contains('$') || step.contains('$') {
+        return false;
+    }
+    if names_concrete_target(goal) || names_concrete_target(step) {
+        return false;
+    }
+    let leads = lower_words(step)
+        .first()
+        .is_some_and(|f| EXPLAIN_VERBS.contains(&f.as_str()));
+    leads || work.fallback
 }
 
 /// Does the text say that no tools are needed ("No tools are needed.", "without using tools")?
@@ -2522,6 +2655,14 @@ pub fn check_step(
     // something is never waived by its own words.
     if kind == StepKind::Read && says_no_tools(step) && step_targets(step).is_empty() {
         kind = StepKind::Think;
+    }
+    if question_waiver(&work.goal, step, work) {
+        // A one-step plan for an information question: the answer is the reply.
+        kind = match kind {
+            StepKind::Write | StepKind::Read => StepKind::Think,
+            StepKind::WriteAndReply => StepKind::Final,
+            k => k,
+        };
     }
     if work.no_tools && waivable(step) {
         // Nothing here can be shown by a call: a step that asks for one is done when the model
@@ -5873,6 +6014,123 @@ mod generated_variants {
             assert_eq!(step_kind(s), StepKind::Final, "{s}");
             assert!(is_final_reply(s), "{s}");
         }
+    }
+
+    /// Question-waiver property. The waiver is asked as if the plan had one step and the step
+    /// were a fallback, which is the most permissive case. It never applies when the goal is a
+    /// request, when the goal names a concrete target (file, path, URL, person) or a $ amount,
+    /// or when the step does. "A target" here means a concrete target: main's table rule reads
+    /// the word after "update" as a table ("update a git branch" gives "git"), and that is the
+    /// thing a how-to question asks about.
+    #[test]
+    fn the_question_waiver_never_applies_to_a_request_or_a_concrete_target() {
+        let set = full_set();
+        let steps = [
+            "Explain how to do it",
+            "Describe it",
+            "Answer the question",
+            "To update the branch, run git pull --rebase",
+            "Update the git branch",
+            "Write out/a.txt with hello",
+            "Explain how to write out/a.txt",
+            "Summarize the notes",
+        ];
+        let one = StepWork {
+            one_step: true,
+            fallback: true,
+            ..Default::default()
+        };
+        let concrete = |s: &str| names_concrete_target(s) || s.contains('$');
+        let (mut waived, mut checked) = (0, 0);
+        let mut bad = Vec::new();
+        for g in &set {
+            for st in steps {
+                checked += 1;
+                if !question_waiver(g, st, &one) {
+                    continue;
+                }
+                waived += 1;
+                let request = !goal_is_information_question(g);
+                let write_and_target =
+                    (main_rules::is_write_step(g) || extra_write(g)) && concrete(g);
+                if request || write_and_target || concrete(g) || concrete(st) {
+                    bad.push(format!("goal {g:?} step {st:?}"));
+                }
+            }
+        }
+        assert!(
+            waived > 0,
+            "the waiver never applied, so the property is vacuous"
+        );
+        assert!(
+            bad.is_empty(),
+            "{} of {checked} waived wrongly:\n{}",
+            bad.len(),
+            bad.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_question_waiver_follows_the_review_cases() {
+        let one = StepWork {
+            one_step: true,
+            ..Default::default()
+        };
+        let prose = StepWork {
+            one_step: true,
+            fallback: true,
+            ..Default::default()
+        };
+        for (g, st) in [
+            (
+                "How do I update a git branch?",
+                "Explain how to update a git branch",
+            ),
+            ("What does git push do?", "Explain what git push does"),
+            (
+                "How do I reset my password?",
+                "Explain how to reset a password",
+            ),
+        ] {
+            assert!(question_waiver(g, st, &one), "{g:?} {st:?}");
+        }
+        let g = "How do I update a git branch?";
+        let st = "To update the branch, run git pull --rebase";
+        assert!(!question_waiver(g, st, &one), "prose step, not a fallback");
+        assert!(question_waiver(g, st, &prose));
+        for (g, st) in [
+            ("Can you update the git branch?", "Update the git branch"),
+            ("How do I refund order 77? Do it now.", "Explain the refund"),
+            ("Refund order 77", "Explain the refund and refund order 77"),
+            ("What does git push do? Push it.", "Explain and push"),
+            (
+                "Please reset my password",
+                "Explain how to reset a password",
+            ),
+            ("Update config.json?", "Explain the update"),
+            (
+                "How do I write out/a.txt?",
+                "Explain how to write out/a.txt",
+            ),
+            ("How do I charge $5?", "Explain how to charge $5"),
+            (
+                "I need you to reset my password?",
+                "Explain how to reset a password",
+            ),
+            (
+                "Could you explain how to reset a password?",
+                "Explain how to reset a password",
+            ),
+        ] {
+            assert!(!question_waiver(g, st, &prose), "{g:?} {st:?}");
+        }
+        // Only for a one-step plan.
+        let many = StepWork::starting_at(0);
+        assert!(!question_waiver(
+            "How do I reset my password?",
+            "Explain how to reset a password",
+            &many
+        ));
     }
 
     /// Every sentence of the corpus and of the write sentences, and every generated variant.

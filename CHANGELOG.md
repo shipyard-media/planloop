@@ -20,7 +20,27 @@ added when it is tagged.
   "Write the answer" name no target and stay the final reply, as on main. A property test
   checks step-kind parity and target parity against main over the corpus and the generated
   variants of every corpus step.
-- One-step plans run the step checks, like plans with more steps. Before, the engine added the
+- One-step plans for information questions are finished by the reply again (PR #19 round 2,
+  review 6318030266). Checking one-step plans made plain how-to questions end in error when
+  their one step contained a write verb ("How do I update a git branch?" with "- Explain how to
+  update a git branch"). The only step of a one-step plan may now be finished by the reply when
+  all of these hold: the goal is an information question and not a request (it is a question in
+  form, opens with a question word or a question auxiliary, does not open with can you, could
+  you, would you, will you, please, go, I need you to or a bare imperative, and no sentence after
+  the question asks for something to be done); neither the goal nor the step names a concrete
+  target (a file, path, URL or person) or a $ amount; and the step leads with an explanatory verb
+  (explain, describe, answer, tell, summarize, outline) or is a fallback step. Tables do not
+  count as targets here, because main's table rule reads the word after "update" as a table
+  ("update a git branch" gives "git"). Also, a one-step plan whose goal asks for a write is not
+  finished by the reply through a step that asks for no write ("Refund order 77" with "- Explain
+  the refund and refund order 77").
+- Main's tool nudge for one-step plans works again. A one-step plan whose goal needs a tool is
+  not ticked by the reply, or by plan.done, while no tool was called, and the model is nudged,
+  as on main.
+- A planning reply with no real step content ("## Plan", "---", "Plan:", "- ok", "- [ ] ",
+  "1. ", an empty reply) gives the goal text as the one step, which is then checked like any
+  other step.
+- One-step plans run the step checks, like plans with more steps (fixes #18). Before, the engine added the
   planned steps and checked them only when the plan had two or more steps
   (`planned.len() >= 2` and `checklist.len() >= 2` in engine.rs), so a plan whose only line was
   "1. Write out/a.txt with hello" ended in `success` after a plain reply or a read, with no
