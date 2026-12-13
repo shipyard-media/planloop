@@ -45,7 +45,7 @@ pub fn builtin_specs() -> Vec<Value> {
             "description": "Mark the current plan step as finished. Call it only after a tool result shows the step is done. Say what you checked.",
             "parameters": {"type": "object", "properties": {"checked": {"type": "string", "description": "What the tool results showed, in one sentence."}}, "required": ["checked"]}}}),
         json!({"type": "function", "function": {"name": ADD_FN,
-            "description": "Add steps right after the current one, for example one step per item once you know the items.",
+            "description": "Add steps right after the current one, for example one step per item once you know the items. Start each step with (read), (change), (reply) or (think), as in the plan.",
             "parameters": {"type": "object", "properties": {"steps": {"type": "array", "items": {"type": "string"}}}, "required": ["steps"]}}}),
     ]
 }
@@ -199,7 +199,7 @@ pub fn planner_prompt() -> String {
     // Small local models write pseudo-code when they see tool names here, so the planner gets
     // plain English rules and a short example instead.
     format!(
-        "Write a short checklist for the user's latest request. Use 2 to {MAX_STEPS} plain English steps, one line each, starting with '- '. Each step is one action: read a file, call a URL, query the database, compute, write a file, or send a request. Give each repeated item its own step (one step per bill, for example: 'Pay bill B-1042 with POST /api/pay'); never copy the request's list of endpoints or items into one step. A step that sends or writes must name the file, URL path or table it uses. A final step that only writes the reply is fine; it needs no tool. Copy exact file names, URLs and values from the request; do not guess anything else. If the request is a simple question, write one step.\n\nExample:\n- Read data/users.csv\n- GET /api/teams for the team names\n- Write out/report.txt with the totals"
+        "Write a short checklist for the user's latest request. Use 2 to {MAX_STEPS} plain English steps, one line each. Start each line with '- ' and then one tag that says what the step needs:\n(read) looks something up with a tool: read a file, call a URL, query the database.\n(change) writes, sends, creates, updates or deletes something with a tool.\n(reply) is text you give in your answer: a summary, an explanation, a poem, or code to show.\n(think) works something out with no tool.\nEach step is one action. Give each repeated item its own step (one step per bill, for example: '(change) Pay bill B-1042 with POST /api/pay'); never copy the request's list of endpoints or items into one step. A (change) step must name the file, URL path or table it uses. Copy exact file names, URLs and values from the request; do not guess anything else. If the request is a simple question, write one step.\n\nExample:\n- (read) Read data/users.csv\n- (read) GET /api/teams for the team names\n- (change) Write out/report.txt with the totals\n- (reply) Reply with the totals"
     )
 }
 
@@ -269,7 +269,7 @@ pub fn step_status(goal: &str, checklist: &[(bool, String)], current: usize) -> 
         list.push_str(&format!("{}. [{mark}] {text}{here}\n", i + 1));
     }
     let text = checklist.get(current).map(|c| c.1.as_str()).unwrap_or("");
-    let how = match crate::evidence::step_kind(text) {
+    let how = match crate::evidence::kind_of(text) {
         crate::evidence::StepKind::Final => {
             "This step is your final reply: write it now as your answer, without calling a tool."
         }
