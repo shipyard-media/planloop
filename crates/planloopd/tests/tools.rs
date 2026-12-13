@@ -3581,30 +3581,14 @@ async fn round6_a_dump_file_is_read_like_any_other_file() {
 /// lookup, is read by a read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn round6_the_noun_use_exception_is_a_read() {
-    for (step, path) in [
-        ("GET /api/release for the next release", "/api/release"),
-        ("Get the manager's email", "/api/managers"),
-        ("Get the next release from GET /api/release", "/api/release"),
+    // Round 9: the exception is gone, so these are writes, as on main, and a read never ticks
+    // them.
+    for step in [
+        "GET /api/release for the next release",
+        "Get the manager's email",
+        "Get the next release from GET /api/release",
     ] {
-        let plan: &'static str =
-            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str());
-        let (dir, r) = run_task(
-            "Look at the release",
-            plan,
-            "",
-            vec![call("task__http_get", json!({"url": path}))],
-            2,
-        )
-        .await;
-        let root = dir.path();
-        assert_eq!(
-            r.state,
-            "success",
-            "{step}: {:?} {:?}",
-            r.error,
-            refusals(root, &r.conv)
-        );
-        assert_eq!(ticked_steps(root), 2, "{}", plan_text(root));
+        stays_open_after(step, step, &["/api/release"]).await;
     }
 }
 
@@ -3667,5 +3651,31 @@ async fn round8_punctuation_before_the_marker_stays_open() {
         "Read config.json...Let's update",
     ] {
         stays_open_after(step, step, &["config.json"]).await;
+    }
+}
+
+// ---- Round 9 of #11: no noun-use exception; main's answer stands on every step ----
+
+/// Bosun's six slash sentences (review 6317336405) and the noun uses that the removed exception
+/// used to make reads. Each is a write on main, so a read must never tick it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round9_slash_joined_and_former_exception_steps_stay_open() {
+    for step in [
+        "Get the order then/refund it",
+        "Read the ticket then/update its status",
+        "Fetch the invoice then/email it to finance",
+        "Read the branch then/push it",
+        "Get the job then/stop it",
+        "Read the README/update the version field",
+        "GET /api/release",
+        "HEAD /api/release",
+        "Get the next release",
+        "Get the manager's email",
+        "Read docs/set-up.md",
+        "Read release.json to find the update date",
+        "List the next update",
+        "Get the next post",
+    ] {
+        stays_open_after(step, step, &["notes.txt"]).await;
     }
 }

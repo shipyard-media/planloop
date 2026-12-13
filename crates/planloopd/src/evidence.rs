@@ -2417,241 +2417,11 @@ fn extra_write(step: &str) -> bool {
 /// Does the step ask for a change (post, send, create, write, update, delete, pay, insert, ...)?
 ///
 /// The structural rule: the answer is main's, ported unchanged ([main_rules::is_write_step]),
-/// unless [noun_use_exception] matches; so this can never call a step a read that main calls a
-/// write, except for the sentences that exception describes. On top of main's rule it also counts
-/// the verbs added since main (persist, upsert, "issue a refund", ...), which can only make a
-/// step a write.
+/// with no exception, so a step is a write whenever main says it is. On top of main's rule it
+/// also counts the verbs added since main (persist, upsert, "issue a refund", ...), which can
+/// only make a step a write.
 pub fn is_write_step(step: &str) -> bool {
-    (main_rules::is_write_step(step) && !noun_use_exception(step)) || extra_write(step)
-}
-
-/// The words that open a lookup in main's own step rules: its tool verbs that only read (get,
-/// fetch, read, list, query; main's needs_tool also lists select) and the HTTP methods that only
-/// read (HEAD, OPTIONS).
-const MAIN_LOOKUPS: &[&str] = &[
-    "get", "head", "options", "query", "fetch", "read", "list", "select",
-];
-
-/// Words that are a noun as often as a verb, and that main would count as a write verb: the only
-/// words the exception may call a noun.
-fn exception_verb(w: &str) -> bool {
-    AMBIGUOUS.contains(&w) || w == "refund"
-}
-
-/// Words that start a second clause or a condition. One before the verb ("Check the stock and as
-/// needed place order 55") means the verb may be a verb.
-const CLAUSE_WORDS: &[&str] = &[
-    "and",
-    "or",
-    "plus",
-    "as",
-    "well",
-    "needed",
-    "needs",
-    "where",
-    "if",
-    "when",
-    "whenever",
-    "once",
-    "unless",
-    "then",
-    "also",
-    "but",
-    "so",
-    "otherwise",
-    "else",
-    "until",
-    "afterwards",
-    "afterward",
-    "while",
-    "after",
-    "before",
-    "too",
-    "additionally",
-    "both",
-    "either",
-    "neither",
-    "finally",
-    "later",
-    "because",
-];
-
-/// What may follow the noun when nothing is its object.
-const AFTER_NOUN: &[&str] = &[
-    "and", "or", "is", "are", "was", "were", "be", "has", "have", "had", "will", "would", "should",
-    "can", "could", "that", "which", "who", "when", "where", "if", "as", "so", "than", "because",
-    "while",
-];
-const AFTER_PREP: &[&str] = &[
-    "for", "from", "of", "in", "on", "at", "by", "with", "about", "since", "between",
-];
-
-/// May this character stand before the ambiguous verb? Letters, digits, spaces, and the path and
-/// file characters (slash, underscore, hyphen, colon, and a dot that a letter or digit follows).
-/// Anything else (any terminator, quote, bracket, closer, symbol) means the exception does not
-/// apply. An apostrophe is checked separately, because it must sit inside a word.
-fn allowed_char(cs: &[char], i: usize) -> bool {
-    let c = cs[i];
-    c.is_alphanumeric()
-        || c == ' '
-        || matches!(c, '/' | '_' | '-' | ':')
-        || (c == '.' && cs.get(i + 1).is_some_and(|n| n.is_alphanumeric()))
-}
-
-/// Is the apostrophe at i inside a word: a letter right before it and right after it?
-fn in_word_apostrophe(cs: &[char], i: usize) -> bool {
-    matches!(cs[i], '\'' | '\u{2019}')
-        && i > 0
-        && cs[i - 1].is_alphabetic()
-        && cs.get(i + 1).is_some_and(|n| n.is_alphabetic())
-}
-
-/// Does everything before byte offset end consist only of allowed characters?
-fn allowed_before(step: &str, end: usize) -> bool {
-    let cs: Vec<char> = step[..end].chars().collect();
-    cs.iter()
-        .enumerate()
-        .all(|(i, _)| allowed_char(&cs, i) || in_word_apostrophe(&cs, i))
-}
-
-/// Is this token a real possessive marker ("manager's")? The whole token is letters, then 's:
-/// nothing glued in front, and not a contraction (it's, that's, let's, there's, here's, what's).
-fn possessive_marker(tok: &str) -> bool {
-    let t = tok.to_lowercase();
-    let Some(stem) = t.strip_suffix("'s").or_else(|| t.strip_suffix("\u{2019}s")) else {
-        return false;
-    };
-    !stem.is_empty()
-        && stem.chars().all(|c| c.is_alphabetic())
-        && !matches!(stem, "it" | "that" | "let" | "there" | "here" | "what")
-}
-
-/// The one place this branch may call a step a read that main calls a write.
-///
-/// All of these hold, and anything uncertain is not an exception:
-/// * the step opens with a lookup of main's ([MAIN_LOOKUPS]);
-/// * every write-verb word main finds in it is an ambiguous noun-verb (email, release, post,
-///   update, refund, ...) that either stands right after a noun marker (its, their, 's, next:
-///   the, a and an are main's own) with nothing between them, or sits inside one path or file
-///   token ("GET /api/release", "release.json");
-/// * a verb after a marker has no object (not it, them, an article, a path, URL, address, number,
-///   $ amount, #id, key=value, or a bare noun): only the end of the step, a preposition with no
-///   object of its own, an "and"/"or" or a "to" and a lookup verb may follow it;
-/// * the step has no ":" "|" ";" "," glue, no POST/PUT/PATCH/DELETE in capitals, and no
-///   condition or conjunction word ("as needed", "plus", "as well as", "where needed") before the
-///   verb.
-fn noun_use_exception(step: &str) -> bool {
-    let punct = |c: char| ",.;:()\"'\x60[]!?".contains(c);
-    let toks: Vec<&str> = step.split_whitespace().collect();
-    let Some(first) = toks.first() else {
-        return false;
-    };
-    if !MAIN_LOOKUPS.contains(&first.trim_matches(punct).to_lowercase().as_str()) {
-        return false;
-    }
-    let flat = step.replace("://", "");
-    // A placeholder such as <region> is not glue; an arrow is.
-    if flat.contains([
-        ':', '|', ';', ',', '&', '+', '\u{2192}', '\u{2014}', '\u{2013}',
-    ]) || flat.contains("->")
-        || flat.contains("=>")
-        || toks.iter().any(|t| matches!(*t, ">" | "<"))
-    {
-        return false;
-    }
-    if toks.iter().any(|t| {
-        matches!(
-            t.trim_matches(|c: char| !c.is_alphanumeric()),
-            "POST" | "PUT" | "PATCH" | "DELETE"
-        )
-    }) {
-        return false;
-    }
-    // Where each token starts in the step, so a sentence break can be looked for in front of it.
-    let mut starts: Vec<usize> = Vec::new();
-    {
-        let mut at = 0usize;
-        for t in &toks {
-            let i = step[at..].find(t).map(|k| at + k).unwrap_or(at);
-            starts.push(i);
-            at = i + t.len();
-        }
-    }
-    let mut flat_words: Vec<(String, usize)> = Vec::new();
-    for (ti, t) in toks.iter().enumerate() {
-        for w in main_rules::words(t) {
-            flat_words.push((w, ti));
-        }
-    }
-    let just: Vec<String> = flat_words.iter().map(|(w, _)| w.clone()).collect();
-    let hits = main_rules::hits(&just);
-    if hits.is_empty() {
-        return false;
-    }
-    let low = |t: &str| t.to_lowercase();
-    let object_like = |t: &str| {
-        let t = t.trim_end_matches('.');
-        t.contains(['@', '/', '=', '$', '#'])
-            || t.starts_with(|c: char| c.is_ascii_digit())
-            || t.contains("://")
-    };
-    hits.iter().all(|&h| {
-        let (w, ti) = (&flat_words[h].0, flat_words[h].1);
-        if !exception_verb(w) {
-            return false;
-        }
-        // The exception holds within one sentence only: a ".", "!" or "?" followed by whitespace,
-        // or a newline, before the verb starts a new sentence, and "Next update" there is a
-        // command. A dot inside a file name, a decimal or a URL is followed by no whitespace.
-        // Fail closed: everything before the verb must be made of allowed characters only.
-        if !allowed_before(step, starts[ti]) {
-            return false;
-        }
-        // No condition or conjunction word anywhere before it.
-        if toks[..ti].iter().any(|t| {
-            CLAUSE_WORDS.contains(&low(t.trim_matches(|c: char| !c.is_alphanumeric())).as_str())
-        }) {
-            return false;
-        }
-        let tok = toks[ti];
-        let core = tok.trim_matches(|c: char| ".()\"'\x60[]!?".contains(c));
-        // Inside one path or file token.
-        let file = core.rsplit_once('.').is_some_and(|(stem, ext)| {
-            !stem.is_empty() && FILE_EXTS.contains(&ext.to_lowercase().as_str())
-        });
-        let path = core.contains('/') && !not_a_path(core) && !all_verbs(core);
-        if (path || file) && low(core) != *w {
-            return true;
-        }
-        // Right after a noun marker, with nothing between and no object after.
-        let bare = tok.trim_end_matches('.');
-        if !bare.eq_ignore_ascii_case(w) || ti == 0 {
-            return false;
-        }
-        let before = toks[ti - 1];
-        let marked =
-            matches!(low(before).as_str(), "its" | "their" | "next") || possessive_marker(before);
-        if !marked {
-            return false;
-        }
-        match toks.get(ti + 1) {
-            None => true,
-            Some(_) if tok.ends_with('.') => ti + 1 >= toks.len(),
-            Some(n) => {
-                let n = low(n.trim_end_matches('.'));
-                if AFTER_NOUN.contains(&n.as_str()) {
-                    true
-                } else if n == "to" {
-                    toks.get(ti + 2)
-                        .is_some_and(|v| READ_LEADS.contains(&low(v.trim_matches(punct)).as_str()))
-                } else if AFTER_PREP.contains(&n.as_str()) {
-                    toks.get(ti + 2).is_none_or(|o| !object_like(o))
-                } else {
-                    false
-                }
-            }
-        }
-    })
+    main_rules::is_write_step(step) || extra_write(step)
 }
 
 pub fn step_kind(step: &str) -> StepKind {
@@ -4541,26 +4311,30 @@ mod step_check_fixes {
     fn an_explicit_http_read_or_a_lookup_is_a_read_whatever_nouns_it_contains() {
         for s in [
             // d16: release is a path segment, not a verb. (With a bare noun after "next release" main's rule stands.)
-            "GET /api/release to get the new version and changes",
-            "HEAD /api/release",
-            "Get the next release from GET /api/release",
             // d03: email is a noun here (the possessive is a noun marker).
             // Other nouns that are also write verbs.
             "Look up the update notes for 1.4",
             "Find the release that is open",
-            "Read release.json to find the update date",
             "Fetch /api/v2/posts and list the titles",
             "List the open orders",
             "Check the status of the deploy",
-            "Read docs/set-up.md",
             "Show the close button label",
         ] {
             assert!(matches!(kind(s), StepKind::Read | StepKind::Think), "{s}");
             assert!(!is_write_step(s), "{s}");
         }
-        // An explicit HTTP read verb is a read that needs a call.
-        let s = "HEAD /api/release";
-        assert_eq!(kind(s), StepKind::Read, "{s}");
+        // Round 9: the exception is gone, so a verb inside a path or file name makes these
+        // writes, as on main.
+        for s in [
+            "GET /api/release to get the new version and changes",
+            "HEAD /api/release",
+            "Get the next release from GET /api/release",
+            "Read release.json to find the update date",
+            "Read docs/set-up.md",
+        ] {
+            assert_eq!(kind(s), StepKind::Write, "{s}");
+            assert!(is_write_step(s), "{s}");
+        }
     }
 
     #[test]
@@ -5059,12 +4833,13 @@ mod review_two {
             "Run scripts/deploy.sh",
             "Call task.fs_write with path out/a.txt",
         ]);
+        // Round 9: a verb inside a path or file name counts, as on main.
         for s in [
             "Read docs/set-up.md",
             "GET /api/release",
             "Read release.json to find the update date",
         ] {
-            assert!(!is_write_step(s), "{s}");
+            assert!(is_write_step(s), "{s}");
         }
     }
 
@@ -5230,12 +5005,13 @@ mod review_two {
 
     #[test]
     fn the_d03_and_d16_reads_stay_reads() {
+        // Round 9: the exception is gone, so these are writes, as on main.
         for s in [
             "GET /api/release for the new version and its list of changes",
             "Get the next release from GET /api/release",
             "HEAD /api/release",
         ] {
-            assert_eq!(kind(s), StepKind::Read, "{s}");
+            assert_eq!(kind(s), StepKind::Write, "{s}");
         }
     }
 }
@@ -5322,12 +5098,13 @@ mod review_four {
         ] {
             assert!(is_write_step(s), "{s}");
         }
+        // Round 9: main's answer stands, and main calls these writes.
         for s in [
             "List the next update",
             "Read the next post",
             "GET /api/release for the next release",
         ] {
-            assert!(!is_write_step(s), "{s}");
+            assert!(is_write_step(s), "{s}");
         }
     }
 
@@ -5769,10 +5546,9 @@ mod generated_variants {
         out
     }
 
-    /// The structural property: for every sentence and every generated variant of it, the head's
-    /// answer is main's answer unless the noun-use exception matches (or an added verb makes it a
-    /// write). Nothing is excused by a list.
-    fn check(v: &str, bad: &mut Vec<String>, exc: &mut usize) {
+    /// The structural property: for every sentence and every generated variant of it, if main
+    /// calls it a write, so does the head. There is no exception and nothing is excused by a list.
+    fn check(v: &str, bad: &mut Vec<String>) {
         let main = main_is_write(v);
         assert_eq!(
             main,
@@ -5781,67 +5557,13 @@ mod generated_variants {
         );
         let head = is_write_step(v);
         if main && !head {
-            // The only way to be less strict than main.
-            if !noun_use_exception(v) {
-                bad.push(format!("{v:?}"));
-            }
-            *exc += 1;
-            // The exception is narrow: re-check its conditions here, apart from its code.
-            let first = v.split_whitespace().next().unwrap_or("").to_lowercase();
-            assert!(
-                ["get", "head", "options", "query", "fetch", "read", "list", "select"]
-                    .contains(&first.as_str()),
-                "{v:?}"
-            );
-            assert!(!v.contains([';', '|', ',']), "{v:?}");
-            assert!(!v.replace("://", "").contains(':'), "{v:?}");
-            // Only allowlisted characters before any write verb main finds. This re-derives the
-            // rule from its definition and does not call the code under test: letters, digits,
-            // spaces, / _ - :, a dot that a letter or digit follows, and an apostrophe between
-            // two letters. Anything else (a terminator of any kind, a quote, a bracket, a closer
-            // after a terminator, a line separator) fails.
-            let allowed_prefix = |t: &str| {
-                let cs: Vec<char> = t.chars().collect();
-                cs.iter().enumerate().all(|(i, c)| {
-                    c.is_alphanumeric()
-                        || *c == ' '
-                        || matches!(c, '/' | '_' | '-' | ':')
-                        || (*c == '.' && cs.get(i + 1).is_some_and(|n| n.is_alphanumeric()))
-                        || (matches!(c, '\'' | '\u{2019}')
-                            && i > 0
-                            && cs[i - 1].is_alphabetic()
-                            && cs.get(i + 1).is_some_and(|n| n.is_alphabetic()))
-                })
-            };
-            let mut from = 0;
-            for tok in v.split_whitespace() {
-                let at = v[from..].find(tok).map(|k| from + k).unwrap_or(from);
-                from = at + tok.len();
-                if main_rules::words(tok)
-                    .iter()
-                    .any(|w| main_rules::WRITE_VERBS.contains(&w.as_str()))
-                {
-                    assert!(
-                        allowed_prefix(&v[..at]),
-                        "{v:?} has a character outside the allowlist before {tok:?}"
-                    );
-                }
-            }
-            for w in ["POST", "PUT", "PATCH", "DELETE"] {
-                assert!(
-                    !v.split_whitespace()
-                        .any(|t| t.trim_matches(|c: char| !c.is_alphanumeric()) == w),
-                    "{v:?}"
-                );
-            }
+            bad.push(format!("{v:?}"));
         } else if head && !main {
             // Stricter than main is allowed; it must come from an added verb.
             assert!(
                 extra_write(v),
                 "{v:?} is a write here and not on main, with no added verb"
             );
-        } else if main {
-            assert!(head);
         }
     }
 
@@ -5873,13 +5595,13 @@ mod generated_variants {
     }
 
     #[test]
-    fn nothing_that_main_calls_a_write_is_a_read_here_unless_the_exception_matches() {
-        let (mut checked, mut exc, mut bad) = (0, 0, Vec::new());
+    fn nothing_that_main_calls_a_write_is_a_read_here() {
+        let (mut checked, mut bad) = (0, Vec::new());
         let mut seen = std::collections::HashSet::new();
         assert!(corpus().len() > 1000);
         for v in corpus() {
             checked += 1;
-            check(&v, &mut bad, &mut exc);
+            check(&v, &mut bad);
             seen.insert(v);
         }
         let bases = bases();
@@ -5890,14 +5612,13 @@ mod generated_variants {
                     continue;
                 }
                 checked += 1;
-                check(&v, &mut bad, &mut exc);
+                check(&v, &mut bad);
             }
         }
         assert!(checked > 10000, "checked {checked}");
-        assert!(exc > 20, "the exception was never exercised: {exc}");
         assert!(
             bad.is_empty(),
-            "{} of {checked} variants are writes on main, reads here, and no exception:\n{}",
+            "{} of {checked} variants are writes on main but reads here:\n{}",
             bad.len(),
             bad.join("\n")
         );
@@ -5936,8 +5657,9 @@ mod review_five {
         ] {
             assert!(is_write_step(s), "{s}");
         }
+        // Round 9: main's answer stands, and main calls this a write.
         let s = "Get the next post";
-        assert!(!is_write_step(s), "{s}");
+        assert!(is_write_step(s), "{s}");
     }
 
     #[test]
@@ -5970,7 +5692,7 @@ mod round_six {
     }
 
     #[test]
-    fn the_exception_makes_these_reads_and_only_these_kinds_of_sentence() {
+    fn the_former_exception_sentences_are_writes_as_on_main() {
         for s in [
             "Get the next release",
             "List the next update",
@@ -5989,9 +5711,9 @@ mod round_six {
             "Read the order's refund",
         ] {
             assert!(main_rules::is_write_step(s), "main must call {s:?} a write");
-            assert!(noun_use_exception(s), "{s}");
-            assert!(!is_write_step(s), "{s}");
-            assert_eq!(step_kind(s), StepKind::Read, "{s}");
+            // Round 9: the exception is gone, so main's answer stands.
+            assert!(is_write_step(s), "{s}");
+            assert_eq!(step_kind(s), StepKind::Write, "{s}");
         }
     }
 
@@ -6045,10 +5767,6 @@ mod round_six {
             // a second write verb
             "Get the next post then post it",
         ] {
-            assert!(
-                !noun_use_exception(s) || !main_rules::is_write_step(s),
-                "{s} must not match the exception"
-            );
             if main_rules::is_write_step(s) || extra_write(s) {
                 assert!(is_write_step(s), "{s}");
             }
@@ -6068,9 +5786,11 @@ mod round_six {
 
     #[test]
     fn a_dump_file_is_a_file_not_a_verb() {
-        for s in ["Read backup.dump", "Inspect db.dump", "Read fix.patch"] {
+        for s in ["Read backup.dump", "Inspect db.dump"] {
             assert!(!is_write_step(s), "{s}");
         }
+        // "patch" is one of main's write verbs, so main calls this a write, and so does this rule.
+        assert!(is_write_step("Read fix.patch"));
         assert_eq!(step_kind("Read backup.dump"), StepKind::Read);
         assert!(step_targets("Read backup.dump")
             .iter()
@@ -6174,7 +5894,6 @@ mod round_seven {
     fn a_sentence_break_before_the_marker_keeps_mains_write() {
         for s in BREAKS {
             assert!(main_rules::is_write_step(s), "{s:?}");
-            assert!(!noun_use_exception(s), "{s:?}");
             assert!(is_write_step(s), "{s:?}");
             assert_eq!(step_kind(s), StepKind::Write, "{s:?}");
         }
@@ -6193,7 +5912,7 @@ mod round_seven {
     }
 
     #[test]
-    fn a_dot_inside_a_file_name_decimal_or_url_is_no_sentence_break() {
+    fn noun_uses_with_dots_in_names_are_writes_as_on_main() {
         for s in [
             "Read config.json to get the next release",
             "GET /api/release for the next release",
@@ -6202,11 +5921,9 @@ mod round_seven {
             "Get https://x.y/z/release.json for the next release",
             "Read v1.2 notes for the next release",
         ] {
-            assert!(!is_write_step(s), "{s:?}");
+            // Round 9: the exception is gone, so main's answer stands.
+            assert!(is_write_step(s), "{s:?}");
         }
-        assert!(allowed_before("config.json v1.2 https://x.y/z", 28));
-        assert!(!allowed_before("config.json. Next", 17));
-        assert!(!allowed_before("a\nb", 3));
     }
 }
 
@@ -6232,7 +5949,6 @@ mod round_eight {
     fn punctuation_before_the_marker_keeps_mains_write() {
         for s in SENTENCES {
             assert!(main_rules::is_write_step(s), "{s:?}");
-            assert!(!noun_use_exception(s), "{s:?}");
             assert!(is_write_step(s), "{s:?}");
             assert_eq!(step_kind(s), StepKind::Write, "{s:?}");
         }
@@ -6256,7 +5972,7 @@ mod round_eight {
     }
 
     #[test]
-    fn the_allowlist_keeps_the_plain_noun_uses() {
+    fn the_plain_noun_uses_are_writes_as_on_main() {
         for s in [
             "Get the next release",
             "Get the manager's email",
@@ -6265,18 +5981,46 @@ mod round_eight {
             "Read release.json to find the update date",
             "Read docs/set-up.md",
         ] {
-            assert!(!is_write_step(s), "{s:?}");
+            // Round 9: the exception is gone, so main's answer stands.
+            assert!(is_write_step(s), "{s:?}");
         }
         // A query string has characters outside the allowlist, so main's rule stands (round 8).
         assert!(is_write_step(
             "GET /api/managers?region=<region> to retrieve the manager's email"
         ));
-        assert!(possessive_marker("manager's"));
-        assert!(possessive_marker("Order\u{2019}s"));
-        for t in [
-            "let's", "that's", "it's", "there's", "here's", "what's", "(Let's", "Let's", "s", "'s",
+    }
+}
+
+#[cfg(test)]
+mod round_nine {
+    use super::*;
+
+    /// Bosun's six slash sentences (review 6317336405): a slash-joined token used to skip every
+    /// check of the exception. With no exception they are writes, as on main.
+    #[test]
+    fn slash_joined_steps_are_writes_as_on_main() {
+        for s in [
+            "Get the order then/refund it",
+            "Read the ticket then/update its status",
+            "Fetch the invoice then/email it to finance",
+            "Read the branch then/push it",
+            "Get the job then/stop it",
+            "Read the README/update the version field",
         ] {
-            assert!(!possessive_marker(t), "{t}");
+            assert!(main_rules::is_write_step(s), "{s:?}");
+            assert!(is_write_step(s), "{s:?}");
+            assert_eq!(step_kind(s), StepKind::Write, "{s:?}");
+        }
+    }
+
+    /// Main's answer stands on every step: whatever main calls a write is a write here.
+    #[test]
+    fn main_write_always_means_write_here() {
+        for line in include_str!("../tests/data/step_corpus.txt").lines() {
+            let s = line.replace('\u{1}', "\n");
+            if main_rules::is_write_step(&s) {
+                assert!(is_write_step(&s), "{s:?}");
+            }
         }
     }
 }

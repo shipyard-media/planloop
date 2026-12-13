@@ -10,6 +10,14 @@ added when it is tagged.
 
 ### Fixed
 
+- Removed the noun-use exception (round 9). A step is a write whenever main's rule says it is,
+  with no exception, so the branch can never be looser than main on a step's kind. The
+  exception had been the hole in three reviews in a row (a sentence break, punctuation before
+  the marker, a slash-joined token such as "Get the order then/refund it"). Noun uses that the
+  exception made reads ("GET /api/release", "get the next release", "get the manager's email")
+  are writes again, as on main. Everything else from the PR stays: main's classifier ported
+  unchanged, the added write verbs, the union of targets, the stricter no-tools waiver, and the
+  file extensions dump, patch and diff.
 - The noun-use exception now fails closed on the characters before the verb (round 8, review
   6317065740). Everything before the ambiguous verb must be letters, digits, spaces, the path and
   file characters / _ - and :, a dot only when a letter or digit follows it, or an apostrophe
