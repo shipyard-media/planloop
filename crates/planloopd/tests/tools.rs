@@ -3436,3 +3436,29 @@ async fn a_modal_before_an_ambiguous_verb_makes_it_a_write() {
         stays_open_after(step, step, &["config.json"]).await;
     }
 }
+
+// ---- Review 5 of #11 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_next_before_an_ambiguous_verb_with_an_object_is_a_write() {
+    for step in [
+        "Check the order next update the record",
+        "Check the order next email ops@x.test",
+        "Check the order next close #12",
+        "Look up the user next charge $5",
+    ] {
+        stays_open_after(step, step, &[]).await;
+    }
+    stays_open_after(
+        "Check the order next post /api/refund",
+        "Check the order next post /api/refund",
+        &["/api/refund"],
+    )
+    .await;
+    stays_open_after(
+        "Read the file next set port 8080",
+        "Read the file next set port 8080",
+        &["notes.txt"],
+    )
+    .await;
+}

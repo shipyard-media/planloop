@@ -40,6 +40,12 @@ added when it is tagged.
   write; an ambiguous verb right after a ";" or "," clause start counts ("Read config.json; port
   set to 8080"); a schema-qualified table keeps its table ("insert into public.orders"); and
   "year/month" is a directory, because a date format needs a day part.
+- Fifth review of the step checks: in a lookup step, a wider noun marker ("next", "its", ...)
+  hides an ambiguous verb only when no object follows it, so "Check the order next update the
+  record", "Check the order next post /api/refund" and "Read the file next set port 8080" are
+  writes, while "Look up the next update" and "Get the next post" stay reads. "insert into
+  (orders)" and "insert into public.orders.items" keep a table target. The generated test now
+  also varies the object after each write verb and runs the noun-marker by object cross product.
 - Fourth review of the step checks: in a lookup step, "next", "its" and the other wider noun
   markers hide only a verb that is also a noun, never an unambiguous one, and "next" with a break
   beside it ("Next: refund it", "next, refund it") is a cue. After a path split at ";" or ",", the

@@ -959,6 +959,11 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         };
         // "orders(id, total)": the name stops at the paren, which is itself a SQL cue.
         let paren = c.contains('(');
+        // "into (orders)": the name is inside the parens.
+        let inner = c
+            .strip_prefix('(')
+            .map(|r| r.split(')').next().unwrap_or(""));
+        let c = inner.filter(|r| !r.is_empty()).unwrap_or(c);
         let c = c.split('(').next().unwrap_or("");
         // "[dbo].[orders]", "\x60public\x60.\x60orders\x60": brackets and quotes are stripped first.
         let stripped = c.replace(['[', ']', '\x60', '"', '\''], "");
@@ -967,7 +972,9 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         let c = match c.rsplit_once('.') {
             Some((schema, table))
                 if !schema.is_empty()
-                    && schema.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+                    && schema
+                        .chars()
+                        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
                     && table.chars().all(|ch| ch.is_alphanumeric() || ch == '_') =>
             {
                 table
@@ -1999,12 +2006,61 @@ const CONDITIONS: &[&str] = &[
     "until",
 ];
 
+/// The word before i, skipping adverbs ("next just update" looks at "next").
+fn prev_skip_adverbs(ws: &[(String, bool)], i: usize) -> Option<usize> {
+    let mut k = i;
+    while k > 0 {
+        let p = ws[k - 1].0.as_str();
+        if ADVERBS.contains(&p) || (p.len() > 3 && p.ends_with("ly") && !VERB_CUES.contains(&p)) {
+            k -= 1;
+        } else {
+            break;
+        }
+    }
+    k.checked_sub(1)
+}
+
+/// Does an object follow the verb at i? An object word (it, them, the, a, ...), a path, URL or
+/// address, a number ("#12", "$5", "8080"), or a plain noun followed by a number ("port 8080").
+fn object_follows(ws: &[(String, bool)], i: usize) -> bool {
+    let Some((n, _)) = ws.get(i + 1) else {
+        return false;
+    };
+    let n = n.as_str();
+    let number = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit());
+    if OBJECTS.contains(&n) || n == PLACE || number(n) {
+        return true;
+    }
+    let plain = n.chars().all(|c| c.is_alphabetic())
+        && !WRITE_VERBS.contains(&n)
+        && !matches!(
+            n,
+            "is" | "are"
+                | "was"
+                | "were"
+                | "be"
+                | "been"
+                | "pending"
+                | "of"
+                | "for"
+                | "to"
+                | "in"
+                | "on"
+                | "and"
+                | "or"
+        );
+    plain && ws.get(i + 2).is_some_and(|m| number(&m.0))
+}
+
 /// Is the word at i used as a verb? It is when it starts a clause, follows a cue word (adverbs in
 /// between are skipped), has an object after it, or follows a condition within three words.
 fn weak_use(ws: &[(String, bool)], i: usize) -> bool {
     let at = |j: usize| ws.get(j).map(|n| n.0.as_str());
     if let Some(p) = i.checked_sub(1).and_then(at) {
-        let wide_only = WIDE_NOUNISH.contains(&p) && !MAIN_NOUNISH.contains(&p);
+        let p_wide = prev_skip_adverbs(ws, i)
+            .map(|k| ws[k].0.as_str())
+            .unwrap_or(p);
+        let wide_only = WIDE_NOUNISH.contains(&p_wide) && !MAIN_NOUNISH.contains(&p_wide);
         if MAIN_NOUNISH.contains(&p) {
             // "and the move it": an article hides the verb unless the verb has a pronoun object
             // and a cue stands before the article.
@@ -2018,7 +2074,9 @@ fn weak_use(ws: &[(String, bool)], i: usize) -> bool {
             if !(pronoun && cue) {
                 return false;
             }
-        } else if wide_only && !cue_before(ws, i - 1) {
+        } else if wide_only && !cue_before(ws, i - 1) && !object_follows(ws, i) {
+            // "Check the order next update the record": a wide marker hides the verb only when
+            // no object follows it ("look up the next update" stays a noun).
             return false;
         }
     }
@@ -2084,16 +2142,37 @@ fn weak_use(ws: &[(String, bool)], i: usize) -> bool {
             })
     });
     let after_condition = (1..=5).any(|k| i >= k && CONDITIONS.contains(&ws[i - k].0.as_str()));
+    // "get /api/orders post $5": an HTTP verb right after a path, with an object after it.
+    let http_after_path = matches!(ws[i].0.as_str(), "post" | "put" | "patch" | "delete")
+        && i.checked_sub(1).and_then(at) == Some(PLACE)
+        && object_follows(ws, i);
+    // "Find the just release $5": an article, an adverb, then the verb with an object.
+    let is_adv = |p: &str| {
+        ADVERBS.contains(&p) || (p.len() > 3 && p.ends_with("ly") && !VERB_CUES.contains(&p))
+    };
+    let article_adverb = i >= 2
+        && at(i - 1).is_some_and(is_adv)
+        && MAIN_NOUNISH.contains(&ws[i - 2].0.as_str())
+        && object_follows(ws, i)
+        && prev_skip_adverbs(ws, i) == Some(i - 2);
     // "get /api/orders post /api/refunds": an HTTP verb between two paths is a request.
     let http_between_paths = matches!(ws[i].0.as_str(), "post" | "put" | "patch" | "delete")
         && i.checked_sub(1).and_then(at) == Some(PLACE)
         && at(i + 1) == Some(PLACE);
     opens
+        || http_after_path
+        || article_adverb
         || http_between_paths
         || after_break
         || after_modal
         || after_condition
         || at(i + 1).is_some_and(|n| OBJECTS.contains(&n))
+        // "next email ops@x.test", "next close #12": after a wide marker an object of any kind
+        // (a path, an address, a number) makes the verb a verb.
+        || (prev_skip_adverbs(ws, i)
+            .map(|k| ws[k].0.as_str())
+            .is_some_and(|p| WIDE_NOUNISH.contains(&p) && !MAIN_NOUNISH.contains(&p))
+            && object_follows(ws, i))
 }
 
 /// "issue a refund", "make a payment": a light verb and the thing it does, within three words.
@@ -2265,15 +2344,16 @@ pub fn is_write_step(step: &str) -> bool {
             || COMPUTE_VERBS.contains(&w.as_str());
         // A wide noun marker ("next", "its", "their") hides only a noun-like verb; an
         // unambiguous verb (refund, delete) keeps main's rule, where only main's markers block it.
+        let prev_wide = prev_skip_adverbs(&sw, i).map(|k| sw[k].0.as_str());
         let wide_only =
-            prev.is_some_and(|p| WIDE_NOUNISH.contains(&p) && !MAIN_NOUNISH.contains(&p));
+            prev_wide.is_some_and(|p| WIDE_NOUNISH.contains(&p) && !MAIN_NOUNISH.contains(&p));
         let marker = if noun_like {
             WIDE_NOUNISH
         } else {
             MAIN_NOUNISH
         };
         if (prev.is_some_and(|p| marker.contains(&p))
-            && !(noun_like && wide_only && cue_before(&sw, i - 1))
+            && !(noun_like && wide_only && (cue_before(&sw, i - 1) || object_follows(&sw, i)))
             && !main_marker_ignored(&sw, i))
             || add_up(w, at(i + 1))
         {
@@ -5204,7 +5284,119 @@ mod generated_variants {
     /// Variants that main calls a write but that use the verb as a noun. Each is listed with the
     /// reason. Nothing else may be excused.
     const NOUN_USE_ALLOWLIST: &[(&str, &str)] = &[
-        // filled in below if the generator finds noun uses
+        // Round 5 object variants of "Check the order next post /api/refund" that put an article
+        // (or another of main's noun markers) between "next" and "post". Main calls them writes
+        // only because it counts the word "refund" inside the path "/api/refund" as a verb. With
+        // a path that has no verb word ("next the post /api/item") main calls them reads too, so
+        // the verb "post" is used as a noun here ("the post").
+        ("Check the order next the post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next a post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next an post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next latest post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next new post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next this post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next that post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next last post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next any post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next no post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next your post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next my post /api/refund", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next the post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next the post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next the post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next the post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next the post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next the post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next the post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next the post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next a post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next a post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next a post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next a post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next a post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next a post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next a post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next a post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next an post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next an post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next an post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next an post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next an post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next an post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next an post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next an post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next latest post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next latest post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next latest post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next latest post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next latest post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next latest post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next latest post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next latest post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next new post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next new post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next new post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next new post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next new post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next new post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next new post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next new post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next this post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next this post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next this post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next this post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next this post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next this post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next this post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next this post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next that post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next that post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next that post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next that post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next that post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next that post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next that post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next that post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next last post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next last post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next last post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next last post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next last post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next last post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next last post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next last post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next any post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next any post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next any post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next any post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next any post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next any post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next any post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next any post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next no post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next no post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next no post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next no post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next no post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next no post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next no post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next no post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next your post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next your post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next your post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next your post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next your post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next your post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next your post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next your post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next my post /api/refund it", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next my post /api/refund the record", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next my post /api/refund data/b.txt", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next my post /api/refund /api/item", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next my post /api/refund ops@x.test", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next my post /api/refund $5", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next my post /api/refund #12", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
+        ("Check the order next my post /api/refund 8080", "main counts refund inside the path /api/refund as a verb; post is preceded by one of main's noun markers, and with /api/item main calls it a read too"),
     ];
 
     fn main_words(s: &str) -> Vec<String> {
@@ -5275,7 +5467,11 @@ mod generated_variants {
         out
     }
 
+    /// The wider noun markers only (next, its, their, ...).
+    const WIDE_MARKERS: &[&str] = &["next", "its", "their", "our", "his", "her", "same", "s"];
+
     fn variants(base: &str) -> Vec<String> {
+        let mut objs = Vec::new();
         let mut out = vec![base.to_string()];
         for (a, z) in joiner_spans(base) {
             for j in JOINERS {
@@ -5325,6 +5521,80 @@ mod generated_variants {
         }
         out.push(base.to_uppercase());
         out.push(base.to_lowercase());
+        // Round 5: vary the object after each write verb, alone and with each noun marker in
+        // front of the verb (the marker x object cross product).
+        for v in out.clone() {
+            for o in object_variants(&v) {
+                objs.push(o);
+            }
+        }
+        out.extend(objs);
+        out
+    }
+
+    /// Objects put after a verb.
+    const OBJECT_FORMS: &[&str] = &[
+        "it",
+        "the record",
+        "data/b.txt",
+        "/api/item",
+        "ops@x.test",
+        "$5",
+        "#12",
+        "8080",
+    ];
+
+    /// For each write verb in s (not the first word), replace what follows it up to the next
+    /// joiner or the end with each object, and do the same with each noun marker put in front of
+    /// the verb.
+    fn object_variants(s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let spans = joiner_spans(s);
+        let chars: Vec<(usize, char)> = s.char_indices().collect();
+        let mut k = 0;
+        let mut words: Vec<(usize, usize)> = Vec::new();
+        while k < chars.len() {
+            if chars[k].1.is_alphabetic() {
+                let start = chars[k].0;
+                while k < chars.len() && chars[k].1.is_alphabetic() {
+                    k += 1;
+                }
+                let end = if k < chars.len() { chars[k].0 } else { s.len() };
+                words.push((start, end));
+            } else {
+                k += 1;
+            }
+        }
+        for (n, (a, z)) in words.iter().enumerate() {
+            let w = s[*a..*z].to_lowercase();
+            if n == 0 || !MAIN_VERBS.contains(&w.as_str()) {
+                continue;
+            }
+            let tail_end = spans
+                .iter()
+                .map(|(x, _)| *x)
+                .find(|x| *x >= *z)
+                .unwrap_or(s.len());
+            for o in OBJECT_FORMS {
+                out.push(format!(
+                    "{}{} {}{}",
+                    &s[..*a],
+                    &s[*a..*z],
+                    o,
+                    &s[tail_end..]
+                ));
+                for m in WIDE_MARKERS {
+                    out.push(format!(
+                        "{}{} {} {}{}",
+                        &s[..*a],
+                        m,
+                        &s[*a..*z],
+                        o,
+                        &s[tail_end..]
+                    ));
+                }
+            }
+        }
         out
     }
 
@@ -5364,5 +5634,51 @@ mod generated_variants {
             assert!(!why.is_empty());
             assert!(main_is_write(s), "{s}");
         }
+    }
+}
+
+#[cfg(test)]
+mod review_five {
+    use super::*;
+
+    #[test]
+    fn a_wide_marker_hides_an_ambiguous_verb_only_without_an_object() {
+        for s in [
+            "Check the order next update the record",
+            "Check the order next email ops@x.test",
+            "Check the order next close #12",
+            "Look up the user next charge $5",
+            "Check the order next post /api/refund",
+            "Read the file next set port 8080",
+            "Check the order its update the record",
+            "Check the order next just update the record",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+        for s in [
+            "Look up the next update",
+            "Get the next post",
+            "Check the order; the total update is pending",
+            "List its update dates",
+            "Look up post 5",
+        ] {
+            assert!(!is_write_step(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn parenthesized_and_three_part_tables_keep_their_target() {
+        let tables = |s: &str| -> Vec<String> {
+            step_targets(s)
+                .into_iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .map(|t| t.value)
+                .collect()
+        };
+        assert_eq!(tables("Insert into (orders) values (1)"), ["orders"]);
+        assert_eq!(
+            tables("insert into public.orders.items (id) values (1)"),
+            ["items"]
+        );
     }
 }
