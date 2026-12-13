@@ -3291,3 +3291,85 @@ async fn the_verbs_added_in_review_are_writes() {
         stays_open_after(step, step, &reads).await;
     }
 }
+
+// ---- Review 3 of #11 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_then_before_an_ambiguous_verb_in_a_lookup_is_still_a_write() {
+    // "then" was in the cue list and in the adverb list, so it was skipped as an adverb.
+    for (step, read) in [
+        ("check /api/status then post /api/alert", "/api/status"),
+        ("Get /api/x then Post /api/y", "/api/x"),
+        ("GET /api/a then PUT /api/b", "/api/a"),
+        ("Fetch /api/a then patch /api/b", "/api/a"),
+        ("Look up the id then email ops@x.test", "/api/id"),
+        ("Check the order then charge $5", "/api/order"),
+        ("Check the order then close #12", "/api/order"),
+        ("Get the user then set role=admin", "/api/user"),
+        ("Read the file then update /api/x", "file"),
+        ("Read the file then update out/a.txt", "file"),
+        ("Look up the id then post /api/x with it", "/api/id"),
+        ("Check status then push v2", "/api/status"),
+        ("Read the file also update it", "file"),
+    ] {
+        stays_open_after(step, step, &[read]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_glued_http_verb_after_a_path_starts_its_own_clause() {
+    for step in [
+        "GET /api/x;DELETE /api/y",
+        "GET /api/x,POST /api/y",
+        "GET /api/x\u{2192}POST /api/y",
+        "GET /api/x->POST /api/y",
+        "GET /api/x=>PUT /api/y",
+    ] {
+        stays_open_after(step, step, &["/api/x"]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_qualified_table_keeps_its_table_target() {
+    for step in [
+        "insert into public.orders values (1)",
+        "INSERT INTO public.orders (id) VALUES (1)",
+        "update public.settings set theme='dark'",
+    ] {
+        must_stay_open(
+            Box::leak(step.to_string().into_boxed_str()),
+            Box::leak(format!("1. {step}\n2. Reply with the result").into_boxed_str()),
+            vec![call(
+                "task__fs_write",
+                json!({"path": "scratch.txt", "content": "x"}),
+            )],
+            step,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn year_month_is_a_directory_not_a_date_format() {
+    let step = "Write the notes to year/month";
+    must_stay_open(
+        step,
+        "1. Write the notes to year/month\n2. Reply with the result",
+        vec![call(
+            "task__fs_write",
+            json!({"path": "scratch.txt", "content": "x"}),
+        )],
+        step,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ambiguous_verb_after_a_semicolon_and_a_noun_is_still_a_write() {
+    stays_open_after(
+        "Read config.json; port set to 8080",
+        "Read config.json; port set to 8080",
+        &["config.json"],
+    )
+    .await;
+}

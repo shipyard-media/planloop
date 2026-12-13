@@ -685,7 +685,8 @@ pub(crate) fn not_a_path(w: &str) -> bool {
         || (w
             .split('/')
             .all(|p| DATE_PARTS.contains(&p) || DATE_LETTERS.contains(&p))
-            && w.split('/').any(|p| DATE_PARTS.contains(&p)))
+            && w.split('/').any(|p| DATE_PARTS.contains(&p))
+            && w.split('/').any(|p| matches!(p, "day" | "dd" | "d")))
 }
 
 /// A slashed token made only of letters ("create/overwrite", "add/update", "docs/guide"): it may
@@ -956,6 +957,17 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         // "orders(id, total)": the name stops at the paren, which is itself a SQL cue.
         let paren = c.contains('(');
         let c = c.split('(').next().unwrap_or("");
+        // "public.orders": the table is the part after the last dot.
+        let c = match c.rsplit_once('.') {
+            Some((schema, table))
+                if !schema.is_empty()
+                    && schema.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+                    && table.chars().all(|ch| ch.is_alphanumeric() || ch == '_') =>
+            {
+                table
+            }
+            _ => c,
+        };
         if c.is_empty()
             || !c.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
             || c.len() < 3
@@ -1719,7 +1731,27 @@ const VERB_CUES: &[&str] = &[
 /// as its extension, so this cannot split one.
 fn unglue(line: &str) -> String {
     let mut out = String::with_capacity(line.len() + 4);
-    for (n, tok) in line.split_whitespace().enumerate() {
+    // "GET /api/x;DELETE /api/y", "GET /api/x,POST /api/y", "GET /api/x->POST /api/y": a path or
+    // file name glued to the next word by ; , or an arrow is cut apart, so the next word starts
+    // its own clause. A separator between plain words is left as it is.
+    let arrows = |t: &str| {
+        t.replace(['\u{2192}', ';', ','], " ")
+            .replace("->", " ")
+            .replace("=>", " ")
+    };
+    let glued: Vec<String> = line
+        .split_whitespace()
+        .map(|t| {
+            let pathish = t.contains('/') || (t.contains('.') && !t.ends_with('.'));
+            if pathish && arrows(t).split_whitespace().count() > 1 {
+                arrows(t).split_whitespace().collect::<Vec<_>>().join(" ")
+            } else {
+                t.to_string()
+            }
+        })
+        .collect();
+    for (n, tok) in glued.iter().enumerate() {
+        let tok = tok.as_str();
         if n > 0 {
             out.push(' ');
         }
@@ -1880,8 +1912,8 @@ const WIDE_NOUNISH: &[&str] = &[
 
 /// Words that sit between a cue and its verb without changing it ("and then carefully update").
 const ADVERBS: &[&str] = &[
-    "just", "simply", "also", "again", "bulk", "re", "then", "now", "first", "finally", "please",
-    "soft", "hard", "force", "dry",
+    // Nothing here may also be a cue word (then, also, finally, please): it would be skipped and the cue lost.
+    "just", "simply", "again", "bulk", "re", "now", "first", "soft", "hard", "force", "dry",
 ];
 
 /// Words that start an object after a verb: "update it", "delete the row".
@@ -1942,8 +1974,11 @@ fn weak_use(ws: &[(String, bool)], i: usize) -> bool {
         || j.checked_sub(1)
             .and_then(at)
             .is_some_and(|p| VERB_CUES.contains(&p));
+    // "Read config.json; port set to 8080": after ";" or "," the clause is a statement of what
+    // to change, so a noun before the verb does not make it a noun.
+    let after_break = i >= 2 && ws[i - 1].1 && ws[i - 1].0 != PLACE;
     let after_condition = (1..=3).any(|k| i >= k && CONDITIONS.contains(&ws[i - k].0.as_str()));
-    opens || after_condition || at(i + 1).is_some_and(|n| OBJECTS.contains(&n))
+    opens || after_break || after_condition || at(i + 1).is_some_and(|n| OBJECTS.contains(&n))
 }
 
 /// "issue a refund", "make a payment": a light verb and the thing it does, within three words.
@@ -4625,5 +4660,66 @@ mod review_two {
         ] {
             assert_eq!(kind(s), StepKind::Read, "{s}");
         }
+    }
+}
+
+#[cfg(test)]
+mod review_three {
+    use super::*;
+
+    #[test]
+    fn a_bare_then_or_also_is_a_cue_not_an_adverb() {
+        for s in [
+            "check /api/status then post /api/alert",
+            "Get /api/x then Post /api/y",
+            "GET /api/a then PUT /api/b",
+            "Look up the id then email ops@x.test",
+            "Check the order then charge $5",
+            "Read the file also update it",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+        for a in ADVERBS {
+            assert!(!VERB_CUES.contains(a), "{a} is both an adverb and a cue");
+        }
+    }
+
+    #[test]
+    fn glued_http_verbs_after_a_path_are_writes_and_plain_commas_are_untouched() {
+        for s in [
+            "GET /api/x;DELETE /api/y",
+            "GET /api/x,POST /api/y",
+            "GET /api/x\u{2192}POST /api/y",
+            "GET /api/x->POST /api/y",
+            "GET /api/x=>PUT /api/y",
+            "Read data/a.csv,delete it",
+        ] {
+            assert!(is_write_step(s), "{s}");
+        }
+        assert_eq!(
+            step_kind("GET /api/release to get the next release details"),
+            StepKind::Read
+        );
+    }
+
+    #[test]
+    fn schema_qualified_tables_and_year_month() {
+        let tables = |s: &str| -> Vec<String> {
+            step_targets(s)
+                .into_iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .map(|t| t.value)
+                .collect()
+        };
+        assert_eq!(tables("insert into public.orders values (1)"), ["orders"]);
+        assert_eq!(
+            tables("update public.settings set theme='dark'"),
+            ["settings"]
+        );
+        assert_eq!(step_targets("Write the notes to year/month").len(), 1);
+        assert_eq!(step_targets("Write to month/year").len(), 1);
+        assert!(step_targets("Format dates as month/day/year").is_empty());
+        assert!(step_targets("Format dates as M/D/YYYY").is_empty());
+        assert!(is_write_step("Read config.json; port set to 8080"));
     }
 }

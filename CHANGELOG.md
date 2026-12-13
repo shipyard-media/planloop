@@ -34,6 +34,12 @@ added when it is tagged.
   ("create/overwrite") is not a path, a directory ("release/notes") is. New write verbs: upsert,
   rewrite, apply, persist, store, export, ping, text, mark, copy, mv, rm, nuke, scrub, discard,
   generate, dump, log, record, make, reload, and "issue a refund".
+- Third review of the step checks: in a lookup step, a bare "then" (or "also", "finally",
+  "please") before an ambiguous verb is a cue again ("check /api/status then post /api/alert");
+  a path glued to the next word by ";", "," or an arrow is split, so "GET /api/x;DELETE /api/y" is a
+  write; an ambiguous verb right after a ";" or "," clause start counts ("Read config.json; port
+  set to 8080"); a schema-qualified table keeps its table ("insert into public.orders"); and
+  "year/month" is a directory, because a date format needs a day part.
 - A date format such as `month/day/year` or `mm/dd/yyyy`, and a pair such as `yes/no`, in a step is
   no longer taken for a path. "Rewrite every joined date ... where the format is month/day/year"
   used to need a read of a file called month/day/year and the run ended with unproven steps.
