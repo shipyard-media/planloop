@@ -778,8 +778,11 @@ impl Engine {
                 Ok((out, _)) => {
                     totals.input_tokens += out.input_tokens;
                     totals.output_tokens += out.output_tokens;
-                    let planned = steps::parse_steps(&redact_secrets(&out.content));
-                    if planned.len() >= 2 {
+                    // Every planned step is checked, also when the plan has only one. A
+                    // non-empty planning reply that yields no step line is one step, the reply
+                    // itself, so a plan is never left with no step to check.
+                    let planned = steps::plan_steps(&redact_secrets(&out.content));
+                    if !planned.is_empty() {
                         run_steps = self.add_run_steps(&conv, &run, &plan_rel, &step, &planned);
                     }
                 }
@@ -811,7 +814,7 @@ impl Engine {
                 work = evidence::StepWork::starting_at(boundary);
                 work.no_tools = no_tools;
             }
-            let stepping = use_steps && checklist.len() >= 2;
+            let stepping = use_steps && !checklist.is_empty();
             let mut status: Option<String> = None;
             let (system, tools) = if !use_steps {
                 let plan_body = match &doc {

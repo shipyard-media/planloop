@@ -3746,3 +3746,69 @@ async fn round10_a_plain_reply_does_not_tick_a_reply_step_that_names_a_target() 
         assert!(pt.contains(&format!("  - [x] {s}")), "{s}: {pt}");
     }
 }
+
+// ---- One-step plans run the step checks ----
+
+/// A plan with one step used to skip every step check (the engine only stepped when the plan had
+/// two or more steps), so a one-step write plan ended in success after a plain reply or a read,
+/// with no write, and left no step line in the plan. Each plan form is checked here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_step_write_plan_is_not_done_by_a_reply_or_a_read() {
+    for plan in [
+        "1. Write out/a.txt with hello",
+        "- [ ] Write out/a.txt with hello",
+        "1) Write out/a.txt with hello",
+        "* Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+        // A bare line is not a step line for the parser: the whole reply is the one step.
+        "Write out/a.txt with hello",
+        // A non-empty planning reply with no step line at all is one step, the reply itself.
+        "Here is my plan:\nWrite out/a.txt with hello",
+    ] {
+        for turns in [
+            vec![Turn::Text("All done.")],
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("All done."),
+            ],
+        ] {
+            let (dir, r) = run_task("Write out/a.txt with hello", plan, "", turns, 4).await;
+            let pt = plan_text(dir.path());
+            assert_ne!(r.state, "success", "{plan:?}: {pt}");
+            assert!(
+                pt.lines().any(|l| l.starts_with("  - [ ] ")),
+                "{plan:?}: the one step is in the plan and open\n{pt}"
+            );
+            assert!(!task_calls(dir.path()).contains("fs_write"), "{plan:?}");
+        }
+    }
+}
+
+/// The control: a one-step plan that only asks for the reply still finishes by the reply, and a
+/// one-step write plan finishes once the write is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_step_reply_plan_still_finishes_and_a_one_step_write_finishes_by_its_write() {
+    for plan in ["1. Reply with the answer", "Reply with the answer"] {
+        let (dir, r) = run_task("What is 6 times 7?", plan, "", vec![Turn::Text("42")], 3).await;
+        let pt = plan_text(dir.path());
+        assert_eq!(r.state, "success", "{plan:?}: {:?} {pt}", r.error);
+        assert!(pt.contains("  - [x] "), "{plan:?}: {pt}");
+    }
+    let (dir, r) = run_task(
+        "Write out/a.txt with hello",
+        "1. Write out/a.txt with hello",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "out/a.txt", "content": "hello"}),
+            ),
+            Turn::Text("Wrote out/a.txt."),
+        ],
+        3,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_eq!(r.state, "success", "{:?} {pt}", r.error);
+    assert!(pt.contains("  - [x] Write out/a.txt with hello"), "{pt}");
+}

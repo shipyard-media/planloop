@@ -5170,6 +5170,154 @@ mod generated_variants {
     //! still be a write here.
     use super::*;
 
+    /// A frozen copy of main's (84203a5) `step_targets` and what it uses: `words`, `url_host`,
+    /// `norm_loc` and `FILE_EXTS`, copied verbatim from main. The parity oracle reads main's
+    /// targets from here, not from the live port in main_rules.rs, so a change to the port cannot
+    /// move the oracle with it. The target-parity test only guards the union: it checks that
+    /// `step_targets` keeps every target this copy finds.
+    #[allow(dead_code)]
+    mod frozen_main_targets {
+        use super::super::{Target, TargetKind};
+
+        pub fn url_host(s: &str) -> Option<String> {
+            let s = s.trim();
+            let (_, rest) = s.split_once("://")?;
+            let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let auth = auth.rsplit('@').next().unwrap_or(auth);
+            let host = if auth.starts_with('[') {
+                auth.split(']')
+                    .next()
+                    .unwrap_or(auth)
+                    .trim_start_matches('[')
+            } else {
+                auth.split(':').next().unwrap_or(auth)
+            };
+            (!host.is_empty()).then(|| host.to_lowercase())
+        }
+
+        /// A location without scheme and host, query or fragment, ./ prefix and trailing slash. Paths
+        /// keep their case: /API/refunds is not /api/refunds.
+        pub fn norm_loc(s: &str) -> String {
+            let mut s = s.trim().to_string();
+            if let Some((_, rest)) = s.split_once("://") {
+                s = rest
+                    .find('/')
+                    .map(|i| rest[i..].to_string())
+                    .unwrap_or_else(|| "/".into());
+            }
+            if let Some(i) = s.find(['?', '#']) {
+                s.truncate(i);
+            }
+            while let Some(r) = s.strip_prefix("./") {
+                s = r.to_string();
+            }
+            while s.len() > 1 && s.ends_with('/') {
+                s.pop();
+            }
+            s
+        }
+
+        const FILE_EXTS: &[&str] = &[
+            "md", "csv", "json", "db", "txt", "yaml", "yml", "log", "sql", "html", "toml", "xml",
+            "tsv", "pdf", "ini", "cfg",
+        ];
+
+        fn words(s: &str) -> Vec<String> {
+            s.to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect()
+        }
+
+        pub fn step_targets(step: &str) -> Vec<Target> {
+            let mut out: Vec<Target> = Vec::new();
+            fn push(t: Target, out: &mut Vec<Target>) {
+                if !out.contains(&t) {
+                    out.push(t);
+                }
+            }
+            for raw in step.split_whitespace() {
+                let w = raw.trim_matches(|c: char| ",.;:()\"'\x60[]".contains(c));
+                if w.len() < 3 || w.contains('<') || w.contains('{') || w.contains('}') {
+                    continue;
+                }
+                let w = w.trim_end_matches(|c: char| ",.;:".contains(c));
+                if w.contains('@') && w.contains('.') && !w.starts_with('@') && !w.contains('/') {
+                    push(
+                        Target {
+                            kind: TargetKind::Person,
+                            value: w.to_lowercase(),
+                            host: None,
+                        },
+                        &mut out,
+                    );
+                    continue;
+                }
+                let loc = norm_loc(w);
+                if loc.len() < 3 {
+                    continue;
+                }
+                let file = loc.rsplit_once('.').is_some_and(|(stem, ext)| {
+                    !stem.is_empty() && FILE_EXTS.contains(&ext.to_lowercase().as_str())
+                });
+                const NOT_PATHS: &[&str] =
+                    &["and/or", "read/write", "n/a", "w/o", "i/o", "either/or"];
+                let slash = loc.contains('/') && !NOT_PATHS.contains(&loc.as_str());
+                let kind = if file {
+                    TargetKind::File
+                } else if slash && loc.starts_with('/') {
+                    TargetKind::Url
+                } else if slash {
+                    TargetKind::Path
+                } else {
+                    continue;
+                };
+                push(
+                    Target {
+                        kind,
+                        value: loc,
+                        host: url_host(w),
+                    },
+                    &mut out,
+                );
+            }
+            // Tables: "into orders", "update orders", "delete from orders", "the orders table".
+            let ws = words(step);
+            const SKIP: &[&str] = &[
+                "the", "a", "an", "all", "each", "every", "rows", "row", "table", "database", "db",
+                "it", "this", "that", "them", "its", "their", "new", "our", "my", "your", "plan",
+                "reply", "answer", "step", "count", "total", "status",
+            ];
+            for (i, w) in ws.iter().enumerate() {
+                let next = || {
+                    ws[i + 1..]
+                        .iter()
+                        .find(|n| !matches!(n.as_str(), "the" | "a" | "an" | "table"))
+                };
+                let hit = match w.as_str() {
+                    "into" | "update" => next().cloned(),
+                    "from" if i > 0 && ws[i - 1] == "delete" => next().cloned(),
+                    "table" if i > 0 => Some(ws[i - 1].clone()),
+                    _ => None,
+                };
+                if let Some(t) = hit {
+                    if !SKIP.contains(&t.as_str()) && t.len() >= 3 {
+                        push(
+                            Target {
+                                kind: TargetKind::Table,
+                                value: t,
+                                host: None,
+                            },
+                            &mut out,
+                        );
+                    }
+                }
+            }
+            out
+        }
+    }
+
     /// Main's write verbs and noun markers (84203a5), so "main says write" is computed, not stored.
     const MAIN_VERBS: &[&str] = &[
         "post",
@@ -5685,7 +5833,7 @@ mod generated_variants {
             if main_is_write(&rest) {
                 return StepKind::WriteAndReply;
             }
-            if main_rules::step_targets(step).is_empty()
+            if frozen_main_targets::step_targets(step).is_empty()
                 && !main_starts_with_tool_verb(&step.to_lowercase())
             {
                 return StepKind::Final;
@@ -5802,7 +5950,7 @@ mod generated_variants {
     fn the_heads_targets_contain_all_of_mains_over_the_generated_set() {
         for v in full_set() {
             let all = step_targets(&v);
-            for t in main_rules::step_targets(&v) {
+            for t in frozen_main_targets::step_targets(&v) {
                 assert!(all.contains(&t), "{v:?} lost {t:?}");
             }
         }
@@ -5816,7 +5964,7 @@ mod generated_variants {
                 .map(str::to_string),
         ) {
             let all = step_targets(&v);
-            for t in main_rules::step_targets(&v) {
+            for t in frozen_main_targets::step_targets(&v) {
                 assert!(all.contains(&t), "{v:?} lost {t:?}");
             }
         }

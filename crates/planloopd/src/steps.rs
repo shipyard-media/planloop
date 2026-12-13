@@ -85,6 +85,21 @@ pub fn parse_steps(reply: &str) -> Vec<String> {
     out
 }
 
+/// The steps a planning reply gives, never none for a non-empty reply: the numbered or bulleted
+/// lines ([parse_steps]), or, when there are none, the whole reply as one step.
+pub fn plan_steps(reply: &str) -> Vec<String> {
+    let parsed = parse_steps(reply);
+    if !parsed.is_empty() {
+        return parsed;
+    }
+    let whole = reply.split_whitespace().collect::<Vec<_>>().join(" ");
+    if whole.is_empty() {
+        Vec::new()
+    } else {
+        vec![whole]
+    }
+}
+
 /// A reply that says what it is about to do instead of doing it ("Next, I will fetch ...").
 pub fn announces_action(reply: &str) -> bool {
     let l = reply.to_lowercase();
@@ -321,6 +336,34 @@ pub fn not_processed(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_non_empty_planning_reply_never_gives_zero_steps() {
+        for reply in [
+            "1. Write out/a.txt with hello",
+            "- [ ] Write out/a.txt with hello",
+            "1) Write out/a.txt with hello",
+            "* Write out/a.txt with hello",
+            "Write out/a.txt with hello",
+            "Here is my plan:\nWrite out/a.txt with hello",
+            "Plan:",
+        ] {
+            assert!(!plan_steps(reply).is_empty(), "{reply:?}");
+        }
+        assert_eq!(
+            plan_steps("Write out/a.txt with hello"),
+            vec!["Write out/a.txt with hello"]
+        );
+        assert_eq!(
+            plan_steps("Here is my plan:\nWrite out/a.txt with hello"),
+            vec!["Here is my plan: Write out/a.txt with hello"]
+        );
+        assert!(plan_steps("  \n ").is_empty());
+        assert_eq!(
+            plan_steps("- Read a.txt\n- Write b.txt"),
+            vec!["Read a.txt", "Write b.txt"]
+        );
+    }
     use super::*;
 
     #[test]
