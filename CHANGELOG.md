@@ -20,6 +20,31 @@ added when it is tagged.
   "Write the answer" name no target and stay the final reply, as on main. A property test
   checks step-kind parity and target parity against main over the corpus and the generated
   variants of every corpus step.
+- One-step plans run the step checks, like plans with more steps (fixes #18). Before, the
+  engine added the planned steps and checked them only when the plan had two or more steps
+  (`planned.len() >= 2` and `checklist.len() >= 2` in engine.rs), so a plan whose only line was
+  "1. Write out/a.txt with hello" ended in `success` after a plain reply or a read, with no
+  write and no step line in the plan. The same happened with "- [ ]", "1)" and "*". Main
+  276fb7b and v0.1.0 have this too. Now every planned step is added and checked, also when there
+  is one, through the same per-step path as a longer plan, so a one-step plan ends the way the
+  same step followed by "- Reply with the result" ends. Main's tool nudge for plans of fewer
+  than two steps is unchanged (same text, same conditions, soft after four nudges); "fewer than
+  two" is decided from the plan as received. A planning reply with no step line still gives no
+  steps, as on main. PR #19 rounds 2 and 3 added goal-language rules on top (a question waiver,
+  request-opener lists, a write hold keyed on the goal's verbs, no-tools exceptions, a
+  goal-as-step fallback); round 4 removed all of them and scoped the fix to plan-length parity.
+  Plans of any length that leave out a write the goal asks for still finish without it (#20).
+  Called out: a one-step plan whose only step main's rule reads as a write or a lookup now ends
+  in error after only a reply, as the same step does in a longer plan on main. Examples are
+  "- Explain how to update a git branch", "- Write a haiku about rain", "- Write the SQL query",
+  "- Create the regex", and "- List three primary colors" on a goal that says no tools are
+  needed. On main these succeeded only because one-step plans were not checked. Also, a
+  one-step read plan with no read ("Read notes.txt" with "- Read notes.txt", reply only) and
+  "Here is the plan:\n- Write out/a.txt with hello" with a reply only now end in error, as the
+  two-step form does.
+- The parity oracle reads main's targets from a frozen copy of main's `step_targets` (84203a5),
+  not from the live port in main_rules.rs. The target-parity test only guards the union: it
+  checks that `step_targets` keeps every target main finds.
 - Removed the noun-use exception (round 9). A step is a write whenever main's rule says it is,
   with no exception, so the branch can never be looser than main on a step's kind. The
   exception had been the hole in three reviews in a row (a sentence break, punctuation before

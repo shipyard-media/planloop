@@ -749,6 +749,8 @@ impl Engine {
             ..Default::default()
         };
         let mut nudges = 0u32;
+        // How many steps the plan had as received from the planning call.
+        let mut planned_len = 0usize;
         // Where the ledger stood when the current step began, and the steps plan.done ticked in
         // the current turn (one plan.done per step: a second one must not use up the next
         // step's write).
@@ -778,10 +780,13 @@ impl Engine {
                 Ok((out, _)) => {
                     totals.input_tokens += out.input_tokens;
                     totals.output_tokens += out.output_tokens;
+                    // Every planned step is checked, also when the plan has only one (#18): a
+                    // one-step plan goes through the same per-step path as a longer one.
                     let planned = steps::parse_steps(&redact_secrets(&out.content));
-                    if planned.len() >= 2 {
+                    if !planned.is_empty() {
                         run_steps = self.add_run_steps(&conv, &run, &plan_rel, &step, &planned);
                     }
+                    planned_len = run_steps.len();
                 }
                 Err(e) => {
                     outcome = Err(e);
@@ -811,7 +816,7 @@ impl Engine {
                 work = evidence::StepWork::starting_at(boundary);
                 work.no_tools = no_tools;
             }
-            let stepping = use_steps && checklist.len() >= 2;
+            let stepping = use_steps && !checklist.is_empty();
             let mut status: Option<String> = None;
             let (system, tools) = if !use_steps {
                 let plan_body = match &doc {
@@ -859,7 +864,22 @@ impl Engine {
             if out.tool_calls.is_empty() {
                 // 2. No final answer while steps are open: check the step, tick or nudge.
                 let mut nudge: Option<String> = None;
-                if let (true, Some(i)) = (stepping, current) {
+                // Main's nudge for plans of fewer than two steps, unchanged: a request that names
+                // files or URLs needs at least one call. "Fewer than two" is decided from the
+                // plan as received (plan.add does not change it); any tool call, plan tools
+                // included, ends the nudge, as on main. It comes before the step check, as on
+                // main, and is soft: after MAX_NUDGES the step is checked as usual.
+                let main_nudge = use_steps
+                    && nudges < steps::MAX_NUDGES
+                    && know_ro
+                    && planned_len < 2
+                    && totals.tool_calls == 0
+                    && steps::needs_tool(&goal);
+                if main_nudge {
+                    // 5. One-step plans: a request that names files or URLs needs at least one call.
+                    nudges += 1;
+                    nudge = Some("This request needs your tools. Start now: call a tool to look at the files or URLs it names.".into());
+                } else if let (true, Some(i)) = (stepping, current) {
                     let (id, _, text) = &checklist[i];
                     match evidence::check_step(text, &work, &ledger, Some(&content)) {
                         Ok(proof) => {
@@ -888,17 +908,7 @@ impl Engine {
                     }
                 } else if use_steps
                     && nudges < steps::MAX_NUDGES
-                    && know_ro
-                    && checklist.len() < 2
-                    && totals.tool_calls == 0
-                    && steps::needs_tool(&goal)
-                {
-                    // 5. One-step plans: a request that names files or URLs needs at least one call.
-                    nudges += 1;
-                    nudge = Some("This request needs your tools. Start now: call a tool to look at the files or URLs it names.".into());
-                } else if use_steps
-                    && nudges < steps::MAX_NUDGES
-                    && !(checklist.len() >= 2 && current.is_none())
+                    && !(planned_len >= 2 && current.is_none())
                     && steps::announces_action(&content)
                 {
                     nudges += 1;

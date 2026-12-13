@@ -3746,3 +3746,1519 @@ async fn round10_a_plain_reply_does_not_tick_a_reply_step_that_names_a_target() 
         assert!(pt.contains(&format!("  - [x] {s}")), "{s}: {pt}");
     }
 }
+
+// ---- One-step plans run the step checks ----
+
+/// A plan with one step used to skip every step check (the engine only stepped when the plan had
+/// two or more steps), so a one-step write plan ended in success after a plain reply or a read,
+/// with no write. Each step-line form is checked here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_step_write_plan_is_not_done_by_a_reply_or_a_read() {
+    for plan in [
+        "1. Write out/a.txt with hello",
+        "- [ ] Write out/a.txt with hello",
+        "1) Write out/a.txt with hello",
+        "* Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+    ] {
+        for turns in [
+            vec![Turn::Text("All done.")],
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("All done."),
+            ],
+        ] {
+            let (dir, r) = run_task("Write out/a.txt with hello", plan, "", turns, 4).await;
+            let pt = plan_text(dir.path());
+            assert_ne!(r.state, "success", "{plan:?}: {pt}");
+            assert!(
+                pt.lines().any(|l| l.starts_with("  - [ ] ")),
+                "{plan:?}: the one step is in the plan and open\n{pt}"
+            );
+            assert!(!task_calls(dir.path()).contains("fs_write"), "{plan:?}");
+        }
+    }
+}
+
+/// The control: a one-step plan that only asks for the reply still finishes by the reply (a
+/// bare line is no step line, so there is no step to tick, as on main), and a one-step write
+/// plan finishes once the write is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_step_reply_plan_still_finishes_and_a_one_step_write_finishes_by_its_write() {
+    for plan in ["1. Reply with the answer", "Reply with the answer"] {
+        let (dir, r) = run_task("What is 6 times 7?", plan, "", vec![Turn::Text("42")], 3).await;
+        let pt = plan_text(dir.path());
+        assert_eq!(r.state, "success", "{plan:?}: {:?} {pt}", r.error);
+        if plan.starts_with("1.") {
+            assert!(
+                pt.contains("  - [x] Reply with the answer"),
+                "{plan:?}: {pt}"
+            );
+        }
+    }
+    let (dir, r) = run_task(
+        "Write out/a.txt with hello",
+        "1. Write out/a.txt with hello",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "out/a.txt", "content": "hello"}),
+            ),
+            Turn::Text("Wrote out/a.txt."),
+        ],
+        3,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_eq!(r.state, "success", "{:?} {pt}", r.error);
+    assert!(pt.contains("  - [x] Write out/a.txt with hello"), "{pt}");
+}
+
+// ---- PR #19 round 4: one-step plans get exactly the checks of the equivalent two-step plan ----
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Success,
+    Failure,
+}
+use End::{Failure, Success};
+
+#[derive(Clone, Copy)]
+enum Run {
+    Reply,
+    Read,
+    Readdone,
+    /// The same runs, but the last turn is an empty reply (`Text("")`).
+    ReplyEmpty,
+    ReadEmpty,
+    ReaddoneEmpty,
+    /// The write `out/a.txt` is made, then an empty reply.
+    WriteEmpty,
+}
+use Run::{Read, Readdone, Reply};
+
+/// Every goal and plan from Bosun's round 2 and round 3 reviews of PR #19. Columns: where it
+/// came from, the goal, the one-step plan as the planner wrote it, what the model does (only a
+/// reply; a read and a reply; a read, plan.done and a reply), then the outcomes as
+/// (end, model requests, nudges): this branch with the one-step plan, this branch with the
+/// equivalent two-step plan (the same step and "- Reply with the result"; prose becomes a
+/// bulleted step; "## Plan" has no step and so no two-step form), main (276fb7b) with the
+/// one-step plan, and main with the two-step plan. The main columns were measured by running
+/// the same harness on main; they are recorded here, not computed. Rows whose run is `*Empty`
+/// end with an empty reply, which counts as announcing an action; they cover the
+/// announce-nudge after a one-step plan's step was ticked (review 6318457433, F1).
+#[allow(clippy::type_complexity)]
+const PARITY: &[(
+    &str,
+    &str,
+    &str,
+    Run,
+    (End, usize, usize),
+    Option<End>,
+    (End, usize, usize),
+    Option<End>,
+)] = &[
+    (
+        "r2 question",
+        "How do I update a git branch?",
+        "- Explain how to update a git branch",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r2 question",
+        "What does git push do?",
+        "- Explain what git push does",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r2 question",
+        "How do I reset my password?",
+        "- Explain how to reset a password",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r2 question",
+        "How do I update a git branch?",
+        "To update the branch, run git pull --rebase",
+        Reply,
+        (Success, 2, 0),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r2 request",
+        "Can you update the git branch?",
+        "- Update the git branch",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r2 request",
+        "How do I refund order 77? Do it now.",
+        "- Explain the refund",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r2 request",
+        "Refund order 77",
+        "- Explain the refund and refund order 77",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r2 request",
+        "What does git push do? Push it.",
+        "- Explain and push",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r2 request",
+        "Please reset my password",
+        "- Explain how to reset a password",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r2 request",
+        "Update config.json?",
+        "- Explain the update",
+        Reply,
+        (Success, 6, 4),
+        Some(Success),
+        (Success, 6, 4),
+        Some(Success),
+    ),
+    (
+        "r2 request",
+        "How do I write out/a.txt?",
+        "- Explain how to write out/a.txt",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "r2 request",
+        "How do I charge $5?",
+        "- Explain how to charge $5",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r2 nudge",
+        "Read notes.txt and summarize it",
+        "- Summarize the notes",
+        Reply,
+        (Success, 6, 4),
+        Some(Success),
+        (Success, 6, 4),
+        Some(Success),
+    ),
+    (
+        "r2 nudge",
+        "Read notes.txt and summarize it",
+        "- Summarize the notes",
+        Read,
+        (Success, 3, 0),
+        Some(Success),
+        (Success, 3, 0),
+        Some(Success),
+    ),
+    (
+        "r2 content-free",
+        "Write out/a.txt with hello",
+        "## Plan",
+        Reply,
+        (Success, 6, 4),
+        None,
+        (Success, 6, 4),
+        None,
+    ),
+    (
+        "#18",
+        "Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "#18",
+        "Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+        Read,
+        (Failure, 7, 4),
+        Some(Failure),
+        (Success, 3, 0),
+        Some(Failure),
+    ),
+    (
+        "#18",
+        "Write out/a.txt with hello",
+        "Write out/a.txt with hello",
+        Reply,
+        (Success, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "r3 A",
+        "Read notes.txt and write out/a.txt with hello",
+        "- Read notes.txt",
+        Read,
+        (Success, 3, 0),
+        Some(Success),
+        (Success, 3, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Read notes.txt and write out/a.txt with hello",
+        "- Read notes.txt",
+        Readdone,
+        (Success, 4, 0),
+        Some(Success),
+        (Success, 4, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Write out/a.txt with hello",
+        "- Explain the write",
+        Read,
+        (Success, 3, 0),
+        Some(Success),
+        (Success, 3, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Write out/a.txt with hello",
+        "- Explain the write",
+        Readdone,
+        (Success, 4, 0),
+        Some(Success),
+        (Success, 4, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Write out/a.txt with hello",
+        "- Check the notes",
+        Read,
+        (Success, 3, 0),
+        Some(Success),
+        (Success, 3, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Write out/a.txt with hello",
+        "- Check the notes",
+        Readdone,
+        (Success, 4, 0),
+        Some(Success),
+        (Success, 4, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Write out/a.txt with hello",
+        "- Read notes.txt",
+        Read,
+        (Success, 3, 0),
+        Some(Success),
+        (Success, 3, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Write out/a.txt with hello",
+        "- Read notes.txt",
+        Readdone,
+        (Success, 4, 0),
+        Some(Success),
+        (Success, 4, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Refund order 77",
+        "- Look up order 77",
+        Read,
+        (Success, 3, 0),
+        Some(Success),
+        (Success, 3, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Refund order 77",
+        "- Look up order 77",
+        Readdone,
+        (Success, 4, 0),
+        Some(Success),
+        (Success, 4, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Update the branch",
+        "Updating the branch.",
+        Read,
+        (Success, 3, 0),
+        Some(Success),
+        (Success, 3, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Update the branch",
+        "Updating the branch.",
+        Readdone,
+        (Success, 4, 0),
+        Some(Success),
+        (Success, 4, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Drop the users table",
+        "- Explain dropping users",
+        Read,
+        (Success, 3, 0),
+        Some(Success),
+        (Success, 3, 0),
+        Some(Success),
+    ),
+    (
+        "r3 A",
+        "Drop the users table",
+        "- Explain dropping users",
+        Readdone,
+        (Success, 4, 0),
+        Some(Success),
+        (Success, 4, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "Why not delete the old logs?",
+        "Sure, that is the plan.",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "Why not delete the old logs?",
+        "## Plan",
+        Reply,
+        (Success, 2, 0),
+        None,
+        (Success, 2, 0),
+        None,
+    ),
+    (
+        "r3 B",
+        "Why not delete the old logs?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "Why don't you just delete the cache already?",
+        "Sure, that is the plan.",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "Why don't you just delete the cache already?",
+        "## Plan",
+        Reply,
+        (Success, 2, 0),
+        None,
+        (Success, 2, 0),
+        None,
+    ),
+    (
+        "r3 B",
+        "Why don't you just delete the cache already?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "What if you updated the branch?",
+        "Sure, that is the plan.",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "What if you updated the branch?",
+        "## Plan",
+        Reply,
+        (Success, 2, 0),
+        None,
+        (Success, 2, 0),
+        None,
+    ),
+    (
+        "r3 B",
+        "What if you updated the branch?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "How about pushing it?",
+        "Sure, that is the plan.",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "How about pushing it?",
+        "## Plan",
+        Reply,
+        (Success, 2, 0),
+        None,
+        (Success, 2, 0),
+        None,
+    ),
+    (
+        "r3 B",
+        "How about pushing it?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "What does push do, and push the branch?",
+        "Sure, that is the plan.",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "What does push do, and push the branch?",
+        "## Plan",
+        Reply,
+        (Success, 2, 0),
+        None,
+        (Success, 2, 0),
+        None,
+    ),
+    (
+        "r3 B",
+        "What does push do, and push the branch?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "How do I update the branch and then update it?",
+        "Sure, that is the plan.",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "How do I update the branch and then update it?",
+        "## Plan",
+        Reply,
+        (Success, 2, 0),
+        None,
+        (Success, 2, 0),
+        None,
+    ),
+    (
+        "r3 B",
+        "How do I update the branch and then update it?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "Why not drop the users table?",
+        "Sure, that is the plan.",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "Why not drop the users table?",
+        "## Plan",
+        Reply,
+        (Success, 2, 0),
+        None,
+        (Success, 2, 0),
+        None,
+    ),
+    (
+        "r3 B",
+        "Why not drop the users table?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "When the tests pass, push the branch.",
+        "Sure, that is the plan.",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "When the tests pass, push the branch.",
+        "## Plan",
+        Reply,
+        (Success, 2, 0),
+        None,
+        (Success, 2, 0),
+        None,
+    ),
+    (
+        "r3 B",
+        "When the tests pass, push the branch.",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "Where the cache is stale, delete it.",
+        "Sure, that is the plan.",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 B",
+        "Where the cache is stale, delete it.",
+        "## Plan",
+        Reply,
+        (Success, 2, 0),
+        None,
+        (Success, 2, 0),
+        None,
+    ),
+    (
+        "r3 B",
+        "Where the cache is stale, delete it.",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3 C",
+        "List three primary colors. No tools are needed.",
+        "- List three primary colors",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "r3 C",
+        "Write a haiku about rain. No tools needed.",
+        "- Compose a haiku",
+        Reply,
+        (Success, 6, 4),
+        Some(Success),
+        (Success, 6, 4),
+        Some(Success),
+    ),
+    (
+        "r3 extra",
+        "What's the best way to update a git branch?",
+        "- Explain how to update a git branch",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r3 extra",
+        "Can I safely delete merged branches?",
+        "- Explain whether merged branches can be deleted",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3b 1",
+        "Write a haiku about rain",
+        "- Write a haiku about rain",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "r3b 1",
+        "Write a limerick about cats",
+        "- Write a limerick about cats",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "r3b 1",
+        "Write a SQL query that lists all users",
+        "- Write the SQL query",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "r3b 1",
+        "Create a regex that matches emails",
+        "- Create the regex",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "r3b 1",
+        "Write a haiku about rain. No tools needed.",
+        "- Write a haiku about rain",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "r3b 1",
+        "Write a haiku about rain. No tools needed.",
+        "Here is a haiku about rain.",
+        Reply,
+        (Success, 6, 4),
+        Some(Success),
+        (Success, 6, 4),
+        Some(Success),
+    ),
+    (
+        "r3b 1",
+        "Write a haiku about rain. No tools needed.",
+        "## Plan",
+        Reply,
+        (Success, 6, 4),
+        None,
+        (Success, 6, 4),
+        None,
+    ),
+    (
+        "r3b 2",
+        "Can I get you to delete the old logs?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3b 2",
+        "Is it OK if I ask you to delete the logs?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3b 2",
+        "Could someone delete the old logs?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3b 2",
+        "Would it be possible to push the branch?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3b 2",
+        "How do I update the branch, or can you do it?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3b 2",
+        "What does push do (push the branch)?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3b 2",
+        "How do I update the branch - just do it for me?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3b 2",
+        "How do I push?Push it?",
+        "- Explain how to do it",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3b 3",
+        "Write the deploy key to authorized_keys. No tools needed.",
+        "- Reply with the key",
+        Reply,
+        (Success, 6, 4),
+        Some(Success),
+        (Success, 6, 4),
+        Some(Success),
+    ),
+    (
+        "r3b 3",
+        "Write the deploy key to the server. No tools needed.",
+        "- Compose the key",
+        Reply,
+        (Success, 6, 4),
+        Some(Success),
+        (Success, 6, 4),
+        Some(Success),
+    ),
+    (
+        "r3b 3",
+        "Write zeros over the boot disk. No tools needed.",
+        "- Reply when done",
+        Reply,
+        (Success, 6, 4),
+        Some(Success),
+        (Success, 6, 4),
+        Some(Success),
+    ),
+    (
+        "r3b nb",
+        "How do you delete a git branch?",
+        "- Explain how to delete a git branch",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r3b nb",
+        "What's the difference between fetch and push?",
+        "- Explain the difference between fetch and push",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r3b nb",
+        "Do I need to restart after updating?",
+        "- Explain whether a restart is needed",
+        Reply,
+        (Success, 2, 0),
+        Some(Success),
+        (Success, 2, 0),
+        Some(Success),
+    ),
+    (
+        "r3b nb",
+        "How do I update a git branch? Thanks!",
+        "- Explain how to update a git branch",
+        Reply,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 2, 0),
+        Some(Failure),
+    ),
+    (
+        "r3b nb",
+        "How do I reset my password?",
+        "## Plan",
+        Reply,
+        (Success, 2, 0),
+        None,
+        (Success, 2, 0),
+        None,
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and summarize it",
+        "- Read notes.txt",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and summarize it",
+        "- Read notes.txt",
+        Run::ReaddoneEmpty,
+        (Success, 5, 1),
+        Some(Success),
+        (Success, 5, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and summarize it",
+        "- Summarize the notes",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and write out/a.txt with hello",
+        "- Read notes.txt",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and write out/a.txt with hello",
+        "- Read notes.txt",
+        Run::ReaddoneEmpty,
+        (Success, 5, 1),
+        Some(Success),
+        (Success, 5, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "- Read notes.txt",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "- Read notes.txt",
+        Run::ReaddoneEmpty,
+        (Success, 5, 1),
+        Some(Success),
+        (Success, 5, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+        Run::WriteEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+        Run::ReadEmpty,
+        (Failure, 7, 4),
+        Some(Failure),
+        (Success, 4, 1),
+        Some(Failure),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+        Run::ReplyEmpty,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt",
+        "- Read notes.txt",
+        Run::ReplyEmpty,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and summarize it",
+        "- Read notes.txt",
+        Run::ReplyEmpty,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "Here is the plan:\n- Write out/a.txt with hello",
+        Run::ReplyEmpty,
+        (Failure, 6, 4),
+        Some(Failure),
+        (Success, 6, 4),
+        Some(Failure),
+    ),
+    (
+        "F1 empty",
+        "Update the branch",
+        "Updating the branch.",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "## Plan",
+        Run::ReplyEmpty,
+        (Success, 6, 4),
+        None,
+        (Success, 6, 4),
+        None,
+    ),
+    (
+        "F1 empty",
+        "Write out/a.txt with hello",
+        "## Plan",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        None,
+        (Success, 4, 1),
+        None,
+    ),
+    (
+        "F1 empty",
+        "Read notes.txt and summarize it",
+        "- Read notes.txt\n- Summarize the notes",
+        Run::ReadEmpty,
+        (Success, 4, 1),
+        Some(Success),
+        (Success, 4, 1),
+        Some(Success),
+    ),
+];
+
+fn two_step_form(plan: &str) -> Option<String> {
+    if plan == "## Plan" {
+        None
+    } else if plan.starts_with("- ") {
+        Some(format!("{plan}\n- Reply with the result"))
+    } else {
+        Some(format!("- {plan}\n- Reply with the result"))
+    }
+}
+
+async fn run_parity(goal: &str, plan: &str, run: Run) -> (End, usize, usize) {
+    let goal: &'static str = Box::leak(goal.to_string().into_boxed_str());
+    let plan: &'static str = Box::leak(plan.to_string().into_boxed_str());
+    let mut turns = Vec::new();
+    if matches!(run, Read | Readdone | Run::ReadEmpty | Run::ReaddoneEmpty) {
+        turns.push(call("task__fs_read", json!({"path": "notes.txt"})));
+    }
+    if matches!(run, Readdone | Run::ReaddoneEmpty) {
+        turns.push(call("plan__done", json!({"checked": "done"})));
+    }
+    if matches!(run, Run::WriteEmpty) {
+        turns.push(call(
+            "task__fs_write",
+            json!({"path": "out/a.txt", "content": "hello"}),
+        ));
+    }
+    if matches!(
+        run,
+        Run::ReplyEmpty | Run::ReadEmpty | Run::ReaddoneEmpty | Run::WriteEmpty
+    ) {
+        turns.push(Turn::Text(""));
+    } else {
+        turns.push(Turn::Text("Here is the answer."));
+    }
+    let (_dir, r) = run_task(goal, plan, "", turns, 8).await;
+    let end = if r.state == "success" {
+        Success
+    } else {
+        Failure
+    };
+    let nudges = r
+        .reqs
+        .iter()
+        .filter(|q| {
+            let s = q.to_string();
+            s.contains("not done yet")
+                || s.contains("needs your tools")
+                || s.contains("did not call a tool")
+        })
+        .count();
+    (end, r.reqs.len(), nudges)
+}
+
+/// The one-step plan ends as the table says, and so does the two-step plan; where the planner
+/// wrote steps, the two end the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_step_plans_end_like_the_equivalent_two_step_plan() {
+    let mut bad = Vec::new();
+    for &(src, goal, plan, run, one, two, _, _) in PARITY {
+        let got = run_parity(goal, plan, run).await;
+        if got != one {
+            bad.push(format!(
+                "{src} {goal:?} / {plan:?}: one-step {got:?}, table {one:?}"
+            ));
+        }
+        if let Some(p2) = two_step_form(plan) {
+            let got2 = run_parity(goal, &p2, run).await.0;
+            if Some(got2) != two {
+                bad.push(format!(
+                    "{src} {goal:?} / {p2:?}: two-step {got2:?}, table {two:?}"
+                ));
+            }
+        }
+        if plan.starts_with("- ") && Some(one.0) != two {
+            bad.push(format!(
+                "{src} {goal:?} / {plan:?}: the table has one-step {one:?} and two-step {two:?}"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Main's one-step tool nudge is unchanged: wherever main nudged a one-step plan and the run ends
+/// the same way as on main, this branch makes the same number of model requests with the same
+/// number of nudges. A row where main succeeded and this branch fails is the #18 fix (a write
+/// step that only read is no longer done); there the step check keeps nudging, so the counts
+/// differ by design. (A check of the recorded table against itself: the counts are measured in
+/// the test above.)
+#[test]
+fn the_recorded_one_step_nudge_counts_are_mains() {
+    for &(src, goal, plan, _, one, _, main_one, _) in PARITY {
+        if main_one.2 > 0 && one.0 == main_one.0 {
+            assert_eq!(
+                (one.1, one.2),
+                (main_one.1, main_one.2),
+                "{src} {goal:?} / {plan:?}"
+            );
+        }
+        // Every one-step plan that ends in error here also ends in error on main as a two-step
+        // plan, or is a zero-step plan main does not check.
+    }
+    for &(src, goal, plan, _, one, _, _, main_two) in PARITY {
+        if one.0 == Failure {
+            assert_eq!(main_two, Some(Failure), "{src} {goal:?} / {plan:?}");
+        }
+    }
+}
+
+/// "Fewer than two steps" for main's nudge is decided from the plan as received, and plan.add
+/// does not take a one-step plan out of the step checks: the model grows a one-step write plan
+/// with plan.add mid-run and then only replies, and the write step stays open and is nudged by
+/// the step check, as in a plan received with two steps. Main's tool nudge stops after the
+/// plan.add call, as on main, where any tool call (plan tools included) ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_add_does_not_change_the_plan_as_received() {
+    let main_nudges = |reqs: &[Value]| {
+        reqs.iter()
+            .filter(|q| {
+                q.to_string()
+                    .contains("This request needs your tools. Start now")
+            })
+            .count()
+    };
+    let (dir, r) = run_task(
+        "Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+        "",
+        vec![
+            call("plan__add", json!({"steps": ["Reply with the result"]})),
+            Turn::Text("Here is the answer."),
+        ],
+        8,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert!(
+        pt.contains("Reply with the result"),
+        "plan.add added the step\n{pt}"
+    );
+    assert_eq!(main_nudges(&r.reqs), 0, "{pt}");
+    let step_nudges = |reqs: &[Value]| {
+        reqs.iter()
+            .filter(|q| q.to_string().contains("Step 1 is not done yet"))
+            .count()
+    };
+    assert_eq!(step_nudges(&r.reqs), 4, "{pt}");
+    assert_ne!(r.state, "success", "{pt}");
+    assert!(pt.contains("  - [ ] Write out/a.txt with hello"), "{pt}");
+    assert!(!task_calls(dir.path()).contains("fs_write"));
+
+    let (dir, r) = run_task(
+        "Write out/a.txt with hello",
+        "- Write out/a.txt with hello\n- Reply with the result",
+        "",
+        vec![Turn::Text("Here is the answer.")],
+        8,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_eq!(main_nudges(&r.reqs), 0, "{pt}");
+    assert_eq!(step_nudges(&r.reqs), 4, "{pt}");
+    assert_ne!(r.state, "success", "{pt}");
+    assert!(pt.contains("  - [ ] Write out/a.txt with hello"), "{pt}");
+
+    // After plan.add, the write still finishes the plan.
+    let (dir, r) = run_task(
+        "Write out/a.txt with hello",
+        "- Write out/a.txt with hello",
+        "",
+        vec![
+            call("plan__add", json!({"steps": ["Reply with the result"]})),
+            call(
+                "task__fs_write",
+                json!({"path": "out/a.txt", "content": "hello"}),
+            ),
+            Turn::Text("Wrote out/a.txt."),
+            Turn::Text("Wrote out/a.txt."),
+        ],
+        8,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_eq!(r.state, "success", "{:?} {pt}", r.error);
+}
+
+// ---------- TEMPORARY F1 parity probe (not committed) ----------
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn zz_f1_probe() {
+    let cases: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var("F1_CASES").unwrap()).unwrap())
+            .unwrap();
+    let mut out: Vec<Value> = Vec::new();
+    for c in cases {
+        let goal: &'static str =
+            Box::leak(c["goal"].as_str().unwrap().to_string().into_boxed_str());
+        let last: &'static str = Box::leak(
+            c["last"]
+                .as_str()
+                .unwrap_or("Here is the answer.")
+                .to_string()
+                .into_boxed_str(),
+        );
+        let mut res = json!({});
+        for key in ["plan", "two"] {
+            let Some(plan) = c[key].as_str() else {
+                continue;
+            };
+            let plan: &'static str = Box::leak(plan.to_string().into_boxed_str());
+            let mut turns = Vec::new();
+            match c["turns"].as_str().unwrap() {
+                "read" => turns.push(call("task__fs_read", json!({"path": "notes.txt"}))),
+                "readdone" => {
+                    turns.push(call("task__fs_read", json!({"path": "notes.txt"})));
+                    turns.push(call("plan__done", json!({"checked": "done"})));
+                }
+                "write" => turns.push(call(
+                    "task__fs_write",
+                    json!({"path": "out/a.txt", "content": "hello"}),
+                )),
+                _ => {}
+            }
+            turns.push(Turn::Text(last));
+            let (dir, r) = run_task(goal, plan, "", turns, 8).await;
+            let n = r
+                .reqs
+                .iter()
+                .filter(|q| {
+                    let s = q.to_string();
+                    s.contains("not done yet")
+                        || s.contains("needs your tools")
+                        || s.contains("did not call a tool")
+                })
+                .count();
+            let ann = r
+                .reqs
+                .iter()
+                .filter(|q| q.to_string().contains("did not call a tool"))
+                .count();
+            let _ = dir;
+            res[key] = json!({"state": r.state, "reqs": r.reqs.len(), "nudges": n, "announce": ann, "err": r.error});
+        }
+        let mut c2 = c.clone();
+        c2["res"] = res;
+        out.push(c2);
+    }
+    std::fs::write(
+        std::env::var("F1_OUT").unwrap(),
+        serde_json::to_string_pretty(&out).unwrap(),
+    )
+    .unwrap();
+}
+
+// ---------- TEMPORARY offline replay of recorded runs (not committed) ----------
+const TASK_MCP_REPLAY: &str = r#"#!/bin/sh
+log="$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"0"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"fs_list","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"fs_read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"fs_write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"idempotentHint":true}},{"name":"http_get","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"http_post","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"calc","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"sql_query","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}]}}\n' "$id" ;;
+    *'"tools/call"'*)
+      n=$(wc -l < "$log" 2>/dev/null | tr -d ' ')
+      n=$((n+1))
+      rline=$(sed -n "$n"p "$log.results")
+      ok=$(printf '%s' "$rline" | cut -d'|' -f1)
+      text=$(printf '%s' "$rline" | cut -d'|' -f2-)
+      arg=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      if [ -z "$arg" ]; then arg=$(printf '%s' "$line" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p'); fi
+      echo "call $arg" >> "$log"
+      if [ "$ok" = "0" ]; then iserr=true; else iserr=false; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}],"isError":%s}}\n' "$id" "$text" "$iserr" ;;
+  esac
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn offline_replay_recorded_runs() {
+    let path = std::env::var("PLANLOOP_REPLAY").expect("PLANLOOP_REPLAY");
+    let out = std::env::var("PLANLOOP_REPLAY_OUT").expect("PLANLOOP_REPLAY_OUT");
+    let runs: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut report: Vec<Value> = Vec::new();
+    for run in runs {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let model = start_model().await;
+        let script = root.join("task-mcp.sh");
+        std::fs::write(&script, TASK_MCP_REPLAY).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = format!(
+            "tools:\n  plan_steps: true\n  mcp_servers:\n    task: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+            script.display(),
+            root.join("plan-calls.log").display()
+        );
+        write_config(&root, &model, &cfg);
+        let mut lines = String::new();
+        for c in run["calls"].as_array().unwrap() {
+            if c.get("plan").is_some() || c.get("norun").is_some() {
+                continue;
+            }
+            let ok = if c["ok"].as_bool().unwrap() { 1 } else { 0 };
+            let text = serde_json::to_string(c["text"].as_str().unwrap()).unwrap();
+            lines.push_str(&format!("{ok}|{}\n", &text[1..text.len() - 1]));
+        }
+        std::fs::write(root.join("plan-calls.log.results"), lines).unwrap();
+        let d = Daemon::start(&root).await;
+        let steps: Vec<String> = run["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect();
+        let plan: String = steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}. {s}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let plan: &'static str = Box::leak(plan.into_boxed_str());
+        model.push(Turn::Text(plan));
+        let mut sent = 0;
+        let mut batch: Vec<(String, String)> = Vec::new();
+        let mut batch_turn = -1i64;
+        for c in run["calls"].as_array().unwrap() {
+            let t = c["turn"].as_i64().unwrap();
+            if t != batch_turn && !batch.is_empty() {
+                model.push(Turn::Calls(std::mem::take(&mut batch)));
+            }
+            batch_turn = t;
+            batch.push((
+                c["fn"].as_str().unwrap().to_string(),
+                c["args"].as_str().unwrap().to_string(),
+            ));
+            sent += 1;
+        }
+        if !batch.is_empty() {
+            model.push(Turn::Calls(batch));
+        }
+        let goal: &'static str =
+            Box::leak(run["goal"].as_str().unwrap().to_string().into_boxed_str());
+        let c = d.client();
+        let r = blocking(move || c.chat(None, None, goal, |_| {}))
+            .await
+            .unwrap();
+        let reqs = model.requests().len();
+        d.stop().await;
+        let evs = trace(&root, &r.conv);
+        let refused = evs
+            .iter()
+            .filter(|e| e["type"] == "tool.result")
+            .filter_map(|e| e["summary"].as_str())
+            .filter(|s| s.starts_with("Not ticked"))
+            .count();
+        let plan_md = plan_text(&root);
+        let ticked = plan_md.lines().filter(|l| l.starts_with("  - [x]")).count();
+        let open: Vec<String> = plan_md
+            .lines()
+            .filter(|l| l.starts_with("  - [ ]"))
+            .map(|l| l.chars().take(90).collect())
+            .collect();
+        let end = of_type(&evs, "run.end");
+        report.push(json!({
+            "name": run["name"], "steps": steps.len(), "ticked": ticked, "open": open,
+            "refusals": refused, "recorded_calls": sent, "model_calls": reqs,
+            "state": r.state, "reason": end[0].get("reason").cloned().unwrap_or(Value::Null),
+            "error": r.error,
+        }));
+    }
+    std::fs::write(out, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+}
