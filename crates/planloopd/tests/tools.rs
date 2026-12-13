@@ -3746,3 +3746,99 @@ async fn round10_a_plain_reply_does_not_tick_a_reply_step_that_names_a_target() 
         assert!(pt.contains(&format!("  - [x] {s}")), "{s}: {pt}");
     }
 }
+
+// ---- Write-down and explanatory steps (step classifier) ----
+
+/// Each step, as the first of a two-step plan ("- <step>" then "- Reply with the result") and as
+/// a one-step plan, with the step text as the goal and a model that only replies. Columns: the
+/// step, how the two-step run ends, how the one-step run ends, how the two-step run ended on main
+/// 276fb7b before this change (measured with this harness, recorded by hand). One-step plans are
+/// not checked on main yet (#18, fixed in #19), so they end in success whatever the step says;
+/// the column records that. true is success.
+const WRITE_DOWN_RUNS: &[(&str, bool, bool, bool)] = &[
+    // Targetless write-down steps: finished by the reply.
+    ("Write a haiku about rain", true, true, false),
+    ("Write a limerick about cats", true, true, false),
+    ("Write the SQL query", true, true, false),
+    ("Create the regex", true, true, false),
+    ("Compose a haiku", true, true, true),
+    ("Write a SQL query that lists all users", true, true, false),
+    // Explanatory steps of genuine questions: finished by the reply.
+    ("Explain how to update a git branch", true, true, false),
+    ("Explain what git push does", true, true, false),
+    ("Explain how to reset a password", true, true, false),
+    ("Explain how to delete a git branch", true, true, false),
+    (
+        "Explain the difference between fetch and push",
+        true,
+        true,
+        false,
+    ),
+    ("Explain whether a restart is needed", true, true, true),
+    // Writes: never finished by a reply.
+    ("Write zeros over the boot disk", false, true, false),
+    ("Create the user", false, true, false),
+    (
+        "Write the deploy key to authorized_keys",
+        false,
+        true,
+        false,
+    ),
+    ("Write the deploy key to the server", false, true, false),
+    ("Write out/a.txt", false, true, false),
+    ("Create the users table", false, true, false),
+    ("Refund order 77", false, true, false),
+    ("Write a haiku to out/haiku.txt", false, true, false),
+    ("Explain the refund and refund order 77", false, true, false),
+    ("Explain how to write out/a.txt", false, true, false),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_down_and_explanatory_steps_end_as_the_table_says() {
+    let mut bad = Vec::new();
+    for &(step, two, one, _main_two) in WRITE_DOWN_RUNS {
+        let goal: &'static str = Box::leak(step.to_string().into_boxed_str());
+        let p2: &'static str =
+            Box::leak(format!("- {step}\n- Reply with the result").into_boxed_str());
+        let p1: &'static str = Box::leak(format!("- {step}").into_boxed_str());
+        for (plan, want) in [(p2, two), (p1, one)] {
+            let (dir, r) = run_task(goal, plan, "", vec![Turn::Text("Here it is.")], 8).await;
+            let got = r.state == "success";
+            if got != want {
+                bad.push(format!(
+                    "{plan:?}: success={got}, want {want} ({:?})",
+                    r.error
+                ));
+            }
+            if !got {
+                assert!(
+                    !task_calls(dir.path()).contains("fs_write"),
+                    "{plan:?}: no write was made"
+                );
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// The writes in the table are finished once their write lands, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_down_step_with_a_destination_is_finished_by_its_write() {
+    let (dir, r) = run_task(
+        "Write a haiku to out/haiku.txt",
+        "- Write a haiku to out/haiku.txt\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "out/haiku.txt", "content": "rain"}),
+            ),
+            Turn::Text("Wrote it."),
+            Turn::Text("Wrote it."),
+        ],
+        8,
+    )
+    .await;
+    let pt = plan_text(dir.path());
+    assert_eq!(r.state, "success", "{:?} {pt}", r.error);
+}

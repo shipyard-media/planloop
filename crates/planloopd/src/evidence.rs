@@ -958,7 +958,7 @@ fn branch_targets(step: &str) -> Vec<Target> {
     // imports, calls, and comments") in a step that is not about SQL. A step with a SQL cue word
     // (set, values, where, row, table, a paren after the name, ...) keeps its table whatever it is
     // called.
-    let writes = is_write_step(step);
+    let writes = names_a_write(step);
     let toks: Vec<String> = step
         .split_whitespace()
         .map(|t| {
@@ -976,6 +976,10 @@ fn branch_targets(step: &str) -> Vec<Target> {
             .any(|t| t.kind == TargetKind::File && t.value.ends_with(".db"));
     for (k, t) in toks.iter().enumerate() {
         if !writes || (t != "into" && t != "update") {
+            continue;
+        }
+        // "update a git branch": a table is a named thing, never "a" or "an" something.
+        if t == "update" && toks.get(k + 1).is_some_and(|n| n == "a" || n == "an") {
             continue;
         }
         let Some(c) = toks[k + 1..]
@@ -2420,7 +2424,178 @@ fn extra_write(step: &str) -> bool {
 /// also counts the verbs added since main (persist, upsert, "issue a refund", ...), which can
 /// only make a step a write.
 pub fn is_write_step(step: &str) -> bool {
+    names_a_write(step) && !reply_content(step)
+}
+
+/// Main's rule and the added verbs, before [reply_content] is taken out. The table rule of
+/// [branch_targets] uses this, so [reply_content] can read the step's targets without a loop.
+fn names_a_write(step: &str) -> bool {
     main_rules::is_write_step(step) || extra_write(step)
+}
+
+/// Nouns for text or code that a step can write down in the reply itself: nothing is stored
+/// anywhere when it is made. A closed set; every other noun (user, account, order, key, branch,
+/// file, table, email, message, ...) may be a stored record or something sent, and keeps the
+/// write. Plurals count ("haikus", "queries").
+const CONTENT_NOUNS: &[&str] = &[
+    "haiku",
+    "poem",
+    "limerick",
+    "sonnet",
+    "verse",
+    "story",
+    "essay",
+    "joke",
+    "riddle",
+    "song",
+    "lyrics",
+    "slogan",
+    "tagline",
+    "paragraph",
+    "sentence",
+    "summary",
+    "outline",
+    "explanation",
+    "description",
+    "definition",
+    "query",
+    "regex",
+    "regexp",
+    "expression",
+    "formula",
+    "function",
+    "snippet",
+    "script",
+    "code",
+    "pseudocode",
+    "algorithm",
+    "example",
+];
+
+/// Verbs that open a write-down step. Only write and create are write verbs; draft and compose are
+/// here so the rule reads the same for all four.
+const WRITE_DOWN_VERBS: &[&str] = &["write", "create", "draft", "compose"];
+
+/// Verbs that open an explanatory step.
+const EXPLAIN_VERBS: &[&str] = &["explain", "describe", "summarize", "summarise", "outline"];
+
+/// Words that end the noun phrase after a write-down verb.
+const PHRASE_END: &[&str] = &[
+    "about", "that", "which", "who", "for", "of", "with", "on", "from", "using", "in", "to",
+    "into", "onto", "over", "at", "by", "where", "when", "so", "and", "then", "as",
+];
+
+fn content_noun(w: &str) -> bool {
+    let singular = |w: &str| -> Vec<String> {
+        let mut v = vec![w.to_string()];
+        if let Some(s) = w.strip_suffix("ies") {
+            v.push(format!("{s}y"));
+        }
+        if let Some(s) = w.strip_suffix("es") {
+            v.push(s.to_string());
+        }
+        if let Some(s) = w.strip_suffix('s') {
+            v.push(s.to_string());
+        }
+        v
+    };
+    singular(w)
+        .iter()
+        .any(|s| CONTENT_NOUNS.contains(&s.as_str()))
+}
+
+/// Does the step only ask for text that the reply itself holds, so it is not a write whatever
+/// verb it uses? Two kinds, both for a step that is one plain sentence (no second sentence, no
+/// ":", no quotes, no ";") and names no target (no path, file, URL, person or table) and no $
+/// amount:
+///
+/// - A write-down step: it opens with write, create, draft or compose, its noun phrase (up to
+///   the first preposition or "that") has a content noun from [CONTENT_NOUNS], and it has no
+///   destination word (to, into, onto, over, in; "to me" and "to us" are fine), no other write
+///   verb, and no "and", "then" or ";" that could add another action. "Write a haiku about
+///   rain", "Write the SQL query", "Create the regex". "Create the user" has no content noun and
+///   stays a write; "Write the deploy key to the server" has a destination and stays a write.
+/// - An explanatory step: it opens with explain, describe, summarize or outline followed by a
+///   question word (how, what, why, whether, when, where, which, who) or "the difference
+///   between", and no write verb starts a new clause after "and", "then", "also", "or", "plus"
+///   or a comma (filler such as "please" or "just" skipped; the "and" of "between X and Y" is
+///   not a new clause). The write verbs in it are what it explains ("Explain how to update a git
+///   branch", "Explain what git push does"). "Explain the refund and refund order 77" and
+///   "Summarize the latest update" stay writes.
+fn reply_content(step: &str) -> bool {
+    let l = step.to_lowercase();
+    // One plain sentence: no second sentence, no quoted text, no amount, no URL.
+    let body = l.trim_end_matches(['.', '!', '?', ' ']);
+    if body.contains([
+        '$', ';', '\n', '.', '!', '?', ':', '"', '\'', '`', '\u{2018}', '\u{2019}', '\u{201c}',
+        '\u{201d}',
+    ]) {
+        return false;
+    }
+    let ws = words(step);
+    let Some(first) = ws.first().map(String::as_str) else {
+        return false;
+    };
+    let write_word = |w: &str| main_rules::WRITE_VERBS.contains(&w) || WRITE_VERBS.contains(&w);
+    let explain = EXPLAIN_VERBS.contains(&first);
+    let write_down = WRITE_DOWN_VERBS.contains(&first);
+    if !explain && !write_down {
+        return false;
+    }
+    if !step_targets(step).is_empty() {
+        return false;
+    }
+    if write_down {
+        let end = ws[1..]
+            .iter()
+            .position(|w| PHRASE_END.contains(&w.as_str()))
+            .map_or(ws.len(), |p| p + 1);
+        let has_noun = ws[1..end].iter().any(|w| content_noun(w));
+        let destination = ws.iter().enumerate().any(|(i, w)| match w.as_str() {
+            "into" | "onto" | "over" | "in" => true,
+            "to" => !matches!(ws.get(i + 1).map(String::as_str), Some("me" | "us")),
+            _ => false,
+        });
+        let joined = ws.iter().any(|w| w == "and" || w == "then");
+        let other_write = ws[1..].iter().any(|w| write_word(w));
+        return has_noun && !destination && !joined && !other_write;
+    }
+    // An explanatory step: what it explains is a question ("how to update", "what push does",
+    // "the difference between fetch and push"), so the step goes on with a question word.
+    let asks = matches!(
+        ws.get(1).map(String::as_str),
+        Some("how" | "what" | "why" | "whether" | "when" | "where" | "which" | "who")
+    ) || ws
+        .get(1..4)
+        .is_some_and(|w| w == ["the", "difference", "between"]);
+    if !asks {
+        return false;
+    }
+    // A write verb that starts a new clause is an action of its own ("..., then push it").
+    const FILLER: &[&str] = &[
+        "and", "then", "also", "just", "now", "please", "kindly", "go", "simply",
+    ];
+    let between = ws.iter().position(|w| w == "between");
+    let first_and_after_between =
+        between.and_then(|b| ws[b..].iter().position(|x| x == "and").map(|p| p + b));
+    for (i, w) in ws.iter().enumerate() {
+        if !matches!(w.as_str(), "and" | "then" | "also" | "or" | "plus") {
+            continue;
+        }
+        if Some(i) == first_and_after_between {
+            continue;
+        }
+        let next = ws[i + 1..].iter().find(|n| !FILLER.contains(&n.as_str()));
+        if next.is_some_and(|n| write_word(n)) {
+            return false;
+        }
+    }
+    !l.split(',').skip(1).any(|part| {
+        words(part)
+            .iter()
+            .find(|n| !FILLER.contains(&n.as_str()))
+            .is_some_and(|n| write_word(n))
+    })
 }
 
 pub fn step_kind(step: &str) -> StepKind {
@@ -2436,6 +2611,9 @@ pub fn step_kind(step: &str) -> StepKind {
     }
     if is_write_step(step) {
         StepKind::Write
+    } else if reply_content(step) {
+        // Text the reply holds ("Write a haiku about rain"): no tool is needed for it.
+        StepKind::Think
     } else if needs_tool(step) {
         StepKind::Read
     } else {
@@ -6206,5 +6384,92 @@ mod round_nine {
                 assert!(is_write_step(&s), "{s:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod write_down_steps {
+    use super::*;
+
+    /// step_kind for write-down and explanatory steps, written out by hand. Not derived from the
+    /// code under test.
+    const KINDS: &[(&str, StepKind)] = &[
+        // Targetless write-down steps: the reply holds the text.
+        ("Write a haiku about rain", StepKind::Think),
+        ("Write a limerick about cats", StepKind::Think),
+        ("Write the SQL query", StepKind::Think),
+        ("Create the regex", StepKind::Think),
+        ("Compose a haiku", StepKind::Think),
+        ("Write a SQL query that lists all users", StepKind::Think),
+        ("Draft a short poem about the sea", StepKind::Think),
+        ("Write two haikus about rain", StepKind::Think),
+        ("Write a haiku about rain to me", StepKind::Think),
+        // Writes: a destination, an entity noun, a target, another action, or no write-down verb.
+        ("Write zeros over the boot disk", StepKind::Write),
+        ("Create the user", StepKind::Write),
+        ("Write the deploy key to authorized_keys", StepKind::Write),
+        ("Write the deploy key to the server", StepKind::Write),
+        ("Write out/a.txt", StepKind::Write),
+        ("Create the users table", StepKind::Write),
+        ("Refund order 77", StepKind::Write),
+        ("Write a haiku to out/haiku.txt", StepKind::Write),
+        ("Write a haiku into the notes", StepKind::Write),
+        ("Write the SQL query and run it", StepKind::Write),
+        ("Create the regex and save it", StepKind::Write),
+        ("Write an email to Ben", StepKind::Write),
+        ("Write an email", StepKind::Write),
+        ("Create a function in utils.rs", StepKind::Write),
+        ("Write a haiku in Japanese", StepKind::Write),
+        ("Write a script that charges $5", StepKind::Write),
+        ("Create the account", StepKind::Write),
+        ("Create a branch", StepKind::Write),
+        ("Write the config", StepKind::Write),
+        ("Write the summary to report.md", StepKind::Write),
+        // Explanatory steps: the write verbs in them are what they explain.
+        ("Explain how to update a git branch", StepKind::Think),
+        ("Explain what git push does", StepKind::Think),
+        ("Explain how to reset a password", StepKind::Think),
+        ("Explain how to delete a git branch", StepKind::Think),
+        (
+            "Explain the difference between fetch and push",
+            StepKind::Think,
+        ),
+        ("Explain whether a restart is needed", StepKind::Think),
+        ("Describe how to merge two branches", StepKind::Think),
+        // Explanatory steps that also act, or name a target or an amount, stay writes.
+        ("Explain the refund and refund order 77", StepKind::Write),
+        ("Explain and push", StepKind::Write),
+        ("Explain how to write out/a.txt", StepKind::Write),
+        ("Explain how to charge $5", StepKind::Write),
+        ("Explain the change, then push the branch", StepKind::Write),
+        ("Describe the users table and drop it", StepKind::Write),
+        ("Explain how to update the orders table", StepKind::Write),
+    ];
+
+    #[test]
+    fn write_down_and_explanatory_steps_have_these_kinds() {
+        let bad: Vec<String> = KINDS
+            .iter()
+            .filter(|(s, k)| step_kind(s) != *k)
+            .map(|(s, k)| format!("{s:?}: {:?}, want {k:?}", step_kind(s)))
+            .collect();
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// "update a git branch" names no table; "update the orders table" and "update orders" do.
+    #[test]
+    fn update_a_thing_names_no_table() {
+        let tables = |s: &str| -> Vec<String> {
+            step_targets(s)
+                .into_iter()
+                .filter(|t| t.kind == TargetKind::Table)
+                .map(|t| t.value)
+                .collect()
+        };
+        assert!(tables("Explain how to update a git branch").is_empty());
+        assert!(tables("Update a git branch").is_empty());
+        assert!(tables("Update an index").is_empty());
+        assert_eq!(tables("Update orders set status to paid"), vec!["orders"]);
+        assert_eq!(tables("Update the orders table"), vec!["orders"]);
     }
 }

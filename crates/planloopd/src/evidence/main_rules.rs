@@ -189,6 +189,8 @@ pub fn step_targets(step: &str) -> Vec<Target> {
                 .find(|n| !matches!(n.as_str(), "the" | "a" | "an" | "table"))
         };
         let hit = match w.as_str() {
+            // "update a git branch": a table is a named thing, never "a" or "an" something.
+            "update" if matches!(ws.get(i + 1).map(String::as_str), Some("a" | "an")) => None,
             "into" | "update" => next().cloned(),
             "from" if i > 0 && ws[i - 1] == "delete" => next().cloned(),
             "table" if i > 0 => Some(ws[i - 1].clone()),
