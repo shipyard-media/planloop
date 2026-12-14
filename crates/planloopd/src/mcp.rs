@@ -17,6 +17,21 @@ use crate::config::McpServer;
 pub const PROTOCOL: &str = "2025-06-18";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a server may take to exit after its stdin closes.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// The longest a call that names its own `timeout_secs` may take.
+const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// How long to wait for one call: `CALL_TIMEOUT`, or longer when the call names its own
+/// `timeout_secs` (a command run by `exeat.exec`), with a margin for the server to answer.
+pub fn call_timeout(args: &Value) -> Duration {
+    args["timeout_secs"]
+        .as_u64()
+        .map(|s| Duration::from_secs(s.saturating_add(15)))
+        .unwrap_or(CALL_TIMEOUT)
+        .clamp(CALL_TIMEOUT, MAX_CALL_TIMEOUT)
+}
 
 /// One running MCP server.
 pub struct Session {
@@ -119,8 +134,9 @@ impl Session {
 
     /// `tools/call`. Returns the raw MCP result (`content`, `isError`, `structuredContent?`).
     pub async fn call(&mut self, tool: &str, args: Value) -> Result<Value, String> {
+        let limit = call_timeout(&args);
         match tokio::time::timeout(
-            CALL_TIMEOUT,
+            limit,
             self.request("tools/call", json!({"name": tool, "arguments": args})),
         )
         .await
@@ -129,14 +145,27 @@ impl Session {
             Err(_) => Err(format!(
                 "{}.{tool} gave no answer within {}s",
                 self.name,
-                CALL_TIMEOUT.as_secs()
+                limit.as_secs()
             )),
         }
     }
 
-    pub async fn stop(mut self) {
-        let _ = self.stdin.shutdown().await;
-        let _ = self.child.kill().await;
+    /// The MCP stdio shutdown: close the server's stdin, give it a moment to exit on its own
+    /// (`exeat mcp` stops its sandbox then), and kill it only if it is still running.
+    pub async fn stop(self) {
+        let Session {
+            mut stdin,
+            mut child,
+            ..
+        } = self;
+        let _ = stdin.shutdown().await;
+        drop(stdin);
+        if tokio::time::timeout(STOP_GRACE, child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+        }
     }
 }
 
@@ -174,4 +203,23 @@ pub async fn list_tools(name: &str, server: &McpServer) -> Result<Vec<Value>, St
     let tools = s.tools.clone();
     s.stop().await;
     Ok(tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_that_names_its_timeout_gets_that_long() {
+        assert_eq!(call_timeout(&json!({})), CALL_TIMEOUT);
+        assert_eq!(call_timeout(&json!({"timeout_secs": 5})), CALL_TIMEOUT);
+        assert_eq!(
+            call_timeout(&json!({"timeout_secs": 300})),
+            Duration::from_secs(315)
+        );
+        assert_eq!(
+            call_timeout(&json!({"timeout_secs": 99999})),
+            MAX_CALL_TIMEOUT
+        );
+    }
 }

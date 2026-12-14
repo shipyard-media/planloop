@@ -1,6 +1,6 @@
 //! `planloop`: chat with planloopd, inspect it, write a starter config, validate contract files.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
 use planloop_client::{default_socket, Client};
@@ -12,11 +12,13 @@ use planloop_contract::{
 
 const USAGE: &str = "usage:
   planloop --version | --help
-  planloop chat [--conv ID] [--alias NAME] [MESSAGE...]   one message, or a prompt loop without MESSAGE
+  planloop chat [--conv ID] [--alias NAME] [--toolsets files,web] [MESSAGE...]
+                                                           one message, or a prompt loop without MESSAGE
   planloop health | conversations | tools | run RUN_ID | cancel RUN_ID
   planloop models                                          aliases, which are usable now, and exeat egress model lists
   planloop approvals                                       what is waiting for you (Planloop tools and exeat)
   planloop approve ID | deny ID                            answer one: tc_… (a Planloop tool) or ap_… (passed to exeat)
+  planloop answer ID TEXT...                               answer the model's question (deny ID declines it)
   planloop memory QUERY...                                 search memory through the configured memory server (Musterbook)
   planloop init [--force]                                  write $PLANLOOP_HOME/config.yaml for Ollama, mlx_lm.server and LM Studio
   planloop paths                                           where everything lives
@@ -48,9 +50,13 @@ models:
 #   approvals: { "musterbook.memory.write": ask }   # allow | ask | deny; memory writes are always at least ask
 #   max_steps: 25
 #   approval_timeout_secs: 300
+#   toolsets: { mail: ["gmail.*"] }    # add or replace named sets; built in: files, web, exec, delegate, memory, ask, notify
+#   default_toolsets: [files, memory, ask, notify]   # what a run gets when it names none; absent: every tool
+# The model can always ask you a question (user.ask) or send you a message (user.notify); deny them under approvals.
 # Sandboxed work through exeat (socket ~/.exeat/exeat.sock or $EXEAT_SOCKET). No projects, no exeat.run tool.
 # exeat:
 #   projects: ["/Users/you/code/app"]
+#   tools: { project: "/Users/you/code/app" }   # exeat.read/write/edit/glob/grep/exec/web_fetch, run by `exeat mcp`
 "#;
 
 fn main() -> ExitCode {
@@ -92,6 +98,11 @@ fn main() -> ExitCode {
         ["approvals"] => print(client.call("GET", "/v1/approvals", None)),
         ["approve", id] => print(client.call("POST", &format!("/v1/approvals/{id}/approve"), None)),
         ["deny", id] => print(client.call("POST", &format!("/v1/approvals/{id}/deny"), None)),
+        ["answer", id, text @ ..] if !text.is_empty() => print(client.call(
+            "POST",
+            &format!("/v1/approvals/{id}/answer"),
+            Some(&serde_json::json!({"text": text.join(" ")})),
+        )),
         ["memory", q @ ..] if !q.is_empty() => print(client.call(
             "GET",
             &format!("/v1/memory/search?q={}", encode(&q.join(" "))),
@@ -153,19 +164,32 @@ fn init(force: bool) -> Result<(), String> {
 
 fn chat(client: &Client, rest: &[&str]) -> Result<(), String> {
     let (mut conv, mut alias, mut words) = (None::<String>, None::<String>, Vec::new());
+    let mut toolsets = None::<Vec<String>>;
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match *a {
             "--conv" => conv = it.next().map(|s| s.to_string()),
             "--alias" => alias = it.next().map(|s| s.to_string()),
+            "--toolsets" => {
+                toolsets = it.next().map(|s| {
+                    s.split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                })
+            }
             w => words.push(w),
         }
     }
+    // A question is answered here when a person is at the terminal; otherwise with
+    // `planloop answer` from another one.
+    let interactive = std::io::stdin().is_terminal();
     let send = |conv: Option<&str>, text: &str| -> Result<String, String> {
         let mut out = std::io::stdout();
-        let r = client.chat_with_events(
+        let r = client.chat_with_toolsets(
             conv,
             alias.as_deref(),
+            toolsets.as_deref(),
             text,
             |t| {
                 let _ = out.write_all(t.as_bytes());
@@ -177,6 +201,31 @@ fn chat(client: &Client, rest: &[&str]) -> Result<(), String> {
                     let mark = if ev["ok"] == true { "ok" } else { "failed" };
                     eprintln!("[tool] {} {mark}: {}", ev["tool"].as_str().unwrap_or("?"), ev["summary"].as_str().unwrap_or(""))
                 }
+                Some("notify") => eprintln!("\n[message] {}", ev["message"].as_str().unwrap_or("")),
+                Some("approval")
+                    if ev["approval"]["state"] == "pending" && ev["approval"]["kind"] == "question" =>
+                {
+                    let a = &ev["approval"];
+                    let id = a["id"].as_str().unwrap_or("?");
+                    eprintln!("\n[question] {}", a["question"].as_str().unwrap_or("?"));
+                    let mut line = String::new();
+                    if interactive {
+                        eprint!("answer› ");
+                        let _ = std::io::stderr().flush();
+                        let _ = std::io::stdin().lock().read_line(&mut line);
+                    }
+                    let answer = line.trim();
+                    if answer.is_empty() {
+                        eprintln!("  in another terminal: planloop answer {id} <your answer>   or   planloop deny {id}");
+                    } else if let Err(e) = client.call(
+                        "POST",
+                        &format!("/v1/approvals/{id}/answer"),
+                        Some(&serde_json::json!({"text": answer})),
+                    ) {
+                        eprintln!("  could not send the answer ({e}); try planloop answer {id} <your answer>");
+                    }
+                }
+                Some("approval") if ev["approval"]["kind"] == "question" => {}
                 Some("approval") if ev["approval"]["state"] == "pending" => {
                     let a = &ev["approval"];
                     let id = a["id"].as_str().unwrap_or("?");

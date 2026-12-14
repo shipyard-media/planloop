@@ -14,6 +14,10 @@ use crate::config::{Config, Policy};
 use crate::mcp;
 
 pub const EXEAT_RUN: &str = "exeat.run";
+/// planloop's own tools for talking to the person: a question that waits for an answer, and a
+/// message that does not.
+pub const USER_ASK: &str = "user.ask";
+pub const USER_NOTIFY: &str = "user.notify";
 /// exeat refuses longer tasks (`docs/API.md`, `POST /v1/sessions`).
 pub const MAX_TASK_BYTES: usize = 8 * 1024;
 pub const EXEAT_AGENTS: &[&str] = &["claude", "codex", "grok", "ollama"];
@@ -68,11 +72,19 @@ impl Toolbox {
     /// Tools whose policy is `deny` are left out. Never fails: problems are listed.
     pub async fn open(cfg: &Config) -> Self {
         let mut tb = Self::empty();
-        for (name, srv) in &cfg.tools.mcp_servers {
-            if srv.trust != "host" || name == "exeat" {
-                continue;
-            }
-            match mcp::Session::start(name, srv).await {
+        let mut servers: Vec<(String, crate::config::McpServer)> = cfg
+            .tools
+            .mcp_servers
+            .iter()
+            .filter(|(name, srv)| srv.trust == "host" && *name != "exeat" && *name != "user")
+            .map(|(n, s)| (n.clone(), s.clone()))
+            .collect();
+        if let Some(t) = &cfg.exeat.tools {
+            servers.push(("exeat".into(), t.server()));
+        }
+        for (name, srv) in &servers {
+            let name = name.clone();
+            match mcp::Session::start(&name, srv).await {
                 Ok(s) => {
                     for t in &s.tools {
                         let Some(tool) = t["name"].as_str() else {
@@ -121,7 +133,44 @@ impl Toolbox {
             tb.specs.push(exeat_spec(&cfg.exeat.projects));
             tb.names.insert(function_name(EXEAT_RUN), EXEAT_RUN.into());
         }
+        // Only a run that already has tools gets these, so a plain chat stays a plain chat.
+        let has_tools = !tb.specs.is_empty();
+        for (dotted, spec) in [(USER_ASK, ask_spec()), (USER_NOTIFY, notify_spec())] {
+            if has_tools && cfg.tools.policy(dotted) != Policy::Deny {
+                tb.specs.push(spec);
+                tb.names.insert(function_name(dotted), dotted.into());
+                // Talking to the person changes nothing, so it can never prove a (change) step.
+                tb.read_only.insert(dotted.into(), true);
+            }
+        }
         tb
+    }
+
+    /// Keep only the tools the patterns name (`server.tool` or `server.*`).
+    pub fn keep_only(&mut self, patterns: &[String]) {
+        let wanted = |dotted: &str| {
+            patterns.iter().any(|p| match p.strip_suffix(".*") {
+                Some(server) => dotted.split_once('.').is_some_and(|(s, _)| s == server),
+                None => p == dotted || p == "*",
+            })
+        };
+        let dropped: Vec<String> = self
+            .names
+            .iter()
+            .filter(|(_, dotted)| !wanted(dotted))
+            .map(|(func, _)| func.clone())
+            .collect();
+        for func in &dropped {
+            self.names.remove(func);
+        }
+        self.specs.retain(|s| {
+            s["function"]["name"]
+                .as_str()
+                .is_some_and(|f| !dropped.iter().any(|d| d == f))
+        });
+        if !self.names.values().any(|d| d == EXEAT_RUN) {
+            self.exeat_projects.clear();
+        }
     }
 
     /// The dotted name for what the model called (function name, or a dotted name it echoed).
@@ -174,6 +223,32 @@ impl Toolbox {
             s.stop().await;
         }
     }
+}
+
+fn ask_spec() -> Value {
+    json!({"type": "function", "function": {
+        "name": function_name(USER_ASK),
+        "description": "Ask the user a question and wait for the answer. Use it when the task is unclear or you need a fact only the user has, instead of guessing. Ask one short, specific question.",
+        "parameters": {
+            "type": "object",
+            "properties": {"question": {"type": "string", "description": "The question, in plain words."}},
+            "required": ["question"],
+            "additionalProperties": false
+        }
+    }})
+}
+
+fn notify_spec() -> Value {
+    json!({"type": "function", "function": {
+        "name": function_name(USER_NOTIFY),
+        "description": "Send the user a short message now, without waiting for an answer: progress on a long task, or something they should know. Your final reply still goes in your answer.",
+        "parameters": {
+            "type": "object",
+            "properties": {"message": {"type": "string", "description": "The message, one or two sentences."}},
+            "required": ["message"],
+            "additionalProperties": false
+        }
+    }})
 }
 
 fn exeat_spec(projects: &[String]) -> Value {

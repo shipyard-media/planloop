@@ -370,7 +370,8 @@ async fn tools_run_in_the_loop_with_approvals_and_memory_events() {
     // the model got results back as tool messages, and the server's instructions
     let reqs = model.requests();
     assert_eq!(reqs.len(), 4);
-    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 4);
+    // the server's four, plus user.ask and user.notify
+    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 6);
     assert!(reqs[0]["messages"][0]["content"]
         .as_str()
         .unwrap()
@@ -5381,4 +5382,259 @@ async fn a_reply_step_is_offered_no_tools() {
     assert!(n >= 3, "{n} requests");
     assert!(has_tools(&r.reqs[n - 2]), "the read step offers tools");
     assert!(!has_tools(&r.reqs[n - 1]), "the reply step offers none");
+}
+
+// ---------- talking to the person, tool sets, exeat's tools ----------
+
+/// A person who answers the model's question from another terminal. Approving a question is
+/// refused first: a question takes an answer.
+fn answerer(c: Client, text: &'static str) -> std::thread::JoinHandle<Value> {
+    std::thread::spawn(move || {
+        let q = loop {
+            let v = c.call("GET", "/v1/approvals", None).unwrap();
+            if let Some(p) = v["approvals"]
+                .as_array()
+                .and_then(|a| a.iter().find(|p| p["kind"] == "question"))
+                .cloned()
+            {
+                break p;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let id = q["id"].as_str().unwrap().to_string();
+        let err = c
+            .call("POST", &format!("/v1/approvals/{id}/approve"), None)
+            .unwrap_err();
+        assert!(err.contains("question"), "{err}");
+        c.call(
+            "POST",
+            &format!("/v1/approvals/{id}/answer"),
+            Some(&json!({"text": text})),
+        )
+        .unwrap();
+        q
+    })
+}
+
+fn offered(req: &Value) -> Vec<String> {
+    req["tools"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn musterbook_config(root: &Path, model: &Model, extra: &str) -> PathBuf {
+    let (script, log) = mock_mcp(root);
+    write_config(
+        root,
+        model,
+        &format!(
+            "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n{extra}",
+            script.display(),
+            log.display()
+        ),
+    );
+    log
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_model_asks_the_user_and_sends_a_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    musterbook_config(&root, &model, "");
+    model.push(call("user__ask", json!({"question": "Which beach?"})));
+    model.push(call(
+        "user__notify",
+        json!({"message": "Checking the tide now."}),
+    ));
+    model.push(Turn::Text("Goldenwest it is."));
+    let d = Daemon::start(&root).await;
+    let person = answerer(d.client(), "Goldenwest");
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let (c, s) = (d.client(), seen.clone());
+    let r = blocking(move || {
+        c.chat_with_events(
+            None,
+            None,
+            "plan my surf",
+            |_| {},
+            |ev| s.lock().unwrap().push(ev.clone()),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(person.join().unwrap()["question"], "Which beach?");
+    let reqs = model.requests();
+    let tools = offered(&reqs[0]);
+    assert!(tools.contains(&"user__ask".to_string()), "{tools:?}");
+    assert!(tools.contains(&"user__notify".to_string()), "{tools:?}");
+    assert!(
+        reqs[1]
+            .to_string()
+            .contains("The user answered: Goldenwest"),
+        "{}",
+        reqs[1]
+    );
+    let evs = trace(&root, &r.conv);
+    assert_eq!(
+        of_type(&evs, "question.asked")[0]["question"],
+        "Which beach?"
+    );
+    let answered = of_type(&evs, "question.answered");
+    assert_eq!(answered[0]["state"], "answered");
+    assert_eq!(answered[0]["answer"], "Goldenwest");
+    assert_eq!(
+        of_type(&evs, "notify")[0]["message"],
+        "Checking the tide now."
+    );
+    {
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .any(|e| e["type"] == "notify" && e["message"] == "Checking the tide now."),
+            "{seen:?}"
+        );
+    }
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unanswered_question_expires_and_the_model_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    musterbook_config(&root, &model, "  approval_timeout_secs: 1\n");
+    model.push(call("user__ask", json!({"question": "Which beach?"})));
+    model.push(Turn::Text("I will pick one."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "plan my surf", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success");
+    assert!(
+        model.requests()[1]
+            .to_string()
+            .contains("The user did not answer"),
+        "{}",
+        model.requests()[1]
+    );
+    let evs = trace(&root, &r.conv);
+    assert_eq!(of_type(&evs, "question.answered")[0]["state"], "expired");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn toolsets_limit_the_tools_a_run_is_offered() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    musterbook_config(
+        &root,
+        &model,
+        "  toolsets: { lookup: [musterbook.memory.search] }\n  default_toolsets: [lookup]\n",
+    );
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "first", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success");
+    assert_eq!(
+        offered(&model.requests()[0]),
+        ["musterbook__memory__search"]
+    );
+
+    let c = d.client();
+    let sets = vec!["ask".to_string(), "memory".to_string()];
+    let r = blocking(move || {
+        c.chat_with_toolsets(None, None, Some(&sets), "second", |_| {}, |_| {})
+            .unwrap()
+    })
+    .await;
+    assert_eq!(r.state, "success");
+    let mut tools = offered(&model.requests()[1]);
+    tools.sort();
+    assert_eq!(
+        tools,
+        [
+            "musterbook__memory__append",
+            "musterbook__memory__read",
+            "musterbook__memory__search",
+            "musterbook__memory__write",
+            "user__ask"
+        ]
+    );
+
+    let c = d.client();
+    let sets = vec!["nope".to_string()];
+    let err = blocking(move || {
+        c.chat_with_toolsets(None, None, Some(&sets), "third", |_| {}, |_| {})
+            .unwrap_err()
+    })
+    .await;
+    assert!(err.contains("no toolset `nope`"), "{err}");
+    assert_eq!(
+        model.requests().len(),
+        2,
+        "the bad run never reached the model"
+    );
+    d.stop().await;
+}
+
+/// Stands in for `exeat mcp`: records its arguments and offers a read and a write tool.
+const FAKE_EXEAT: &str = r#"#!/bin/sh
+echo "$@" > "$(dirname "$0")/exeat-args.log"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"exeat","version":"0"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}]}}\n' "$id" ;;
+    *'"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"hello from the sandbox"}],"isError":false}}\n' "$id" ;;
+  esac
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exeat_tools_run_exeat_mcp_as_the_exeat_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    let script = root.join("fake-exeat.sh");
+    std::fs::write(&script, FAKE_EXEAT).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_config(
+        &root,
+        &model,
+        &format!(
+            "exeat:\n  tools: {{ project: /Users/me/app, command: \"{}\" }}\n",
+            script.display()
+        ),
+    );
+    model.push(call("exeat__read", json!({"path": "a.txt"})));
+    model.push(Turn::Text("It says hello."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "read a.txt", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(
+        std::fs::read_to_string(root.join("exeat-args.log"))
+            .unwrap()
+            .trim(),
+        "mcp --project /Users/me/app"
+    );
+    let mut tools = offered(&model.requests()[0]);
+    tools.sort();
+    assert_eq!(
+        tools,
+        ["exeat__read", "exeat__write", "user__ask", "user__notify"]
+    );
+    assert!(model.requests()[1]
+        .to_string()
+        .contains("hello from the sandbox"));
+    let evs = trace(&root, &r.conv);
+    assert_eq!(of_type(&evs, "tool.call")[0]["tool"], "exeat.read");
+    d.stop().await;
 }

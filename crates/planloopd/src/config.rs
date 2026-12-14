@@ -24,6 +24,64 @@ pub struct Exeat {
     /// Wall-clock cap for one exeat run, in minutes (default 60). planloopd stops it after that.
     #[serde(default)]
     pub max_minutes: Option<u64>,
+    /// The usual agent tools (`exeat.read`, `exeat.write`, `exeat.edit`, `exeat.glob`,
+    /// `exeat.grep`, `exeat.exec`, `exeat.web_fetch`), each call run in an exeat sandbox by
+    /// `exeat mcp`. Absent means none of them.
+    #[serde(default)]
+    pub tools: Option<ExeatTools>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExeatTools {
+    /// Absolute host folder the tools work in; it is `/work` in the sandbox.
+    pub project: String,
+    /// The exeat command (default `exeat` on PATH).
+    #[serde(default)]
+    pub command: Option<String>,
+    /// exeat's policy profile for the sandbox (default `tools`).
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+impl ExeatTools {
+    /// `exeat mcp`, started by planloopd like a `trust: host` server named `exeat`.
+    pub fn server(&self) -> McpServer {
+        let mut args = vec!["mcp".to_string(), "--project".into(), self.project.clone()];
+        if let Some(p) = &self.profile {
+            args.push("--profile".into());
+            args.push(p.clone());
+        }
+        McpServer {
+            command: self.command.clone().unwrap_or_else(|| "exeat".into()),
+            args,
+            trust: "host".into(),
+        }
+    }
+}
+
+/// Tool sets every config has. `tools.toolsets` may add sets or replace one of these.
+pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
+    [
+        (
+            "files",
+            &[
+                "exeat.read",
+                "exeat.write",
+                "exeat.edit",
+                "exeat.glob",
+                "exeat.grep",
+            ][..],
+        ),
+        ("web", &["exeat.web_fetch"][..]),
+        ("exec", &["exeat.exec"][..]),
+        ("delegate", &["exeat.run"][..]),
+        ("memory", &["musterbook.*"][..]),
+        ("ask", &["user.ask"][..]),
+        ("notify", &["user.notify"][..]),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
+    .collect()
 }
 
 pub const DEFAULT_MAX_STEPS: u32 = 25;
@@ -72,6 +130,13 @@ pub struct Tools {
     /// Plan first, then work one checked step at a time (default true). Only runs with tools.
     #[serde(default)]
     pub plan_steps: Option<bool>,
+    /// Named sets of tools (`server.tool` or `server.*`), added to or replacing the built-in
+    /// sets (files, web, exec, delegate, memory, ask, notify).
+    #[serde(default)]
+    pub toolsets: BTreeMap<String, Vec<String>>,
+    /// The sets a run gets when it names none. Empty: every tool.
+    #[serde(default)]
+    pub default_toolsets: Vec<String>,
 }
 
 impl Tools {
@@ -91,6 +156,24 @@ impl Tools {
             (false, Some(p)) => p,
             (false, None) => Policy::Allow,
         }
+    }
+    /// The tool patterns of the named sets, or an error naming a set that does not exist.
+    pub fn toolset_patterns(&self, names: &[String]) -> Result<Vec<String>, String> {
+        let mut sets = builtin_toolsets();
+        sets.extend(self.toolsets.clone());
+        let mut out = Vec::new();
+        for name in names {
+            match sets.get(name.trim()) {
+                Some(p) => out.extend(p.iter().cloned()),
+                None => {
+                    return Err(format!(
+                        "there is no toolset `{name}`; the sets are {}",
+                        sets.keys().cloned().collect::<Vec<_>>().join(", ")
+                    ))
+                }
+            }
+        }
+        Ok(out)
     }
     pub fn plan_steps(&self) -> bool {
         self.plan_steps.unwrap_or(true)
@@ -309,6 +392,41 @@ mod tests {
             .resolve(Some("f/gpt"), &["openai".into(), "anthropic".into()])
             .unwrap();
         assert_eq!(chain.len(), 2);
+    }
+
+    #[test]
+    fn toolsets_name_tools_and_config_sets_win() {
+        let mut t = Tools::default();
+        assert_eq!(
+            t.toolset_patterns(&["web".into(), "ask".into()]).unwrap(),
+            ["exeat.web_fetch", "user.ask"]
+        );
+        t.toolsets.insert(
+            "web".into(),
+            vec!["fetch.*".into(), "exeat.web_fetch".into()],
+        );
+        t.toolsets.insert("mail".into(), vec!["gmail.*".into()]);
+        assert_eq!(
+            t.toolset_patterns(&["web".into(), "mail".into()]).unwrap(),
+            ["fetch.*", "exeat.web_fetch", "gmail.*"]
+        );
+        let e = t.toolset_patterns(&["nope".into()]).unwrap_err();
+        assert!(
+            e.contains("no toolset `nope`") && e.contains("files"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn exeat_tools_start_exeat_mcp_on_the_project() {
+        let cfg: Config = serde_yaml_ng::from_str(
+            "models:\n  default: l\n  aliases:\n    l: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\nexeat:\n  tools: { project: /Users/me/app }\n",
+        )
+        .unwrap();
+        let s = cfg.exeat.tools.unwrap().server();
+        assert_eq!(s.command, "exeat");
+        assert_eq!(s.args, ["mcp", "--project", "/Users/me/app"]);
+        assert_eq!(s.trust, "host");
     }
 
     #[test]

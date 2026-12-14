@@ -8,6 +8,27 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Added
+
+- `exeat.tools: { project: … }` gives a run the usual agent tools, `exeat.read`, `write`,
+  `edit`, `glob`, `grep`, `exec` and `web_fetch`, by starting `exeat mcp` (exeat #24). Every
+  call is one command in an exeat sandbox.
+- `user.ask` lets the model ask you a question and wait for the answer (`planloop chat` asks
+  at the terminal; `planloop answer tc_… text` or `POST /v1/approvals/{id}/answer` from
+  elsewhere). `user.notify` sends you a message without waiting. Both are offered only to runs
+  that have other tools, count as reads, and are traced as `question.asked`,
+  `question.answered` and `notify`.
+- Tool sets: `tools.toolsets`, `tools.default_toolsets`, and `planloop chat --toolsets` (or
+  `"toolsets"` in the message body) pick which tools a run is offered. Built in: files, web,
+  exec, delegate, memory, ask, notify.
+
+### Changed
+
+- At the end of a run, planloopd closes each MCP server's stdin and gives it 5 seconds to exit
+  before killing it, so a server can clean up (`exeat mcp` stops its sandbox).
+- A tool call that names its own `timeout_secs` may take that long plus 15 seconds, up to
+  15 minutes, instead of the fixed 60.
+
 ### Fixed
 
 - Found in real-model runs (llama3.2 through Ollama, with a real file tool server):

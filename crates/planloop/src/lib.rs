@@ -280,12 +280,27 @@ impl Client {
         self.chat_with_events(conv, alias, content, on_token, |_| {})
     }
 
-    /// Like `chat`, and `on_event` also sees this run's `tool` and `approval` events, so a
-    /// terminal can say what is running and what is waiting for the person.
+    /// Like `chat`, and `on_event` also sees this run's `tool`, `approval` (questions included)
+    /// and `notify` events, so a terminal can say what is running and what is waiting for the
+    /// person.
     pub fn chat_with_events(
         &self,
         conv: Option<&str>,
         alias: Option<&str>,
+        content: &str,
+        on_token: impl FnMut(&str),
+        on_event: impl FnMut(&Value),
+    ) -> Result<ChatResult, String> {
+        self.chat_with_toolsets(conv, alias, None, content, on_token, on_event)
+    }
+
+    /// Like `chat_with_events`, for a run limited to the named tool sets (`None`: config's
+    /// default sets, or every tool).
+    pub fn chat_with_toolsets(
+        &self,
+        conv: Option<&str>,
+        alias: Option<&str>,
+        toolsets: Option<&[String]>,
         content: &str,
         mut on_token: impl FnMut(&str),
         mut on_event: impl FnMut(&Value),
@@ -298,6 +313,9 @@ impl Client {
         let mut body = json!({"content": content});
         if let Some(a) = alias {
             body["alias"] = json!(a);
+        }
+        if let Some(t) = toolsets {
+            body["toolsets"] = json!(t);
         }
         let started = self.call(
             "POST",
@@ -321,7 +339,7 @@ impl Client {
                         content_out = c.to_string(); // final, redacted copy as written to the trace
                     }
                 }
-                Some("tool") | Some("approval") => on_event(&ev),
+                Some("tool") | Some("approval") | Some("notify") => on_event(&ev),
                 Some("run") => {
                     let state = ev["run"]["state"].as_str().unwrap_or("").to_string();
                     if state != "running" {
