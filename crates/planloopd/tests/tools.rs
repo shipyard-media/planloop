@@ -169,15 +169,8 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 fn write_config(root: &Path, model: &Model, extra: &str) {
-    // These tests script every model call, so they run the one-step loop; tests/plan_loop.rs
-    // covers the plan loop.
-    let extra = if extra.contains("plan_steps:") {
-        extra.to_string()
-    } else if extra.contains("tools:\n") {
-        extra.replacen("tools:\n", "tools:\n  plan_steps: false\n", 1)
-    } else {
-        format!("{extra}tools:\n  plan_steps: false\n")
-    };
+    // Without `plan_steps` these tests run the default, the plain tool loop. The enforced plan
+    // loop's tests turn it on with `plan_steps: true`.
     let text = format!(
         "schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"{}\", model: \"mock-coder\" }}\n{extra}",
         model.base_url
@@ -370,8 +363,8 @@ async fn tools_run_in_the_loop_with_approvals_and_memory_events() {
     // the model got results back as tool messages, and the server's instructions
     let reqs = model.requests();
     assert_eq!(reqs.len(), 4);
-    // the server's four, plus user.ask and user.notify
-    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 6);
+    // the server's four, plus user.ask, user.notify and the plain loop's plan.update
+    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 7);
     assert!(reqs[0]["messages"][0]["content"]
         .as_str()
         .unwrap()
@@ -5629,12 +5622,379 @@ async fn exeat_tools_run_exeat_mcp_as_the_exeat_server() {
     tools.sort();
     assert_eq!(
         tools,
-        ["exeat__read", "exeat__write", "user__ask", "user__notify"]
+        [
+            "exeat__read",
+            "exeat__write",
+            "plan__update",
+            "user__ask",
+            "user__notify"
+        ]
     );
     assert!(model.requests()[1]
         .to_string()
         .contains("hello from the sandbox"));
     let evs = trace(&root, &r.conv);
     assert_eq!(of_type(&evs, "tool.call")[0]["tool"], "exeat.read");
+    d.stop().await;
+}
+
+// ---------- the plain tool loop (the default) and plan.update ----------
+
+fn plan_path(root: &Path) -> PathBuf {
+    std::fs::read_dir(root.join("plans"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+}
+
+fn no_temp_files(root: &Path) {
+    let left: Vec<String> = std::fs::read_dir(root.join("plans"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_is_the_plain_tool_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    let log = musterbook_config(&root, &model, "");
+    let cfg = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+    assert!(!cfg.contains("plan_steps"), "{cfg}");
+    model.push(call("musterbook__memory__search", json!({"query": "surf"})));
+    model.push(Turn::Text("Goldenwest at 6 AM."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "where do I surf?", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(r.content, "Goldenwest at 6 AM.");
+    assert_eq!(mcp_log(&log), ["search"]);
+
+    // No planning call: the first request already has the tools, and no enforced plan tools.
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 2);
+    let tools = offered(&reqs[0]);
+    assert!(
+        tools.contains(&"musterbook__memory__search".to_string())
+            && tools.contains(&"plan__update".to_string()),
+        "{tools:?}"
+    );
+    assert!(
+        !tools.iter().any(|t| t == "plan__done" || t == "plan__add"),
+        "{tools:?}"
+    );
+    assert!(reqs[1].to_string().contains("Goldenwest at 6 AM"));
+
+    let evs = trace(&root, &r.conv);
+    assert_eq!(
+        of_type(&evs, "tool.call")[0]["tool"],
+        "musterbook.memory.search"
+    );
+    let end = of_type(&evs, "run.end")[0];
+    assert_eq!(end["status"], "success");
+    assert!(end.get("reason").is_none(), "{end}");
+    let plan = plan_text(&root);
+    assert!(
+        plan.contains("- [x] where do I surf? <!-- step:s1 -->"),
+        "{plan}"
+    );
+    assert!(plan.contains("status: done"), "{plan}");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_update_writes_the_models_checklist_to_the_plan_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    musterbook_config(&root, &model, "");
+    model.push(call(
+        "plan__update",
+        json!({"explanation": "two parts", "plan": [
+            {"text": "Search memory for surf spots", "status": "in_progress"},
+            {"text": "Reply with the best spot", "status": "pending"}
+        ]}),
+    ));
+    model.push(call("musterbook__memory__search", json!({"query": "surf"})));
+    // The dotted name works too, as for any tool.
+    model.push(call(
+        "plan.update",
+        json!({"plan": [
+            {"text": "Search memory for surf spots", "status": "done"},
+            {"text": "Reply with the best spot", "status": "in_progress"}
+        ]}),
+    ));
+    model.push(Turn::Text("Goldenwest."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "best surf spot?", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+
+    // The file holds the latest checklist under the run's step, in the plan file format.
+    let text = std::fs::read_to_string(root.join(&r.plan)).unwrap();
+    assert!(
+        planloop_contract::validate_front_matter(planloop_contract::FrontMatterKind::Plan, &text)
+            .is_empty(),
+        "{text}"
+    );
+    assert!(
+        text.contains("- [x] best surf spot? <!-- step:s1 -->\n  - [x] Search memory for surf spots <!-- step:s2 -->\n  - [ ] Reply with the best spot (in progress) <!-- step:s3 -->\n"),
+        "{text}"
+    );
+    let (_, body) = planloop_contract::parse_front_matter(&text).unwrap();
+    let steps = planloop_contract::parse_plan_steps(body);
+    assert_eq!(
+        steps.len(),
+        3,
+        "the first checklist was replaced, not added to"
+    );
+    no_temp_files(&root);
+
+    // Traced like any tool, with a file.change for the plan; the model got a short note back.
+    let evs = trace(&root, &r.conv);
+    let calls = of_type(&evs, "tool.call");
+    assert_eq!(calls[0]["tool"], "plan.update");
+    assert_eq!(calls[0]["args"]["explanation"], "two parts");
+    assert_eq!(calls[2]["tool"], "plan.update");
+    let results = of_type(&evs, "tool.result");
+    assert!(results.iter().all(|e| e["ok"] == true), "{results:?}");
+    let changes = evs
+        .iter()
+        .filter(|e| e["type"] == "file.change" && e["path"] == json!(r.plan))
+        .count();
+    assert_eq!(changes, 4, "run start, two updates, run end");
+    let reqs = model.requests();
+    let note = last_of(&reqs[1]);
+    assert!(
+        note.starts_with("Plan saved to plans/")
+            && note.contains("2 item(s), 0 done, 1 in progress, 1 pending"),
+        "{note}"
+    );
+    // The model's own write is not sent back to it as a changed plan.
+    assert!(
+        !reqs[3].to_string().contains("changed on disk"),
+        "{}",
+        reqs[3]
+    );
+    assert_eq!(of_type(&evs, "run.end")[0]["totals"]["tool_calls"], 3);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_malformed_plan_update_is_refused_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    musterbook_config(&root, &model, "");
+    let bad = [
+        json!({"plan": [{"step": "Search", "status": "completed"}]}).to_string(),
+        json!({"plan": []}).to_string(),
+        json!({"plan": [{"text": "a", "status": "in_progress"}, {"text": "b", "status": "in_progress"}]}).to_string(),
+        json!({"plan": [{"text": "a", "status": "done"}], "todos": []}).to_string(),
+        json!({"plan": "1. search 2. reply"}).to_string(),
+        json!({"plan": [{"text": "line one\nline two", "status": "done"}]}).to_string(),
+        "{not json".to_string(),
+        String::new(),
+    ];
+    for args in &bad {
+        model.push(Turn::Calls(vec![("plan__update".into(), args.clone())]));
+    }
+    model.push(Turn::Text("I could not save a plan."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "plan my surf", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+
+    let evs = trace(&root, &r.conv);
+    let results = of_type(&evs, "tool.result");
+    assert_eq!(results.len(), bad.len());
+    assert!(results.iter().all(|e| e["ok"] == false), "{results:?}");
+    // Only the run's own start and end touched the plan file.
+    assert_eq!(of_type(&evs, "file.change").len(), 2, "{evs:?}");
+    let plan = plan_text(&root);
+    let (_, body) = planloop_contract::parse_front_matter(&plan).unwrap();
+    assert_eq!(planloop_contract::parse_plan_steps(body).len(), 1, "{plan}");
+
+    // The model is told exactly what was wrong each time.
+    let reqs = model.requests();
+    let told: Vec<String> = reqs[1..=bad.len()].iter().map(last_of).collect();
+    for (i, want) in [
+        "unknown field `step`",
+        "`plan` is empty",
+        "at most one item may be in_progress",
+        "unknown field `todos`",
+        "`plan` must be a list",
+        "must be one line",
+        "arguments are not valid JSON",
+        "`plan` is required",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(told[i].starts_with("Error"), "{i}: {}", told[i]);
+        assert!(told[i].contains(want), "{i}: {}", told[i]);
+    }
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_steps_true_still_runs_the_enforced_plan_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &plan_mcp(&root));
+    model.push(Turn::Text(
+        "- (read) Read the notes\n- (reply) Reply with the count",
+    ));
+    model.push(call("fs__read", json!({})));
+    model.push(Turn::Text("The notes list 3 items."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "how many notes?", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 3);
+    assert!(
+        offered(&reqs[0]).is_empty(),
+        "the planning call offers no tools"
+    );
+    let tools = offered(&reqs[1]);
+    assert!(
+        tools.contains(&"plan__done".to_string()) && tools.contains(&"fs__read".to_string()),
+        "{tools:?}"
+    );
+    assert!(!tools.contains(&"plan__update".to_string()), "{tools:?}");
+    assert!(last_of(&reqs[1]).contains("Current step 1: (read) Read the notes"));
+    let plan = plan_text(&root);
+    assert!(
+        plan.contains("- [x] (read) Read the notes <!-- step:s2 --> <!-- evidence: tc_"),
+        "{plan}"
+    );
+
+    // The same steps answered with a reply and no read: the run is not done.
+    model.push(Turn::Text(
+        "- (read) Read the notes\n- (reply) Reply with the count",
+    ));
+    for _ in 0..8 {
+        model.push(Turn::Text("There are 3 notes."));
+    }
+    let c = d.client();
+    let conv = r.conv.clone();
+    let r = blocking(move || c.chat(Some(&conv), None, "and now?", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "error");
+    let evs = trace(&root, &r.conv);
+    assert_eq!(
+        of_type(&evs, "run.end").last().unwrap()["reason"],
+        "unproven_steps"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_loop_keeps_the_prompt_prefix_fixed_and_appends_plan_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    musterbook_config(&root, &model, "");
+    model.push(call(
+        "plan__update",
+        json!({"plan": [
+            {"text": "Ask which beach", "status": "in_progress"},
+            {"text": "Reply with the plan", "status": "pending"}
+        ]}),
+    ));
+    model.push(call("user__ask", json!({"question": "Which beach?"})));
+    model.push(call("musterbook__memory__search", json!({"query": "wax"})));
+    model.push(Turn::Text("Goldenwest at 6 AM; bring wax."));
+    let d = Daemon::start(&root).await;
+
+    // The person edits the plan file while the model waits for their answer.
+    let c = d.client();
+    let edit_root = root.clone();
+    let person = std::thread::spawn(move || {
+        let id = loop {
+            let v = c.call("GET", "/v1/approvals", None).unwrap();
+            if let Some(id) = v["approvals"]
+                .as_array()
+                .and_then(|a| a.iter().find(|p| p["kind"] == "question"))
+                .and_then(|p| p["id"].as_str().map(str::to_string))
+            {
+                break id;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let p = plan_path(&edit_root);
+        let text = std::fs::read_to_string(&p).unwrap() + "- [ ] Also bring wax\n";
+        std::fs::write(&p, text).unwrap();
+        c.call(
+            "POST",
+            &format!("/v1/approvals/{id}/answer"),
+            Some(&json!({"text": "Goldenwest"})),
+        )
+        .unwrap();
+    });
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "plan my surf", |_| {}).unwrap()).await;
+    person.join().unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 4);
+    let msgs = |i: usize| reqs[i]["messages"].as_array().unwrap().clone();
+    let system = serde_json::to_string(&msgs(0)[0]).unwrap();
+    assert!(system.contains("\"role\":\"system\""));
+    assert!(!system.contains("Ask which beach") && !system.contains("Also bring wax"));
+    for i in 1..reqs.len() {
+        // The system prompt is byte-identical on every call, plan.update and edit included.
+        assert_eq!(
+            serde_json::to_string(&msgs(i)[0]).unwrap(),
+            system,
+            "call {i}"
+        );
+        assert_eq!(reqs[i]["tools"], reqs[0]["tools"], "call {i}");
+        // Every earlier message is unchanged: each prompt starts with the one before.
+        let (before, now) = (msgs(i - 1), msgs(i));
+        assert!(now.len() > before.len(), "call {i}");
+        assert_eq!(now[..before.len()], before[..], "call {i}");
+    }
+    // The plan.update result was appended like any tool result; no plan message followed it.
+    assert_eq!(msgs(1).last().unwrap()["role"], "tool");
+    // The person's edit came as a new message after the answer, with the model's checklist.
+    let after_edit = msgs(2);
+    let last = after_edit.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let content = last["content"].as_str().unwrap();
+    assert!(
+        content.starts_with("[planloop] The plan file plans/")
+            && content.contains("changed on disk")
+            && content.contains("- [ ] Also bring wax")
+            && content.contains("Ask which beach (in progress)"),
+        "{content}"
+    );
+    assert!(after_edit[after_edit.len() - 2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("The user answered: Goldenwest"));
+    // Sent once: the next call has no second copy.
+    let copies = msgs(3)
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("changed on disk"))
+        })
+        .count();
+    assert_eq!(copies, 1);
+    let evs = trace(&root, &r.conv);
+    assert!(evs.iter().any(|e| e["role"] == "system"
+        && e["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("plan file changed on disk")));
     d.stop().await;
 }

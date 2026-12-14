@@ -331,10 +331,22 @@ async fn chat_roundtrip_writes_valid_trace_plan_summary_and_index() {
     assert!(!reqs[0].0, "no Authorization header is ever sent");
     assert_eq!(reqs[0].1["model"], "mock-coder");
     assert_eq!(reqs[0].1["stream"], true);
+    // The system prompt names the plan file; the plan's text comes in a message just before the
+    // request, so the system prompt never changes when the plan does.
     let sys = reqs[0].1["messages"][0]["content"].as_str().unwrap();
     assert!(
-        sys.contains("Fix the failing billing test") && sys.contains(&r.plan),
+        sys.contains(&r.plan) && !sys.contains("Fix the failing billing test"),
         "{sys}"
+    );
+    let plan_msg = reqs[0].1["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        plan_msg.starts_with("[planloop] The plan file")
+            && plan_msg.contains("- [ ] Fix the failing billing test <!-- step:s1 -->"),
+        "{plan_msg}"
+    );
+    assert_eq!(
+        reqs[0].1["messages"][2]["content"],
+        "Fix the failing billing test"
     );
 
     // run and conversation views
@@ -382,16 +394,19 @@ async fn second_message_sees_history_and_human_plan_edits() {
 
     let msgs = mock.last_messages();
     assert!(
-        msgs[0]["content"]
+        msgs[3]["content"]
             .as_str()
             .unwrap()
             .contains("Also check the tax rounding"),
         "plan re-read before the model call"
     );
     let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
-    assert_eq!(roles, ["system", "user", "assistant", "user"]);
+    assert_eq!(roles, ["system", "user", "assistant", "user", "user"]);
     assert_eq!(msgs[1]["content"], "Plan the release");
     assert_eq!(msgs[2]["content"], "Hello there.");
+    assert_eq!(msgs[4]["content"], "What next?");
+    // Same system prompt as the first run: the edit did not change it.
+    assert_eq!(msgs[0], mock.requests()[0].1["messages"][0]);
 
     let plan = std::fs::read_to_string(&plan_path).unwrap();
     assert!(

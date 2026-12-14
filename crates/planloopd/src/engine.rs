@@ -20,7 +20,9 @@ use crate::model::{self, ModelError};
 use crate::paths::Paths;
 use crate::plan::{self, PlanDoc};
 use crate::steps;
-use crate::tools::{check_exeat_args, redact_value, Toolbox, EXEAT_RUN, USER_ASK, USER_NOTIFY};
+use crate::tools::{
+    check_exeat_args, redact_value, Toolbox, EXEAT_RUN, PLAN_UPDATE, USER_ASK, USER_NOTIFY,
+};
 use crate::trace::TraceFile;
 use crate::util::{fnv_hex, new_id, now_ts, one_line, squash};
 
@@ -58,6 +60,32 @@ impl Totals {
     fn json(&self, ms: u64) -> Value {
         json!({"input_tokens": self.input_tokens, "output_tokens": self.output_tokens, "tool_calls": self.tool_calls, "ms": ms})
     }
+}
+
+/// The plan file as one plain-loop run knows it. The model is sent the plan once at the start
+/// of the run and again, as a new message, only when the file changed on disk since; the system
+/// prompt and earlier messages never change, so a server's prompt cache stays valid.
+struct PlanView {
+    rel: String,
+    /// The run's own step: `plan.update` writes its checklist under it.
+    step: String,
+    /// Hash of the plan body the model has: the one it was sent or wrote with `plan.update`.
+    shown: Option<String>,
+    /// Step ids this run's `plan.update` wrote; the next call replaces them.
+    items: Vec<String>,
+}
+
+/// The plan as a message: at the start of a run, or after it changed on disk.
+fn plan_message(rel: &str, body: &str, changed: bool) -> String {
+    let what = if changed {
+        "changed on disk. It now reads"
+    } else {
+        "reads"
+    };
+    format!(
+        "[planloop] The plan file {rel} {what}:\n<plan>\n{}\n</plan>",
+        body.trim()
+    )
 }
 
 /// A host-tool call waiting for a person. Keyed by its tc_ id.
@@ -772,9 +800,19 @@ impl Engine {
             .and_then(|m| m["content"].as_str())
             .unwrap_or("")
             .to_string();
-        // The plan loop runs when there are tools to step through (tools.plan_steps, default on).
-        let use_steps =
-            !toolbox.specs.is_empty() && cfg.as_ref().map(|c| c.tools.plan_steps()).unwrap_or(true);
+        // The enforced plan loop runs only when config turns it on (tools.plan_steps, default
+        // off) and there are tools to step through. Otherwise this is the plain tool loop.
+        let use_steps = !toolbox.specs.is_empty()
+            && cfg.as_ref().map(|c| c.tools.plan_steps()).unwrap_or(false);
+        let mut view = PlanView {
+            rel: plan_rel.clone(),
+            step: step.clone(),
+            shown: None,
+            items: Vec::new(),
+        };
+        // Plain loop: the plan as it was when the run started, sent just before the request on
+        // every call of the run (a fixed part of the prompt).
+        let mut plan_intro: Option<Value> = None;
         let know_ro = toolbox.knows_read_only();
         let mut run_steps: Vec<(String, String)> = Vec::new(); // (step id, text), this run's
         let mut cur_id: Option<String> = None;
@@ -858,14 +896,34 @@ impl Engine {
             let stepping = use_steps && !checklist.is_empty();
             let mut status: Option<String> = None;
             let (system, tools) = if !use_steps {
-                let plan_body = match &doc {
+                // The system prompt and tools stay the same for the whole run. The plan goes
+                // in a message: once at the start, then as a new message only when the file
+                // changed on disk since the model last had it (a person's edit). The model's
+                // own plan.update is not sent back: its tool result is enough.
+                let body = match &doc {
                     Ok(d) => d.body.clone(),
                     Err(e) => format!("(the plan file could not be read: {e})"),
                 };
-                (
-                    system_prompt(&plan_rel, &plan_body, &toolbox),
-                    toolbox.specs.clone(),
-                )
+                let hash = fnv_hex(body.as_bytes());
+                match &view.shown {
+                    None => {
+                        plan_intro = Some(
+                            json!({"role": "user", "content": plan_message(&plan_rel, &body, false)}),
+                        );
+                    }
+                    Some(h) if *h != hash => {
+                        let _ = self.append(
+                            &conv,
+                            &run,
+                            "message",
+                            json!({"role": "system", "content": "The plan file changed on disk during the run; the model was sent its current text."}),
+                        );
+                        turn.push(json!({"role": "user", "content": plan_message(&plan_rel, &body, true)}));
+                    }
+                    Some(_) => {}
+                }
+                view.shown = Some(hash);
+                (system_prompt(&plan_rel, &toolbox), toolbox.specs.clone())
             } else if let (true, Some(i)) = (stepping, current) {
                 let list: Vec<(bool, String)> =
                     checklist.iter().map(|c| (c.1, c.2.clone())).collect();
@@ -887,7 +945,17 @@ impl Engine {
                 )
             };
             let mut messages = vec![json!({"role": "system", "content": system})];
-            messages.extend(history.iter().skip(skip).cloned());
+            let recent = &history[skip..];
+            match (&plan_intro, recent.split_last()) {
+                // The plan goes just before the request it was written for.
+                (Some(p), Some((request, earlier))) => {
+                    messages.extend(earlier.iter().cloned());
+                    messages.push(p.clone());
+                    messages.push(request.clone());
+                }
+                (Some(p), None) => messages.push(p.clone()),
+                (None, _) => messages.extend(recent.iter().cloned()),
+            }
             messages.extend(turn.iter().cloned());
             if let Some(st) = &status {
                 messages.push(json!({"role": "user", "content": st}));
@@ -1083,6 +1151,7 @@ impl Engine {
                                     call,
                                     &mut toolbox,
                                     cfg.as_ref(),
+                                    &mut view,
                                     &cancel,
                                 )
                                 .await;
@@ -1713,6 +1782,77 @@ impl Engine {
         text
     }
 
+    /// `plan.update`: check the checklist strictly, write it under the run's step in the plan
+    /// file (atomically, merged with a person's edits), and return a short note. A call that
+    /// does not fit changes nothing. Returns (ok, text for the model).
+    fn plan_update(
+        &self,
+        conv: &str,
+        run: &str,
+        args: &Value,
+        view: &mut PlanView,
+    ) -> (bool, String) {
+        let items = match plan::parse_update(args) {
+            Ok(items) => items,
+            Err(e) => {
+                return (
+                    false,
+                    format!("Error: plan.update refused: {e}. The plan was not changed."),
+                )
+            }
+        };
+        // The plan file never holds a key.
+        let items: Vec<plan::PlanItem> = items
+            .into_iter()
+            .map(|i| plan::PlanItem {
+                text: redact_secrets(&i.text),
+                status: i.status,
+            })
+            .collect();
+        let before = Mutex::new(String::new());
+        let ids = Mutex::new(Vec::new());
+        let r = plan::update(&self.paths, &view.rel, |p| {
+            *lock(&before) = fnv_hex(p.body.as_bytes());
+            *lock(&ids) = p.set_checklist(&view.step, &view.items, &items);
+        });
+        let doc = match r {
+            Ok(doc) => doc,
+            Err(e) => {
+                return (
+                    false,
+                    redact_secrets(&format!(
+                        "Error: the plan file could not be written: {e}. The plan was not changed."
+                    )),
+                )
+            }
+        };
+        let hash = fnv_hex(doc.render().unwrap_or_default().as_bytes());
+        let _ = self.append(
+            conv,
+            run,
+            "file.change",
+            json!({"path": view.rel, "hash": hash}),
+        );
+        // The model knows what it just wrote. If a person had changed the file since the model
+        // last saw it, `shown` stays old, so the next call sends the merged plan.
+        if view.shown.as_deref() == Some(lock(&before).as_str()) {
+            view.shown = Some(fnv_hex(doc.body.as_bytes()));
+        }
+        view.items = ids.into_inner().unwrap_or_else(|p| p.into_inner());
+        let count = |s: plan::ItemStatus| items.iter().filter(|i| i.status == s).count();
+        (
+            true,
+            format!(
+                "Plan saved to {}: {} item(s), {} done, {} in progress, {} pending.",
+                view.rel,
+                items.len(),
+                count(plan::ItemStatus::Done),
+                count(plan::ItemStatus::InProgress),
+                count(plan::ItemStatus::Pending)
+            ),
+        )
+    }
+
     /// exec_tool with a bounded retry for transient failures (5xx, 429, EBUSY, timeouts).
     /// Each attempt is its own tc_ in the trace; the model sees the last result.
     #[allow(clippy::too_many_arguments)]
@@ -1724,14 +1864,18 @@ impl Engine {
         call: &model::ToolCall,
         toolbox: &mut Toolbox,
         cfg: Option<&config::Config>,
+        plan: &mut PlanView,
         cancel: &CancellationToken,
     ) -> (String, bool, String) {
         let mut last_tc = tc.to_string();
         let (mut text, mut ok) = self
-            .exec_tool(conv, run, tc, call, toolbox, cfg, cancel)
+            .exec_tool(conv, run, tc, call, toolbox, cfg, plan, cancel)
             .await;
+        // plan.update fails only on its own input or the plan file: asking again cannot help.
         let retryable = toolbox.resolve(&call.name).is_some_and(|t| {
-            t != EXEAT_RUN && cfg.is_some_and(|c| c.tools.policy(&t) == config::Policy::Allow)
+            t != EXEAT_RUN
+                && t != PLAN_UPDATE
+                && cfg.is_some_and(|c| c.tools.policy(&t) == config::Policy::Allow)
         });
         // Reads and idempotent tools retry on any transient error; other writes only on a
         // structured signal that nothing was done (a numeric status 429 or an errno of
@@ -1763,7 +1907,7 @@ impl Engine {
             }
             let retry_tc = new_id("tc_");
             (text, ok) = self
-                .exec_tool(conv, run, &retry_tc, call, toolbox, cfg, cancel)
+                .exec_tool(conv, run, &retry_tc, call, toolbox, cfg, plan, cancel)
                 .await;
             last_tc = retry_tc;
         }
@@ -1781,6 +1925,7 @@ impl Engine {
         call: &model::ToolCall,
         toolbox: &mut Toolbox,
         cfg: Option<&config::Config>,
+        plan: &mut PlanView,
         cancel: &CancellationToken,
     ) -> (String, bool) {
         let t0 = Instant::now();
@@ -1874,6 +2019,13 @@ impl Engine {
                 .await;
             finish(ok, &summary, extra);
             return (model_text, ok);
+        }
+        if tool == PLAN_UPDATE {
+            // Checked against the arguments as sent, not the redacted copy in the trace.
+            let raw = parsed.as_ref().cloned().unwrap_or(Value::Null);
+            let (ok, text) = self.plan_update(conv, run, &raw, plan);
+            finish(ok, &text, json!({}));
+            return (text, ok);
         }
         if tool == USER_NOTIFY {
             let message = one_line(args["message"].as_str().unwrap_or("").trim(), 1000);
@@ -2523,12 +2675,19 @@ fn insert_after(
     }
 }
 
-fn system_prompt(plan_rel: &str, plan_body: &str, tools: &Toolbox) -> String {
+/// The plain loop's system prompt. It holds nothing that changes during a run (the plan itself
+/// goes in messages), so it is byte-identical on every call and a prompt cache keeps working.
+fn system_prompt(plan_rel: &str, tools: &Toolbox) -> String {
     let mut p = format!(
-        "You are Planloop, a personal agent running on the user's own Mac. Today is {}.\n\nThis conversation's plan is the Markdown file {plan_rel}. The user may edit it at any time: treat ticked boxes and new or reworded steps as instructions.\n\n<plan>\n{}\n</plan>",
+        "You are Planloop, a personal agent running on the user's own Mac. Today is {}.\n\nThis conversation's plan is the Markdown file {plan_rel}. Its text is in the conversation, and is sent again whenever it changes on disk. The user may edit it at any time: treat ticked boxes and new or reworded steps as instructions.",
         jiff::Zoned::now().strftime("%A, %B %-d, %Y"),
-        plan_body.trim()
     );
+    if tools
+        .resolve(&crate::tools::function_name(PLAN_UPDATE))
+        .is_some()
+    {
+        p.push_str("\n\nFor a task with several steps you may keep your own checklist with plan__update. It is saved to the plan file for the user to see. Send the whole list each time.");
+    }
     if tools.specs.is_empty() {
         p.push_str("\n\nYou have no tools in this run, so answer directly and keep it short. Never claim to have run code or changed files.");
     } else {

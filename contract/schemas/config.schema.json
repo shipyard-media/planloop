@@ -44,7 +44,7 @@
           "additionalProperties": { "enum": ["allow", "ask", "deny"] }
         },
         "max_steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "PROPOSED: model calls per run (default 25)." },
-        "plan_steps": { "type": "boolean", "description": "PROPOSED: plan first, then work one checked step at a time (default true). Only runs with tools use it." },
+        "plan_steps": { "type": "boolean", "description": "PROPOSED: the enforced plan loop: plan first, then work one checked step at a time (default false: the plain tool loop, where plan.update is a tool the model may call). Only runs with tools use it." },
         "approval_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "PROPOSED: an unanswered ask is refused after this (default 300)." },
         "toolsets": {
           "description": "Named sets of tools (server.tool or server.*). They add to, or replace, the built-in sets: files, web, exec, delegate, memory, ask, notify.",
