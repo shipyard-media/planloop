@@ -8,6 +8,18 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Fixed
+
+- Found in real-model runs (llama3.2 through Ollama, with a real file tool server):
+  - A model that keeps asking for the same failed call is refused each time, as before, and now
+    the run stops after four refusals in a row instead of using up every model call
+    (`tools.max_steps`). A locked-file run went from 25 model calls to 14 tool calls.
+  - A write that came back 4xx/5xx without the tool marking it as an error no longer counts as a
+    successful call for the repeat guard, so asking for it again is refused like any failed call.
+    It already never counted as evidence for a step.
+  - A step that only the reply can finish (`(reply)`, or an untagged final-reply step) is offered
+    no tools. A 3B model kept calling tools there and the run ended in error after doing the work.
+
 ### Added
 
 - Plan steps carry a tag that says what evidence they need: `(read)`, `(change)`, `(reply)` or

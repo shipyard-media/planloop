@@ -5328,3 +5328,57 @@ async fn a_tag_below_the_wording_is_noted_in_the_trace() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("Write out/a.txt with hello"), "{notes:?}");
 }
+
+// ---------- found in real-model runs (llama3.2, 2026-12-13) ----------
+
+/// A model that keeps asking for the same failed call is refused each time, and after
+/// MAX_SAME_REFUSALS refusals in a row the run stops, instead of spending every model call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asking_again_for_a_failed_call_stops_the_run() {
+    let post = || {
+        call(
+            "task__http_post",
+            json!({"url": "/api/locked", "body": "hello"}),
+        )
+    };
+    let (dir, r) = run_task(
+        "POST hello to /api/locked",
+        "- (change) POST /api/locked with hello\n- (reply) Reply with the result",
+        "/api/locked|{\\\"status\\\": 403, \\\"error\\\": \\\"read-only\\\"}",
+        (0..12).map(|_| post()).collect(),
+        2,
+    )
+    .await;
+    let err = r.error.clone().unwrap_or_default();
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert!(err.contains("asked for 4 more times in a row"), "{err}");
+    // The planning call, the call that ran and failed, and four refused repeats.
+    assert_eq!(r.reqs.len(), 6, "{err}");
+    let posts = plan_log(dir.path())
+        .lines()
+        .filter(|l| l.starts_with("http_post"))
+        .count();
+    assert_eq!(posts, 1, "the failed call ran once");
+}
+
+/// The model is offered no tools on a step that only the reply can finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_step_is_offered_no_tools() {
+    let (_dir, r) = run_task(
+        "Read notes.txt and reply with a summary",
+        "- (read) Read notes.txt\n- (reply) Reply with a summary",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("The notes say the surf is good."),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let has_tools = |q: &Value| q["tools"].as_array().is_some_and(|t| !t.is_empty());
+    let n = r.reqs.len();
+    assert!(n >= 3, "{n} requests");
+    assert!(has_tools(&r.reqs[n - 2]), "the read step offers tools");
+    assert!(!has_tools(&r.reqs[n - 1]), "the reply step offers none");
+}

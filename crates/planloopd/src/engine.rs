@@ -761,6 +761,9 @@ impl Engine {
         // The step plan.done last refused, why, and how many times in a row; and the note that
         // ends the run when one refusal repeats too often.
         let mut refused: Option<(String, String, u32)> = None;
+        // The repeated failed call last refused, and how many times in a row: like a plan.done
+        // refusal, asking again too often ends the run instead of using up its model calls.
+        let mut repeats: Option<(String, u32)> = None;
         let mut stuck: Option<String> = None;
         // Ids of the steps this run proved itself; the only record that decides success.
         let mut proven: std::collections::HashSet<String> = Default::default();
@@ -830,8 +833,15 @@ impl Engine {
             } else if let (true, Some(i)) = (stepping, current) {
                 let list: Vec<(bool, String)> =
                     checklist.iter().map(|c| (c.1, c.2.clone())).collect();
-                let mut tools = toolbox.specs.clone();
-                tools.extend(steps::builtin_specs());
+                // A step that only the reply can finish gets no tools: a call cannot count for it,
+                // and a small model that is offered tools keeps calling them instead of replying.
+                let tools = if evidence::kind_of(&checklist[i].2) == evidence::StepKind::Final {
+                    Vec::new()
+                } else {
+                    let mut tools = toolbox.specs.clone();
+                    tools.extend(steps::builtin_specs());
+                    tools
+                };
                 status = Some(steps::step_status(&goal, &list, i));
                 (steps::step_system(&today) + &tool_notes(&toolbox), tools)
             } else {
@@ -1008,15 +1018,27 @@ impl Engine {
                     };
                     let (text, ok, last_tc) = match policy {
                         steps::Repeat::Refuse(msg) => {
+                            let n = match &repeats {
+                                Some((k, n)) if *k == key => *n + 1,
+                                _ => 1,
+                            };
+                            repeats = Some((key.clone(), n));
                             let _ = self.append(
                                 &conv,
                                 &run,
                                 "message",
                                 json!({"role": "system", "content": "Repeated failed call not run again."}),
                             );
-                            (msg, false, tc.clone())
+                            if n >= steps::MAX_SAME_REFUSALS {
+                                stuck = Some(format!(
+                                    "the same failed {} call was asked for {n} more times in a row, so the run stopped instead of using up its model calls",
+                                    call.name.replace("__", ".")
+                                ));
+                            }
+                            (msg + &steps::refusal_advice(n), false, tc.clone())
                         }
                         p => {
+                            repeats = None;
                             let (mut text, ok, last_tc) = self
                                 .exec_tool_retry(
                                     &conv,
@@ -1031,7 +1053,7 @@ impl Engine {
                             if let (steps::Repeat::RunWithNote(n), true) = (p, ok) {
                                 text.push_str(&n);
                             }
-                            let e = seen.entry(key).or_default();
+                            let e = seen.entry(key.clone()).or_default();
                             e.count += 1;
                             e.ok = ok;
                             e.summary = text.chars().take(200).collect();
@@ -1055,6 +1077,17 @@ impl Engine {
                             &text,
                         );
                         work.last_failed = !landed;
+                        // A write that did not land (a 4xx/5xx answer the tool did not mark as an
+                        // error) changed nothing: asking for it again is a repeated failed call.
+                        if !landed {
+                            if let Some(e) = seen.get_mut(&key) {
+                                if e.ok && !toolbox.is_read_only(&call.name) {
+                                    changes = changes.saturating_sub(1);
+                                }
+                                e.ok = false;
+                                e.changes = changes;
+                            }
+                        }
                     } else {
                         work.last_failed = true;
                     }
