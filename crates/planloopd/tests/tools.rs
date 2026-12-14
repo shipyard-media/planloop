@@ -5707,6 +5707,86 @@ async fn the_default_is_the_plain_tool_loop() {
     d.stop().await;
 }
 
+/// #19 regression: a plain request the model answers with a reply and no tool call.
+/// The default plain loop makes one model call (no planning call), the run succeeds, and the
+/// run's own step in the plan file is ticked with status: done.
+async fn haiku_replied_to_with_text_only(tools: bool) {
+    const HAIKU: &str =
+        "Soft rain on the roof,\nrings spread across the still pond,\nthe grey sky lets go.";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    if tools {
+        musterbook_config(&root, &model, "");
+    } else {
+        write_config(&root, &model, "");
+    }
+    let cfg = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+    assert!(!cfg.contains("plan_steps"), "default config: {cfg}");
+    model.push(Turn::Text(HAIKU));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || {
+        c.chat(None, None, "Write a haiku about rain", |_| {})
+            .unwrap()
+    })
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(r.content, HAIKU);
+
+    // Exactly one model request, and it is not a planning call (no tools-less prelude).
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 1, "{reqs:#?}");
+    assert_eq!(
+        reqs[0]
+            .get("tools")
+            .is_some_and(|t| t.is_array() && !t.as_array().unwrap().is_empty()),
+        tools,
+        "{}",
+        reqs[0]
+    );
+    let user = reqs[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .any(|m| {
+            m["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Write a haiku about rain")
+        });
+    assert!(user, "{}", reqs[0]);
+
+    let evs = trace(&root, &r.conv);
+    let ends = of_type(&evs, "run.end");
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["status"], "success");
+    assert!(ends[0].get("reason").is_none(), "{}", ends[0]);
+    assert!(of_type(&evs, "tool.call").is_empty());
+
+    // The run's own plan step (the request itself) is ticked, and the plan is done.
+    let plan = std::fs::read_to_string(root.join(&r.plan)).unwrap();
+    assert!(
+        plan.contains("- [x] Write a haiku about rain <!-- step:s1 -->"),
+        "{plan}"
+    );
+    assert!(!plan.contains("- [ ]"), "{plan}");
+    assert!(plan.contains("status: done"), "{plan}");
+    no_temp_files(&root);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_answers_a_text_only_request_in_one_call_with_tools() {
+    haiku_replied_to_with_text_only(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_answers_a_text_only_request_in_one_call_without_tools() {
+    haiku_replied_to_with_text_only(false).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plan_update_writes_the_models_checklist_to_the_plan_file() {
     let dir = tempfile::tempdir().unwrap();
