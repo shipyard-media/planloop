@@ -254,6 +254,8 @@ Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, appro
 
 planloop works on its own. These projects are optional neighbours:
 
+Where planloop is heading, as the core of a personal agent, is proposed in [docs/PERSONAL-AGENT.md](docs/PERSONAL-AGENT.md).
+
 - [exeat](https://github.com/shipyard-media/exeat): sandboxed execution, approvals and frontier egress. planloop hands it code to run and reaches frontier models through it.
 - [Musterbook](https://github.com/shipyard-media/musterbook): the memory and skills store, reached as an MCP server.
 - [Hashmark](https://github.com/shipyard-media/hashmark): the readable Markdown surface for plans, traces and memory.
