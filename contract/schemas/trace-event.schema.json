@@ -354,6 +354,96 @@
       "if": {
         "properties": {
           "type": {
+            "const": "question.asked"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "tc",
+          "question"
+        ],
+        "properties": {
+          "tc": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "description": "PROPOSED: what the model asked the person with user.ask."
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "question.answered"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "tc",
+          "state"
+        ],
+        "properties": {
+          "tc": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
+          },
+          "state": {
+            "enum": [
+              "answered",
+              "declined",
+              "expired"
+            ]
+          },
+          "answer": {
+            "type": "string",
+            "description": "PROPOSED: the person's answer, redacted; only when state is answered."
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "notify"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "tc",
+          "message"
+        ],
+        "properties": {
+          "tc": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "description": "PROPOSED: a message the model sent the person with user.notify."
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
             "const": "approval.resolved"
           }
         },

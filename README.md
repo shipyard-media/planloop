@@ -131,10 +131,14 @@ tools:
     musterbook.memory.write: ask        # memory writes and appends are always at least ask
     exeat.run: ask                   # ask before every sandbox run (default: allow)
   max_steps: 25            # model calls per run
-  approval_timeout_secs: 300   # an unanswered ask is refused
+  approval_timeout_secs: 300   # an unanswered ask or question is refused
+  toolsets:                # optional; add sets, or replace a built-in one
+    mail: ["gmail.*"]
+  default_toolsets: [files, memory, ask, notify]   # what a run gets when it names none; absent: every tool
 exeat:                     # optional; no projects means no exeat.run tool
   projects: ["/Users/you/code/app"]  # absolute folders the model may hand to exeat
   max_minutes: 60          # planloopd stops a sandbox run after this
+  tools: { project: "/Users/you/code/app" }   # exeat.read, write, edit, glob, grep, exec, web_fetch
 ```
 
 planloop reads the config again on every message, so you don't need to restart after editing it. `planloop validate config ~/Planloop/config.yaml` checks it against the schema. Config can only make tool policy stricter.
@@ -189,6 +193,19 @@ In a run the model sees `musterbook__memory__search` and friends (OpenAI functio
 
 A server that is missing or broken is reported as a system message and never stops a chat.
 
+### Tools and tool sets
+
+A run gets the tools of every `trust: host` MCP server, `exeat.run` when `exeat.projects` is set, and the usual agent tools when `exeat.tools` is set: `exeat.read`, `exeat.write`, `exeat.edit`, `exeat.glob`, `exeat.grep`, `exeat.exec` and `exeat.web_fetch`. planloopd starts `exeat mcp --project …` for those, so every call runs as one command in an exeat sandbox, under exeat's policy, approvals and audit log. Nothing runs on your Mac directly.
+
+A run that has any tools also gets two of planloop's own:
+
+- `user.ask {question}` stops and waits for your answer. `planloop chat` asks you at the terminal. From elsewhere, `planloop answer tc_… your answer`, or `planloop deny tc_…` to decline. After `approval_timeout_secs` with no answer, the model is told you did not answer.
+- `user.notify {message}` sends you a message without waiting. `planloop chat` prints it as `[message] …`, and it is a `notify` event on `GET /v1/events`.
+
+Both count as reads, so they never prove a `(change)` step. Turn either off with `approvals: { user.ask: deny }`.
+
+Tool sets pick which tools a run is offered, the way Hermes toolsets and OpenClaw tool groups do. The built-in sets are `files` (read, write, edit, glob, grep), `web` (web_fetch), `exec`, `delegate` (`exeat.run`), `memory` (`musterbook.*`), `ask` and `notify`. `tools.toolsets` adds sets or replaces one. A message names its sets with `planloop chat --toolsets files,web …` (or `"toolsets"` in the API body). Without that, a run gets `default_toolsets`, and with neither it gets every tool. Fewer tools help small models pick the right one. A denied tool stays off whatever set names it.
+
 ### Sandboxed work through exeat
 
 List the folders the model may work on under `exeat.projects`. The model then gets one more tool, `exeat.run {agent, task, project, model?}`, with `agent` one of claude, codex, grok or ollama. planloopd checks the project against the list, calls exeat over `~/.exeat/exeat.sock` (or `$EXEAT_SOCKET`), and forwards exeat's approval events to you as they are. You answer in the exeat app or with `planloop approve ap_…` / `planloop deny ap_…`. When the sandbox exits, the model gets the exit code and the end of the output, marked as untrusted text. Only one exeat run happens at a time.
@@ -209,10 +226,12 @@ curl --unix-socket "$S" http://planloop/v1/tools                                
 curl --unix-socket "$S" http://planloop/v1/models                                        # aliases and exeat egress model lists
 curl --unix-socket "$S" http://planloop/v1/approvals                                     # waiting for you (planloop and exeat)
 curl --unix-socket "$S" -X POST http://planloop/v1/approvals/tc_…/approve                # or /deny; ap_… goes to exeat
+curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
+     -d '{"text":"Goldenwest"}' http://planloop/v1/approvals/tc_…/answer                # answer a user.ask question
 curl --unix-socket "$S" "http://planloop/v1/memory/search?q=surf"                        # Musterbook's memory.search
 ```
 
-Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool and approval events, and takes `?conv=` or `?run=`.
+Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, approval (questions are approvals with `kind: question`) and notify events, and takes `?conv=` or `?run=`. A message body may carry `"toolsets": ["files", "web"]`.
 
 ## Files
 

@@ -213,9 +213,24 @@ async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, bo
         Value::String(s) => Some(s.as_str()),
         _ => return Err(ApiError(400, "`alias` must be a string".into())),
     };
+    let toolsets = match &v["toolsets"] {
+        Value::Null => None,
+        Value::Array(a) => Some(
+            a.iter()
+                .map(|x| x.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| ApiError(400, "`toolsets` must be an array of strings".into()))?,
+        ),
+        _ => {
+            return Err(ApiError(
+                400,
+                "`toolsets` must be an array of strings".into(),
+            ))
+        }
+    };
     Ok((
         StatusCode::ACCEPTED,
-        Json(e.post_message(&conv, content, alias).await?),
+        Json(e.post_message(&conv, content, alias, toolsets).await?),
     ))
 }
 
@@ -237,6 +252,14 @@ async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
 
 async fn deny(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
     ok(e.decide_approval(&id, false).await?)
+}
+
+async fn answer(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    let text = v["text"]
+        .as_str()
+        .ok_or_else(|| ApiError(400, "`text` (string) is required".into()))?;
+    ok(e.answer_question(&id, text).await?)
 }
 
 async fn memory_search(State(e): State<Arc<Engine>>, RawQuery(raw): RawQuery) -> Api {
@@ -346,6 +369,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/deny", post(deny))
+        .route("/v1/approvals/{id}/answer", post(answer))
         .route("/v1/memory/search", get(memory_search))
         .route("/v1/runs/{id}", get(get_run))
         .route("/v1/runs/{id}/cancel", post(cancel_run))

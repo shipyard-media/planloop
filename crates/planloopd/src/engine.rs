@@ -20,7 +20,7 @@ use crate::model::{self, ModelError};
 use crate::paths::Paths;
 use crate::plan::{self, PlanDoc};
 use crate::steps;
-use crate::tools::{check_exeat_args, redact_value, Toolbox, EXEAT_RUN};
+use crate::tools::{check_exeat_args, redact_value, Toolbox, EXEAT_RUN, USER_ASK, USER_NOTIFY};
 use crate::trace::TraceFile;
 use crate::util::{fnv_hex, new_id, now_ts, one_line, squash};
 
@@ -405,9 +405,27 @@ impl Engine {
     /// decision is still the person's and exeat stays the approver for sandboxes.
     pub async fn decide_approval(&self, id: &str, approve: bool) -> Result<Value, ApiError> {
         if id.starts_with("tc_") {
-            let Some(p) = lock(&self.approvals).remove(id) else {
+            let mut pending = lock(&self.approvals);
+            if approve
+                && pending
+                    .get(id)
+                    .is_some_and(|p| p.view["kind"] == "question")
+            {
+                return Err(ApiError::new(
+                    409,
+                    format!("{id} is a question: answer it with `planloop answer {id} …`"),
+                ));
+            }
+            let Some(p) = pending.remove(id) else {
                 return Err(ApiError::new(404, format!("no pending approval {id}")));
             };
+            drop(pending);
+            if p.view["kind"] == "question" {
+                let _ = p.tx.send((false, "declined by you".to_string()));
+                let mut v = p.view;
+                v["state"] = json!("declined");
+                return Ok(v);
+            }
             let by = if approve {
                 "approved by you"
             } else {
@@ -558,6 +576,7 @@ impl Engine {
         conv: &str,
         content: &str,
         alias: Option<&str>,
+        toolsets: Option<Vec<String>>,
     ) -> Result<Value, ApiError> {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
@@ -575,6 +594,15 @@ impl Engine {
             return Err(ApiError::new(503, "planloopd is shutting down"));
         }
         let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        // The run's tool sets: the ones the message names, else config's default (none: all).
+        let toolsets = toolsets.or_else(|| {
+            (!cfg.tools.default_toolsets.is_empty()).then(|| cfg.tools.default_toolsets.clone())
+        });
+        if let Some(sets) = &toolsets {
+            cfg.tools
+                .toolset_patterns(sets)
+                .map_err(|e| ApiError::new(400, e))?;
+        }
         let egress = self.egress_providers(&cfg).await;
         let chain = cfg
             .resolve(alias, &egress)
@@ -590,7 +618,7 @@ impl Engine {
             }
             active.insert(conv.to_string(), run.clone());
         }
-        let started = self.start_run(conv, &run, content, chain);
+        let started = self.start_run(conv, &run, content, chain, toolsets);
         if started.is_err() {
             lock(&self.active).remove(conv);
         }
@@ -603,6 +631,7 @@ impl Engine {
         run: &str,
         content: &str,
         chain: Vec<Resolved>,
+        toolsets: Option<Vec<String>>,
     ) -> Result<Value, ApiError> {
         let content = redact_secrets(content);
         let alias = chain[0].alias.clone();
@@ -679,12 +708,13 @@ impl Engine {
         let me = self.clone();
         let (conv_s, run_s, plan_rel) = (conv.to_string(), run.to_string(), doc.rel.clone());
         tokio::spawn(async move {
-            me.run_loop(conv_s, run_s, plan_rel, step, chain, cancel)
+            me.run_loop(conv_s, run_s, plan_rel, step, chain, toolsets, cancel)
                 .await;
         });
         Ok(json!({"run": run, "conv": conv, "plan": doc.rel, "alias": alias, "trace": info.trace}))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_loop(
         self: Arc<Self>,
         conv: String,
@@ -692,6 +722,7 @@ impl Engine {
         plan_rel: String,
         step: String,
         chain: Vec<Resolved>,
+        toolsets: Option<Vec<String>>,
         cancel: CancellationToken,
     ) {
         let t0 = Instant::now();
@@ -705,6 +736,11 @@ impl Engine {
             },
             None => Toolbox::empty(),
         };
+        if let (Some(c), Some(sets)) = (&cfg, &toolsets) {
+            if let Ok(patterns) = c.tools.toolset_patterns(sets) {
+                toolbox.keep_only(&patterns);
+            }
+        }
         for p in toolbox.problems.clone() {
             let _ = self.append(
                 &conv,
@@ -1839,6 +1875,43 @@ impl Engine {
             finish(ok, &summary, extra);
             return (model_text, ok);
         }
+        if tool == USER_NOTIFY {
+            let message = one_line(args["message"].as_str().unwrap_or("").trim(), 1000);
+            if message.is_empty() {
+                finish(false, "no message", json!({}));
+                return ("Error: the message is empty.".into(), false);
+            }
+            let _ = self.append(conv, run, "notify", json!({"tc": tc, "message": message}));
+            self.emit(
+                conv,
+                run,
+                json!({"type": "notify", "conv": conv, "run": run, "tc": tc, "message": message}),
+            );
+            finish(true, "sent", json!({}));
+            return ("Sent to the user.".into(), true);
+        }
+        if tool == USER_ASK {
+            let question = one_line(args["question"].as_str().unwrap_or("").trim(), 1000);
+            if question.is_empty() {
+                finish(false, "no question", json!({}));
+                return ("Error: the question is empty.".into(), false);
+            }
+            let timeout = cfg
+                .map(|c| c.tools.approval_timeout())
+                .unwrap_or(std::time::Duration::from_secs(300));
+            let (answered, text) = self
+                .ask_user(conv, run, tc, &question, timeout, cancel)
+                .await;
+            if answered {
+                finish(true, "answered", json!({}));
+                return (format!("The user answered: {text}"), true);
+            }
+            finish(false, &text, json!({}));
+            return (
+                format!("The user did not answer ({text}). Do not ask again; go on with what you have, or say what you still need in your reply."),
+                false,
+            );
+        }
 
         let Some(session) = toolbox.session(server) else {
             finish(false, "server is not running", json!({}));
@@ -1957,6 +2030,100 @@ impl Engine {
             }
             _ => {}
         }
+    }
+
+    /// `user.ask`: a pending question in the same list as approvals (`kind: question`), keyed
+    /// by the call's tc_ id. A person answers it (`planloop answer tc_… text`, or `POST
+    /// /v1/approvals/{tc}/answer`) or declines it (`planloop deny tc_…`). Nobody answering in
+    /// time, or the run being cancelled, leaves it unanswered.
+    async fn ask_user(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        question: &str,
+        timeout: std::time::Duration,
+        cancel: &CancellationToken,
+    ) -> (bool, String) {
+        let (tx, rx) = oneshot::channel();
+        let view = json!({
+            "id": tc, "kind": "question", "tool": USER_ASK, "label": question, "question": question,
+            "conv": conv, "run": run, "created": now_ts(), "state": "pending",
+            "timeout_secs": timeout.as_secs(),
+        });
+        lock(&self.approvals).insert(
+            tc.to_string(),
+            Pending {
+                view: view.clone(),
+                tx,
+            },
+        );
+        let _ = self.append(
+            conv,
+            run,
+            "question.asked",
+            json!({"tc": tc, "question": question}),
+        );
+        self.emit(
+            conv,
+            run,
+            json!({"type": "approval", "conv": conv, "run": run, "approval": view}),
+        );
+        let (state, text) = tokio::select! {
+            r = rx => match r {
+                Ok((true, answer)) => ("answered", answer),
+                Ok((false, by)) => ("declined", by),
+                Err(_) => ("expired", "planloopd: the question was dropped".to_string()),
+            },
+            _ = tokio::time::sleep(timeout) => ("expired", format!("nobody answered within {}s", timeout.as_secs())),
+            _ = cancel.cancelled() => ("expired", "the run was cancelled".to_string()),
+        };
+        lock(&self.approvals).remove(tc);
+        let answer = redact_secrets(&text);
+        let mut ev = json!({"tc": tc, "state": state});
+        if state == "answered" {
+            ev["answer"] = json!(answer);
+        }
+        let _ = self.append(conv, run, "question.answered", ev);
+        let mut done = view;
+        done["state"] = json!(state);
+        self.emit(
+            conv,
+            run,
+            json!({"type": "approval", "conv": conv, "run": run, "approval": done}),
+        );
+        (state == "answered", answer)
+    }
+
+    /// `POST /v1/approvals/{id}/answer`: a person's answer to a pending `user.ask`.
+    pub async fn answer_question(&self, id: &str, text: &str) -> Result<Value, ApiError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(ApiError::new(400, "the answer is empty"));
+        }
+        if text.len() > MAX_MESSAGE {
+            return Err(ApiError::new(
+                413,
+                format!("the answer is over {MAX_MESSAGE} bytes"),
+            ));
+        }
+        let mut pending = lock(&self.approvals);
+        match pending.get(id) {
+            None => return Err(ApiError::new(404, format!("no pending question {id}"))),
+            Some(p) if p.view["kind"] != "question" => {
+                return Err(ApiError::new(
+                    409,
+                    format!("{id} is an approval, not a question: approve or deny it"),
+                ))
+            }
+            Some(_) => {}
+        }
+        let p = pending.remove(id).expect("checked above");
+        drop(pending);
+        let _ = p.tx.send((true, text.to_string()));
+        let mut v = p.view;
+        v["state"] = json!("answered");
+        Ok(v)
     }
 
     /// A tool marked `ask`: record a pending approval keyed by the call's tc_ id and wait for

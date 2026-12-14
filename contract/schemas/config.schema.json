@@ -26,7 +26,7 @@
       "properties": {
         "mcp_servers": {
           "type": "object",
-          "propertyNames": { "pattern": "^[A-Za-z0-9_-]{1,64}$", "not": { "const": "exeat" } },
+          "propertyNames": { "pattern": "^[A-Za-z0-9_-]{1,64}$", "not": { "enum": ["exeat", "user"] } },
           "additionalProperties": {
             "type": "object",
             "required": ["command", "trust"],
@@ -45,7 +45,17 @@
         },
         "max_steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "PROPOSED: model calls per run (default 25)." },
         "plan_steps": { "type": "boolean", "description": "PROPOSED: plan first, then work one checked step at a time (default true). Only runs with tools use it." },
-        "approval_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "PROPOSED: an unanswered ask is refused after this (default 300)." }
+        "approval_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "PROPOSED: an unanswered ask is refused after this (default 300)." },
+        "toolsets": {
+          "description": "Named sets of tools (server.tool or server.*). They add to, or replace, the built-in sets: files, web, exec, delegate, memory, ask, notify.",
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+          "additionalProperties": { "type": "array", "items": { "type": "string", "pattern": "^(\\*|[A-Za-z0-9_-]{1,64}\\.(\\*|[A-Za-z0-9_.-]{1,128}))$" } }
+        },
+        "default_toolsets": {
+          "description": "The toolsets a run gets when it names none. Empty or absent: every tool.",
+          "type": "array", "items": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" }, "uniqueItems": true
+        }
       }
     },
     "exeat": {
@@ -58,7 +68,18 @@
           "uniqueItems": true,
           "description": "Absolute project folders the model may hand to exeat.run. Empty by default."
         },
-        "max_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 }
+        "max_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+        "tools": {
+          "description": "The usual agent tools (exeat.read, write, edit, glob, grep, exec, web_fetch), each call run in an exeat sandbox by `exeat mcp`.",
+          "type": "object",
+          "required": ["project"],
+          "additionalProperties": false,
+          "properties": {
+            "project": { "type": "string", "pattern": "^/", "description": "Absolute host folder the tools work in. It is /work in the sandbox." },
+            "command": { "type": "string", "minLength": 1, "description": "The exeat command (default exeat on PATH)." },
+            "profile": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$", "description": "exeat policy profile for the sandbox (default tools)." }
+          }
+        }
       }
     }
   },
