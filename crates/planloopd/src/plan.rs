@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use planloop_contract::{
     parse_front_matter, parse_plan_steps, validate_front_matter, FrontMatterKind, PlanStep,
 };
+use serde_json::Value;
 use serde_yaml_ng::{Mapping, Value as Yaml};
 
 use crate::paths::Paths;
@@ -295,6 +296,182 @@ impl PlanDoc {
     }
 }
 
+/// Most items one `plan.update` call may write.
+pub const MAX_PLAN_ITEMS: usize = 50;
+/// Longest `plan.update` explanation accepted.
+pub const MAX_EXPLANATION: usize = 2000;
+
+/// The status of one `plan.update` item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemStatus {
+    Pending,
+    InProgress,
+    Done,
+}
+
+/// One item of the model's own checklist (`plan.update`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanItem {
+    pub text: String,
+    pub status: ItemStatus,
+}
+
+/// Check `plan.update` arguments exactly: `{"plan": [{"text", "status"}, …], "explanation"?}`
+/// and nothing else. A call that does not fit is refused with the reason; nothing is guessed.
+pub fn parse_update(args: &Value) -> Result<Vec<PlanItem>, String> {
+    let obj = args
+        .as_object()
+        .ok_or("the arguments must be a JSON object with a `plan` list")?;
+    if let Some(k) = obj.keys().find(|k| *k != "plan" && *k != "explanation") {
+        return Err(format!(
+            "unknown field `{}`; the fields are `plan` and `explanation`",
+            one_line(k, 40)
+        ));
+    }
+    if let Some(e) = obj.get("explanation") {
+        let e = e.as_str().ok_or("`explanation` must be a string")?;
+        if e.chars().count() > MAX_EXPLANATION {
+            return Err(format!(
+                "`explanation` is longer than {MAX_EXPLANATION} characters"
+            ));
+        }
+    }
+    let list = obj
+        .get("plan")
+        .ok_or("`plan` is required: the whole checklist")?
+        .as_array()
+        .ok_or("`plan` must be a list of items")?;
+    if list.is_empty() {
+        return Err("`plan` is empty; send the whole checklist".into());
+    }
+    if list.len() > MAX_PLAN_ITEMS {
+        return Err(format!(
+            "`plan` has {} items; at most {MAX_PLAN_ITEMS}",
+            list.len()
+        ));
+    }
+    let mut items = Vec::with_capacity(list.len());
+    for (i, v) in list.iter().enumerate() {
+        let n = i + 1;
+        let item = v
+            .as_object()
+            .ok_or_else(|| format!("item {n} must be an object with `text` and `status`"))?;
+        if let Some(k) = item.keys().find(|k| *k != "text" && *k != "status") {
+            return Err(format!(
+                "item {n} has an unknown field `{}`; the fields are `text` and `status`",
+                one_line(k, 40)
+            ));
+        }
+        let text = item
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("item {n} needs `text` as a string"))?
+            .trim();
+        if text.is_empty() {
+            return Err(format!("item {n} has empty `text`"));
+        }
+        if text.chars().any(char::is_control) {
+            return Err(format!("item {n}: `text` must be one line"));
+        }
+        if text.chars().count() > STEP_TEXT_MAX {
+            return Err(format!(
+                "item {n}: `text` is longer than {STEP_TEXT_MAX} characters"
+            ));
+        }
+        let status = match item.get("status").and_then(Value::as_str) {
+            Some("pending") => ItemStatus::Pending,
+            Some("in_progress") => ItemStatus::InProgress,
+            Some("done") => ItemStatus::Done,
+            _ => {
+                return Err(format!(
+                    "item {n} needs `status`: pending, in_progress or done"
+                ))
+            }
+        };
+        items.push(PlanItem {
+            text: text.to_string(),
+            status,
+        });
+    }
+    if items
+        .iter()
+        .filter(|i| i.status == ItemStatus::InProgress)
+        .count()
+        > 1
+    {
+        return Err("at most one item may be in_progress".into());
+    }
+    Ok(items)
+}
+
+impl PlanDoc {
+    /// Write the model's checklist under the step `parent` (the run's own step), replacing the
+    /// lines with the ids in `old` (what this run's earlier `plan.update` wrote). Lines a person
+    /// added stay. A done item is ticked; an in-progress one says so after its text. Returns
+    /// the new items' step ids. When `parent` is gone, the items go at the end.
+    pub fn set_checklist(
+        &mut self,
+        parent: &str,
+        old: &[String],
+        items: &[PlanItem],
+    ) -> Vec<String> {
+        let olds: Vec<String> = old.iter().map(|id| format!("<!-- step:{id} -->")).collect();
+        let mut lines: Vec<String> = self
+            .body
+            .lines()
+            .filter(|l| !olds.iter().any(|m| l.contains(m.as_str())))
+            .map(str::to_string)
+            .collect();
+        self.body = lines.join("\n") + "\n";
+        let marker = format!("<!-- step:{parent} -->");
+        let at = lines.iter().position(|l| l.contains(&marker));
+        let pad = match at {
+            Some(i) => lines[i].len() - lines[i].trim_start().len() + 2,
+            None => 0,
+        };
+        if at.is_none() {
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+        }
+        let mut next = self
+            .next_step_id()
+            .strip_prefix('s')
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(1);
+        let used: Vec<String> = self.steps().into_iter().filter_map(|s| s.id).collect();
+        let mut ids = Vec::with_capacity(items.len());
+        let mut added = Vec::with_capacity(items.len());
+        for item in items {
+            while used.contains(&format!("s{next}")) {
+                next = next.wrapping_add(1).max(1);
+            }
+            let id = format!("s{next}");
+            next = next.wrapping_add(1).max(1);
+            let text = step_text(&item.text, STEP_TEXT_MAX)
+                .replace("<!--", "&lt;!--")
+                .replace("-->", "--&gt;");
+            let (mark, note) = match item.status {
+                ItemStatus::Done => ("x", ""),
+                ItemStatus::InProgress => (" ", " (in progress)"),
+                ItemStatus::Pending => (" ", ""),
+            };
+            added.push(format!(
+                "{}- [{mark}] {text}{note} <!-- step:{id} -->",
+                " ".repeat(pad)
+            ));
+            ids.push(id);
+        }
+        let at = at.map(|i| i + 1).unwrap_or(lines.len());
+        lines.splice(at..at, added);
+        self.body = lines.join("\n") + "\n";
+        ids
+    }
+}
+
 /// Load, change, save; retry if a person saved the file between our read and our rename.
 pub fn update(paths: &Paths, rel: &str, f: impl Fn(&mut PlanDoc)) -> Result<PlanDoc, String> {
     for _ in 0..5 {
@@ -393,6 +570,113 @@ mod tests {
         let again =
             PlanDoc::create(&paths, "conv_01ABCE", "run_01ABCE", "Fix the billing test").unwrap();
         assert!(again.rel.ends_with("-fix-the-billing-test-2.md"));
+    }
+
+    #[test]
+    fn plan_update_arguments_are_checked_exactly() {
+        use serde_json::json;
+        let ok = parse_update(&json!({"plan": [
+            {"text": " Read the notes ", "status": "done"},
+            {"text": "Write out.txt", "status": "in_progress"},
+            {"text": "Reply", "status": "pending"}
+        ], "explanation": "first pass"}))
+        .unwrap();
+        assert_eq!(ok.len(), 3);
+        assert_eq!(ok[0].text, "Read the notes");
+        assert_eq!(ok[1].status, ItemStatus::InProgress);
+        let bad = |v: Value| parse_update(&v).unwrap_err();
+        assert!(bad(json!([])).contains("JSON object"));
+        assert!(bad(json!({})).contains("`plan` is required"));
+        assert!(bad(json!({"plan": "do it"})).contains("list"));
+        assert!(bad(json!({"plan": []})).contains("empty"));
+        assert!(bad(json!({"plan": ["Read the notes"]})).contains("item 1 must be an object"));
+        assert!(bad(json!({"plan": [{"text": "a"}]})).contains("`status`"));
+        assert!(bad(json!({"plan": [{"text": "a", "status": "completed"}]})).contains("`status`"));
+        assert!(bad(json!({"plan": [{"step": "a", "status": "done"}]}))
+            .contains("unknown field `step`"));
+        assert!(bad(json!({"plan": [{"text": "  ", "status": "done"}]})).contains("empty"));
+        assert!(bad(json!({"plan": [{"text": 3, "status": "done"}]})).contains("`text`"));
+        assert!(bad(json!({"plan": [{"text": "a\nb", "status": "done"}]})).contains("one line"));
+        assert!(
+            bad(json!({"plan": [{"text": "x".repeat(STEP_TEXT_MAX + 1), "status": "done"}]}))
+                .contains("longer")
+        );
+        assert!(
+            bad(json!({"plan": [{"text": "a", "status": "done"}], "todos": []}))
+                .contains("unknown field `todos`")
+        );
+        assert!(
+            bad(json!({"plan": [{"text": "a", "status": "done"}], "explanation": 1}))
+                .contains("explanation")
+        );
+        let two = json!({"plan": [
+            {"text": "a", "status": "in_progress"},
+            {"text": "b", "status": "in_progress"}
+        ]});
+        assert!(bad(two).contains("at most one"));
+        let many: Vec<Value> = (0..=MAX_PLAN_ITEMS)
+            .map(|i| json!({"text": format!("step {i}"), "status": "pending"}))
+            .collect();
+        assert!(bad(json!({ "plan": many })).contains("at most"));
+    }
+
+    #[test]
+    fn set_checklist_replaces_its_own_items_and_keeps_human_lines() {
+        let mut p = PlanDoc {
+            path: PathBuf::new(),
+            rel: String::new(),
+            front: Mapping::new(),
+            body: "# T\n\n- [x] earlier <!-- step:s1 -->\n- [ ] now <!-- step:s2 -->\n- [ ] a human step\n".into(),
+        };
+        let item = |t: &str, s| PlanItem {
+            text: t.into(),
+            status: s,
+        };
+        let ids = p.set_checklist(
+            "s2",
+            &[],
+            &[
+                item("Read <!-- x --> notes", ItemStatus::Done),
+                item("Write out.txt", ItemStatus::InProgress),
+            ],
+        );
+        assert_eq!(ids, ["s3", "s4"]);
+        assert_eq!(
+            p.body,
+            "# T\n\n- [x] earlier <!-- step:s1 -->\n- [ ] now <!-- step:s2 -->\n  - [x] Read &lt;!-- x --&gt; notes <!-- step:s3 -->\n  - [ ] Write out.txt (in progress) <!-- step:s4 -->\n- [ ] a human step\n"
+        );
+        // A person adds a sub-step by hand; the next update replaces only the model's items.
+        p.body = p.body.replace(
+            "(in progress) <!-- step:s4 -->\n",
+            "(in progress) <!-- step:s4 -->\n  - [ ] check with Sam\n",
+        );
+        let ids = p.set_checklist(
+            "s2",
+            &ids,
+            &[
+                item("Read notes", ItemStatus::Done),
+                item("Write out.txt", ItemStatus::Done),
+                item("Reply", ItemStatus::Pending),
+            ],
+        );
+        assert_eq!(ids, ["s3", "s4", "s5"]);
+        assert!(
+            p.body.contains("- [ ] now <!-- step:s2 -->\n  - [x] Read notes <!-- step:s3 -->\n  - [x] Write out.txt <!-- step:s4 -->\n  - [ ] Reply <!-- step:s5 -->\n  - [ ] check with Sam\n- [ ] a human step\n"),
+            "{}",
+            p.body
+        );
+        // The run's step was deleted by a person: the items go at the end, ids stay unique.
+        p.body = p.body.replace("- [ ] now <!-- step:s2 -->\n", "");
+        let ids = p.set_checklist("s2", &ids, &[item("Reply", ItemStatus::Pending)]);
+        assert_eq!(ids, ["s2"]);
+        assert!(
+            p.body
+                .ends_with("- [ ] a human step\n\n- [ ] Reply <!-- step:s2 -->\n"),
+            "{}",
+            p.body
+        );
+        let text = format!("---\nschema: 1\nid: plan_01ABCD\nstatus: active\nconv: conv_01ABCD\nowner: planloop\n---\n{}", p.body);
+        assert!(validate_front_matter(FrontMatterKind::Plan, &text).is_empty());
     }
 
     #[test]

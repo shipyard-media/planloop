@@ -18,6 +18,9 @@ pub const EXEAT_RUN: &str = "exeat.run";
 /// message that does not.
 pub const USER_ASK: &str = "user.ask";
 pub const USER_NOTIFY: &str = "user.notify";
+/// The plain loop's checklist tool: the model's own plan, saved to the plan file. planloopd
+/// handles it itself; it only writes the plan file and never runs anything.
+pub const PLAN_UPDATE: &str = "plan.update";
 /// exeat refuses longer tasks (`docs/API.md`, `POST /v1/sessions`).
 pub const MAX_TASK_BYTES: usize = 8 * 1024;
 pub const EXEAT_AGENTS: &[&str] = &["claude", "codex", "grok", "ollama"];
@@ -143,6 +146,13 @@ impl Toolbox {
                 tb.read_only.insert(dotted.into(), true);
             }
         }
+        // The plain loop offers the model a checklist of its own. The enforced plan loop
+        // (tools.plan_steps) has its own plan tools and does not get this one.
+        if has_tools && !cfg.tools.plan_steps() && cfg.tools.policy(PLAN_UPDATE) != Policy::Deny {
+            tb.specs.push(plan_update_spec());
+            tb.names
+                .insert(function_name(PLAN_UPDATE), PLAN_UPDATE.into());
+        }
         tb
     }
 
@@ -246,6 +256,36 @@ fn notify_spec() -> Value {
             "type": "object",
             "properties": {"message": {"type": "string", "description": "The message, one or two sentences."}},
             "required": ["message"],
+            "additionalProperties": false
+        }
+    }})
+}
+
+fn plan_update_spec() -> Value {
+    use crate::plan::{MAX_PLAN_ITEMS, STEP_TEXT_MAX};
+    json!({"type": "function", "function": {
+        "name": function_name(PLAN_UPDATE),
+        "description": "Write your checklist for this task to the plan file, where the user can read and edit it. Send the whole list every time, each item with its status; at most one item is in_progress. Use it for work with several steps; it changes nothing else.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "plan": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_PLAN_ITEMS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string", "maxLength": STEP_TEXT_MAX, "description": "One step, one line."},
+                            "status": {"type": "string", "enum": ["pending", "in_progress", "done"]}
+                        },
+                        "required": ["text", "status"],
+                        "additionalProperties": false
+                    }
+                },
+                "explanation": {"type": "string", "description": "Optional: why the plan changed."}
+            },
+            "required": ["plan"],
             "additionalProperties": false
         }
     }})

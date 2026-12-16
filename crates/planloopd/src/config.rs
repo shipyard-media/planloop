@@ -78,6 +78,7 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ("memory", &["musterbook.*"][..]),
         ("ask", &["user.ask"][..]),
         ("notify", &["user.notify"][..]),
+        ("plan", &["plan.update"][..]),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
@@ -127,7 +128,9 @@ pub struct Tools {
     pub max_steps: Option<u32>,
     #[serde(default)]
     pub approval_timeout_secs: Option<u64>,
-    /// Plan first, then work one checked step at a time (default true). Only runs with tools.
+    /// The enforced plan loop: plan first, then work one checked step at a time (SPEC §5.2).
+    /// Default false: the plain tool loop, where the model may keep its own checklist with
+    /// `plan.update`. Only runs with tools use it.
     #[serde(default)]
     pub plan_steps: Option<bool>,
     /// Named sets of tools (`server.tool` or `server.*`), added to or replacing the built-in
@@ -176,7 +179,7 @@ impl Tools {
         Ok(out)
     }
     pub fn plan_steps(&self) -> bool {
-        self.plan_steps.unwrap_or(true)
+        self.plan_steps.unwrap_or(false)
     }
     pub fn max_steps(&self) -> u32 {
         self.max_steps.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 200)

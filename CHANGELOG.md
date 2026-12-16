@@ -21,8 +21,26 @@ added when it is tagged.
 - Tool sets: `tools.toolsets`, `tools.default_toolsets`, and `planloop chat --toolsets` (or
   `"toolsets"` in the message body) pick which tools a run is offered. Built in: files, web,
   exec, delegate, memory, ask, notify.
+- `plan.update`: in the plain tool loop the model may keep its own checklist, Codex
+  `update_plan` / TodoWrite style (`{plan: [{text, status: pending|in_progress|done}],
+  explanation?}`). planloopd writes the whole list atomically into the plan file as sub-steps of
+  the run's step, so you can read and edit it, and answers with a short note. It only writes the
+  plan file and never runs anything. A call that does not fit exactly (an unknown field, an
+  empty list, a bad status, multi-line text, two items in progress, …) is refused with a tool
+  error and changes nothing. It is offered only to runs that have other tools, and is in the new
+  built-in tool set `plan`.
 
 ### Changed
+
+- **The plain tool loop is the default** (`tools.plan_steps` now defaults to `false`). The model
+  gets your message and its tools, calls tools, and the run ends when it replies without a tool
+  call. There is no planning call and no per-step evidence check. The enforced plan loop is
+  unchanged and still available with `tools.plan_steps: true`.
+- In the plain loop the system prompt no longer carries the plan's text, so it and the tool list
+  stay byte-identical for the whole run and a prompt cache keeps working. The plan is sent in
+  front of your request, inside the same user message; if the file changes on disk during the run (your edit, not
+  the model's own `plan.update`), the current text is appended as a new message. Earlier
+  messages are never rewritten.
 
 - At the end of a run, planloopd closes each MCP server's stdin and gives it 5 seconds to exit
   before killing it, so a server can clean up (`exeat mcp` stops its sandbox).
@@ -31,6 +49,13 @@ added when it is tagged.
 
 ### Fixed
 
+- No request sends two messages in a row with the same role, which chat templates that require
+  roles to alternate (Mistral on vLLM, `llama.cpp --jinja`) reject with a 400. The plain loop
+  puts the plan in the request's own user message; a person's plan edit or history left by an
+  earlier run that would put two user messages in a row gets an assistant message
+  [planloop] Continue. between them; in the enforced plan loop the step status stays a user message, joined onto
+  the request or nudge before it when that is a user message. Every request ends with a user
+  or tool message.
 - Found in real-model runs (llama3.2 through Ollama, with a real file tool server):
   - A model that keeps asking for the same failed call is refused each time, as before, and now
     the run stops after four refusals in a row instead of using up every model call
