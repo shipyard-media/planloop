@@ -853,6 +853,8 @@ impl Engine {
         // Plain loop: the plan as it was when the run started, sent just before the request on
         // every call of the run (a fixed part of the prompt).
         let mut plan_intro: Option<Value> = None;
+        // Enforced mode: the request with the first step status joined onto it, once that happened.
+        let mut status_in_request: Option<String> = None;
         let know_ro = toolbox.knows_read_only();
         let mut run_steps: Vec<(String, String)> = Vec::new(); // (step id, text), this run's
         let mut cur_id: Option<String> = None;
@@ -1016,12 +1018,36 @@ impl Engine {
                     turn.push(edit);
                 }
             }
+            if turn.is_empty() {
+                if let Some(saved) = &status_in_request {
+                    let last = messages.len() - 1;
+                    messages[last]["content"] = json!(saved.clone());
+                }
+            }
             messages.extend(turn.iter().cloned());
             if let Some(st) = &status {
-                // Sent as an assistant message: after the request or a nudge (user) or a tool
-                // result, roles still alternate, and the status stays the last message, which
-                // may change from call to call, so earlier messages never change.
-                messages.push(json!({"role": "assistant", "content": st}));
+                // Enforced mode: the step status stays a user message, and the request always
+                // ends with it. After a tool result it is its own user message. When the
+                // message before it is a user message (the request, or a nudge), it is joined
+                // onto that message, as the plan is joined onto the request, so no two user
+                // messages are in a row. A join onto the request is kept for the rest of the
+                // run, and a join onto a message in the turn is kept in the turn, so later
+                // calls repeat the same bytes. The status only changes while it is the last
+                // message, so earlier messages stay the same from call to call.
+                if messages.last().is_some_and(|m| m["role"] == "user") {
+                    let last = messages.len() - 1;
+                    let prev = text_of(&messages[last]);
+                    let joined = format!("{prev}\n\n{st}");
+                    messages[last]["content"] = json!(joined.clone());
+                    if turn.is_empty() {
+                        status_in_request = Some(joined);
+                    } else if turn.last().is_some_and(|m| m["role"] == "user") {
+                        let k = turn.len() - 1;
+                        turn[k]["content"] = json!(joined);
+                    }
+                } else {
+                    messages.push(json!({"role": "user", "content": st}));
+                }
             }
 
             let out = match self

@@ -1250,7 +1250,8 @@ async fn plan_loop_plans_first_checks_before_ticking_and_nudges() {
         fns.contains(&"plan__done") && fns.contains(&"fs__read"),
         "{fns:?}"
     );
-    let nudge = before_last_msg_at(&reqs[2], 2);
+    // The nudge is a user message; the step status is joined onto it, so it is the last message.
+    let nudge = before_last_msg_at(&reqs[2], 1);
     assert_eq!(nudge["role"], "user");
     assert!(
         nudge["content"]
@@ -1352,7 +1353,7 @@ async fn a_reply_cannot_skip_an_unproven_write_and_the_final_step_needs_no_tool(
     assert_eq!(r.content, "Wrote it. ANSWER: 3");
     let reqs = model.requests();
     assert_eq!(reqs.len(), 5);
-    let nudge = before_last_msg_at(&reqs[3], 2)["content"]
+    let nudge = before_last_msg_at(&reqs[3], 1)["content"]
         .as_str()
         .unwrap()
         .to_string();
@@ -6096,6 +6097,20 @@ fn assert_roles_alternate(label: &str, reqs: &[Value]) {
                 "{label} call {i}: two {a} messages in a row: {ms:#?}"
             );
         }
+        // A request ends with a user message or a tool result. A trailing assistant message
+        // is taken as a prefill (Anthropic, llama.cpp --jinja), and the [planloop] Continue.
+        // filler is an assistant message, so it can never be last either.
+        let last = ms.last().unwrap();
+        let role = last["role"].as_str().unwrap();
+        assert!(
+            role == "user" || role == "tool",
+            "{label} call {i}: ends with {role}: {ms:#?}"
+        );
+        assert_ne!(
+            last["content"].as_str().unwrap_or(""),
+            "[planloop] Continue.",
+            "{label} call {i}: ends with the filler"
+        );
     }
 }
 
@@ -6276,7 +6291,7 @@ async fn enforced_plan_mode_never_sends_two_messages_of_the_same_role_in_a_row()
     let reqs = model.requests();
     assert!(reqs.len() >= 6, "{}", reqs.len());
     assert_roles_alternate("enforced", &reqs);
-    // The step status is still the last message, and still says which step is current.
+    // The step status still says which step is current.
     assert!(last_of(&reqs[1]).contains("Current step 1: Read the notes"));
     // A nudge is followed by the status, with no two user messages in a row.
     assert!(

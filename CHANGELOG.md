@@ -53,8 +53,9 @@ added when it is tagged.
   roles to alternate (Mistral on vLLM, `llama.cpp --jinja`) reject with a 400. The plain loop
   puts the plan in the request's own user message; a person's plan edit or history left by an
   earlier run that would put two user messages in a row gets an assistant message
-  [planloop] Continue. between them; in the enforced plan loop the step status is sent as an
-  assistant message.
+  [planloop] Continue. between them; in the enforced plan loop the step status stays a user message, joined onto
+  the request or nudge before it when that is a user message. Every request ends with a user
+  or tool message.
 - Found in real-model runs (llama3.2 through Ollama, with a real file tool server):
   - A model that keeps asking for the same failed call is refused each time, as before, and now
     the run stops after four refusals in a row instead of using up every model call
