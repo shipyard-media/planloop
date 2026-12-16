@@ -344,10 +344,12 @@ async fn chat_roundtrip_writes_valid_trace_plan_summary_and_index() {
             && plan_msg.contains("- [ ] Fix the failing billing test <!-- step:s1 -->"),
         "{plan_msg}"
     );
-    assert_eq!(
-        reqs[0].1["messages"][2]["content"],
-        "Fix the failing billing test"
+    // The plan is in front of the request, inside the same user message.
+    assert!(
+        plan_msg.ends_with("\n\nFix the failing billing test"),
+        "{plan_msg}"
     );
+    assert_eq!(reqs[0].1["messages"].as_array().unwrap().len(), 2);
 
     // run and conversation views
     let c = d.client();
@@ -401,10 +403,14 @@ async fn second_message_sees_history_and_human_plan_edits() {
         "plan re-read before the model call"
     );
     let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
-    assert_eq!(roles, ["system", "user", "assistant", "user", "user"]);
+    assert_eq!(roles, ["system", "user", "assistant", "user"]);
     assert_eq!(msgs[1]["content"], "Plan the release");
     assert_eq!(msgs[2]["content"], "Hello there.");
-    assert_eq!(msgs[4]["content"], "What next?");
+    let last = msgs[3]["content"].as_str().unwrap();
+    assert!(
+        last.starts_with("[planloop] The plan file") && last.ends_with("\n\nWhat next?"),
+        "{last}"
+    );
     // Same system prompt as the first run: the edit did not change it.
     assert_eq!(msgs[0], mock.requests()[0].1["messages"][0]);
 

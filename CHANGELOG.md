@@ -37,8 +37,8 @@ added when it is tagged.
   call. There is no planning call and no per-step evidence check. The enforced plan loop is
   unchanged and still available with `tools.plan_steps: true`.
 - In the plain loop the system prompt no longer carries the plan's text, so it and the tool list
-  stay byte-identical for the whole run and a prompt cache keeps working. The plan is sent as a
-  message just before your request; if the file changes on disk during the run (your edit, not
+  stay byte-identical for the whole run and a prompt cache keeps working. The plan is sent in
+  front of your request, inside the same user message; if the file changes on disk during the run (your edit, not
   the model's own `plan.update`), the current text is appended as a new message. Earlier
   messages are never rewritten.
 
@@ -49,6 +49,12 @@ added when it is tagged.
 
 ### Fixed
 
+- No request sends two messages in a row with the same role, which chat templates that require
+  roles to alternate (Mistral on vLLM, `llama.cpp --jinja`) reject with a 400. The plain loop
+  puts the plan in the request's own user message; a person's plan edit or history left by an
+  earlier run that would put two user messages in a row gets an assistant message
+  [planloop] Continue. between them; in the enforced plan loop the step status is sent as an
+  assistant message.
 - Found in real-model runs (llama3.2 through Ollama, with a real file tool server):
   - A model that keeps asking for the same failed call is refused each time, as before, and now
     the run stops after four refusals in a row instead of using up every model call

@@ -6078,3 +6078,217 @@ async fn plain_loop_keeps_the_prompt_prefix_fixed_and_appends_plan_edits() {
             .contains("plan file changed on disk")));
     d.stop().await;
 }
+
+/// Chat templates that require alternating roles reject two messages in a row with the same
+/// role, except that parallel tool results follow each other.
+fn assert_roles_alternate(label: &str, reqs: &[Value]) {
+    assert!(!reqs.is_empty(), "{label}: no model request");
+    for (i, q) in reqs.iter().enumerate() {
+        let ms = q["messages"].as_array().unwrap();
+        assert_eq!(ms[0]["role"], "system", "{label} call {i}");
+        for w in ms[1..].windows(2) {
+            let (a, b) = (
+                w[0]["role"].as_str().unwrap(),
+                w[1]["role"].as_str().unwrap(),
+            );
+            assert!(
+                a != b || a == "tool",
+                "{label} call {i}: two {a} messages in a row: {ms:#?}"
+            );
+        }
+    }
+}
+
+fn roles_of(q: &Value) -> Vec<String> {
+    q["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_path_with_a_plan_never_sends_two_user_messages_in_a_row() {
+    // With tools: a tool call, the reply, then a second request in the same conversation.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    musterbook_config(&root, &model, "");
+    model.push(call("musterbook__memory__search", json!({"query": "surf"})));
+    model.push(Turn::Text("Goldenwest."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "where do I surf?", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    model.push(Turn::Text("At 6 AM."));
+    let c = d.client();
+    let conv = r.conv.clone();
+    let r2 = blocking(move || c.chat(Some(&conv), None, "what time?", |_| {}).unwrap()).await;
+    assert_eq!(r2.state, "success", "{:?}", r2.error);
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_roles_alternate("default with tools", &reqs);
+    // The plan is in front of the request, in the request's own user message.
+    assert_eq!(roles_of(&reqs[0]), ["system", "user"]);
+    let first = reqs[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        first.starts_with("[planloop] The plan file plans/")
+            && first.ends_with("\n\nwhere do I surf?"),
+        "{first}"
+    );
+    assert_eq!(roles_of(&reqs[2]), ["system", "user", "assistant", "user"]);
+    let third = reqs[2]["messages"][3]["content"].as_str().unwrap();
+    assert!(
+        third.contains("[planloop] The plan file plans/") && third.ends_with("\n\nwhat time?"),
+        "{third}"
+    );
+    // The system prompt and tools are the same bytes on every call.
+    for q in &reqs[1..] {
+        assert_eq!(q["messages"][0], reqs[0]["messages"][0]);
+        assert_eq!(q["tools"], reqs[0]["tools"]);
+    }
+    d.stop().await;
+
+    // No tools configured: the plan is still sent, in the same single user message.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, "");
+    model.push(Turn::Text("Soft rain falls."));
+    model.push(Turn::Text("Again."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || {
+        c.chat(None, None, "Write a haiku about rain", |_| {})
+            .unwrap()
+    })
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let c = d.client();
+    let conv = r.conv.clone();
+    let r2 = blocking(move || c.chat(Some(&conv), None, "another", |_| {}).unwrap()).await;
+    assert_eq!(r2.state, "success", "{:?}", r2.error);
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_roles_alternate("default without tools", &reqs);
+    for (i, q) in reqs.iter().enumerate() {
+        assert!(q.get("tools").is_none(), "call {i}");
+        assert_eq!(q["messages"][0], reqs[0]["messages"][0], "call {i}");
+    }
+    let first = reqs[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        first.starts_with("[planloop] The plan file plans/")
+            && first.ends_with("\n\nWrite a haiku about rain"),
+        "{first}"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_plan_edit_never_makes_two_user_messages_in_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    musterbook_config(&root, &model, "");
+    model.push(call(
+        "plan__update",
+        json!({"plan": [{"text": "Ask which beach", "status": "in_progress"}]}),
+    ));
+    model.push(call("user__ask", json!({"question": "Which beach?"})));
+    model.push(call("musterbook__memory__search", json!({"query": "wax"})));
+    model.push(Turn::Text("Goldenwest; bring wax."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let edit_root = root.clone();
+    let person = std::thread::spawn(move || {
+        let id = loop {
+            let v = c.call("GET", "/v1/approvals", None).unwrap();
+            if let Some(id) = v["approvals"]
+                .as_array()
+                .and_then(|a| a.iter().find(|p| p["kind"] == "question"))
+                .and_then(|p| p["id"].as_str().map(str::to_string))
+            {
+                break id;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let p = plan_path(&edit_root);
+        let text = std::fs::read_to_string(&p).unwrap() + "- [ ] Also bring wax\n";
+        std::fs::write(&p, text).unwrap();
+        c.call(
+            "POST",
+            &format!("/v1/approvals/{id}/answer"),
+            Some(&json!({"text": "Goldenwest"})),
+        )
+        .unwrap();
+    });
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "plan my surf", |_| {}).unwrap()).await;
+    person.join().unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 4);
+    assert_roles_alternate("plan edit", &reqs);
+    // The edit reached the model.
+    let sent: String = reqs[2]["messages"].to_string();
+    assert!(
+        sent.contains("changed on disk") && sent.contains("Also bring wax"),
+        "{sent}"
+    );
+    for q in &reqs[1..] {
+        assert_eq!(q["messages"][0], reqs[0]["messages"][0]);
+        assert_eq!(q["tools"], reqs[0]["tools"]);
+    }
+    // Each call starts with the messages of the call before.
+    for i in 1..reqs.len() {
+        let (before, now) = (
+            reqs[i - 1]["messages"].as_array().unwrap(),
+            reqs[i]["messages"].as_array().unwrap(),
+        );
+        assert_eq!(now[..before.len()], before[..], "call {i}");
+    }
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enforced_plan_mode_never_sends_two_messages_of_the_same_role_in_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &plan_mcp(&root));
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(
+        "1. Read the notes\n2. Write out.txt with the count",
+    ));
+    model.push(Turn::Text("I will read the notes now.")); // nudged
+    model.push(call("fs__read", json!({})));
+    model.push(Turn::Text("The notes list 3 items."));
+    model.push(call("plan__done", json!({"checked": "wrote it"}))); // refused
+    model.push(call("fs__write", json!({"path": "out.txt", "text": "3"})));
+    model.push(call("plan__done", json!({"checked": "wrote out.txt"})));
+    model.push(Turn::Text("Wrote out.txt: 3 items."));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "count the notes into out.txt", |_| {}))
+        .await
+        .unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let reqs = model.requests();
+    assert!(reqs.len() >= 6, "{}", reqs.len());
+    assert_roles_alternate("enforced", &reqs);
+    // The step status is still the last message, and still says which step is current.
+    assert!(last_of(&reqs[1]).contains("Current step 1: Read the notes"));
+    // A nudge is followed by the status, with no two user messages in a row.
+    assert!(
+        reqs[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("did not call a tool")),
+        "the nudge was sent"
+    );
+    d.stop().await;
+}

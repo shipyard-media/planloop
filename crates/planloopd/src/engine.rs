@@ -88,6 +88,46 @@ fn plan_message(rel: &str, body: &str, changed: bool) -> String {
     )
 }
 
+/// The plan text followed by the request, as one user message.
+fn with_plan_in_front(plan: &Value, request: &Value) -> Value {
+    if request["role"] != "user" {
+        return request.clone();
+    }
+    let mut m = request.clone();
+    m["content"] = json!(join_user_text(plan, request));
+    m
+}
+
+fn text_of(m: &Value) -> String {
+    m["content"].as_str().unwrap_or("").to_string()
+}
+
+fn join_user_text(first: &Value, second: &Value) -> String {
+    format!("{}\n\n{}", text_of(first), text_of(second))
+}
+
+/// A short assistant message put between two user messages in a row, so chat templates that
+/// require roles to alternate (Mistral on vLLM, llama.cpp --jinja) accept the request.
+const ROLE_SEPARATOR: &str = "[planloop] Continue.";
+
+fn separator() -> Value {
+    json!({"role": "assistant", "content": ROLE_SEPARATOR})
+}
+
+/// Puts a separator between any two user messages in a row. Deterministic: the same list
+/// always gets the separators in the same places.
+fn separate_adjacent_user_messages(messages: &mut Vec<Value>) {
+    let mut i = 1;
+    while i < messages.len() {
+        if messages[i]["role"] == "user" && messages[i - 1]["role"] == "user" {
+            messages.insert(i, separator());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// A host-tool call waiting for a person. Keyed by its tc_ id.
 struct Pending {
     view: Value,
@@ -893,6 +933,7 @@ impl Engine {
                 work = evidence::StepWork::starting_at(boundary);
                 work.no_tools = no_tools;
             }
+            let mut plan_edit: Option<Value> = None;
             let stepping = use_steps && !checklist.is_empty();
             let mut status: Option<String> = None;
             let (system, tools) = if !use_steps {
@@ -918,7 +959,9 @@ impl Engine {
                             "message",
                             json!({"role": "system", "content": "The plan file changed on disk during the run; the model was sent its current text."}),
                         );
-                        turn.push(json!({"role": "user", "content": plan_message(&plan_rel, &body, true)}));
+                        plan_edit = Some(
+                            json!({"role": "user", "content": plan_message(&plan_rel, &body, true)}),
+                        );
                     }
                     Some(_) => {}
                 }
@@ -947,18 +990,38 @@ impl Engine {
             let mut messages = vec![json!({"role": "system", "content": system})];
             let recent = &history[skip..];
             match (&plan_intro, recent.split_last()) {
-                // The plan goes just before the request it was written for.
+                // The plan goes in front of the request it was written for, inside the
+                // request's own user message: two user messages in a row are rejected by
+                // chat templates that require roles to alternate.
                 (Some(p), Some((request, earlier))) => {
                     messages.extend(earlier.iter().cloned());
-                    messages.push(p.clone());
-                    messages.push(request.clone());
+                    messages.push(with_plan_in_front(p, request));
                 }
                 (Some(p), None) => messages.push(p.clone()),
                 (None, _) => messages.extend(recent.iter().cloned()),
             }
+            // Earlier runs can leave two user messages in a row in the history (a run that
+            // ended without a reply). The separators go into this copy only, the same way on
+            // every call.
+            separate_adjacent_user_messages(&mut messages);
+            if !use_steps {
+                // A person's plan edit is a user message. When it would follow another user
+                // message (the request, with no tool call yet), it goes after a separator.
+                // Both are kept in the turn, in this order, so later calls repeat them unchanged.
+                if let Some(edit) = plan_edit.take() {
+                    let prev = turn.last().unwrap_or(&messages[messages.len() - 1]);
+                    if prev["role"] == "user" {
+                        turn.push(separator());
+                    }
+                    turn.push(edit);
+                }
+            }
             messages.extend(turn.iter().cloned());
             if let Some(st) = &status {
-                messages.push(json!({"role": "user", "content": st}));
+                // Sent as an assistant message: after the request or a nudge (user) or a tool
+                // result, roles still alternate, and the status stays the last message, which
+                // may change from call to call, so earlier messages never change.
+                messages.push(json!({"role": "assistant", "content": st}));
             }
 
             let out = match self
