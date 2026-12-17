@@ -238,27 +238,50 @@ Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, appro
 
 The native apps (Kip on Mac, iPhone and iPad) talk to the same API over the network. planloopd
 serves it on one address you name, next to the socket, and only for requests that carry its
-token:
+token. The usual way is to keep that address on this Mac and let Tailscale put HTTPS in front of
+it, so the apps reach `https://<machine>.<tailnet>.ts.net` with a real certificate:
 
-```sh
-PLANLOOP_LISTEN=100.101.102.103:7420 planloopd           # this Mac's Tailscale address and a port
-PLANLOOP_LISTEN=100.101.102.103:7420 planloopd --pair    # prints the address and a kip:// pairing link
-```
+1. In the Tailscale admin console, on the DNS page, turn on MagicDNS and HTTPS Certificates
+   (both work on the free Personal plan).
+2. Serve planloopd on this Mac only, and put Tailscale in front of it:
+
+   ```sh
+   tailscale serve --bg 7878                    # https://<machine>.<tailnet>.ts.net -> http://127.0.0.1:7878, kept across restarts
+   PLANLOOP_LISTEN=127.0.0.1:7878 planloopd
+   ```
+
+3. Print the pairing link and open it on the device that runs Kip:
+
+   ```sh
+   PLANLOOP_LISTEN=127.0.0.1:7878 PLANLOOP_PUBLIC_URL=https://studio.tail1234.ts.net planloopd --pair
+   ```
+
+`tailscale serve status` shows the https address, and `tailscale serve reset` stops serving.
 
 - Off unless `PLANLOOP_LISTEN` is set. It takes an IP address, not a name.
-- The listener is plain HTTP, so it refuses addresses the internet can reach and refuses
-  `0.0.0.0`/`::`. Allowed: loopback, private (`10/8`, `172.16/12`, `192.168/16`), Tailscale's
-  `100.64/10` and IPv6 unique local (`fc00::/7`). Tailscale encrypts the link, which makes it the
-  way to reach the agent away from home.
-- Every request needs `Authorization: Bearer <token>`; without it the answer is `401`. The
-  token is made on first use and kept in `remote-token` (0600) next to the socket. Anyone with the
-  token can do what the socket allows, approvals included. Delete the file and restart planloopd
-  to revoke every paired device.
+- Every request needs `Authorization: Bearer <token>`, including requests that `tailscale serve`
+  forwards from `127.0.0.1`; without it the answer is `401`. The token is made on first use and
+  kept in `remote-token` (0600) next to the socket. Anyone with the token can do what the socket
+  allows, approvals included. Delete the file and restart planloopd to revoke every paired device.
+- `PLANLOOP_PUBLIC_URL` is the https address a proxy in front answers on, with no path. `--pair`
+  links to it instead of the bound address. It needs `PLANLOOP_LISTEN`.
 - `--pair` prints a `kip://pair?url=…&token=…` link. Open it on the device that runs Kip, or
   paste it into Kip's Agent settings.
+- Event streams (`/v1/events`) work through `tailscale serve`; planloopd sends a keepalive every
+  15 seconds.
+- With HTTPS Certificates on, the machine's name and your tailnet's name are published in the
+  public Certificate Transparency logs. Pick a machine name you don't mind being public.
+
+Without `tailscale serve`, planloopd can listen on the Tailscale or home network address itself.
+That listener is plain HTTP, so it refuses addresses the internet can reach and refuses
+`0.0.0.0`/`::`. Allowed: loopback, private (`10/8`, `172.16/12`, `192.168/16`), Tailscale's
+`100.64/10` and IPv6 unique local (`fc00::/7`). Apple's App Transport Security blocks plain HTTP
+to an IP address by default on iOS 17 and macOS 14, so an app has to list those addresses as
+exceptions to use it; the https address above needs none.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" http://100.101.102.103:7420/v1/health
+PLANLOOP_LISTEN=100.101.102.103:7878 planloopd --pair    # this Mac's Tailscale address and a port
+curl -H "Authorization: Bearer $TOKEN" https://studio.tail1234.ts.net/v1/health
 ```
 
 ## Files
