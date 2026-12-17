@@ -22,7 +22,7 @@ async fn main() {
             // What a phone needs to connect: the address and a kip:// link with the token.
             match Remote::from_env(&paths) {
                 Ok(Some(r)) => {
-                    println!("address {}", Remote::base_url(r.addr));
+                    println!("address {}", r.url(r.addr));
                     println!("link    {}", r.pair_link(r.addr));
                     println!("Open the link on the device running Kip, or paste it into Kip's Agent settings.");
                     println!(
@@ -31,7 +31,7 @@ async fn main() {
                     );
                 }
                 Ok(None) => {
-                    eprintln!("planloopd: set PLANLOOP_LISTEN to this computer's Tailscale or private address and a port, e.g. PLANLOOP_LISTEN=100.101.102.103:7420 planloopd --pair");
+                    eprintln!("planloopd: set PLANLOOP_LISTEN, e.g. PLANLOOP_LISTEN=127.0.0.1:7878 PLANLOOP_PUBLIC_URL=https://<machine>.<tailnet>.ts.net planloopd --pair behind `tailscale serve --bg 7878`, or PLANLOOP_LISTEN=<this computer's Tailscale address>:7878 planloopd --pair");
                     std::process::exit(2);
                 }
                 Err(e) => {
@@ -51,7 +51,7 @@ async fn main() {
         }
         None => {}
         Some(other) => {
-            eprintln!("planloopd: unknown argument {other}\nusage: planloopd [--print-paths | --pair | --version]\nenv: PLANLOOP_HOME (default ~/Planloop), PLANLOOP_SOCKET, PLANLOOP_CACHE, PLANLOOP_LISTEN");
+            eprintln!("planloopd: unknown argument {other}\nusage: planloopd [--print-paths | --pair | --version]\nenv: PLANLOOP_HOME (default ~/Planloop), PLANLOOP_SOCKET, PLANLOOP_CACHE, PLANLOOP_LISTEN, PLANLOOP_PUBLIC_URL");
             std::process::exit(2);
         }
     }
@@ -67,10 +67,15 @@ async fn main() {
     let remote = match Remote::from_env(&paths) {
         Ok(None) => None,
         Ok(Some(r)) => match tokio::net::TcpListener::bind(r.addr).await {
-            Ok(listener) => Some(RemoteListener {
-                listener,
-                token: r.token,
-            }),
+            Ok(listener) => {
+                if let Some(u) = &r.public_url {
+                    eprintln!("planloopd: devices connect at {u}");
+                }
+                Some(RemoteListener {
+                    listener,
+                    token: r.token,
+                })
+            }
             Err(e) => {
                 eprintln!("planloopd: bind {}: {e}", r.addr);
                 std::process::exit(1);

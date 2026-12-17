@@ -15,6 +15,9 @@ added when it is tagged.
   `remote-token` (0600) next to the socket. It refuses addresses the internet can reach and the
   unspecified address, since it is plain HTTP: loopback, private, Tailscale (`100.64/10`) and
   IPv6 unique local only. `planloopd --pair` prints the address and a `kip://pair` link.
+- `PLANLOOP_PUBLIC_URL` names the https address that `tailscale serve` (or another proxy)
+  answers on, and `planloopd --pair` links to it. The README's phone setup now uses
+  `tailscale serve` with planloopd on `127.0.0.1`, so the apps connect over HTTPS.
 - `GET /v1/conversations/{id}/messages` returns what you and the agent said in a conversation,
   read from its trace, and the running run if there is one. Health lists the `history`
   capability.

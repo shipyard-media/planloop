@@ -11,6 +11,11 @@
 //! and unique local IPv6 (fc00::/7, Tailscale's fd7a:115c:a1e0::/48 included) addresses are
 //! allowed, and never the unspecified address (0.0.0.0 or ::). Over Tailscale the link itself
 //! is encrypted; on a home network, the token is what stands between the agent and the LAN.
+//!
+//! The usual setup puts `tailscale serve` in front: planloopd listens on `127.0.0.1:<port>`,
+//! Tailscale answers `https://<machine>.<tailnet>.ts.net` with a real certificate and passes
+//! requests to it, and `PLANLOOP_PUBLIC_URL` names that https address so `--pair` links to it.
+//! The bearer token is still checked on every request, whoever forwarded it.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -37,6 +42,9 @@ const TOKEN_BYTES: usize = 32;
 pub struct Remote {
     pub addr: SocketAddr,
     pub token: String,
+    /// `PLANLOOP_PUBLIC_URL`: the https address a proxy in front answers on (`tailscale
+    /// serve`). The pairing link uses it instead of the bound address.
+    pub public_url: Option<String>,
 }
 
 impl std::fmt::Debug for Remote {
@@ -44,15 +52,27 @@ impl std::fmt::Debug for Remote {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Remote")
             .field("addr", &self.addr)
+            .field("public_url", &self.public_url)
             .finish_non_exhaustive()
     }
 }
 
 impl Remote {
     /// `PLANLOOP_LISTEN` from the environment: `None` when it is unset or empty.
+    /// `PLANLOOP_PUBLIC_URL` is read with it.
     pub fn from_env(paths: &Paths) -> Result<Option<Remote>, String> {
+        let public = std::env::var("PLANLOOP_PUBLIC_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         match std::env::var("PLANLOOP_LISTEN") {
-            Ok(v) if !v.trim().is_empty() => Remote::new(v.trim(), paths).map(Some),
+            Ok(v) if !v.trim().is_empty() => {
+                let mut r = Remote::new(v.trim(), paths)?;
+                if let Some(u) = public {
+                    r.public_url = Some(parse_public_url(&u)?);
+                }
+                Ok(Some(r))
+            }
+            _ if public.is_some() => Err("PLANLOOP_PUBLIC_URL needs PLANLOOP_LISTEN, the address the proxy forwards to, e.g. PLANLOOP_LISTEN=127.0.0.1:7878 for `tailscale serve --bg 7878`".into()),
             _ => Ok(None),
         }
     }
@@ -61,7 +81,11 @@ impl Remote {
     pub fn new(listen: &str, paths: &Paths) -> Result<Remote, String> {
         let addr = parse_listen(listen)?;
         let token = load_or_create_token(&token_path(paths))?;
-        Ok(Remote { addr, token })
+        Ok(Remote {
+            addr,
+            token,
+            public_url: None,
+        })
     }
 
     /// The base URL a client uses. `addr` is the bound address, which differs from
@@ -70,11 +94,18 @@ impl Remote {
         format!("http://{addr}")
     }
 
+    /// The URL a device connects to: `PLANLOOP_PUBLIC_URL` when set, else the bound address.
+    pub fn url(&self, addr: SocketAddr) -> String {
+        self.public_url
+            .clone()
+            .unwrap_or_else(|| Remote::base_url(addr))
+    }
+
     /// `kip://pair?url=…&token=…`: opening it in Kip fills in the agent's address and token.
     pub fn pair_link(&self, addr: SocketAddr) -> String {
         format!(
             "{PAIR_SCHEME}://pair?url={}&token={}",
-            percent_encode(&Remote::base_url(addr)),
+            percent_encode(&self.url(addr)),
             self.token
         )
     }
@@ -93,6 +124,33 @@ pub fn parse_listen(listen: &str) -> Result<SocketAddr, String> {
     })?;
     check_ip(addr.ip()).map_err(|why| format!("PLANLOOP_LISTEN={listen}: {why}"))?;
     Ok(addr)
+}
+
+/// `PLANLOOP_PUBLIC_URL`: `https://` and a host name, with an optional port and nothing after
+/// it. Only https, because a proxy in front is there to give the apps a certificate; for plain
+/// http the bound address already is the URL.
+pub fn parse_public_url(url: &str) -> Result<String, String> {
+    let url = url.trim().trim_end_matches('/');
+    let bad = || {
+        format!(
+            "PLANLOOP_PUBLIC_URL={url:?} is not an https address with only a host and port, e.g. https://studio.tail1234.ts.net"
+        )
+    };
+    let rest = url.strip_prefix("https://").ok_or_else(bad)?;
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) if !h.contains(']') || h.ends_with(']') => (h, Some(p)),
+        _ => (rest, None),
+    };
+    let host_ok = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'));
+    let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+    if host_ok && port_ok {
+        Ok(url.to_string())
+    } else {
+        Err(bad())
+    }
 }
 
 /// Only addresses that can't be reached from the internet: the listener is plain HTTP.
@@ -301,6 +359,7 @@ mod tests {
         let r = Remote {
             addr: "100.101.102.103:7420".parse().unwrap(),
             token: "ab".repeat(32),
+            public_url: None,
         };
         assert_eq!(
             r.pair_link(r.addr),
@@ -309,6 +368,43 @@ mod tests {
                 "ab".repeat(32)
             )
         );
+    }
+
+    #[test]
+    fn the_pair_link_prefers_the_public_url() {
+        let r = Remote {
+            addr: "127.0.0.1:7878".parse().unwrap(),
+            token: "cd".repeat(32),
+            public_url: Some(parse_public_url("https://studio.tail1234.ts.net/").unwrap()),
+        };
+        assert_eq!(r.url(r.addr), "https://studio.tail1234.ts.net");
+        assert_eq!(
+            r.pair_link(r.addr),
+            format!(
+                "kip://pair?url=https%3A%2F%2Fstudio.tail1234.ts.net&token={}",
+                "cd".repeat(32)
+            )
+        );
+    }
+
+    #[test]
+    fn the_public_url_is_https_with_only_a_host_and_port() {
+        assert_eq!(
+            parse_public_url("https://studio.tail1234.ts.net:8443").unwrap(),
+            "https://studio.tail1234.ts.net:8443"
+        );
+        for bad in [
+            "http://studio.tail1234.ts.net",
+            "studio.tail1234.ts.net",
+            "https://",
+            "https://studio.ts.net/v1",
+            "https://studio.ts.net?x=1",
+            "https://user@studio.ts.net",
+            "https://studio.ts.net:0",
+            "https://studio.ts.net:99999",
+        ] {
+            assert!(parse_public_url(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
