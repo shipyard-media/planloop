@@ -14,6 +14,16 @@ added when it is tagged.
   grok and ollama. It needs an exeat with `policies/agy.yaml`.
 - `via: exeat` aliases can use `provider: gemini` for Google's Gemini models, through exeat's
   Gemini egress. planloopd sends the `exeat-egress-gemini-placeholder` stand-in; exeat holds the key.
+- Paired devices for the network listener. Each device has its own token, which it gets by
+  trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
+  long-lived secret and one device can be removed without re-pairing the others. `planloopd
+  --pair` now prints a link with a code; `planloopd devices list|add|remove` and, for an admin
+  device such as the Mac app, `GET /v1/devices`, `POST /v1/devices/pairing` and
+  `DELETE /v1/devices/{id}` manage them. Errors carry a `code` (`unpaired`, `not_admin`,
+  `bad_code`) for the apps to word. Removing a device also ends its open event stream within a
+  few seconds, and the device list marks the one asking as `current`. The older `remote-token`
+  is still accepted until removed.
+
 - A network listener for the native apps: with `PLANLOOP_LISTEN=<ip>:<port>`, planloopd also
   serves its API on that address, and every request there needs the bearer token kept in
   `remote-token` (0600) next to the socket. It refuses addresses the internet can reach and the
@@ -65,6 +75,12 @@ added when it is tagged.
 
 ### Fixed
 
+- An exeat approval that was still waiting when its tool call or `exeat.run` ended stayed on
+  the apps' screens until exeat expired it. planloopd now sends it on `/v1/events` as
+  `expired` and leaves it out of `GET /v1/approvals`; exeat is not told, since only a person
+  answers an approval.
+- A tool approval's label names the command or address when the call has one
+  (`shell.exec: brew upgrade`), not the whole arguments.
 - No request sends two messages in a row with the same role, which chat templates that require
   roles to alternate (Mistral on vLLM, `llama.cpp --jinja`) reject with a 400. The plain loop
   puts the plan in the request's own user message; a person's plan edit or history left by an

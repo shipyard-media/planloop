@@ -6,6 +6,7 @@
 //! approvals (M4); and sandboxed work through exeat's socket API (M3).
 
 pub mod config;
+pub mod devices;
 pub mod engine;
 pub mod evidence;
 pub mod exeat;

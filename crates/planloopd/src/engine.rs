@@ -136,7 +136,7 @@ struct Pending {
 }
 
 fn approval_label(tool: &str, args: &Value) -> String {
-    let hint = ["title", "path", "id", "name", "query"]
+    let hint = ["title", "path", "command", "url", "id", "name", "query"]
         .iter()
         .find_map(|k| args[*k].as_str())
         .map(str::to_string)
@@ -187,6 +187,10 @@ pub struct Engine {
     traces: Mutex<HashMap<String, Arc<Mutex<TraceFile>>>>,
     http: reqwest::Client,
     approvals: Mutex<HashMap<String, Pending>>,
+    /// exeat approvals whose tool call or run ended before anyone answered. exeat keeps them
+    /// pending until its own timeout, but answering one can no longer help, so the apps stop
+    /// showing them (`GET /v1/approvals` leaves them out). The newest few hundred are kept.
+    ended_approvals: Mutex<std::collections::VecDeque<String>>,
     exeat_lock: tokio::sync::Mutex<()>,
     pub shutdown: CancellationToken,
 }
@@ -250,6 +254,7 @@ impl Engine {
             traces: Mutex::new(HashMap::new()),
             http: model::http_client(),
             approvals: Mutex::new(HashMap::new()),
+            ended_approvals: Mutex::new(std::collections::VecDeque::new()),
             exeat_lock: tokio::sync::Mutex::new(()),
             shutdown: CancellationToken::new(),
         }))
@@ -461,7 +466,21 @@ impl Engine {
         let mut out = json!({"approvals": local});
         if let Some(c) = exeat::Client::from_env() {
             match c.request("GET", "/v1/approvals", None).await {
-                Ok(r) if r.ok() => out["exeat"] = r.json()["approvals"].clone(),
+                Ok(r) if r.ok() => {
+                    let ended = lock(&self.ended_approvals);
+                    let list: Vec<Value> = r.json()["approvals"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|a| {
+                            !a["id"]
+                                .as_str()
+                                .is_some_and(|id| ended.contains(&id.to_string()))
+                        })
+                        .collect();
+                    out["exeat"] = json!(list);
+                }
                 Ok(r) => out["exeat_error"] = json!(redact_secrets(&r.error())),
                 Err(e) => out["exeat_error"] = json!(redact_secrets(&e)),
             }
@@ -2579,9 +2598,12 @@ impl Engine {
         while let Ok(ev) = events.try_recv() {
             self.exeat_event(conv, run, tc, EXEAT_RUN, &sbx, &ev, &mut open);
         }
-        for ap in open {
-            let _ = self.append(conv, run, "approval.resolved", json!({"approval": ap, "state": "expired", "by": "planloopd: the exeat run ended before this was answered"}));
-        }
+        self.end_open_approvals(
+            conv,
+            run,
+            open,
+            "planloopd: the exeat run ended before this was answered",
+        );
         drop(events);
 
         let exit_code = session.as_ref().and_then(|s| s.exit_code);
@@ -2700,10 +2722,38 @@ impl Engine {
                 self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open);
             }
         }
-        for ap in open {
-            let _ = self.append(conv, run, "approval.resolved", json!({"approval": ap, "state": "expired", "by": "planloopd: the tool call ended before this was answered"}));
-        }
+        self.end_open_approvals(
+            conv,
+            run,
+            open,
+            "planloopd: the tool call ended before this was answered",
+        );
         result
+    }
+
+    /// exeat approvals still open when their run or tool call ends: traced as expired, sent on
+    /// `/v1/events` as expired so the apps take the card down, and left out of
+    /// `GET /v1/approvals` from now on. exeat itself is not told: planloopd never answers an
+    /// approval for the person, and exeat expires it on its own clock.
+    fn end_open_approvals(&self, conv: &str, run: &str, open: Vec<String>, by: &str) {
+        for ap in open {
+            {
+                let mut ended = lock(&self.ended_approvals);
+                if !ended.contains(&ap) {
+                    ended.push_back(ap.clone());
+                }
+                while ended.len() > 256 {
+                    ended.pop_front();
+                }
+            }
+            let _ = self.append(
+                conv,
+                run,
+                "approval.resolved",
+                json!({"approval": ap, "state": "expired", "by": by}),
+            );
+            self.emit(conv, run, json!({"type": "approval", "conv": conv, "run": run, "approval": {"id": ap, "state": "expired"}}));
+        }
     }
 
     /// One event from exeat's stream during an exeat run or an `exeat` tool call. Approvals for

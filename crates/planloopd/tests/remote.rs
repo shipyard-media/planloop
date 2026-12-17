@@ -1,5 +1,6 @@
 //! The network listener (`PLANLOOP_LISTEN`) that the native apps use: the socket's routes on a
-//! TCP address, behind a bearer token. A mock OpenAI-compatible model on 127.0.0.1 answers.
+//! TCP address, behind each paired device's token. A mock OpenAI-compatible model on 127.0.0.1
+//! answers.
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -10,6 +11,7 @@ use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
 use futures_util::{stream, StreamExt};
+use planloopd::devices::Devices;
 use planloopd::paths::Paths;
 use planloopd::remote::Remote;
 use planloopd::{serve_with, RemoteListener, ServeOptions};
@@ -46,6 +48,7 @@ async fn start_mock() -> String {
 struct Daemon {
     base: String,
     token: String,
+    paths: Paths,
     stop: Option<oneshot::Sender<()>>,
     handle: tokio::task::JoinHandle<Result<(), String>>,
 }
@@ -60,15 +63,20 @@ impl Daemon {
         .unwrap();
         let paths = Paths::under(root);
         let remote = Remote::new("127.0.0.1:0", &paths).unwrap();
+        // The Mac app adds itself as an admin device; a phone pairs with a code.
+        let mac = Devices::new(&paths).add("This Mac", true).unwrap();
         let listener = tokio::net::TcpListener::bind(remote.addr).await.unwrap();
         let base = Remote::base_url(listener.local_addr().unwrap());
         let sock = paths.socket.clone();
         let (tx, rx) = oneshot::channel::<()>();
         let handle = tokio::spawn(serve_with(
-            ServeOptions { paths, home: None },
+            ServeOptions {
+                paths: paths.clone(),
+                home: None,
+            },
             Some(RemoteListener {
                 listener,
-                token: remote.token.clone(),
+                public_url: None,
             }),
             async move {
                 let _ = rx.await;
@@ -83,7 +91,8 @@ impl Daemon {
         assert!(sock.exists(), "planloopd did not start");
         Daemon {
             base,
-            token: remote.token,
+            token: mac.token,
+            paths,
             stop: Some(tx),
             handle,
         }
@@ -129,6 +138,7 @@ async fn every_route_needs_the_token() {
         assert_eq!(r.status(), 401, "{path} with a wrong token");
         let body: Value = r.json().await.unwrap();
         assert!(body["error"].as_str().unwrap().contains("token"));
+        assert_eq!(body["code"], "unpaired");
     }
     let r = http
         .post(format!("{}/v1/approvals/tc_x/approve", d.base))
@@ -289,4 +299,189 @@ async fn a_chat_streams_and_its_history_reads_back_over_the_network() {
 
 fn ev_conv(ev: &Value) -> Option<&str> {
     ev["conv"].as_str().or_else(|| ev["run"]["conv"].as_str())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_pairs_with_a_code_and_can_be_removed_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let http = reqwest::Client::new();
+
+    // The Mac (an admin device) makes a pairing code; the link points at the listener.
+    let made = d
+        .req(reqwest::Method::POST, "/v1/devices/pairing")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(made.status(), 201);
+    let made: Value = made.json().await.unwrap();
+    let code = made["code"].as_str().unwrap().to_string();
+    assert!(made["link"]
+        .as_str()
+        .unwrap()
+        .starts_with("kip://pair?url=http%3A%2F%2F127.0.0.1%3A"));
+    assert!(made["link"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("&code={code}")));
+
+    // A wrong code gets nothing; /v1/pair needs no token.
+    let r = http
+        .post(format!("{}/v1/pair", d.base))
+        .json(&json!({"code": "0".repeat(32), "name": "Mallory"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "bad_code");
+
+    let paired = |name: &'static str, code: String| {
+        let http = http.clone();
+        let base = d.base.clone();
+        async move {
+            http.post(format!("{base}/v1/pair"))
+                .json(&json!({"code": code, "name": name}))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let r = paired("Todd's iPhone", code.clone()).await;
+    assert_eq!(r.status(), 201);
+    let phone: Value = r.json().await.unwrap();
+    let phone_token = phone["token"].as_str().unwrap().to_string();
+    let phone_id = phone["device"]["id"].as_str().unwrap().to_string();
+    assert_eq!(phone["device"]["name"], "Todd's iPhone");
+    assert_eq!(phone["device"]["admin"], false);
+    assert_eq!(
+        paired("again", code).await.status(),
+        401,
+        "a code works once"
+    );
+
+    // The phone can use the agent, but not manage devices.
+    let r = http
+        .get(format!("{}/v1/conversations", d.base))
+        .bearer_auth(&phone_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    for (method, path) in [
+        (reqwest::Method::GET, "/v1/devices"),
+        (reqwest::Method::POST, "/v1/devices/pairing"),
+        (reqwest::Method::DELETE, "/v1/devices/dev_x"),
+    ] {
+        let r = http
+            .request(method, format!("{}{path}", d.base))
+            .bearer_auth(&phone_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{path}");
+        assert_eq!(r.json::<Value>().await.unwrap()["code"], "not_admin");
+    }
+
+    // The Mac lists both, removes the phone, and the phone is out at once.
+    let list: Value = d
+        .req(reqwest::Method::GET, "/v1/devices")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<_> = list["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, vec!["This Mac", "Todd's iPhone"]);
+    let current: Vec<_> = list["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["current"].as_bool().unwrap())
+        .collect();
+    assert_eq!(current, vec![true, false], "the Mac is the one asking");
+    assert!(!list.to_string().contains(&phone_token));
+
+    // The phone has its event stream open when it's removed.
+    let events = http
+        .get(format!("{}/v1/events", d.base))
+        .bearer_auth(&phone_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(events.status(), 200);
+    let mut phone_stream = events.bytes_stream();
+    let first = tokio::time::timeout(Duration::from_secs(10), phone_stream.next())
+        .await
+        .expect("the stream opens");
+    assert!(first.is_some());
+
+    let r = d
+        .req(reqwest::Method::DELETE, &format!("/v1/devices/{phone_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    let r = http
+        .get(format!("{}/v1/conversations", d.base))
+        .bearer_auth(&phone_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    // Its open stream ends too, within a few seconds, without waiting for its next request.
+    let ended = tokio::time::timeout(
+        planloopd::remote::STREAM_RECHECK + Duration::from_secs(5),
+        async {
+            while let Some(chunk) = phone_stream.next().await {
+                if chunk.is_err() {
+                    break;
+                }
+            }
+        },
+    )
+    .await;
+    assert!(ended.is_ok(), "the removed phone's event stream should end");
+    // The Mac still works.
+    assert_eq!(
+        d.req(reqwest::Method::GET, "/v1/health")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    // A device the CLI adds while the daemon runs works straight away.
+    let tablet = Devices::new(&d.paths).add("iPad", false).unwrap();
+    let r = http
+        .get(format!("{}/v1/health", d.base))
+        .bearer_auth(&tablet.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_paired_with_the_old_shared_token_keeps_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let old = planloopd::remote::create_legacy_token(&d.paths).unwrap();
+    let r = reqwest::Client::new()
+        .get(format!("{}/v1/devices", d.base))
+        .bearer_auth(&old)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let list: Value = r.json().await.unwrap();
+    assert_eq!(list["devices"][0]["id"], "dev_legacy");
+    d.stop().await;
 }

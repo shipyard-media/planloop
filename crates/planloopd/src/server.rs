@@ -1,7 +1,7 @@
 //! HTTP/1.1 + JSON + SSE on the 0600 Unix socket. Conventions follow exeat's API:
 //! JSON bodies, `{"error":"..."}` on any non-2xx, SSE events as one JSON object per `data:` line.
-//! The same routes can also be served on a network address for the native apps, behind a
-//! bearer token (`remote`, off unless `PLANLOOP_LISTEN` is set).
+//! The same routes can also be served on a network address for the native apps, behind each
+//! paired device's token (`remote`, `devices`; off unless `PLANLOOP_LISTEN` is set).
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -21,6 +21,8 @@ use axum::{Json, Router};
 use futures_util::stream::{self, Stream, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::UnixListener;
+
+use crate::devices::Devices;
 use tokio::sync::broadcast::error::RecvError;
 
 /// Runs `f` with the umask set to `mask`, then restores the previous umask.
@@ -388,16 +390,113 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .with_state(engine)
 }
 
+/// What the device routes need: the devices, and the address a pairing link points at.
+#[derive(Clone)]
+struct DeviceState {
+    devices: Arc<Devices>,
+    url: Option<String>,
+}
+
+/// `/v1/devices…`: list and remove paired devices and make pairing codes. On the socket for
+/// the owner; on the network only for an admin device (`remote::require_device`).
+fn device_router(state: DeviceState) -> Router {
+    Router::new()
+        .route("/v1/devices", get(list_devices))
+        .route("/v1/devices/pairing", post(new_pairing_code))
+        .route("/v1/devices/{id}", axum::routing::delete(remove_device))
+        .with_state(state)
+}
+
+/// `POST /v1/pair`: a one-time pairing code for a new device's token. Needs no token itself.
+fn pair_router(state: DeviceState) -> Router {
+    Router::new()
+        .route("/v1/pair", post(pair))
+        .with_state(state)
+}
+
+/// Each device says whether it's the one asking (`current`), so an app can offer to remove
+/// every device but itself. On the socket no device is asking.
+async fn list_devices(
+    State(s): State<DeviceState>,
+    caller: Option<axum::Extension<crate::devices::Caller>>,
+) -> Api {
+    let list = s.devices.list().map_err(|e| ApiError(500, e))?;
+    let me = caller.map(|c| c.0.id);
+    let list: Vec<Value> = list
+        .iter()
+        .map(|d| {
+            let mut v = crate::devices::device_json(d);
+            v["current"] = json!(me.as_deref() == Some(d.id.as_str()));
+            v
+        })
+        .collect();
+    ok(json!({ "devices": list }))
+}
+
+async fn new_pairing_code(State(s): State<DeviceState>, body: Bytes) -> Api {
+    parse_body(&body)?;
+    let code = s.devices.new_code().map_err(|e| ApiError(500, e))?;
+    let expires = jiff::Timestamp::from_second(code.expires as i64)
+        .map(|t| t.to_string())
+        .unwrap_or_default();
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "code": code.code,
+            "expires": expires,
+            "url": s.url,
+            "link": s.url.as_deref().map(|u| crate::remote::pair_link(u, &code.code)),
+        })),
+    ))
+}
+
+async fn remove_device(State(s): State<DeviceState>, Path(id): Path<String>) -> Response {
+    match s.devices.remove(&id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => ApiError(404, format!("no paired device {id}")).into_response(),
+        Err(e) => ApiError(500, e).into_response(),
+    }
+}
+
+async fn pair(State(s): State<DeviceState>, body: Bytes) -> Response {
+    let v = match parse_body(&body) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let code = v["code"].as_str().unwrap_or("");
+    let name = v["name"].as_str().unwrap_or("");
+    match s.devices.redeem(code, name) {
+        Ok(Some(new)) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "device": crate::devices::device_json(&new.device),
+                "token": new.token,
+            })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "that pairing code is wrong, used or out of date; make a new one",
+                "code": "bad_code",
+            })),
+        )
+            .into_response(),
+        Err(e) => ApiError(500, e).into_response(),
+    }
+}
+
 pub struct ServeOptions {
     pub paths: Paths,
     /// The user's home, used only to refuse a PLANLOOP_HOME inside `~/.exeat`.
     pub home: Option<PathBuf>,
 }
 
-/// A bound network listener and the token every request on it must carry (see `remote`).
+/// A bound network listener (see `remote`). Requests on it need a paired device's token.
 pub struct RemoteListener {
     pub listener: tokio::net::TcpListener,
-    pub token: String,
+    /// `PLANLOOP_PUBLIC_URL`, the address pairing links point at instead of the bound one.
+    pub public_url: Option<String>,
 }
 
 /// Bind the socket and serve until `shutdown` resolves. Removes the socket on exit.
@@ -408,7 +507,7 @@ pub async fn serve(
     serve_with(opts, None, shutdown).await
 }
 
-/// `serve`, plus the same routes on `remote` (behind its token) when it is given.
+/// `serve`, plus the same routes on `remote` (behind paired devices' tokens) when it is given.
 pub async fn serve_with(
     opts: ServeOptions,
     remote: Option<RemoteListener>,
@@ -486,18 +585,34 @@ pub async fn serve_with(
             stop.cancel();
         });
     }
+    let devices = Arc::new(Devices::new(&paths));
+    let url = remote.as_ref().and_then(|r| {
+        r.public_url.clone().or_else(|| {
+            r.listener
+                .local_addr()
+                .ok()
+                .map(crate::remote::Remote::base_url)
+        })
+    });
+    let dev_state = DeviceState {
+        devices: devices.clone(),
+        url,
+    };
     let net = remote.map(|r| {
         let addr = r.listener.local_addr().ok();
         if let Some(a) = addr {
             eprintln!(
-                "planloopd: also listening on {} (bearer token; `planloopd --pair` shows the link)",
+                "planloopd: also listening on {} (paired devices; `planloopd --pair` makes a pairing link)",
                 crate::remote::Remote::base_url(a)
             );
         }
-        let app = router(engine.clone()).layer(axum::middleware::from_fn_with_state(
-            r.token,
-            crate::remote::require_token,
-        ));
+        let protected = router(engine.clone())
+            .merge(device_router(dev_state.clone()))
+            .layer(axum::middleware::from_fn_with_state(
+                devices.clone(),
+                crate::remote::require_device,
+            ));
+        let app = pair_router(dev_state.clone()).merge(protected);
         let stop = stop.clone();
         tokio::spawn(async move {
             axum::serve(r.listener, app)
@@ -509,7 +624,10 @@ pub async fn serve_with(
     let e2 = engine.clone();
     let e3 = engine.clone();
     let stop2 = stop.clone();
-    let result = axum::serve(listener, router(engine))
+    let socket_app = router(engine)
+        .merge(device_router(dev_state.clone()))
+        .merge(pair_router(dev_state));
+    let result = axum::serve(listener, socket_app)
         .with_graceful_shutdown(async move {
             stop2.cancelled().await;
             e2.shutdown_runs().await;
