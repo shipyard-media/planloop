@@ -2655,7 +2655,9 @@ impl Engine {
         if short == "exec" && args.get("timeout_secs").is_none() {
             args["timeout_secs"] = json!(EXEAT_EXEC_DEFAULT_SECS);
         }
-        let stream = match (tools, exeat::Client::from_env()) {
+        // Only commands and fetches reach the network or run `git push`; file tools never wait.
+        let may_wait = matches!(short, "exec" | "web_fetch");
+        let stream = match (tools.filter(|_| may_wait), exeat::Client::from_env()) {
             (Some(t), Some(client)) => match client.events().await {
                 Ok(rx) => Some((rx, client, t)),
                 Err(_) => None,
