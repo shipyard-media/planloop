@@ -237,8 +237,8 @@ Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, appro
 ## Reaching planloopd from your phone
 
 The native apps (Kip on Mac, iPhone and iPad) talk to the same API over the network. planloopd
-serves it on one address you name, next to the socket, and only for requests that carry its
-token. The usual way is to keep that address on this Mac and let Tailscale put HTTPS in front of
+serves it on one address you name, next to the socket, and only for requests that carry a
+paired device's token. The usual way is to keep that address on this Mac and let Tailscale put HTTPS in front of
 it, so the apps reach `https://<machine>.<tailnet>.ts.net` with a real certificate:
 
 1. In the Tailscale admin console, on the DNS page, turn on MagicDNS and HTTPS Certificates
@@ -259,14 +259,27 @@ it, so the apps reach `https://<machine>.<tailnet>.ts.net` with a real certifica
 `tailscale serve status` shows the https address, and `tailscale serve reset` stops serving.
 
 - Off unless `PLANLOOP_LISTEN` is set. It takes an IP address, not a name.
-- Every request needs `Authorization: Bearer <token>`, including requests that `tailscale serve`
-  forwards from `127.0.0.1`; without it the answer is `401`. The token is made on first use and
-  kept in `remote-token` (0600) next to the socket. Anyone with the token can do what the socket
-  allows, approvals included. Delete the file and restart planloopd to revoke every paired device.
+- Every request needs `Authorization: Bearer <token>` with a paired device's token, including
+  requests that `tailscale serve` forwards from `127.0.0.1`; without it the answer is `401` with
+  `"code": "unpaired"`. A device's token can do what the socket allows, approvals included.
+- Each device has its own token. A device gets it by trading a one-time pairing code:
+  `POST /v1/pair {"code": "…", "name": "Todd's iPhone"}` answers `{device, token}` and needs no
+  token itself. A code works once and for 10 minutes. Only SHA-256 hashes of tokens and codes are
+  kept, in `devices.json` (0600) next to the socket.
+- `--pair` makes a code and prints a `kip://pair?url=…&code=…` link. Open it on the device that
+  runs Kip, or paste it into Kip's settings.
+- `planloopd devices list`, `planloopd devices remove <id>` and
+  `planloopd devices add --name <name> [--admin]` (prints the new token once, as JSON) manage
+  devices from this Mac; a running planloopd sees the change at once. An admin device (the Mac
+  app) can do the same over the network: `GET /v1/devices`, `POST /v1/devices/pairing`
+  (`{code, expires, url, link}`) and `DELETE /v1/devices/{id}`. Other devices get `403` with
+  `"code": "not_admin"`. The socket has these routes too. Over the network, each listed device
+  says whether it's the one asking (`current`). A removed device is out at once: its next request
+  gets `401`, and an event stream it has open ends within a few seconds.
+- A token made before devices, in `remote-token`, still works and shows as the admin device
+  `dev_legacy` until you remove it, which deletes the file.
 - `PLANLOOP_PUBLIC_URL` is the https address a proxy in front answers on, with no path. `--pair`
   links to it instead of the bound address. It needs `PLANLOOP_LISTEN`.
-- `--pair` prints a `kip://pair?url=…&token=…` link. Open it on the device that runs Kip, or
-  paste it into Kip's Agent settings.
 - Event streams (`/v1/events`) work through `tailscale serve`; planloopd sends a keepalive every
   15 seconds.
 - With HTTPS Certificates on, the machine's name and your tailnet's name are published in the
@@ -293,7 +306,7 @@ curl -H "Authorization: Bearer $TOKEN" https://studio.tail1234.ts.net/v1/health
   sessions/conv_…/trace.jsonl                        # append-only; `planloop validate trace` checks it
   sessions/conv_…/summary.md                         # last run, rewritten at run end
 ~/Library/Application Support/Planloop/                # 0700; $PLANLOOP_SOCKET overrides the socket path
-  planloop.sock, planloopd.pid, remote-token           # remote-token only once PLANLOOP_LISTEN was used
+  planloop.sock, planloopd.pid, devices.json           # devices.json once a device is paired
 ~/Library/Caches/Planloop/index.sqlite                 # derived; delete any time; $PLANLOOP_CACHE overrides the folder
 ```
 
