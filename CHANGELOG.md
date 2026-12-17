@@ -10,6 +10,14 @@ added when it is tagged.
 
 ### Added
 
+- Paired devices for the network listener. Each device has its own token, which it gets by
+  trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
+  long-lived secret and one device can be removed without re-pairing the others. `planloopd
+  --pair` now prints a link with a code; `planloopd devices list|add|remove` and, for an admin
+  device such as the Mac app, `GET /v1/devices`, `POST /v1/devices/pairing` and
+  `DELETE /v1/devices/{id}` manage them. Errors carry a `code` (`unpaired`, `not_admin`,
+  `bad_code`) for the apps to word. The older `remote-token` is still accepted until removed.
+
 - A network listener for the native apps: with `PLANLOOP_LISTEN=<ip>:<port>`, planloopd also
   serves its API on that address, and every request there needs the bearer token kept in
   `remote-token` (0600) next to the socket. It refuses addresses the internet can reach and the

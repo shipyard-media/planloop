@@ -1,10 +1,11 @@
 //! The optional network listener for the native apps (Kip on Mac, iPhone and iPad).
 //!
 //! Off unless `PLANLOOP_LISTEN` names an address, such as `100.101.102.103:7420` (a Tailscale
-//! address) or `192.168.1.20:7420`. It serves exactly the socket's routes, and every request
-//! must carry `Authorization: Bearer <token>`. The token is 32 random bytes in hex, made on the
-//! first start with a listener and kept in `remote-token` (0600) next to the socket, so a paired
-//! phone keeps working across restarts. Delete the file to revoke every paired device.
+//! address) or `192.168.1.20:7420`. It serves the socket's routes, and every request must carry
+//! `Authorization: Bearer <token>` with a paired device's token (see `devices`). The one
+//! exception is `POST /v1/pair`, which trades a one-time pairing code for a device's token.
+//! The device routes (`/v1/devices…`) need an admin device. Before devices there was one shared
+//! token in `remote-token`; it is still accepted, as an admin device, until it is removed.
 //!
 //! The listener speaks plain HTTP, so it refuses addresses that can be reached from the
 //! internet: only loopback, private (RFC 1918), shared (100.64.0.0/10, which Tailscale uses)
@@ -22,6 +23,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -30,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
+use crate::devices::Devices;
 use crate::paths::Paths;
 
 /// The custom URL scheme Kip registers. `pair_link` builds a link it opens to connect.
@@ -37,24 +40,13 @@ pub const PAIR_SCHEME: &str = "kip";
 const TOKEN_FILE: &str = "remote-token";
 const TOKEN_BYTES: usize = 32;
 
-/// Where and with what token the network listener serves.
-#[derive(Clone)]
+/// Where the network listener serves.
+#[derive(Clone, Debug)]
 pub struct Remote {
     pub addr: SocketAddr,
-    pub token: String,
     /// `PLANLOOP_PUBLIC_URL`: the https address a proxy in front answers on (`tailscale
     /// serve`). The pairing link uses it instead of the bound address.
     pub public_url: Option<String>,
-}
-
-impl std::fmt::Debug for Remote {
-    // Never print the token by accident.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Remote")
-            .field("addr", &self.addr)
-            .field("public_url", &self.public_url)
-            .finish_non_exhaustive()
-    }
 }
 
 impl Remote {
@@ -77,13 +69,11 @@ impl Remote {
         }
     }
 
-    /// Parse and check `listen`, and load (or make) the token next to the socket.
-    pub fn new(listen: &str, paths: &Paths) -> Result<Remote, String> {
+    /// Parse and check `listen`. Tokens are the paired devices' (`devices`).
+    pub fn new(listen: &str, _paths: &Paths) -> Result<Remote, String> {
         let addr = parse_listen(listen)?;
-        let token = load_or_create_token(&token_path(paths))?;
         Ok(Remote {
             addr,
-            token,
             public_url: None,
         })
     }
@@ -101,18 +91,31 @@ impl Remote {
             .unwrap_or_else(|| Remote::base_url(addr))
     }
 
-    /// `kip://pair?url=…&token=…`: opening it in Kip fills in the agent's address and token.
-    pub fn pair_link(&self, addr: SocketAddr) -> String {
-        format!(
-            "{PAIR_SCHEME}://pair?url={}&token={}",
-            percent_encode(&self.url(addr)),
-            self.token
-        )
+    /// `kip://pair?url=…&code=…`: opening it in Kip fills in the agent's address and a
+    /// one-time pairing code, which Kip trades for its own token (`POST /v1/pair`).
+    pub fn pair_link(&self, addr: SocketAddr, code: &str) -> String {
+        pair_link(&self.url(addr), code)
     }
 }
 
+/// `kip://pair?url=…&code=…` for a device to connect to `url`.
+pub fn pair_link(url: &str, code: &str) -> String {
+    format!(
+        "{PAIR_SCHEME}://pair?url={}&code={}",
+        percent_encode(url),
+        percent_encode(code)
+    )
+}
+
+/// The older shared token's file, `remote-token` next to the socket.
 pub fn token_path(paths: &Paths) -> PathBuf {
     paths.socket_dir().join(TOKEN_FILE)
+}
+
+/// Makes (or reads) the older shared token. Only tests and old setups use it: devices pair
+/// with codes now.
+pub fn create_legacy_token(paths: &Paths) -> Result<String, String> {
+    load_or_create_token(&token_path(paths))
 }
 
 /// `host:port` with an IP address (not a name, so what is checked is what is bound).
@@ -257,6 +260,7 @@ fn percent_encode(s: &str) -> String {
 
 /// Compares in time that depends only on the lengths, so a wrong token's timing says nothing
 /// about how much of it was right.
+#[cfg(test)]
 fn same(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -264,22 +268,40 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Lets a request through only with `Authorization: Bearer <token>`.
-pub async fn require_token(State(token): State<String>, req: Request, next: Next) -> Response {
+/// Lets a request through only with `Authorization: Bearer <token>` of a paired device, and
+/// the device routes only for an admin device. The caller goes into the request's extensions.
+pub async fn require_device(
+    State(devices): State<Arc<Devices>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let given = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim);
-    match given {
-        Some(t) if same(t.as_bytes(), token.as_bytes()) => next.run(req).await,
-        _ => {
+    let caller = given.and_then(|t| devices.check(t));
+    match caller {
+        Some(c) if !c.admin && req.uri().path().starts_with("/v1/devices") => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "only the Mac that runs the agent can manage paired devices",
+                "code": "not_admin",
+            })),
+        )
+            .into_response(),
+        Some(c) => {
+            req.extensions_mut().insert(c);
+            next.run(req).await
+        }
+        None => {
             let mut r = (
                 StatusCode::UNAUTHORIZED,
-                Json(
-                    json!({"error": "missing or wrong token: pair again with `planloopd --pair`"}),
-                ),
+                Json(json!({
+                    "error": "this device isn't paired (missing or wrong token); pair it again",
+                    "code": "unpaired",
+                })),
             )
                 .into_response();
             r.headers_mut().insert(
@@ -325,47 +347,50 @@ mod tests {
     }
 
     #[test]
-    fn the_token_is_made_once_0600_and_kept() {
+    fn the_legacy_token_is_made_once_0600_and_kept() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::under(d.path());
-        let a = Remote::new("127.0.0.1:0", &paths).unwrap();
+        let a = create_legacy_token(&paths).unwrap();
         let p = token_path(&paths);
         assert_eq!(
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(valid_token(&a.token));
-        let b = Remote::new("127.0.0.1:0", &paths).unwrap();
-        assert_eq!(a.token, b.token, "a restart must keep the token");
-        assert!(
-            !format!("{a:?}").contains(&a.token),
-            "Debug shows the token"
-        );
+        assert!(valid_token(&a));
+        let b = create_legacy_token(&paths).unwrap();
+        assert_eq!(a, b, "a restart must keep the token");
     }
 
     #[test]
-    fn a_token_others_can_read_is_refused() {
+    fn starting_a_listener_makes_no_shared_token() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::under(d.path());
         Remote::new("127.0.0.1:0", &paths).unwrap();
+        assert!(!token_path(&paths).exists());
+    }
+
+    #[test]
+    fn a_legacy_token_others_can_read_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        create_legacy_token(&paths).unwrap();
         let p = token_path(&paths);
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let e = Remote::new("127.0.0.1:0", &paths).unwrap_err();
+        let e = create_legacy_token(&paths).unwrap_err();
         assert!(e.contains("readable by other users"), "{e}");
     }
 
     #[test]
-    fn the_pair_link_carries_the_url_and_token() {
+    fn the_pair_link_carries_the_url_and_a_code() {
         let r = Remote {
             addr: "100.101.102.103:7420".parse().unwrap(),
-            token: "ab".repeat(32),
             public_url: None,
         };
         assert_eq!(
-            r.pair_link(r.addr),
+            r.pair_link(r.addr, &"ab".repeat(16)),
             format!(
-                "kip://pair?url=http%3A%2F%2F100.101.102.103%3A7420&token={}",
-                "ab".repeat(32)
+                "kip://pair?url=http%3A%2F%2F100.101.102.103%3A7420&code={}",
+                "ab".repeat(16)
             )
         );
     }
@@ -374,16 +399,12 @@ mod tests {
     fn the_pair_link_prefers_the_public_url() {
         let r = Remote {
             addr: "127.0.0.1:7878".parse().unwrap(),
-            token: "cd".repeat(32),
             public_url: Some(parse_public_url("https://studio.tail1234.ts.net/").unwrap()),
         };
         assert_eq!(r.url(r.addr), "https://studio.tail1234.ts.net");
         assert_eq!(
-            r.pair_link(r.addr),
-            format!(
-                "kip://pair?url=https%3A%2F%2Fstudio.tail1234.ts.net&token={}",
-                "cd".repeat(32)
-            )
+            r.pair_link(r.addr, "cd"),
+            "kip://pair?url=https%3A%2F%2Fstudio.tail1234.ts.net&code=cd"
         );
     }
 
