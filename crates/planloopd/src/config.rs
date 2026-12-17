@@ -24,11 +24,25 @@ pub struct Exeat {
     /// Wall-clock cap for one exeat run, in minutes (default 60). planloopd stops it after that.
     #[serde(default)]
     pub max_minutes: Option<u64>,
+    /// The coding agent `exeat.run` uses when the request names none (default `grok`, Grok
+    /// Build). When it isn't set up in exeat, the first agent that is runs instead.
+    #[serde(default)]
+    pub default_agent: Option<String>,
     /// The usual agent tools (`exeat.read`, `exeat.write`, `exeat.edit`, `exeat.glob`,
     /// `exeat.grep`, `exeat.exec`, `exeat.web_fetch`), each call run in an exeat sandbox by
     /// `exeat mcp`. Absent means none of them.
     #[serde(default)]
     pub tools: Option<ExeatTools>,
+}
+
+impl Exeat {
+    /// `default_agent` when it is a valid agent name, else Grok Build.
+    pub fn default_agent(&self) -> &str {
+        self.default_agent
+            .as_deref()
+            .filter(|a| crate::tools::valid_agent_name(a))
+            .unwrap_or(crate::tools::DEFAULT_EXEAT_AGENT)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

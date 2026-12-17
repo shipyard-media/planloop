@@ -10,6 +10,13 @@ added when it is tagged.
 
 ### Added
 
+- `exeat.run`'s `agent` is optional, and Grok Build runs a coding task when the request names no
+  agent. `exeat.default_agent` in `config.yaml` picks another. When exeat's `GET /v1/setup` shows
+  the default isn't set up or signed in, the first agent that is runs instead, and the result
+  says which one ran and why (`agent` and `agent_note` on `tool.result` and on the running
+  `tool` event, with `agent_name` such as "Grok Build" for the apps). With none ready, no run
+  starts.
+
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
   long-lived secret and one device can be removed without re-pairing the others. `planloopd
