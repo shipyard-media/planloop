@@ -371,6 +371,9 @@ async fn a_phone_pairs_with_a_code_and_can_be_removed_alone() {
         (reqwest::Method::GET, "/v1/devices"),
         (reqwest::Method::POST, "/v1/devices/pairing"),
         (reqwest::Method::DELETE, "/v1/devices/dev_x"),
+        (reqwest::Method::POST, "/v1/coding-agents"),
+        (reqwest::Method::POST, "/v1/coding-agents/opencode/update"),
+        (reqwest::Method::DELETE, "/v1/coding-agents/opencode"),
     ] {
         let r = http
             .request(method, format!("{}{path}", d.base))

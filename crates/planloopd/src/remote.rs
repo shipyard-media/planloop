@@ -293,6 +293,20 @@ pub async fn require_device(
             })),
         )
             .into_response(),
+        Some(c)
+            if !c.admin
+                && req.uri().path().starts_with("/v1/coding-agents")
+                && req.method() != axum::http::Method::GET =>
+        {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "coding agents are added and removed on the Mac",
+                    "code": "not_admin",
+                })),
+            )
+                .into_response()
+        }
         Some(c) => {
             let id = c.id.clone();
             req.extensions_mut().insert(c);

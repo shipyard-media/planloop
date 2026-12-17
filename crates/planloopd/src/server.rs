@@ -246,6 +246,34 @@ async fn tools(State(e): State<Arc<Engine>>) -> Api {
     ok(e.tools().await?)
 }
 
+async fn coding_agents(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.coding_agents().await?)
+}
+
+/// Adding, updating and removing agents changes the Mac, so on the network only an admin device
+/// gets this far (`remote::require_device`).
+async fn add_coding_agent(State(e): State<Arc<Engine>>, body: Bytes) -> Response {
+    let v = match parse_body(&body) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    match e.add_coding_agent(&v).await {
+        Ok(v) => (StatusCode::ACCEPTED, Json(v)).into_response(),
+        Err(err) => ApiError(err.0, err.1).into_response(),
+    }
+}
+
+async fn update_coding_agent(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Response {
+    match e.update_coding_agent(&id).await {
+        Ok(v) => (StatusCode::ACCEPTED, Json(v)).into_response(),
+        Err(err) => ApiError(err.0, err.1).into_response(),
+    }
+}
+
+async fn remove_coding_agent(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.remove_coding_agent(&id).await?)
+}
+
 async fn models(State(e): State<Arc<Engine>>) -> Api {
     ok(e.models().await?)
 }
@@ -376,6 +404,15 @@ pub fn router(engine: Arc<Engine>) -> Router {
             get(conversation_messages).post(post_message),
         )
         .route("/v1/tools", get(tools))
+        .route(
+            "/v1/coding-agents",
+            get(coding_agents).post(add_coding_agent),
+        )
+        .route(
+            "/v1/coding-agents/{id}",
+            axum::routing::delete(remove_coding_agent),
+        )
+        .route("/v1/coding-agents/{id}/update", post(update_coding_agent))
         .route("/v1/models", get(models))
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}/approve", post(approve))

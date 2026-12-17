@@ -149,6 +149,10 @@ fn approval_label(tool: &str, args: &Value) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError(pub u16, pub String);
 
+/// What the app shows when the coding agents can't be reached.
+const AGENTS_DOWN: &str =
+    "Coding agents aren't available right now: the sandbox on this Mac isn't running";
+
 impl ApiError {
     fn new(status: u16, msg: impl Into<String>) -> Self {
         Self(status, msg.into())
@@ -385,6 +389,98 @@ impl Engine {
             }));
         }
         Ok(json!({"servers": servers, "memory_server": memory, "approvals": approvals}))
+    }
+
+    /// `GET /v1/coding-agents`: the coding agents a person can pick, by the names people know
+    /// them by, whether each is on this Mac and signed in, and which one runs when nobody picks
+    /// one. Built from exeat's `GET /v1/addons`; nothing here names exeat to the app.
+    pub async fn coding_agents(&self) -> Result<Value, ApiError> {
+        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let client = exeat::Client::from_env().ok_or_else(|| ApiError::new(503, AGENTS_DOWN))?;
+        let r = client
+            .request("GET", "/v1/addons", None)
+            .await
+            .map_err(|_| ApiError::new(503, AGENTS_DOWN))?;
+        if !r.ok() {
+            return Err(ApiError::new(
+                503,
+                format!("{AGENTS_DOWN} ({})", redact_secrets(&r.error())),
+            ));
+        }
+        Ok(crate::tools::coding_agents_json(
+            &r.json(),
+            cfg.exeat.default_agent(),
+        ))
+    }
+
+    /// `POST /v1/coding-agents`: `{"id": "opencode"}` adds one of the agents listed, and
+    /// `{"recipe": "...", "unchecked": true}` adds one from a recipe nobody has checked. The
+    /// download runs in the background; `GET /v1/coding-agents` shows when it's done.
+    pub async fn add_coding_agent(&self, body: &Value) -> Result<Value, ApiError> {
+        let forward = if let Some(recipe) = body["recipe"].as_str() {
+            if body["unchecked"].as_bool() != Some(true) {
+                return Err(ApiError::new(
+                    400,
+                    "an agent from a recipe hasn't been checked; send `unchecked: true` once the person has agreed to that",
+                ));
+            }
+            if recipe.len() > 64 * 1024 {
+                return Err(ApiError::new(400, "the recipe is longer than 64 KiB"));
+            }
+            json!({"recipe": recipe, "unchecked": true})
+        } else {
+            let id = body["id"].as_str().unwrap_or("");
+            if !crate::tools::valid_agent_name(id) {
+                return Err(ApiError::new(400, "`id` names the agent to add"));
+            }
+            json!({"name": id})
+        };
+        self.exeat_addons("POST", "/v1/addons", Some(&forward))
+            .await
+    }
+
+    /// `POST /v1/coding-agents/{id}/update`: download the agent's newest release.
+    pub async fn update_coding_agent(&self, id: &str) -> Result<Value, ApiError> {
+        if !crate::tools::valid_agent_name(id) {
+            return Err(ApiError::new(404, format!("no coding agent {id}")));
+        }
+        self.exeat_addons("POST", &format!("/v1/addons/{id}/update"), Some(&json!({})))
+            .await
+    }
+
+    /// `DELETE /v1/coding-agents/{id}`: remove it from this Mac. Its sign-in stays.
+    pub async fn remove_coding_agent(&self, id: &str) -> Result<Value, ApiError> {
+        if !crate::tools::valid_agent_name(id) {
+            return Err(ApiError::new(404, format!("no coding agent {id}")));
+        }
+        self.exeat_addons("DELETE", &format!("/v1/addons/{id}"), None)
+            .await
+    }
+
+    async fn exeat_addons(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ApiError> {
+        let client = exeat::Client::from_env().ok_or_else(|| ApiError::new(503, AGENTS_DOWN))?;
+        let r = client
+            .request(method, path, body)
+            .await
+            .map_err(|_| ApiError::new(503, AGENTS_DOWN))?;
+        if !r.ok() {
+            let status = if r.status == 404 && method == "GET" {
+                503
+            } else {
+                r.status
+            };
+            return Err(ApiError::new(status, redact_secrets(&r.error())));
+        }
+        let v = r.json();
+        Ok(json!({
+            "adding": v["building"].as_bool().unwrap_or(false),
+            "removed": v["removed"].is_string(),
+        }))
     }
 
     /// Providers exeat's egress serves right now, asked only when config.yaml has a
