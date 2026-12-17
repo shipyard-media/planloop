@@ -764,7 +764,12 @@ async fn x_log(
 }
 
 async fn x_approvals() -> Response {
-    axum::Json(json!({"approvals": [{"id":"ap_aa11","session_id":"ses_123","label":"git push","state":"pending"}]})).into_response()
+    // ap_b55ede4be63b is the one the cancelled run left open: exeat still lists it as pending.
+    axum::Json(json!({"approvals": [
+        {"id":"ap_aa11","session_id":"ses_123","label":"git push","state":"pending"},
+        {"id":"ap_b55ede4be63b","session_id":"ses_123","label":"git push","state":"pending"}
+    ]}))
+    .into_response()
 }
 
 async fn x_decide(
@@ -1024,9 +1029,11 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
         "{res}"
     );
 
-    // 5. approvals: list includes exeat's; a person's decision on ap_ goes to exeat's route
+    // 5. approvals: list includes exeat's, minus the one whose run ended unanswered; a
+    // person's decision on ap_ goes to exeat's route
     let c = d.client();
     let a = blocking(move || c.call("GET", "/v1/approvals", None).unwrap()).await;
+    assert_eq!(a["exeat"].as_array().unwrap().len(), 1, "{a}");
     assert_eq!(a["exeat"][0]["id"], "ap_aa11");
     let c = d.client();
     blocking(move || c.call("POST", "/v1/approvals/ap_aa11/deny", None).unwrap()).await;

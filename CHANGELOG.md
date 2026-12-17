@@ -71,6 +71,12 @@ added when it is tagged.
 
 ### Fixed
 
+- An exeat approval that was still waiting when its tool call or `exeat.run` ended stayed on
+  the apps' screens until exeat expired it. planloopd now sends it on `/v1/events` as
+  `expired` and leaves it out of `GET /v1/approvals`; exeat is not told, since only a person
+  answers an approval.
+- A tool approval's label names the command or address when the call has one
+  (`shell.exec: brew upgrade`), not the whole arguments.
 - No request sends two messages in a row with the same role, which chat templates that require
   roles to alternate (Mistral on vLLM, `llama.cpp --jinja`) reject with a 400. The plain loop
   puts the plan in the request's own user message; a person's plan edit or history left by an
