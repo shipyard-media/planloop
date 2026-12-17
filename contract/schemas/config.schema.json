@@ -94,7 +94,7 @@
         "secret":   { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$", "description": "Id in the exeat policy. Never a key value." },
         "tool_calls": { "enum": ["auto", "native", "text"], "description": "PROPOSED: how to do tool calls for this alias." },
         "via":      { "const": "exeat", "description": "PROPOSED (M5): model calls go over the exeat socket to exeat's egress (E1); exeat holds the key." },
-        "provider": { "enum": ["anthropic", "openai", "xai"], "description": "PROPOSED (M5): the exeat egress provider. Only with via: exeat." }
+        "provider": { "enum": ["anthropic", "openai", "xai", "gemini"], "description": "PROPOSED (M5): the exeat egress provider. Only with via: exeat." }
       },
       "allOf": [
         {

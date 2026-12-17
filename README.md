@@ -151,9 +151,10 @@ models:
     frontier/claude: { via: exeat, provider: anthropic, model: "claude-sonnet-4-5" }
     frontier/gpt:    { via: exeat, provider: openai,    model: "gpt-5" }
     frontier/grok:   { via: exeat, provider: xai,       model: "grok-4" }
+    frontier/gemini: { via: exeat, provider: gemini,    model: "<a Gemini model id>" }
 ```
 
-`planloop chat --alias frontier/claude "…"` sends the call over the exeat socket to `POST /v1/egress/{provider}/…`. OpenAI and xAI use `v1/chat/completions`; Anthropic has no such route at exeat, so planloopd translates to the Messages API (`v1/messages`, `anthropic-version: 2023-06-01`), tools included. planloopd sends only fixed placeholders plus `x-exeat-client: planloopd`; exeat swaps in the real key.
+`planloop chat --alias frontier/claude "…"` sends the call over the exeat socket to `POST /v1/egress/{provider}/…`. OpenAI, xAI and Google Gemini use `v1/chat/completions` (Gemini needs an exeat with Gemini egress, which sends it to Google's OpenAI-compatible API); Anthropic has no such route at exeat, so planloopd translates to the Messages API (`v1/messages`, `anthropic-version: 2023-06-01`), tools included. planloopd sends only fixed placeholders plus `x-exeat-client: planloopd`; exeat swaps in the real key.
 
 An alias is usable only when exeat's `/v1/health` lists the `egress.v1` capability and the provider under `egress.providers`. If exeat refuses a call (403 `egress_denied`) or a daily cap is reached (429 `egress_cap_exceeded`), the run ends with that reason in the trace and is not retried. `planloop models` lists the aliases, which ones are usable now, and each provider's models.
 

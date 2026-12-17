@@ -12,6 +12,8 @@ added when it is tagged.
 
 - `exeat.run` offers `agy`, Google's Antigravity CLI for Gemini models, next to claude, codex,
   grok and ollama. It needs an exeat with `policies/agy.yaml`.
+- `via: exeat` aliases can use `provider: gemini` for Google's Gemini models, through exeat's
+  Gemini egress. planloopd sends the `exeat-egress-gemini-placeholder` stand-in; exeat holds the key.
 - A network listener for the native apps: with `PLANLOOP_LISTEN=<ip>:<port>`, planloopd also
   serves its API on that address, and every request there needs the bearer token kept in
   `remote-token` (0600) next to the socket. It refuses addresses the internet can reach and the
