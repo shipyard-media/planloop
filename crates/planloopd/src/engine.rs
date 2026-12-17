@@ -2189,9 +2189,15 @@ impl Engine {
                 false,
             );
         };
-        let result = tokio::select! {
-            r = session.call(short, args.clone()) => r,
-            _ = cancel.cancelled() => Err("cancelled".to_string()),
+        let result = if server == "exeat" {
+            let tools = cfg.and_then(|c| c.exeat.tools.as_ref());
+            self.exeat_tool_call(conv, run, tc, &tool, session, short, &args, tools, cancel)
+                .await
+        } else {
+            tokio::select! {
+                r = session.call(short, args.clone()) => r,
+                _ = cancel.cancelled() => Err("cancelled".to_string()),
+            }
         };
         match result {
             Ok(res) => {
@@ -2545,7 +2551,7 @@ impl Engine {
                     stopped = Some(format!("stopped after {} minutes (exeat.max_minutes)", max.as_secs() / 60));
                 }
                 ev = events.recv(), if events_open => match ev {
-                    Some(ev) => self.exeat_event(conv, run, tc, &sbx, &ev, &mut open),
+                    Some(ev) => self.exeat_event(conv, run, tc, EXEAT_RUN, &sbx, &ev, &mut open),
                     None => events_open = false,
                 },
                 _ = poll.tick() => {
@@ -2571,7 +2577,7 @@ impl Engine {
         };
         // Approval events can trail the exit by a moment; take what is already queued.
         while let Ok(ev) = events.try_recv() {
-            self.exeat_event(conv, run, tc, &sbx, &ev, &mut open);
+            self.exeat_event(conv, run, tc, EXEAT_RUN, &sbx, &ev, &mut open);
         }
         for ap in open {
             let _ = self.append(conv, run, "approval.resolved", json!({"approval": ap, "state": "expired", "by": "planloopd: the exeat run ended before this was answered"}));
@@ -2624,13 +2630,91 @@ impl Engine {
         (ok, summary, model_text, extra)
     }
 
-    /// One event from exeat's stream during an exeat run. Approvals for this run are traced
-    /// and forwarded verbatim on planloopd's own `/v1/events`.
+    /// One call to the `exeat` tool server (`exeat mcp`). A command it runs can wait on an exeat
+    /// approval: a host the policy marks `ask`, or a `git push`. Those approvals are forwarded
+    /// on `/v1/events` the way an `exeat.run`'s are, so the person sees them while the call
+    /// waits. An approval counts as this call's when its sandbox is a running exeat session
+    /// for the configured project and profile. Without an exeat event stream the call still
+    /// runs, and the approval still shows in `GET /v1/approvals`.
+    #[allow(clippy::too_many_arguments)]
+    async fn exeat_tool_call(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        tool: &str,
+        session: &mut mcp::Session,
+        short: &str,
+        args: &Value,
+        tools: Option<&config::ExeatTools>,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
+        let mut args = args.clone();
+        // `exeat mcp` runs a command for up to 120 s unless the call says otherwise; say so, and
+        // planloopd waits as long (`mcp::call_timeout` otherwise gives up after 60 s).
+        if short == "exec" && args.get("timeout_secs").is_none() {
+            args["timeout_secs"] = json!(EXEAT_EXEC_DEFAULT_SECS);
+        }
+        // Only commands and fetches reach the network or run `git push`; file tools never wait.
+        let may_wait = matches!(short, "exec" | "web_fetch");
+        let stream = match (tools.filter(|_| may_wait), exeat::Client::from_env()) {
+            (Some(t), Some(client)) => match client.events().await {
+                Ok(rx) => Some((rx, client, t)),
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        let Some((mut events, client, t)) = stream else {
+            return tokio::select! {
+                r = session.call(short, args) => r,
+                _ = cancel.cancelled() => Err("cancelled".to_string()),
+            };
+        };
+        let profile = t.profile.as_deref().unwrap_or("tools").to_string();
+        let project = same_path(&t.project);
+        let mut ours: Vec<String> = Vec::new();
+        let mut theirs: Vec<String> = Vec::new();
+        let mut open: Vec<String> = Vec::new();
+        let call = session.call(short, args);
+        tokio::pin!(call);
+        let mut events_open = true;
+        let result = loop {
+            tokio::select! {
+                r = &mut call => break r,
+                _ = cancel.cancelled() => break Err("cancelled".to_string()),
+                ev = events.recv(), if events_open => match ev {
+                    Some(ev) => {
+                        if let Some(sbx) = tools_sandbox(&client, &ev, &profile, &project, &mut ours, &mut theirs).await {
+                            self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open);
+                        }
+                    }
+                    None => events_open = false,
+                },
+            }
+        };
+        // Approval events can trail the answer by a moment; take what is already queued.
+        while let Ok(ev) = events.try_recv() {
+            if let Some(sbx) =
+                tools_sandbox(&client, &ev, &profile, &project, &mut ours, &mut theirs).await
+            {
+                self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open);
+            }
+        }
+        for ap in open {
+            let _ = self.append(conv, run, "approval.resolved", json!({"approval": ap, "state": "expired", "by": "planloopd: the tool call ended before this was answered"}));
+        }
+        result
+    }
+
+    /// One event from exeat's stream during an exeat run or an `exeat` tool call. Approvals for
+    /// this run are traced and forwarded verbatim on planloopd's own `/v1/events`.
+    #[allow(clippy::too_many_arguments)]
     fn exeat_event(
         &self,
         conv: &str,
         run: &str,
         tc: &str,
+        tool: &str,
         sbx: &str,
         ev: &Value,
         open: &mut Vec<String>,
@@ -2665,7 +2749,7 @@ impl Engine {
                     } else {
                         label
                     };
-                    let _ = self.append(conv, run, "approval.requested", json!({"approval": a.id, "tc": tc, "tool": EXEAT_RUN, "sandbox": sbx, "label": label}));
+                    let _ = self.append(conv, run, "approval.requested", json!({"approval": a.id, "tc": tc, "tool": tool, "sandbox": sbx, "label": label}));
                     open.push(a.id.clone());
                 }
                 "approved" | "denied" | "expired" if open.contains(&a.id) => {
@@ -2859,4 +2943,85 @@ pub fn recover(paths: &Paths) -> Result<usize, String> {
         }
     }
     Ok(closed)
+}
+
+/// `exeat mcp`'s default limit for one `exec` command, in seconds.
+const EXEAT_EXEC_DEFAULT_SECS: u64 = 120;
+
+/// A path compared the way exeat records it: resolved when it exists.
+fn same_path(p: &str) -> String {
+    std::path::Path::new(p)
+        .canonicalize()
+        .map(|c| c.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| p.to_string())
+}
+
+/// The sandbox of an approval event from the `exeat` tool server's session, or `None` when the
+/// event is not an approval or its sandbox belongs to something else (another agent, another
+/// project). Answers are remembered so each sandbox is looked up once.
+async fn tools_sandbox(
+    client: &exeat::Client,
+    ev: &Value,
+    profile: &str,
+    project: &str,
+    ours: &mut Vec<String>,
+    theirs: &mut Vec<String>,
+) -> Option<String> {
+    if ev["type"] != "approval" {
+        return None;
+    }
+    let sbx = ev["approval"]["sandbox"].as_str()?.to_string();
+    if ours.contains(&sbx) {
+        return Some(sbx);
+    }
+    if theirs.contains(&sbx) {
+        return None;
+    }
+    let sessions = client.sessions().await.ok()?;
+    if is_tools_sandbox(&sessions, &sbx, profile, project) {
+        ours.push(sbx.clone());
+        Some(sbx)
+    } else {
+        theirs.push(sbx);
+        None
+    }
+}
+
+/// Whether `sbx` is a running exeat session for this profile and project.
+fn is_tools_sandbox(
+    sessions: &[exeat::SessionRecord],
+    sbx: &str,
+    profile: &str,
+    project: &str,
+) -> bool {
+    sessions.iter().any(|s| {
+        s.id == sbx
+            && s.agent.as_deref() == Some(profile)
+            && s.project.as_deref().map(same_path).as_deref() == Some(project)
+    })
+}
+
+#[cfg(test)]
+mod exeat_tools_tests {
+    use super::*;
+
+    fn rec(id: &str, agent: &str, project: &str) -> exeat::SessionRecord {
+        serde_json::from_value(
+            json!({"id": id, "status": "running", "agent": agent, "project": project}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn only_the_tools_sandbox_for_this_project_counts() {
+        let list = vec![
+            rec("sbx_aa", "tools", "/nowhere/app"),
+            rec("sbx_bb", "claude", "/nowhere/app"),
+            rec("sbx_cc", "tools", "/nowhere/other"),
+        ];
+        assert!(is_tools_sandbox(&list, "sbx_aa", "tools", "/nowhere/app"));
+        assert!(!is_tools_sandbox(&list, "sbx_bb", "tools", "/nowhere/app"));
+        assert!(!is_tools_sandbox(&list, "sbx_cc", "tools", "/nowhere/app"));
+        assert!(!is_tools_sandbox(&list, "sbx_zz", "tools", "/nowhere/app"));
+    }
 }
