@@ -107,6 +107,8 @@ Rules:
 
 **Process** [contract]: `planloopd`, Rust, one binary. Listens only on its Unix socket (§3; default `~/Library/Application Support/Planloop/planloop.sock`) [T]. [proposed] Startup: create the socket directory 0700, remove a stale socket only if nothing answers on it, bind, `chmod 0600` before accepting; `umask 077` throughout. HTTP/1.1 with JSON and SSE (`text/event-stream`, `: keepalive` comments every 15 s, matching exeat). Errors `{"error":"..."}` with non-2xx. Clients ignore unknown fields.
 
+**Network listener [built, for the native apps]**: with `PLANLOOP_LISTEN=<ip>:<port>` the same routes are also served on that TCP address, behind `Authorization: Bearer <token>` (401 otherwise). The token is 32 random bytes in hex in `remote-token` (0600) in the socket's directory, made on first use. Only loopback, RFC 1918, `100.64.0.0/10` (Tailscale) and `fc00::/7` addresses are accepted, never the unspecified address, because the listener is plain HTTP. `planloopd --pair` prints a `kip://pair?url=…&token=…` link.
+
 Routes in **[contract: P, B]** list (request/response bodies are **[proposed]** unless noted):
 
 | Route | Body / response |
@@ -114,6 +116,7 @@ Routes in **[contract: P, B]** list (request/response bodies are **[proposed]** 
 | `GET /v1/health` | `{ok:true,name:"planloop",api_version:1,capabilities:["chat","sse","plans"],home,socket,index,config:{ok,default_alias,mcp_servers:[names]},exeat:{reachable,api_version?}}`. Shape from P; `capabilities` content proposed. exeat's own health lacks `api_version`/`capabilities` until ask E5 lands, so `exeat.reachable` is derived by a successful call [proposed] |
 | `POST /v1/conversations` | `{}` or `{"title"?}` → `201 {"id":"conv_…","created":ts}` |
 | `GET /v1/conversations` | `{"conversations":[{id,created,title?,last_run?}]}` [proposed; listed only for the CLI] |
+| `GET /v1/conversations/{id}/messages` | Built: `{id, messages:[{seq,ts,run,role:"user"|"assistant",content}], active_run?}` from the trace, oldest first; 404 for an unknown conversation. For the native apps' history |
 | `POST /v1/conversations/{id}/messages` | `{"content":"…","alias"?}` → `202 {"run":"run_…","plan":"plans/….md"}`. Starts a run; progress arrives on events |
 | `GET /v1/runs/{id}` | `{id,conv,state:"running"|"success"|"error"|"cancelled",alias,plan,trace,started,ended?}` |
 | `POST /v1/runs/{id}/cancel` | `200` run record; `409` if already ended (same convention as exeat's second decision = 409) |

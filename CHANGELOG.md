@@ -10,6 +10,15 @@ added when it is tagged.
 
 ### Added
 
+- A network listener for the native apps: with `PLANLOOP_LISTEN=<ip>:<port>`, planloopd also
+  serves its API on that address, and every request there needs the bearer token kept in
+  `remote-token` (0600) next to the socket. It refuses addresses the internet can reach and the
+  unspecified address, since it is plain HTTP: loopback, private, Tailscale (`100.64/10`) and
+  IPv6 unique local only. `planloopd --pair` prints the address and a `kip://pair` link.
+- `GET /v1/conversations/{id}/messages` returns what you and the agent said in a conversation,
+  read from its trace, and the running run if there is one. Health lists the `history`
+  capability.
+
 - `exeat.tools: { project: … }` gives a run the usual agent tools, `exeat.read`, `write`,
   `edit`, `glob`, `grep`, `exec` and `web_fetch`, by starting `exeat mcp` (exeat #24). Every
   call is one command in an exeat sandbox.

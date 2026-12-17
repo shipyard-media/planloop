@@ -222,6 +222,7 @@ curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
 curl --unix-socket "$S" http://planloop/v1/runs/run_…
 curl --unix-socket "$S" -X POST http://planloop/v1/runs/run_…/cancel
 curl --unix-socket "$S" http://planloop/v1/conversations
+curl --unix-socket "$S" http://planloop/v1/conversations/conv_…/messages                  # what you and the agent said
 curl --unix-socket "$S" http://planloop/v1/tools                                         # MCP servers and exeat.run
 curl --unix-socket "$S" http://planloop/v1/models                                        # aliases and exeat egress model lists
 curl --unix-socket "$S" http://planloop/v1/approvals                                     # waiting for you (planloop and exeat)
@@ -233,6 +234,33 @@ curl --unix-socket "$S" "http://planloop/v1/memory/search?q=surf"               
 
 Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, approval (questions are approvals with `kind: question`) and notify events, and takes `?conv=` or `?run=`. A message body may carry `"toolsets": ["files", "web"]`.
 
+## Reaching planloopd from your phone
+
+The native apps (Kip on Mac, iPhone and iPad) talk to the same API over the network. planloopd
+serves it on one address you name, next to the socket, and only for requests that carry its
+token:
+
+```sh
+PLANLOOP_LISTEN=100.101.102.103:7420 planloopd           # this Mac's Tailscale address and a port
+PLANLOOP_LISTEN=100.101.102.103:7420 planloopd --pair    # prints the address and a kip:// pairing link
+```
+
+- Off unless `PLANLOOP_LISTEN` is set. It takes an IP address, not a name.
+- The listener is plain HTTP, so it refuses addresses the internet can reach and refuses
+  `0.0.0.0`/`::`. Allowed: loopback, private (`10/8`, `172.16/12`, `192.168/16`), Tailscale's
+  `100.64/10` and IPv6 unique local (`fc00::/7`). Tailscale encrypts the link, which makes it the
+  way to reach the agent away from home.
+- Every request needs `Authorization: Bearer <token>`; without it the answer is `401`. The
+  token is made on first use and kept in `remote-token` (0600) next to the socket. Anyone with the
+  token can do what the socket allows, approvals included. Delete the file and restart planloopd
+  to revoke every paired device.
+- `--pair` prints a `kip://pair?url=…&token=…` link. Open it on the device that runs Kip, or
+  paste it into Kip's Agent settings.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://100.101.102.103:7420/v1/health
+```
+
 ## Files
 
 ```
@@ -242,7 +270,7 @@ Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, appro
   sessions/conv_…/trace.jsonl                        # append-only; `planloop validate trace` checks it
   sessions/conv_…/summary.md                         # last run, rewritten at run end
 ~/Library/Application Support/Planloop/                # 0700; $PLANLOOP_SOCKET overrides the socket path
-  planloop.sock, planloopd.pid
+  planloop.sock, planloopd.pid, remote-token           # remote-token only once PLANLOOP_LISTEN was used
 ~/Library/Caches/Planloop/index.sqlite                 # derived; delete any time; $PLANLOOP_CACHE overrides the folder
 ```
 

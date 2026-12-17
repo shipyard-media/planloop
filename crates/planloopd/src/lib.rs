@@ -14,10 +14,11 @@ pub mod mcp;
 pub mod model;
 pub use planloop_contract::paths;
 pub mod plan;
+pub mod remote;
 pub mod server;
 pub mod steps;
 pub mod tools;
 pub mod trace;
 pub mod util;
 
-pub use server::{serve, ServeOptions};
+pub use server::{serve, serve_with, RemoteListener, ServeOptions};
