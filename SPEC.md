@@ -228,6 +228,8 @@ The loop [proposed]:
 4. **Local models in the sandbox:** `model` maps to exeat's optional local model or server fields. Frontier still waits for E1.
 5. **Host MCP tools** (`trust: host`: musterbook, hashmark mcp) run as planloopd child processes over stdio. Everything else is reached only through `exeat.run`, so arbitrary MCP servers in a sandbox (the page's ask E3) are deferred, not required for M3.
 
+**Two clocks for an `exeat` tool call.** A call's own time is its `timeout_secs` (120 for `exec` unless the model says otherwise) plus a 15 s margin. It runs only while none of the call's approvals is open; while one is, planloopd waits for the person, up to 30 minutes of waiting per call (`mcp::APPROVAL_WAIT_CAP`). exeat counts a command's time the same way, so the command gets its full time once the person answers. Without exeat's event stream planloopd cannot see approvals and waits the call's own time plus the 30 minutes.
+
 Asks, re-scoped:
 - **E2 (host approvals)** is mostly covered: approvals already exist and stream on `/v1/events`. What's left: Planloop-originated approvals for host tools with side effects (`kind: tool`, for example `mail.send`). That waits until such a tool exists.
 - **E5** (`api_version` and `capabilities` in health) is still useful so planloopd can detect features.
