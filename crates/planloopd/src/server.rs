@@ -507,6 +507,7 @@ pub async fn serve_with(
     });
 
     let e2 = engine.clone();
+    let e3 = engine.clone();
     let stop2 = stop.clone();
     let result = axum::serve(listener, router(engine))
         .with_graceful_shutdown(async move {
@@ -514,8 +515,10 @@ pub async fn serve_with(
             e2.shutdown_runs().await;
         })
         .await;
-    // If the socket server ended on its own (an error), take the network listener down too.
+    // If the socket server ended on its own (an error), take the network listener down too,
+    // and end its event streams, which would otherwise keep it open.
     stop.cancel();
+    e3.shutdown.cancel();
     if let Some(net) = net {
         if let Ok(Err(e)) = net.await {
             eprintln!("planloopd: network listener: {e}");
