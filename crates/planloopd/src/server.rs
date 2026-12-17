@@ -1,5 +1,7 @@
 //! HTTP/1.1 + JSON + SSE on the 0600 Unix socket. Conventions follow exeat's API:
 //! JSON bodies, `{"error":"..."}` on any non-2xx, SSE events as one JSON object per `data:` line.
+//! The same routes can also be served on a network address for the native apps, behind a
+//! bearer token (`remote`, off unless `PLANLOOP_LISTEN` is set).
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -203,6 +205,10 @@ async fn list_conversations(State(e): State<Arc<Engine>>) -> Api {
     ok(e.list_conversations()?)
 }
 
+async fn conversation_messages(State(e): State<Arc<Engine>>, Path(conv): Path<String>) -> Api {
+    ok(e.conversation_messages(&conv)?)
+}
+
 async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, body: Bytes) -> Api {
     let v = parse_body(&body)?;
     let content = v["content"]
@@ -363,7 +369,10 @@ pub fn router(engine: Arc<Engine>) -> Router {
             "/v1/conversations",
             get(list_conversations).post(create_conversation),
         )
-        .route("/v1/conversations/{id}/messages", post(post_message))
+        .route(
+            "/v1/conversations/{id}/messages",
+            get(conversation_messages).post(post_message),
+        )
         .route("/v1/tools", get(tools))
         .route("/v1/models", get(models))
         .route("/v1/approvals", get(approvals))
@@ -385,9 +394,24 @@ pub struct ServeOptions {
     pub home: Option<PathBuf>,
 }
 
+/// A bound network listener and the token every request on it must carry (see `remote`).
+pub struct RemoteListener {
+    pub listener: tokio::net::TcpListener,
+    pub token: String,
+}
+
 /// Bind the socket and serve until `shutdown` resolves. Removes the socket on exit.
 pub async fn serve(
     opts: ServeOptions,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), String> {
+    serve_with(opts, None, shutdown).await
+}
+
+/// `serve`, plus the same routes on `remote` (behind its token) when it is given.
+pub async fn serve_with(
+    opts: ServeOptions,
+    remote: Option<RemoteListener>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
     let paths = opts.paths;
@@ -453,13 +477,53 @@ pub async fn serve(
     let _ = std::fs::write(paths.pid_file(), format!("{}\n", std::process::id()));
     eprintln!("planloopd: listening on {}", sock.display());
 
+    // One stop signal for both listeners.
+    let stop = tokio_util::sync::CancellationToken::new();
+    {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            shutdown.await;
+            stop.cancel();
+        });
+    }
+    let net = remote.map(|r| {
+        let addr = r.listener.local_addr().ok();
+        if let Some(a) = addr {
+            eprintln!(
+                "planloopd: also listening on {} (bearer token; `planloopd --pair` shows the link)",
+                crate::remote::Remote::base_url(a)
+            );
+        }
+        let app = router(engine.clone()).layer(axum::middleware::from_fn_with_state(
+            r.token,
+            crate::remote::require_token,
+        ));
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            axum::serve(r.listener, app)
+                .with_graceful_shutdown(async move { stop.cancelled().await })
+                .await
+        })
+    });
+
     let e2 = engine.clone();
+    let e3 = engine.clone();
+    let stop2 = stop.clone();
     let result = axum::serve(listener, router(engine))
         .with_graceful_shutdown(async move {
-            shutdown.await;
+            stop2.cancelled().await;
             e2.shutdown_runs().await;
         })
         .await;
+    // If the socket server ended on its own (an error), take the network listener down too,
+    // and end its event streams, which would otherwise keep it open.
+    stop.cancel();
+    e3.shutdown.cancel();
+    if let Some(net) = net {
+        if let Ok(Err(e)) = net.await {
+            eprintln!("planloopd: network listener: {e}");
+        }
+    }
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(paths.pid_file());
     result.map_err(|e| e.to_string())

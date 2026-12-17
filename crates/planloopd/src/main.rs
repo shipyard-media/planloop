@@ -1,7 +1,8 @@
 //! planloopd: `planloopd` serves; `--print-paths` and `--version` print and exit.
 
 use planloopd::paths::Paths;
-use planloopd::{serve, ServeOptions};
+use planloopd::remote::Remote;
+use planloopd::{serve_with, RemoteListener, ServeOptions};
 
 #[tokio::main]
 async fn main() {
@@ -17,6 +18,29 @@ async fn main() {
             println!("index   {}", paths.index().display());
             return;
         }
+        Some("--pair") => {
+            // What a phone needs to connect: the address and a kip:// link with the token.
+            match Remote::from_env(&paths) {
+                Ok(Some(r)) => {
+                    println!("address {}", Remote::base_url(r.addr));
+                    println!("link    {}", r.pair_link(r.addr));
+                    println!("Open the link on the device running Kip, or paste it into Kip's Agent settings.");
+                    println!(
+                        "To revoke every paired device, delete {} and restart planloopd.",
+                        planloopd::remote::token_path(&paths).display()
+                    );
+                }
+                Ok(None) => {
+                    eprintln!("planloopd: set PLANLOOP_LISTEN to this computer's Tailscale or private address and a port, e.g. PLANLOOP_LISTEN=100.101.102.103:7420 planloopd --pair");
+                    std::process::exit(2);
+                }
+                Err(e) => {
+                    eprintln!("planloopd: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
         Some("--version") => {
             println!(
                 "planloopd {} (schema {})",
@@ -27,7 +51,7 @@ async fn main() {
         }
         None => {}
         Some(other) => {
-            eprintln!("planloopd: unknown argument {other}\nusage: planloopd [--print-paths | --version]\nenv: PLANLOOP_HOME (default ~/Planloop), PLANLOOP_SOCKET, PLANLOOP_CACHE");
+            eprintln!("planloopd: unknown argument {other}\nusage: planloopd [--print-paths | --pair | --version]\nenv: PLANLOOP_HOME (default ~/Planloop), PLANLOOP_SOCKET, PLANLOOP_CACHE, PLANLOOP_LISTEN");
             std::process::exit(2);
         }
     }
@@ -40,11 +64,28 @@ async fn main() {
         }
         eprintln!("planloopd: shutting down");
     };
+    let remote = match Remote::from_env(&paths) {
+        Ok(None) => None,
+        Ok(Some(r)) => match tokio::net::TcpListener::bind(r.addr).await {
+            Ok(listener) => Some(RemoteListener {
+                listener,
+                token: r.token,
+            }),
+            Err(e) => {
+                eprintln!("planloopd: bind {}: {e}", r.addr);
+                std::process::exit(1);
+            }
+        },
+        Err(e) => {
+            eprintln!("planloopd: {e}");
+            std::process::exit(1);
+        }
+    };
     let opts = ServeOptions {
         paths,
         home: std::env::var_os("HOME").map(Into::into),
     };
-    if let Err(e) = serve(opts, shutdown).await {
+    if let Err(e) = serve_with(opts, remote, shutdown).await {
         eprintln!("planloopd: {e}");
         std::process::exit(1);
     }

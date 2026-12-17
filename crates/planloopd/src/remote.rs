@@ -1,0 +1,320 @@
+//! The optional network listener for the native apps (Kip on Mac, iPhone and iPad).
+//!
+//! Off unless `PLANLOOP_LISTEN` names an address, such as `100.101.102.103:7420` (a Tailscale
+//! address) or `192.168.1.20:7420`. It serves exactly the socket's routes, and every request
+//! must carry `Authorization: Bearer <token>`. The token is 32 random bytes in hex, made on the
+//! first start with a listener and kept in `remote-token` (0600) next to the socket, so a paired
+//! phone keeps working across restarts. Delete the file to revoke every paired device.
+//!
+//! The listener speaks plain HTTP, so it refuses addresses that can be reached from the
+//! internet: only loopback, private (RFC 1918), shared (100.64.0.0/10, which Tailscale uses)
+//! and unique local IPv6 (fc00::/7, Tailscale's fd7a:115c:a1e0::/48 included) addresses are
+//! allowed, and never the unspecified address (0.0.0.0 or ::). Over Tailscale the link itself
+//! is encrypted; on a home network, the token is what stands between the agent and the LAN.
+
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+
+use crate::paths::Paths;
+
+/// The custom URL scheme Kip registers. `pair_link` builds a link it opens to connect.
+pub const PAIR_SCHEME: &str = "kip";
+const TOKEN_FILE: &str = "remote-token";
+const TOKEN_BYTES: usize = 32;
+
+/// Where and with what token the network listener serves.
+#[derive(Clone)]
+pub struct Remote {
+    pub addr: SocketAddr,
+    pub token: String,
+}
+
+impl std::fmt::Debug for Remote {
+    // Never print the token by accident.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Remote")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Remote {
+    /// `PLANLOOP_LISTEN` from the environment: `None` when it is unset or empty.
+    pub fn from_env(paths: &Paths) -> Result<Option<Remote>, String> {
+        match std::env::var("PLANLOOP_LISTEN") {
+            Ok(v) if !v.trim().is_empty() => Remote::new(v.trim(), paths).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Parse and check `listen`, and load (or make) the token next to the socket.
+    pub fn new(listen: &str, paths: &Paths) -> Result<Remote, String> {
+        let addr = parse_listen(listen)?;
+        let token = load_or_create_token(&token_path(paths))?;
+        Ok(Remote { addr, token })
+    }
+
+    /// The base URL a client uses. `addr` is the bound address, which differs from
+    /// `self.addr` only when port 0 was asked for.
+    pub fn base_url(addr: SocketAddr) -> String {
+        format!("http://{addr}")
+    }
+
+    /// `kip://pair?url=…&token=…`: opening it in Kip fills in the agent's address and token.
+    pub fn pair_link(&self, addr: SocketAddr) -> String {
+        format!(
+            "{PAIR_SCHEME}://pair?url={}&token={}",
+            percent_encode(&Remote::base_url(addr)),
+            self.token
+        )
+    }
+}
+
+pub fn token_path(paths: &Paths) -> PathBuf {
+    paths.socket_dir().join(TOKEN_FILE)
+}
+
+/// `host:port` with an IP address (not a name, so what is checked is what is bound).
+pub fn parse_listen(listen: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = listen.parse().map_err(|_| {
+        format!(
+            "PLANLOOP_LISTEN={listen:?} is not an IP address and port, e.g. 100.101.102.103:7420 or [fd7a:115c:a1e0::1]:7420"
+        )
+    })?;
+    check_ip(addr.ip()).map_err(|why| format!("PLANLOOP_LISTEN={listen}: {why}"))?;
+    Ok(addr)
+}
+
+/// Only addresses that can't be reached from the internet: the listener is plain HTTP.
+pub fn check_ip(ip: IpAddr) -> Result<(), String> {
+    if ip.is_unspecified() {
+        return Err("listening on every interface is refused; name one address, such as this Mac's Tailscale address".into());
+    }
+    let ok = match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                // 100.64.0.0/10: shared address space, which Tailscale hands out.
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            // fc00::/7: unique local addresses, Tailscale's fd7a:115c:a1e0::/48 among them.
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{ip} can be reached from the internet, and this listener is plain HTTP; use a Tailscale, private or loopback address"
+        ))
+    }
+}
+
+/// Reads the token, or makes one (0600, never replacing a file another process made meanwhile).
+fn load_or_create_token(path: &Path) -> Result<String, String> {
+    if let Some(dir) = path.parent() {
+        if !dir.exists() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let mode = std::fs::metadata(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "{} is readable by other users; chmod 600 it, or delete it to make a new token",
+                    path.display()
+                ));
+            }
+            let token = text.trim().to_string();
+            if !valid_token(&token) {
+                return Err(format!(
+                    "{} does not hold a token; delete it to make a new one",
+                    path.display()
+                ));
+            }
+            return Ok(token);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    let token = new_token()?;
+    let created = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path);
+    match created {
+        Ok(mut f) => {
+            f.write_all(format!("{token}\n").as_bytes())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(token)
+        }
+        // Another planloopd made it first: use theirs.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => load_or_create_token(path),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn valid_token(t: &str) -> bool {
+    t.len() == TOKEN_BYTES * 2 && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn new_token() -> Result<String, String> {
+    let mut buf = [0u8; TOKEN_BYTES];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|e| format!("/dev/urandom: {e}"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Compares in time that depends only on the lengths, so a wrong token's timing says nothing
+/// about how much of it was right.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Lets a request through only with `Authorization: Bearer <token>`.
+pub async fn require_token(State(token): State<String>, req: Request, next: Next) -> Response {
+    let given = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    match given {
+        Some(t) if same(t.as_bytes(), token.as_bytes()) => next.run(req).await,
+        _ => {
+            let mut r = (
+                StatusCode::UNAUTHORIZED,
+                Json(
+                    json!({"error": "missing or wrong token: pair again with `planloopd --pair`"}),
+                ),
+            )
+                .into_response();
+            r.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"planloop\""),
+            );
+            r
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_addresses_off_the_internet_are_allowed() {
+        for ok in [
+            "127.0.0.1:7420",
+            "10.0.0.5:7420",
+            "172.16.4.1:7420",
+            "192.168.1.20:7420",
+            "100.64.0.1:7420",
+            "100.127.255.254:7420",
+            "[::1]:7420",
+            "[fd7a:115c:a1e0::1234]:7420",
+            "[fc00::1]:7420",
+        ] {
+            assert!(parse_listen(ok).is_ok(), "{ok} refused");
+        }
+        for bad in [
+            "0.0.0.0:7420",
+            "[::]:7420",
+            "8.8.8.8:7420",
+            "100.128.0.1:7420",
+            "100.63.255.255:7420",
+            "[2001:db8::1]:7420",
+            "mac-studio.local:7420",
+            "7420",
+        ] {
+            assert!(parse_listen(bad).is_err(), "{bad} allowed");
+        }
+    }
+
+    #[test]
+    fn the_token_is_made_once_0600_and_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        let a = Remote::new("127.0.0.1:0", &paths).unwrap();
+        let p = token_path(&paths);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(valid_token(&a.token));
+        let b = Remote::new("127.0.0.1:0", &paths).unwrap();
+        assert_eq!(a.token, b.token, "a restart must keep the token");
+        assert!(
+            !format!("{a:?}").contains(&a.token),
+            "Debug shows the token"
+        );
+    }
+
+    #[test]
+    fn a_token_others_can_read_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        Remote::new("127.0.0.1:0", &paths).unwrap();
+        let p = token_path(&paths);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let e = Remote::new("127.0.0.1:0", &paths).unwrap_err();
+        assert!(e.contains("readable by other users"), "{e}");
+    }
+
+    #[test]
+    fn the_pair_link_carries_the_url_and_token() {
+        let r = Remote {
+            addr: "100.101.102.103:7420".parse().unwrap(),
+            token: "ab".repeat(32),
+        };
+        assert_eq!(
+            r.pair_link(r.addr),
+            format!(
+                "kip://pair?url=http%3A%2F%2F100.101.102.103%3A7420&token={}",
+                "ab".repeat(32)
+            )
+        );
+    }
+
+    #[test]
+    fn token_comparison() {
+        assert!(same(b"abc", b"abc"));
+        assert!(!same(b"abc", b"abd"));
+        assert!(!same(b"abc", b"abcd"));
+    }
+}

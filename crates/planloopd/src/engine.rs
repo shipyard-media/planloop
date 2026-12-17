@@ -38,6 +38,7 @@ pub const CAPABILITIES: &[&str] = &[
     "approvals",
     "memory",
     "exeat",
+    "history",
 ];
 const MAX_MESSAGE: usize = 64 * 1024;
 const HISTORY: usize = 40;
@@ -605,6 +606,33 @@ impl Engine {
             })
             .collect();
         Ok(json!({"conversations": convs}))
+    }
+
+    /// `GET /v1/conversations/{id}/messages`: what the person and the agent said, oldest
+    /// first, read from the trace (the log of record), plus the running run, if any. Tool
+    /// calls, plans and system notes stay in the trace.
+    pub fn conversation_messages(&self, conv: &str) -> Result<Value, ApiError> {
+        if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
+            return Err(ApiError::new(404, format!("unknown conversation {conv}")));
+        }
+        let messages: Vec<Value> = read_trace(&self.paths, conv)
+            .into_iter()
+            .filter(|e| e["type"] == "message" && (e["role"] == "user" || e["role"] == "assistant"))
+            .map(|e| {
+                json!({
+                    "seq": e["seq"], "ts": e["ts"], "run": e["run"],
+                    "role": e["role"], "content": e["content"],
+                })
+            })
+            .collect();
+        let mut out = json!({"id": conv, "messages": messages});
+        let active = lock(&self.active).get(conv).cloned();
+        if let Some(active) = active {
+            if lock(&self.runs).contains_key(&active) {
+                out["active_run"] = json!(active);
+            }
+        }
+        Ok(out)
     }
 
     pub fn get_run(&self, id: &str) -> Result<Value, ApiError> {
