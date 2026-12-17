@@ -23,7 +23,8 @@ pub const USER_NOTIFY: &str = "user.notify";
 pub const PLAN_UPDATE: &str = "plan.update";
 /// exeat refuses longer tasks (`docs/API.md`, `POST /v1/sessions`).
 pub const MAX_TASK_BYTES: usize = 8 * 1024;
-pub const EXEAT_AGENTS: &[&str] = &["claude", "codex", "grok", "ollama"];
+/// `agy` is Google's Antigravity CLI (Gemini models); it needs exeat with `policies/agy.yaml`.
+pub const EXEAT_AGENTS: &[&str] = &["claude", "codex", "grok", "agy", "ollama"];
 
 pub struct Toolbox {
     sessions: HashMap<String, mcp::Session>,
@@ -422,6 +423,17 @@ pub fn check_exeat_args(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn exeat_run_offers_every_exeat_agent_including_agy() {
+        let spec = exeat_spec(&["/tmp".to_string()]);
+        let agents = &spec["function"]["parameters"]["properties"]["agent"]["enum"];
+        assert_eq!(
+            agents,
+            &serde_json::json!(["claude", "codex", "grok", "agy", "ollama"])
+        );
+    }
+
     use super::*;
 
     #[test]

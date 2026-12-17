@@ -10,6 +10,8 @@ added when it is tagged.
 
 ### Added
 
+- `exeat.run` offers `agy`, Google's Antigravity CLI for Gemini models, next to claude, codex,
+  grok and ollama. It needs an exeat with `policies/agy.yaml`.
 - A network listener for the native apps: with `PLANLOOP_LISTEN=<ip>:<port>`, planloopd also
   serves its API on that address, and every request there needs the bearer token kept in
   `remote-token` (0600) next to the socket. It refuses addresses the internet can reach and the
