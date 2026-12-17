@@ -398,7 +398,29 @@ async fn a_phone_pairs_with_a_code_and_can_be_removed_alone() {
         .map(|d| d["name"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(names, vec!["This Mac", "Todd's iPhone"]);
+    let current: Vec<_> = list["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["current"].as_bool().unwrap())
+        .collect();
+    assert_eq!(current, vec![true, false], "the Mac is the one asking");
     assert!(!list.to_string().contains(&phone_token));
+
+    // The phone has its event stream open when it's removed.
+    let events = http
+        .get(format!("{}/v1/events", d.base))
+        .bearer_auth(&phone_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(events.status(), 200);
+    let mut phone_stream = events.bytes_stream();
+    let first = tokio::time::timeout(Duration::from_secs(10), phone_stream.next())
+        .await
+        .expect("the stream opens");
+    assert!(first.is_some());
+
     let r = d
         .req(reqwest::Method::DELETE, &format!("/v1/devices/{phone_id}"))
         .send()
@@ -412,6 +434,19 @@ async fn a_phone_pairs_with_a_code_and_can_be_removed_alone() {
         .await
         .unwrap();
     assert_eq!(r.status(), 401);
+    // Its open stream ends too, within a few seconds, without waiting for its next request.
+    let ended = tokio::time::timeout(
+        planloopd::remote::STREAM_RECHECK + Duration::from_secs(5),
+        async {
+            while let Some(chunk) = phone_stream.next().await {
+                if chunk.is_err() {
+                    break;
+                }
+            }
+        },
+    )
+    .await;
+    assert!(ended.is_ok(), "the removed phone's event stream should end");
     // The Mac still works.
     assert_eq!(
         d.req(reqwest::Method::GET, "/v1/health")

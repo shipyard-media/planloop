@@ -414,9 +414,23 @@ fn pair_router(state: DeviceState) -> Router {
         .with_state(state)
 }
 
-async fn list_devices(State(s): State<DeviceState>) -> Api {
+/// Each device says whether it's the one asking (`current`), so an app can offer to remove
+/// every device but itself. On the socket no device is asking.
+async fn list_devices(
+    State(s): State<DeviceState>,
+    caller: Option<axum::Extension<crate::devices::Caller>>,
+) -> Api {
     let list = s.devices.list().map_err(|e| ApiError(500, e))?;
-    ok(json!({"devices": list.iter().map(crate::devices::device_json).collect::<Vec<_>>()}))
+    let me = caller.map(|c| c.0.id);
+    let list: Vec<Value> = list
+        .iter()
+        .map(|d| {
+            let mut v = crate::devices::device_json(d);
+            v["current"] = json!(me.as_deref() == Some(d.id.as_str()));
+            v
+        })
+        .collect();
+    ok(json!({ "devices": list }))
 }
 
 async fn new_pairing_code(State(s): State<DeviceState>, body: Bytes) -> Api {

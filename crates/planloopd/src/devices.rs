@@ -164,6 +164,14 @@ impl Devices {
         found
     }
 
+    /// Whether a device is still paired. A read error counts as yes, so a passing problem
+    /// with the file doesn't cut anyone off.
+    pub fn contains(&self, id: &str) -> bool {
+        self.list()
+            .map(|l| l.iter().any(|d| d.id == id))
+            .unwrap_or(true)
+    }
+
     /// Every paired device, oldest first, the older shared token first of all.
     pub fn list(&self) -> Result<Vec<Device>, String> {
         let mut c = self.lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -172,7 +180,7 @@ impl Devices {
         if c.legacy.is_some() {
             out.push(Device {
                 id: LEGACY_ID.into(),
-                name: "Paired with a link from planloopd --pair (before devices)".into(),
+                name: "Paired earlier".into(),
                 admin: true,
                 created: String::new(),
                 token_sha256: String::new(),

@@ -25,11 +25,13 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_util::StreamExt;
 use serde_json::json;
 
 use crate::devices::Devices;
@@ -292,8 +294,10 @@ pub async fn require_device(
         )
             .into_response(),
         Some(c) => {
+            let id = c.id.clone();
             req.extensions_mut().insert(c);
-            next.run(req).await
+            let response = next.run(req).await;
+            end_streams_when_removed(response, devices, id)
         }
         None => {
             let mut r = (
@@ -311,6 +315,37 @@ pub async fn require_device(
             r
         }
     }
+}
+
+/// How often a long-lived response (the event stream) checks that its device is still paired.
+pub const STREAM_RECHECK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A device that's removed loses its open event stream within `STREAM_RECHECK`, not only its
+/// next request: the token was checked once, when the stream started.
+fn end_streams_when_removed(response: Response, devices: Arc<Devices>, id: String) -> Response {
+    let is_stream = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/event-stream"));
+    if !is_stream {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let removed = async move {
+        loop {
+            tokio::time::sleep(STREAM_RECHECK).await;
+            let (d, i) = (devices.clone(), id.clone());
+            let still = tokio::task::spawn_blocking(move || d.contains(&i))
+                .await
+                .unwrap_or(true);
+            if !still {
+                break;
+            }
+        }
+    };
+    let body = Body::from_stream(body.into_data_stream().take_until(Box::pin(removed)));
+    Response::from_parts(parts, body)
 }
 
 #[cfg(test)]

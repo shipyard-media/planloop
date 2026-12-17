@@ -273,7 +273,9 @@ it, so the apps reach `https://<machine>.<tailnet>.ts.net` with a real certifica
   devices from this Mac; a running planloopd sees the change at once. An admin device (the Mac
   app) can do the same over the network: `GET /v1/devices`, `POST /v1/devices/pairing`
   (`{code, expires, url, link}`) and `DELETE /v1/devices/{id}`. Other devices get `403` with
-  `"code": "not_admin"`. The socket has these routes too.
+  `"code": "not_admin"`. The socket has these routes too. Over the network, each listed device
+  says whether it's the one asking (`current`). A removed device is out at once: its next request
+  gets `401`, and an event stream it has open ends within a few seconds.
 - A token made before devices, in `remote-token`, still works and shows as the admin device
   `dev_legacy` until you remove it, which deletes the file.
 - `PLANLOOP_PUBLIC_URL` is the https address a proxy in front answers on, with no path. `--pair`

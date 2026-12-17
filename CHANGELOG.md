@@ -16,7 +16,9 @@ added when it is tagged.
   --pair` now prints a link with a code; `planloopd devices list|add|remove` and, for an admin
   device such as the Mac app, `GET /v1/devices`, `POST /v1/devices/pairing` and
   `DELETE /v1/devices/{id}` manage them. Errors carry a `code` (`unpaired`, `not_admin`,
-  `bad_code`) for the apps to word. The older `remote-token` is still accepted until removed.
+  `bad_code`) for the apps to word. Removing a device also ends its open event stream within a
+  few seconds, and the device list marks the one asking as `current`. The older `remote-token`
+  is still accepted until removed.
 
 - A network listener for the native apps: with `PLANLOOP_LISTEN=<ip>:<port>`, planloopd also
   serves its API on that address, and every request there needs the bearer token kept in
