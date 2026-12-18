@@ -33,6 +33,8 @@ pub const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
 /// The most bytes one picture may have. Kip sends pictures at most 2048 pixels on the long
 /// side, so a real one is far smaller.
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+/// The most bytes one video may have. Kip sends videos at 720p.
+pub const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
 /// The most attachments on one message.
 pub const MAX_PER_MESSAGE: usize = 10;
 /// Pictures bigger than this go to no model (Anthropic's limit is 5 MB).
@@ -41,8 +43,8 @@ pub const MAX_MODEL_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 pub const MAX_MODEL_IMAGES: usize = 4;
 /// Text files up to this many bytes (together, per message) are also put in the message.
 pub const MAX_INLINE_TEXT: usize = 32 * 1024;
-/// The upload route's body limit: the bigger of the two limits, plus room.
-pub const BODY_LIMIT: usize = MAX_FILE_BYTES + 64 * 1024;
+/// The upload route's body limit: the biggest limit (videos), plus room.
+pub const BODY_LIMIT: usize = MAX_VIDEO_BYTES + 64 * 1024;
 /// Where copies go, relative to the project folder.
 pub const UPLOAD_DIR: &str = ".kip/uploads";
 /// Unsent uploads older than this are removed when the next one arrives.
@@ -60,7 +62,7 @@ pub struct Meta {
     #[serde(rename = "type")]
     pub mime: String,
     pub size: u64,
-    /// `image` or `file`.
+    /// `image`, `video` or `file`.
     pub kind: String,
     pub created: String,
     /// The copy in the project folder, relative to it, once the message is sent.
@@ -135,6 +137,23 @@ pub fn sniff_image(b: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// The video type the bytes start with: MP4 and QuickTime (`ftyp` boxes that aren't
+/// pictures) and WebM.
+pub fn sniff_video(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some("video/webm");
+    }
+    if b.len() < 12 || &b[4..8] != b"ftyp" || sniff_image(b).is_some() {
+        return None;
+    }
+    match &b[8..12] {
+        b"qt  " => Some("video/quicktime"),
+        b"isom" | b"iso2" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"avc1" | b"M4V "
+        | b"M4VP" | b"M4VH" | b"3gp4" | b"3gp5" | b"3gp6" | b"dash" | b"MSNV" => Some("video/mp4"),
+        _ => None,
+    }
+}
+
 /// A file name that is safe to show and to create: the last path part, no control
 /// characters, at most 120 characters with its extension kept, never `.` or `..`.
 pub fn clean_name(raw: &str, mime: &str) -> String {
@@ -149,6 +168,7 @@ pub fn clean_name(raw: &str, mime: &str) -> String {
     if name.is_empty() || name == "." || name == ".." {
         name = match extension_for(mime) {
             Some(ext) if mime.starts_with("image/") => format!("Photo.{ext}"),
+            Some(ext) if mime.starts_with("video/") => format!("Video.{ext}"),
             Some(ext) => format!("File.{ext}"),
             None => "File".into(),
         };
@@ -177,6 +197,9 @@ fn extension_for(mime: &str) -> Option<&'static str> {
         "image/webp" => "webp",
         "image/heic" => "heic",
         "image/avif" => "avif",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
         "application/pdf" => "pdf",
         "text/plain" => "txt",
         "text/markdown" => "md",
@@ -219,6 +242,10 @@ fn file_type(given: Option<&str>, name: &str) -> String {
         ".xml" => "application/xml",
         ".yaml" | ".yml" => "application/yaml",
         ".zip" => "application/zip",
+        ".svg" => "image/svg+xml",
+        ".mp3" => "audio/mpeg",
+        ".m4a" => "audio/mp4",
+        ".wav" => "audio/wav",
         ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -322,17 +349,42 @@ pub fn store(
     given_type: Option<&str>,
     data: &[u8],
 ) -> Result<Meta, Refused> {
+    keep(paths, conv, name, given_type, data, None)
+}
+
+/// Checks a file against the limits and keeps it. `sent_from` is set for a file the agent
+/// sent from the project folder: it is sent already, and that is its path.
+fn keep(
+    paths: &Paths,
+    conv: &str,
+    name: &str,
+    given_type: Option<&str>,
+    data: &[u8],
+    sent_from: Option<String>,
+) -> Result<Meta, Refused> {
     if data.is_empty() {
         return Err(refused(400, "empty", "the file is empty"));
     }
-    if data.len() > MAX_FILE_BYTES {
+    let image = sniff_image(data);
+    let video = if image.is_none() {
+        sniff_video(data)
+    } else {
+        None
+    };
+    if video.is_some() && data.len() > MAX_VIDEO_BYTES {
+        return Err(refused(
+            413,
+            "too_large",
+            format!("videos can be up to {} MB", MAX_VIDEO_BYTES / (1024 * 1024)),
+        ));
+    }
+    if video.is_none() && data.len() > MAX_FILE_BYTES {
         return Err(refused(
             413,
             "too_large",
             format!("files can be up to {} MB", MAX_FILE_BYTES / (1024 * 1024)),
         ));
     }
-    let image = sniff_image(data);
     if image.is_some() && data.len() > MAX_IMAGE_BYTES {
         return Err(refused(
             413,
@@ -340,7 +392,7 @@ pub fn store(
             format!("photos can be up to {} MB", MAX_IMAGE_BYTES / (1024 * 1024)),
         ));
     }
-    let mime = match image {
+    let mime = match image.or(video) {
         Some(t) => t.to_string(),
         None => file_type(given_type, name),
     };
@@ -349,19 +401,26 @@ pub fn store(
         return Err(refused(
             415,
             "secret_file",
-            "private keys and password files can't be sent to the agent",
+            "private keys and password files can't be sent",
         ));
     }
     remove_stale(paths, conv);
+    let kind = if image.is_some() {
+        "image"
+    } else if video.is_some() {
+        "video"
+    } else {
+        "file"
+    };
     let meta = Meta {
         id: crate::util::new_id("att_"),
         name,
         mime,
         size: data.len() as u64,
-        kind: if image.is_some() { "image" } else { "file" }.into(),
+        kind: kind.into(),
         created: crate::util::now_ts(),
-        path: None,
-        sent: false,
+        sent: sent_from.is_some(),
+        path: sent_from,
     };
     let at = dir(paths, conv).join(&meta.id);
     let write = || -> std::io::Result<()> {
@@ -378,6 +437,121 @@ pub fn store(
         ));
     }
     Ok(meta)
+}
+
+/// A file the agent sends the person from the project folder (`user.send_file`): `raw` is
+/// relative to the project folder, as the agent's tools show paths (`/work/…` also works).
+/// It is read without following links, so nothing outside the folder can be sent, and it
+/// goes through the same limits and refusals as an upload. Returns the words for the
+/// agent when it can't be sent.
+pub fn from_project(paths: &Paths, conv: &str, project: &Path, raw: &str) -> Result<Meta, String> {
+    let rel = project_path(raw)?;
+    let bytes = read_in(project, &rel).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("there is no file {rel} in the project folder"),
+        std::io::ErrorKind::FileTooLarge => format!(
+            "{rel} is too big to send (files up to {} MB, videos up to {} MB)",
+            MAX_FILE_BYTES / (1024 * 1024),
+            MAX_VIDEO_BYTES / (1024 * 1024)
+        ),
+        _ if e.raw_os_error() == Some(libc::ELOOP) => {
+            format!("{rel} is a link; send the file itself")
+        }
+        _ => format!("could not read {rel}: {e}"),
+    })?;
+    let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+    keep(paths, conv, &name, None, &bytes, Some(rel.clone())).map_err(|r| match r.code {
+        "secret_file" => {
+            format!("{rel} looks like a private key or password file; it was not sent")
+        }
+        _ => format!("{rel} was not sent: {}", r.message),
+    })
+}
+
+/// `raw` as a path inside the project folder: `/work/` and `./` dropped, no `..`, no
+/// other absolute path.
+fn project_path(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    let rest = raw
+        .strip_prefix("/work/")
+        .or_else(|| raw.strip_prefix("./"))
+        .unwrap_or(raw);
+    if rest.starts_with('/') || rest.starts_with('~') {
+        return Err(format!(
+            "{raw} is outside the project folder; give a path relative to it"
+        ));
+    }
+    let parts: Vec<&str> = rest
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    if parts.is_empty() {
+        return Err("give the path of a file in the project folder".into());
+    }
+    if parts.iter().any(|p| *p == ".." || p.contains('\0')) {
+        return Err(format!("{raw} climbs out of the project folder"));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Reads `rel` under `project`, opening each folder and the file itself without following
+/// a link, so a link the sandbox planted can't reach outside. Only a plain file, and at
+/// most the video limit.
+fn read_in(project: &Path, rel: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let root = std::fs::File::open(project)?;
+    if !root.metadata()?.is_dir() {
+        return Err(std::io::Error::other("the project is not a folder"));
+    }
+    let mut at = OwnedFd::from(root);
+    let parts: Vec<&str> = rel.split('/').collect();
+    let (last, folders) = parts
+        .split_last()
+        .expect("project_path gives at least one part");
+    for folder in folders {
+        let c = cstr(folder)?;
+        // SAFETY: openat on a valid directory fd with a NUL-terminated name.
+        let fd = unsafe {
+            libc::openat(
+                at.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(last_error());
+        }
+        // SAFETY: fd was just opened and is owned here.
+        at = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    let c = cstr(last)?;
+    // SAFETY: as above. O_NONBLOCK so a FIFO can't hang the read; checked below.
+    let fd = unsafe {
+        libc::openat(
+            at.as_raw_fd(),
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(last_error());
+    }
+    // SAFETY: as above.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a plain file"));
+    }
+    if meta.len() > MAX_VIDEO_BYTES as u64 {
+        return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
+    }
+    let mut out = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_VIDEO_BYTES as u64 + 1)
+        .read_to_end(&mut out)?;
+    if out.len() > MAX_VIDEO_BYTES {
+        return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
+    }
+    Ok(out)
 }
 
 fn write_meta(at: &Path, meta: &Meta) -> std::io::Result<()> {
@@ -583,7 +757,11 @@ pub fn model_message(paths: &Paths, conv: &str, content: &str, atts: &[Value]) -
         let name = a["name"].as_str().unwrap_or("file");
         let size = a["size"].as_u64().unwrap_or(0);
         let image = a["kind"] == "image";
-        let what = if image { "picture" } else { "file" };
+        let what = match a["kind"].as_str() {
+            Some("image") => "picture",
+            Some("video") => "video",
+            _ => "file",
+        };
         let place = match a["path"].as_str() {
             Some(p) => format!("saved in the project folder as {p}"),
             None => "not saved in a project folder, so tools can't open it".into(),
@@ -930,5 +1108,80 @@ mod tests {
             "{text}"
         );
         assert!(m.get(IMAGES_KEY).is_none());
+    }
+
+    #[test]
+    fn videos_are_known_by_their_bytes() {
+        assert_eq!(
+            sniff_video(b"\0\0\0\x18ftypisom\0\0\0\0"),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            sniff_video(b"\0\0\0\x14ftypqt  \0\0\0\0"),
+            Some("video/quicktime")
+        );
+        assert_eq!(
+            sniff_video(b"\x1a\x45\xdf\xa3\x01\0\0\0"),
+            Some("video/webm")
+        );
+        // A HEIC photo has an ftyp box too, and stays a picture.
+        assert_eq!(sniff_video(b"\0\0\0\x18ftypheic\0\0"), None);
+        assert_eq!(sniff_video(b"hello"), None);
+    }
+
+    #[test]
+    fn agent_paths_stay_in_the_project_folder() {
+        assert_eq!(project_path("/work/shots/a.png").unwrap(), "shots/a.png");
+        assert_eq!(project_path("./a.png").unwrap(), "a.png");
+        assert_eq!(project_path("shots//./a.png").unwrap(), "shots/a.png");
+        assert!(project_path("/etc/passwd").is_err());
+        assert!(project_path("~/a").is_err());
+        assert!(project_path("../a").is_err());
+        assert!(project_path("a/../../b").is_err());
+        assert!(project_path("").is_err());
+        assert!(project_path("/work/").is_err());
+    }
+
+    #[test]
+    fn the_agent_sends_files_from_the_project_folder_only() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path().join("home"));
+        let c = conv(&paths);
+        let project = d.path().join("project");
+        std::fs::create_dir_all(project.join("shots")).unwrap();
+        std::fs::write(project.join("shots/page.png"), b"\x89PNG\r\n\x1a\n0000").unwrap();
+        std::fs::write(project.join("clip.mp4"), b"\0\0\0\x18ftypisom\0\0\0\0").unwrap();
+        std::fs::write(project.join("id_ed25519"), b"x").unwrap();
+        std::fs::write(d.path().join("outside.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(d.path().join("outside.txt"), project.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(d.path(), project.join("up")).unwrap();
+
+        let shot = from_project(&paths, &c, &project, "/work/shots/page.png").unwrap();
+        assert_eq!(
+            (shot.kind.as_str(), shot.name.as_str()),
+            ("image", "page.png")
+        );
+        assert_eq!(shot.path.as_deref(), Some("shots/page.png"));
+        assert!(shot.sent);
+        assert_eq!(
+            data(&paths, &c, &shot.id).unwrap().1,
+            b"\x89PNG\r\n\x1a\n0000"
+        );
+
+        let clip = from_project(&paths, &c, &project, "clip.mp4").unwrap();
+        assert_eq!(
+            (clip.kind.as_str(), clip.mime.as_str()),
+            ("video", "video/mp4")
+        );
+
+        let missing = from_project(&paths, &c, &project, "nope.png").unwrap_err();
+        assert!(missing.contains("no file nope.png"), "{missing}");
+        let key = from_project(&paths, &c, &project, "id_ed25519").unwrap_err();
+        assert!(key.contains("private key"), "{key}");
+        let link = from_project(&paths, &c, &project, "link.txt").unwrap_err();
+        assert!(link.contains("link"), "{link}");
+        assert!(from_project(&paths, &c, &project, "up/outside.txt").is_err());
+        assert!(from_project(&paths, &c, &project, "../outside.txt").is_err());
+        assert!(from_project(&paths, &c, &project, "shots").is_err());
     }
 }

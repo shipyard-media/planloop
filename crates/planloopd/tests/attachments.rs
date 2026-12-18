@@ -30,6 +30,8 @@ const JPEG: &[u8] = &[
 struct Mock {
     requests: Arc<Mutex<Vec<Value>>>,
     refuse_images: Arc<Mutex<bool>>,
+    /// When set, the model first asks to send this file from the project folder.
+    send_file: Arc<Mutex<Option<String>>>,
 }
 
 async fn completions(State(st): State<Mock>, body: Bytes) -> Response {
@@ -46,6 +48,23 @@ async fn completions(State(st): State<Mock>, body: Bytes) -> Response {
             axum::Json(json!({"error": {"message": "this model does not support image input"}})),
         )
             .into_response();
+    }
+    let answered = v["messages"].as_array().unwrap().last().unwrap()["role"] == "tool";
+    if let (Some(path), false) = (st.send_file.lock().unwrap().clone(), answered) {
+        let args = json!({"path": path, "caption": "Here is the page."}).to_string();
+        let chunks: Vec<Result<Bytes, Infallible>> = [
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"user__send_file","arguments":""}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":args}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ]
+        .into_iter()
+        .map(|c| Ok(Bytes::from(format!("data: {c}\n\n"))))
+        .chain([Ok(Bytes::from("data: [DONE]\n\n"))])
+        .collect();
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(stream::iter(chunks)))
+            .unwrap();
     }
     let chunk =
         |s: &str| json!({"choices":[{"index":0,"delta":{"content":s},"finish_reason":null}]});
@@ -431,6 +450,89 @@ async fn uploads_are_limited() {
                 .unwrap()
                 .count()
                 == 0
+    );
+    let _ = s.stop.send(());
+    tokio::time::timeout(Duration::from_secs(10), s.handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agent_sends_a_screenshot_back_and_it_stays_in_the_history() {
+    let s = setup().await;
+    std::fs::create_dir_all(s.project.join(".kip/screenshots")).unwrap();
+    std::fs::write(
+        s.project.join(".kip/screenshots/page.png"),
+        b"\x89PNG\r\n\x1a\n0000",
+    )
+    .unwrap();
+    *s.mock.send_file.lock().unwrap() = Some("/work/.kip/screenshots/page.png".into());
+    let sock = s.socket.clone();
+    let c = Client::new(&sock);
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let (c, conv2) = (Client::new(&sock), conv.clone());
+    let run = blocking(move || send(&c, &conv2, json!({"content": "Show me the page"}))).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    // The model was offered the tool, and told the file went.
+    let reqs = s.mock.requests.lock().unwrap().clone();
+    assert!(reqs[0]["tools"].to_string().contains("user__send_file"));
+    let last = reqs.last().unwrap();
+    let result = last["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(result["role"], "tool");
+    assert!(
+        result["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Sent page.png"),
+        "{result}"
+    );
+
+    // The history the apps read back has the agent's picture, and its bytes download.
+    let (c, conv2) = (Client::new(&sock), conv.clone());
+    let hist = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{conv2}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let sent = hist["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant" && m.get("attachments").is_some())
+        .unwrap_or_else(|| panic!("{hist}"))
+        .clone();
+    assert_eq!(sent["content"], "Here is the page.");
+    let a = &sent["attachments"][0];
+    assert_eq!(
+        (a["name"].clone(), a["kind"].clone()),
+        (json!("page.png"), json!("image"))
+    );
+    let (sock2, conv2, id) = (
+        sock.clone(),
+        conv.clone(),
+        a["id"].as_str().unwrap().to_string(),
+    );
+    let (status, _, bytes) = blocking(move || {
+        raw(
+            &sock2,
+            "GET",
+            &format!("/v1/conversations/{conv2}/attachments/{id}"),
+            "text/plain",
+            b"",
+        )
+    })
+    .await;
+    assert_eq!((status, bytes), (200, b"\x89PNG\r\n\x1a\n0000".to_vec()));
+
+    let trace =
+        std::fs::read_to_string(s.root.join("sessions").join(&conv).join("trace.jsonl")).unwrap();
+    assert!(
+        validate_trace_replay(&trace).is_empty(),
+        "{:?}",
+        validate_trace_replay(&trace)
     );
     let _ = s.stop.send(());
     tokio::time::timeout(Duration::from_secs(10), s.handle)

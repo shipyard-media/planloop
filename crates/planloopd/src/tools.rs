@@ -18,6 +18,8 @@ pub const EXEAT_RUN: &str = "exeat.run";
 /// message that does not.
 pub const USER_ASK: &str = "user.ask";
 pub const USER_NOTIFY: &str = "user.notify";
+/// Sends the person a file from the project folder: a screenshot, a chart, a document.
+pub const USER_SEND: &str = "user.send_file";
 /// The plain loop's checklist tool: the model's own plan, saved to the plan file. planloopd
 /// handles it itself; it only writes the plan file and never runs anything.
 pub const PLAN_UPDATE: &str = "plan.update";
@@ -138,7 +140,15 @@ impl Toolbox {
         }
         // Only a run that already has tools gets these, so a plain chat stays a plain chat.
         let has_tools = !tb.specs.is_empty();
-        for (dotted, spec) in [(USER_ASK, ask_spec()), (USER_NOTIFY, notify_spec())] {
+        // Sending a file needs a project folder to send it from.
+        let send = cfg
+            .exeat
+            .project_folder()
+            .map(|_| (USER_SEND, send_file_spec()));
+        for (dotted, spec) in [(USER_ASK, ask_spec()), (USER_NOTIFY, notify_spec())]
+            .into_iter()
+            .chain(send)
+        {
             if has_tools && cfg.tools.policy(dotted) != Policy::Deny {
                 tb.specs.push(spec);
                 tb.names.insert(function_name(dotted), dotted.into());
@@ -256,6 +266,22 @@ fn notify_spec() -> Value {
             "type": "object",
             "properties": {"message": {"type": "string", "description": "The message, one or two sentences."}},
             "required": ["message"],
+            "additionalProperties": false
+        }
+    }})
+}
+
+fn send_file_spec() -> Value {
+    json!({"type": "function", "function": {
+        "name": function_name(USER_SEND),
+        "description": "Send the user a file from the project folder so it shows in their conversation: a screenshot, a picture or video you made or downloaded, a chart, a document. Pictures and videos show inline. Use it whenever the user asked to see something; describing it is not the same. Paths are relative to the project folder. Up to 20 MB for a picture, 100 MB for a video, 50 MB for anything else.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "The file, relative to the project folder."},
+                "caption": {"type": "string", "description": "Optional: one short line to show with it."}
+            },
+            "required": ["path"],
             "additionalProperties": false
         }
     }})

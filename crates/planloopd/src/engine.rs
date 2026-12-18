@@ -23,6 +23,7 @@ use crate::plan::{self, PlanDoc};
 use crate::steps;
 use crate::tools::{
     check_exeat_args, redact_value, Toolbox, EXEAT_RUN, PLAN_UPDATE, USER_ASK, USER_NOTIFY,
+    USER_SEND,
 };
 use crate::trace::TraceFile;
 use crate::util::{fnv_hex, new_id, now_ts, one_line, squash};
@@ -649,8 +650,18 @@ impl Engine {
         }
         let messages: Vec<Value> = read_trace(&self.paths, conv)
             .into_iter()
-            .filter(|e| e["type"] == "message" && (e["role"] == "user" || e["role"] == "assistant"))
+            .filter(|e| {
+                (e["type"] == "message" && (e["role"] == "user" || e["role"] == "assistant"))
+                    || e["type"] == "file"
+            })
             .map(|e| {
+                // A file the agent sent is a message of its own from the agent.
+                if e["type"] == "file" {
+                    return json!({
+                        "seq": e["seq"], "ts": e["ts"], "run": e["run"], "role": "assistant",
+                        "content": e["content"].as_str().unwrap_or(""), "attachments": e["attachments"],
+                    });
+                }
                 let mut m = json!({
                     "seq": e["seq"], "ts": e["ts"], "run": e["run"],
                     "role": e["role"], "content": e["content"],
@@ -786,13 +797,7 @@ impl Engine {
             active.insert(conv.to_string(), run.clone());
         }
         // The project folder the agent's tools work in gets a copy of each attachment.
-        let project = cfg
-            .exeat
-            .tools
-            .as_ref()
-            .map(|t| t.project.clone())
-            .or_else(|| cfg.exeat.projects.first().cloned())
-            .map(std::path::PathBuf::from);
+        let project = cfg.exeat.project_folder().map(std::path::PathBuf::from);
         let atts = attachments::send(&self.paths, conv, atts, project.as_deref());
         let started = self.start_run(conv, &run, content, chain, toolsets, &atts);
         if started.is_err() {
@@ -2274,6 +2279,18 @@ impl Engine {
             finish(true, "sent", json!({}));
             return ("Sent to the user.".into(), true);
         }
+        if tool == USER_SEND {
+            let (ok, text) = self.send_file(conv, run, tc, &args, cfg).await;
+            finish(ok, &text, json!({}));
+            return (
+                if ok {
+                    format!("{text}. It shows in the user's conversation; don't send it again.")
+                } else {
+                    format!("Error: {text}")
+                },
+                ok,
+            );
+        }
         if tool == USER_ASK {
             let question = one_line(args["question"].as_str().unwrap_or("").trim(), 1000);
             if question.is_empty() {
@@ -2426,6 +2443,50 @@ impl Engine {
     /// by the call's tc_ id. A person answers it (`planloop answer tc_… text`, or `POST
     /// /v1/approvals/{tc}/answer`) or declines it (`planloop deny tc_…`). Nobody answering in
     /// time, or the run being cancelled, leaves it unanswered.
+    /// `user.send_file`: keeps a copy of a file from the project folder with the
+    /// conversation and shows it to the person, as a message of its own from the agent.
+    async fn send_file(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        args: &Value,
+        cfg: Option<&config::Config>,
+    ) -> (bool, String) {
+        let raw = args["path"].as_str().unwrap_or("").to_string();
+        let caption = one_line(args["caption"].as_str().unwrap_or("").trim(), 500);
+        let Some(project) = cfg.and_then(|c| c.exeat.project_folder()) else {
+            return (
+                false,
+                "there is no project folder to send files from".into(),
+            );
+        };
+        let (paths, c) = (self.paths.clone(), conv.to_string());
+        let sent = tokio::task::spawn_blocking(move || {
+            attachments::from_project(&paths, &c, std::path::Path::new(&project), &raw)
+        })
+        .await;
+        let meta = match sent {
+            Ok(Ok(meta)) => meta,
+            Ok(Err(why)) => return (false, why),
+            Err(_) => return (false, "the file could not be read".into()),
+        };
+        let atts = json!([meta.public()]);
+        let caption = redact_secrets(&caption);
+        let _ = self.append(
+            conv,
+            run,
+            "file",
+            json!({"tc": tc, "content": caption, "attachments": atts}),
+        );
+        self.emit(
+            conv,
+            run,
+            json!({"type": "file", "conv": conv, "run": run, "tc": tc, "content": caption, "attachments": atts}),
+        );
+        (true, format!("Sent {}", meta.name))
+    }
+
     async fn ask_user(
         &self,
         conv: &str,

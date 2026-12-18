@@ -31,6 +31,17 @@ pub struct Exeat {
     pub tools: Option<ExeatTools>,
 }
 
+impl Exeat {
+    /// The folder the agent's files live in: the tools' project, else the first of
+    /// `projects`. Kip's photos and files are copied here, and `user.send_file` sends from it.
+    pub fn project_folder(&self) -> Option<String> {
+        self.tools
+            .as_ref()
+            .map(|t| t.project.clone())
+            .or_else(|| self.projects.first().cloned())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExeatTools {
     /// Absolute host folder the tools work in; it is `/work` in the sandbox.
@@ -72,12 +83,12 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
                 "exeat.grep",
             ][..],
         ),
-        ("web", &["exeat.web_fetch"][..]),
+        ("web", &["exeat.web_fetch", "exeat.web_screenshot"][..]),
         ("exec", &["exeat.exec"][..]),
         ("delegate", &["exeat.run"][..]),
         ("memory", &["musterbook.*"][..]),
         ("ask", &["user.ask"][..]),
-        ("notify", &["user.notify"][..]),
+        ("notify", &["user.notify", "user.send_file"][..]),
         ("plan", &["plan.update"][..]),
     ]
     .into_iter()
@@ -475,7 +486,7 @@ mod tests {
         let mut t = Tools::default();
         assert_eq!(
             t.toolset_patterns(&["web".into(), "ask".into()]).unwrap(),
-            ["exeat.web_fetch", "user.ask"]
+            ["exeat.web_fetch", "exeat.web_screenshot", "user.ask"]
         );
         t.toolsets.insert(
             "web".into(),

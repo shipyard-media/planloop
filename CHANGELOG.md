@@ -24,6 +24,15 @@ added when it is tagged.
   with pictures gets it once more without them. History messages list their attachments, and
   `GET …/attachments/{att}` returns the bytes for the apps. Health lists `attachments`.
 
+- Videos and files from the agent. Uploads can be videos (MP4, QuickTime, WebM, known by their
+  bytes, up to 100 MB, `kind: "video"`). A new `user.send_file {path, caption?}` tool, offered
+  when a project folder is set (in the `notify` set), lets the agent send the person a file from
+  the project folder, such as a screenshot it took: the file is read with `openat` and
+  `O_NOFOLLOW` at every step so a link can't reach outside, goes through the upload limits and
+  key refusal, and is recorded as a `file` trace event, sent on `/v1/events` as `{"type":"file",
+  conv, run, tc, content, attachments}`, and listed in history as an assistant message with
+  `attachments`. The `web` set names `exeat.web_screenshot` for an exeat that offers it.
+
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
   long-lived secret and one device can be removed without re-pairing the others. `planloopd
