@@ -1052,6 +1052,7 @@ impl Engine {
                     toolbox.specs.clone(),
                 )
             };
+            let system = system + &crate::preview::prompt_note(&toolbox);
             let mut messages = vec![json!({"role": "system", "content": system})];
             let recent = &history[skip..];
             match (&plan_intro, recent.split_last()) {
