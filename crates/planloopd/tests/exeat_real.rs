@@ -9,7 +9,7 @@
 //! `#[ignore]`d because the rig is not part of this repo; run it with `-- --ignored` and
 //! `EXEAT_E2E_RIG` pointing at the built rig. When run without it, the test panics (it never
 //! passes silently):
-//!   cd <exeat checkout at 7792e656e0d66a513f7045d794758152909fbedf> && cargo build -p exeat-daemon --example planloop_e2e --features test-harness
+//!   cd <exeat checkout at 65d84eb97411625fb1a083feec4ba219575f4e1d> && cargo build -p exeat-daemon --example planloop_e2e --features test-harness
 //!   EXEAT_E2E_RIG=<exeat>/target/debug/examples/planloop_e2e cargo test -p planloopd --test exeat_real -- --ignored
 //!
 //! The rig is `crates/exeat-daemon/examples/planloop_e2e.rs` in exeat. On startup it prints
@@ -555,23 +555,32 @@ async fn planloopd_against_the_real_exeat_egress() {
     d.stop().await;
     drop(rig);
 
-    // ---- C: a cost cap; an unknown model is priced $15/$75 per million ----
-    // 60 tokens = 30 in + 30 out = $0.00270 per call on the default price; cap $0.004.
+    // ---- C: a dollar cap with providers that report no cost ----
+    // exeat no longer prices tokens itself: a dollar cap moves only on a cost the provider
+    // reports (`usage.cost`). OpenAI reports none, so a $0.004 cap blocks nothing, no cost is
+    // recorded, and the tokens still count toward the token cap.
     let rig = Rig::start(&rig_bin, &home, "c", "    daily_cost_cap_usd: 0.004", 60);
     std::env::set_var("EXEAT_SOCKET", &rig.socket);
     let d = Daemon::start(&root).await;
-    for _ in 0..2 {
+    for _ in 0..3 {
         let r = d.chat("frontier/mystery", "hello").await;
         assert_eq!(r.state, "success", "{:?}", r.error);
     }
-    let r = d.chat("frontier/mystery", "hello").await;
-    assert_eq!(r.state, "error");
-    assert!(r.error.unwrap().contains("daily_cost"));
+    assert_eq!(rig.upstream().len(), 3, "every call is forwarded");
     let u = rig.usage();
+    assert!(
+        u["cost_micros"].as_u64().unwrap_or(0) == 0,
+        "no reported cost, no dollars: {u}"
+    );
     assert_eq!(
-        u["cost_micros"].as_u64(),
-        Some(5400),
-        "unknown model at 15/75: {u}"
+        u["input_tokens"].as_u64(),
+        Some(90),
+        "tokens still count: {u}"
+    );
+    assert_eq!(
+        u["output_tokens"].as_u64(),
+        Some(90),
+        "tokens still count: {u}"
     );
     d.stop().await;
 }
