@@ -5635,7 +5635,8 @@ async fn exeat_tools_run_exeat_mcp_as_the_exeat_server() {
             "exeat__write",
             "plan__update",
             "user__ask",
-            "user__notify"
+            "user__notify",
+            "user__send_file"
         ]
     );
     assert!(model.requests()[1]
