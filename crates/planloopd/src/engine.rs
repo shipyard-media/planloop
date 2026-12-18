@@ -37,6 +37,7 @@ pub const API_VERSION: u32 = 1;
 pub const CAPABILITIES: &[&str] = &[
     "chat",
     "model_choice",
+    "usage_limit",
     "sse",
     "plans",
     "traces",
@@ -211,6 +212,10 @@ pub struct RunInfo {
     pub ended: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The run stopped at the daily usage limit: which limit, how much was used, and when it
+    /// resets (`usage::limit_hit`). An app shows a card that offers to raise it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Value>,
     #[serde(skip)]
     cancel: CancellationToken,
     /// Who the run speaks as: Planloop, or the app that started it (`client` on the message).
@@ -1484,6 +1489,7 @@ impl Engine {
             started: now_ts(),
             ended: None,
             error: None,
+            limit: None,
             cancel: self.shutdown.child_token(),
             voice,
         };
@@ -2169,6 +2175,7 @@ impl Engine {
 
         let ms = t0.elapsed().as_millis() as u64;
         let mut replied: Option<(String, String)> = None;
+        let mut limit_hit: Option<Value> = None;
         let (status, error) = match outcome {
             Ok((content, alias)) => {
                 let _ = self.append(
@@ -2259,8 +2266,19 @@ impl Engine {
                     note["reason"] = json!(r);
                     end["reason"] = json!(r);
                 }
-                if let ModelError::CapReached { resets_at, .. } = &e {
+                if let ModelError::CapReached {
+                    code,
+                    limit,
+                    used,
+                    resets_at,
+                    ..
+                } = &e
+                {
                     note["resets_at"] = json!(resets_at);
+                    let hit = crate::usage::limit_hit(code, limit, used, resets_at);
+                    note["limit"] = hit.clone();
+                    end["limit"] = hit.clone();
+                    limit_hit = Some(hit);
                 }
                 let _ = self.append(&conv, &run, "message", note);
                 let _ = self.append(&conv, &run, "run.end", end);
@@ -2274,6 +2292,7 @@ impl Engine {
             r.state = status.into();
             r.ended = Some(now_ts());
             r.error = error.map(|e| r.voice.words(&e));
+            r.limit = limit_hit;
             r.clone()
         };
         lock(&self.active).remove(&conv);

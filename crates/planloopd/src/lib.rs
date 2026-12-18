@@ -25,6 +25,7 @@ pub mod steps;
 pub mod tailscale;
 pub mod tools;
 pub mod trace;
+pub mod usage;
 pub mod util;
 pub mod voice;
 

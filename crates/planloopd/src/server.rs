@@ -485,6 +485,34 @@ async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Byt
     ok(e.decide_approval_with(&id, true, always).await?)
 }
 
+async fn usage(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.usage().await?)
+}
+
+/// `{"daily_tokens": 2000000}`, or `{"daily_tokens": null}` for the standard limit.
+async fn set_usage_limit(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    let tokens = match &v["daily_tokens"] {
+        Value::Null => None,
+        n => Some(n.as_u64().ok_or_else(|| {
+            ApiError(
+                400,
+                "`daily_tokens` must be a whole number of tokens or null".into(),
+            )
+        })?),
+    };
+    ok(e.set_usage_limit(tokens).await?)
+}
+
+/// `{"tokens": 1000000}`: more for today only.
+async fn raise_usage_limit(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    let tokens = v["tokens"]
+        .as_u64()
+        .ok_or_else(|| ApiError(400, "`tokens` must be a whole number".into()))?;
+    ok(e.raise_usage_limit(tokens).await?)
+}
+
 async fn sites(State(e): State<Arc<Engine>>) -> Api {
     ok(e.list_sites().await?)
 }
@@ -645,6 +673,9 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/deny", post(deny))
         .route("/v1/approvals/{id}/answer", post(answer))
+        .route("/v1/usage", get(usage))
+        .route("/v1/usage/limit", put(set_usage_limit))
+        .route("/v1/usage/raise", post(raise_usage_limit))
         .route("/v1/sites", get(sites))
         .route("/v1/sites/{site}", axum::routing::delete(remove_site))
         .route("/v1/memory/search", get(memory_search))

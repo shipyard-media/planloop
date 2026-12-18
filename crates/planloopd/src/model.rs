@@ -322,7 +322,7 @@ fn apply_chunk(
 /// The exact placeholder exeat expects for each provider. Not a key: exeat swaps in the real
 /// one, and refuses anything else with `403 bad_credential`.
 pub fn egress_headers(provider: &str) -> Vec<(&'static str, String)> {
-    let mut h = vec![("x-exeat-client", "planloopd".to_string())];
+    let mut h = vec![("x-exeat-client", crate::exeat::CLIENT.to_string())];
     match provider {
         "anthropic" => {
             h.push(("x-api-key", "exeat-egress-anthropic-placeholder".into()));
