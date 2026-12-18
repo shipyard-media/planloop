@@ -191,6 +191,10 @@ pub struct Engine {
     /// pending until its own timeout, but answering one can no longer help, so the apps stop
     /// showing them (`GET /v1/approvals` leaves them out). The newest few hundred are kept.
     ended_approvals: Mutex<std::collections::VecDeque<String>>,
+    /// exeat approvals the person answered through planloopd, with "approved" or "denied". An
+    /// exeat that sends no event for a decision would otherwise leave them open until the call
+    /// ends, and they would be reported as expired. The newest few hundred are kept.
+    answered_approvals: Mutex<std::collections::VecDeque<(String, &'static str)>>,
     exeat_lock: tokio::sync::Mutex<()>,
     pub shutdown: CancellationToken,
 }
@@ -255,6 +259,7 @@ impl Engine {
             http: model::http_client(),
             approvals: Mutex::new(HashMap::new()),
             ended_approvals: Mutex::new(std::collections::VecDeque::new()),
+            answered_approvals: Mutex::new(std::collections::VecDeque::new()),
             exeat_lock: tokio::sync::Mutex::new(()),
             shutdown: CancellationToken::new(),
         }))
@@ -540,6 +545,12 @@ impl Engine {
                 .await
                 .map_err(|e| ApiError::new(502, e))?;
             if r.ok() {
+                let mut answered = lock(&self.answered_approvals);
+                answered.retain(|(a, _)| a != id);
+                answered.push_back((id.to_string(), if approve { "approved" } else { "denied" }));
+                while answered.len() > 256 {
+                    answered.pop_front();
+                }
                 return Ok(r.json());
             }
             return Err(ApiError::new(r.status, redact_secrets(&r.error())));
@@ -2759,9 +2770,25 @@ impl Engine {
     /// exeat approvals still open when their run or tool call ends: traced as expired, sent on
     /// `/v1/events` as expired so the apps take the card down, and left out of
     /// `GET /v1/approvals` from now on. exeat itself is not told: planloopd never answers an
-    /// approval for the person, and exeat expires it on its own clock.
+    /// approval for the person, and exeat expires it on its own clock. One the person already
+    /// answered through planloopd, with no event from exeat to say so, is closed with that
+    /// answer instead.
     fn end_open_approvals(&self, conv: &str, run: &str, open: Vec<String>, by: &str) {
         for ap in open {
+            let answer = lock(&self.answered_approvals)
+                .iter()
+                .find(|(a, _)| *a == ap)
+                .map(|(_, s)| *s);
+            if let Some(state) = answer {
+                let _ = self.append(
+                    conv,
+                    run,
+                    "approval.resolved",
+                    json!({"approval": ap, "state": state, "by": "you"}),
+                );
+                self.emit(conv, run, json!({"type": "approval", "conv": conv, "run": run, "approval": {"id": ap, "state": state}}));
+                continue;
+            }
             {
                 let mut ended = lock(&self.ended_approvals);
                 if !ended.contains(&ap) {
