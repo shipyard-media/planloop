@@ -166,6 +166,7 @@ impl Daemon {
         Daemon::start_with(Paths::under(root)).await
     }
     async fn start_with(paths: Paths) -> Daemon {
+        no_real_exeat();
         let (tx, rx) = oneshot::channel::<()>();
         let sock = paths.socket.clone();
         let opts = ServeOptions { paths, home: None };
@@ -1362,4 +1363,20 @@ async fn the_model_names_a_conversation_after_its_first_reply_unless_you_did() {
         .join("meta.json")
         .exists());
     d.stop().await;
+}
+
+/// Never the real exeat on this computer: unless a test has already pointed `EXEAT_SOCKET` at
+/// its own mock, it points at a socket that doesn't exist, so no test here can reach a running
+/// exeat daemon (and hand it a test key) through `~/.exeat/exeat.sock`.
+fn no_real_exeat() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("EXEAT_SOCKET").is_none() {
+            let sock = std::env::temp_dir().join(format!(
+                "planloop-tests-no-exeat-{}.sock",
+                std::process::id()
+            ));
+            std::env::set_var("EXEAT_SOCKET", sock);
+        }
+    });
 }
