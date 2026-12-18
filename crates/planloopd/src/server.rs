@@ -236,10 +236,95 @@ async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, bo
             ))
         }
     };
+    let attachments = match &v["attachments"] {
+        Value::Null => Vec::new(),
+        Value::Array(a) => a
+            .iter()
+            .map(|x| x.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| ApiError(400, "`attachments` must be an array of ids".into()))?,
+        _ => {
+            return Err(ApiError(
+                400,
+                "`attachments` must be an array of ids".into(),
+            ))
+        }
+    };
     Ok((
         StatusCode::ACCEPTED,
-        Json(e.post_message(&conv, content, alias, toolsets).await?),
+        Json(
+            e.post_message(&conv, content, alias, toolsets, attachments)
+                .await?,
+        ),
     ))
+}
+
+/// `POST /v1/conversations/{id}/attachments?name=<file name>`: the body is the file itself,
+/// with its Content-Type. Answers `{id, name, type, size, kind}`; refusals carry a `code`
+/// (`too_large`, `secret_file`, `empty`) for the apps to put in their own words.
+async fn upload_attachment(
+    State(e): State<Arc<Engine>>,
+    Path(conv): Path<String>,
+    RawQuery(raw): RawQuery,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let name = query(raw)
+        .get("name")
+        .map(|v| percent_decode(v))
+        .unwrap_or_default();
+    let given = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let result =
+        tokio::task::spawn_blocking(move || e.upload(&conv, &name, given.as_deref(), &body));
+    match result.await {
+        Ok(Ok(meta)) => (StatusCode::CREATED, Json(meta.public())).into_response(),
+        Ok(Err(r)) => (
+            StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_REQUEST),
+            Json(json!({"error": r.message, "code": r.code})),
+        )
+            .into_response(),
+        Err(_) => ApiError(500, "upload failed".into()).into_response(),
+    }
+}
+
+async fn get_attachment(
+    State(e): State<Arc<Engine>>,
+    Path((conv, id)): Path<(String, String)>,
+) -> Response {
+    match e.attachment(&conv, &id) {
+        Ok((meta, bytes)) => (
+            [
+                (axum::http::header::CONTENT_TYPE, meta.mime.clone()),
+                (
+                    axum::http::header::CACHE_CONTROL,
+                    "private, max-age=31536000, immutable".into(),
+                ),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    format!("inline; filename*=UTF-8''{}", percent_encode(&meta.name)),
+                ),
+                (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 async fn tools(State(e): State<Arc<Engine>>) -> Api {
@@ -374,6 +459,16 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route(
             "/v1/conversations/{id}/messages",
             get(conversation_messages).post(post_message),
+        )
+        .route(
+            "/v1/conversations/{id}/attachments",
+            post(upload_attachment).layer(axum::extract::DefaultBodyLimit::max(
+                crate::attachments::BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/v1/conversations/{id}/attachments/{att}",
+            get(get_attachment),
         )
         .route("/v1/tools", get(tools))
         .route("/v1/models", get(models))

@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::attachments;
 use crate::config::{self, Resolved};
 use crate::evidence;
 use crate::exeat;
@@ -39,6 +40,7 @@ pub const CAPABILITIES: &[&str] = &[
     "memory",
     "exeat",
     "history",
+    "attachments",
 ];
 const MAX_MESSAGE: usize = 64 * 1024;
 const HISTORY: usize = 40;
@@ -97,6 +99,17 @@ fn with_plan_in_front(plan: &Value, request: &Value) -> Value {
     let mut m = request.clone();
     m["content"] = json!(join_user_text(plan, request));
     m
+}
+
+/// The plan step for a message that is only attachments: "Sent photo.jpg", "Sent 3 files".
+fn attachments_step(atts: &[attachments::Meta]) -> String {
+    match atts {
+        [one] => format!("Sent {}", one.name),
+        many if many.iter().all(attachments::Meta::is_image) => {
+            format!("Sent {} photos", many.len())
+        }
+        many => format!("Sent {} files", many.len()),
+    }
 }
 
 fn text_of(m: &Value) -> String {
@@ -638,10 +651,14 @@ impl Engine {
             .into_iter()
             .filter(|e| e["type"] == "message" && (e["role"] == "user" || e["role"] == "assistant"))
             .map(|e| {
-                json!({
+                let mut m = json!({
                     "seq": e["seq"], "ts": e["ts"], "run": e["run"],
                     "role": e["role"], "content": e["content"],
-                })
+                });
+                if e["attachments"].is_array() {
+                    m["attachments"] = e["attachments"].clone();
+                }
+                m
             })
             .collect();
         let mut out = json!({"id": conv, "messages": messages});
@@ -652,6 +669,38 @@ impl Engine {
             }
         }
         Ok(out)
+    }
+
+    /// `POST /v1/conversations/{id}/attachments`: keeps a photo or file until a message
+    /// names it.
+    pub fn upload(
+        &self,
+        conv: &str,
+        name: &str,
+        given_type: Option<&str>,
+        data: &[u8],
+    ) -> Result<attachments::Meta, attachments::Refused> {
+        if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
+            return Err(attachments::Refused {
+                status: 404,
+                code: "unknown_conversation",
+                message: format!("unknown conversation {conv}"),
+            });
+        }
+        attachments::store(&self.paths, conv, name, given_type, data)
+    }
+
+    /// `GET /v1/conversations/{id}/attachments/{att}`: what the person sent, as they sent it.
+    pub fn attachment(
+        &self,
+        conv: &str,
+        id: &str,
+    ) -> Result<(attachments::Meta, Vec<u8>), ApiError> {
+        if !valid_id("conv_", conv) {
+            return Err(ApiError::new(404, format!("unknown conversation {conv}")));
+        }
+        attachments::data(&self.paths, conv, id)
+            .ok_or_else(|| ApiError::new(404, format!("unknown attachment {id}")))
     }
 
     pub fn get_run(&self, id: &str) -> Result<Value, ApiError> {
@@ -692,11 +741,12 @@ impl Engine {
         content: &str,
         alias: Option<&str>,
         toolsets: Option<Vec<String>>,
+        attachments: Vec<String>,
     ) -> Result<Value, ApiError> {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
         }
-        if content.trim().is_empty() {
+        if content.trim().is_empty() && attachments.is_empty() {
             return Err(ApiError::new(400, "content is empty"));
         }
         if content.len() > MAX_MESSAGE {
@@ -722,6 +772,8 @@ impl Engine {
         let chain = cfg
             .resolve(alias, &egress)
             .map_err(|e| ApiError::new(400, e))?;
+        let atts = attachments::take(&self.paths, conv, &attachments)
+            .map_err(|(status, e)| ApiError::new(status, e))?;
         let run = new_id("run_");
         {
             let mut active = lock(&self.active);
@@ -733,7 +785,16 @@ impl Engine {
             }
             active.insert(conv.to_string(), run.clone());
         }
-        let started = self.start_run(conv, &run, content, chain, toolsets);
+        // The project folder the agent's tools work in gets a copy of each attachment.
+        let project = cfg
+            .exeat
+            .tools
+            .as_ref()
+            .map(|t| t.project.clone())
+            .or_else(|| cfg.exeat.projects.first().cloned())
+            .map(std::path::PathBuf::from);
+        let atts = attachments::send(&self.paths, conv, atts, project.as_deref());
+        let started = self.start_run(conv, &run, content, chain, toolsets, &atts);
         if started.is_err() {
             lock(&self.active).remove(conv);
         }
@@ -747,8 +808,15 @@ impl Engine {
         content: &str,
         chain: Vec<Resolved>,
         toolsets: Option<Vec<String>>,
+        atts: &[attachments::Meta],
     ) -> Result<Value, ApiError> {
-        let content = redact_secrets(content);
+        let typed = redact_secrets(content);
+        // A message that is only attachments still names a step: what was sent.
+        let content = if typed.trim().is_empty() {
+            attachments_step(atts)
+        } else {
+            typed.clone()
+        };
         let alias = chain[0].alias.clone();
         let err500 = |e: String| ApiError::new(500, e);
 
@@ -789,13 +857,14 @@ impl Engine {
             json!({"alias": alias, "plan": doc.rel}),
         )
         .map_err(err500)?;
-        self.append(
-            conv,
-            run,
-            "message",
-            json!({"role": "user", "content": content}),
-        )
-        .map_err(err500)?;
+        let mut message = json!({"role": "user", "content": typed});
+        if !atts.is_empty() {
+            message["attachments"] = json!(atts
+                .iter()
+                .map(attachments::Meta::public)
+                .collect::<Vec<_>>());
+        }
+        self.append(conv, run, "message", message).map_err(err500)?;
         self.append(
             conv,
             run,
@@ -872,7 +941,17 @@ impl Engine {
         let history: Vec<Value> = read_trace(&self.paths, &conv)
             .into_iter()
             .filter(|e| e["type"] == "message" && (e["role"] == "user" || e["role"] == "assistant"))
-            .map(|e| json!({"role": e["role"], "content": e["content"]}))
+            .map(|e| match e["attachments"].as_array() {
+                Some(atts) if e["role"] == "user" && !atts.is_empty() => {
+                    attachments::model_message(
+                        &self.paths,
+                        &conv,
+                        e["content"].as_str().unwrap_or(""),
+                        atts,
+                    )
+                }
+                _ => json!({"role": e["role"], "content": e["content"]}),
+            })
             .collect();
         let skip = history.len().saturating_sub(HISTORY);
         let mut turn: Vec<Value> = Vec::new(); // this run's tool calls and results
@@ -1602,10 +1681,14 @@ impl Engine {
                 req["via"] = json!("exeat");
                 req["provider"] = json!(p);
             }
+            let (sent, with_images) = attachments::for_model(&self.paths, messages, target.vision);
+            if with_images {
+                req["images"] = json!(true);
+            }
             let _ = self.append(conv, run, "model.request", req);
             let (c, r) = (conv.to_string(), run.to_string());
             let bus = self.bus.clone();
-            let out = model::stream_chat(&self.http, target, messages, tools, cancel, |delta| {
+            let on_delta = |delta: &str| {
                 if !stream {
                     return; // the planning call is not the answer
                 }
@@ -1614,8 +1697,21 @@ impl Engine {
                     run: r.clone(),
                     json: json!({"type": "message", "conv": c, "run": r, "role": "assistant", "delta": delta}),
                 });
-            })
-            .await;
+            };
+            let mut out =
+                model::stream_chat(&self.http, target, &sent, tools, cancel, on_delta).await;
+            // A model that turns the pictures down (wrong guess in config, a format it doesn't
+            // take) gets the same request once more with notes in place of the pictures.
+            if with_images && matches!(out, Err(ModelError::Status(400 | 413 | 415 | 422, _))) {
+                let _ = self.append(
+                    conv,
+                    run,
+                    "message",
+                    json!({"role": "system", "content": format!("{} refused the request with pictures; sent it again without them.", target.alias)}),
+                );
+                let (plain, _) = attachments::for_model(&self.paths, messages, false);
+                out = model::stream_chat(&self.http, target, &plain, tools, cancel, on_delta).await;
+            }
             match out {
                 Err(ModelError::Connect(e)) if i + 1 < chain.len() => {
                     let note = format!(

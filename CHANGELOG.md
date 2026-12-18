@@ -10,6 +10,20 @@ added when it is tagged.
 
 ### Added
 
+- Photos and files with a message, for Kip's attach button. `POST
+  /v1/conversations/{id}/attachments?name=…` keeps an upload (pictures known by their bytes, up
+  to 20 MB; other files up to 50 MB; private keys and password files refused with
+  `secret_file`), and `POST …/messages` sends it with `"attachments": ["att_…"]`, with or
+  without text. Each attachment is copied into the project folder the agent's tools work in,
+  at `.kip/uploads/<name>`, through `openat` with `O_NOFOLLOW` so a link in the project can't
+  redirect the write, with a `.gitignore` that keeps the folder out of git; text files are
+  copied with secrets redacted. The model gets a line per attachment and the text of small text
+  files. Pictures go to it as image input when the alias takes pictures (new `vision` key, else
+  guessed from the provider and model name); the newest four per request, up to 5 MB each. A
+  model that can't see is told so in words it can pass on, and a model that refuses a request
+  with pictures gets it once more without them. History messages list their attachments, and
+  `GET …/attachments/{att}` returns the bytes for the apps. Health lists `attachments`.
+
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
   long-lived secret and one device can be removed without re-pairing the others. `planloopd

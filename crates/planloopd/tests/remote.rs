@@ -485,3 +485,59 @@ async fn a_device_paired_with_the_old_shared_token_keeps_working() {
     assert_eq!(list["devices"][0]["id"], "dev_legacy");
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_uploads_a_photo_and_downloads_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let made: Value = d
+        .req(reqwest::Method::POST, "/v1/conversations")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv = made["id"].as_str().unwrap().to_string();
+    let jpeg: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4];
+    let path = format!("/v1/conversations/{conv}/attachments?name=Beach%20day.jpg");
+
+    let r = reqwest::Client::new()
+        .post(format!("{}{path}", d.base))
+        .header("content-type", "image/jpeg")
+        .body(jpeg.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "an upload without a token");
+
+    let r = d
+        .req(reqwest::Method::POST, &path)
+        .header("content-type", "image/jpeg")
+        .body(jpeg.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let att: Value = r.json().await.unwrap();
+    assert_eq!(att["name"], "Beach day.jpg");
+    assert_eq!(att["kind"], "image");
+
+    let r = d
+        .req(
+            reqwest::Method::GET,
+            &format!(
+                "/v1/conversations/{conv}/attachments/{}",
+                att["id"].as_str().unwrap()
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "image/jpeg");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), jpeg);
+    assert!(d.paths.conv_dir(&conv).join("attachments").is_dir());
+    d.stop().await;
+}

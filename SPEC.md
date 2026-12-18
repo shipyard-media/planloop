@@ -117,7 +117,9 @@ Routes in **[contract: P, B]** list (request/response bodies are **[proposed]** 
 | `POST /v1/conversations` | `{}` or `{"title"?}` → `201 {"id":"conv_…","created":ts}` |
 | `GET /v1/conversations` | `{"conversations":[{id,created,title?,last_run?}]}` [proposed; listed only for the CLI] |
 | `GET /v1/conversations/{id}/messages` | Built: `{id, messages:[{seq,ts,run,role:"user"|"assistant",content}], active_run?}` from the trace, oldest first; 404 for an unknown conversation. For the native apps' history |
-| `POST /v1/conversations/{id}/messages` | `{"content":"…","alias"?}` → `202 {"run":"run_…","plan":"plans/….md"}`. Starts a run; progress arrives on events |
+| `POST /v1/conversations/{id}/messages` | `{"content":"…","alias"?,"attachments"?:["att_…"]}` → `202 {"run":"run_…","plan":"plans/….md"}`. Starts a run; progress arrives on events. `content` may be empty when `attachments` names at least one upload (up to 10, each sent once: 404 unknown, 409 already sent). History messages carry `attachments:[{id,name,type,size,kind,path?}]` |
+| `POST /v1/conversations/{id}/attachments?name=…` | Built: the body is the file, with its Content-Type → `201 {id:"att_…",name,type,size,kind:"image"|"file"}`. Pictures are known by their bytes (JPEG, PNG, GIF, WebP, HEIC, AVIF), up to 20 MB; other files up to 50 MB. Refusals carry `code`: `empty` (400), `too_large` (413), `secret_file` (415: private keys and password stores). Unsent uploads go after a day |
+| `GET /v1/conversations/{id}/attachments/{att}` | Built: the bytes as sent, with their type, for the apps to show |
 | `GET /v1/runs/{id}` | `{id,conv,state:"running"|"success"|"error"|"cancelled",alias,plan,trace,started,ended?}` |
 | `POST /v1/runs/{id}/cancel` | `200` run record; `409` if already ended (same convention as exeat's second decision = 409) |
 | `GET /v1/events` | SSE. Each event is one JSON object on a `data:` line, tagged union with `type`, as exeat does |

@@ -157,6 +157,23 @@
               "$ref": "urn:planloop:schema:1:common#/$defs/memId"
             },
             "description": "Memory ids used for this message."
+          },
+          "attachments": {
+            "type": "array",
+            "maxItems": 10,
+            "description": "PROPOSED: photos and files the person sent with this message.",
+            "items": {
+              "type": "object",
+              "required": ["id", "name", "type", "size", "kind"],
+              "properties": {
+                "id": { "type": "string", "pattern": "^att_[A-Za-z0-9]{4,32}$" },
+                "name": { "type": "string", "minLength": 1, "maxLength": 255 },
+                "type": { "type": "string", "minLength": 1 },
+                "size": { "type": "integer", "minimum": 0 },
+                "kind": { "enum": ["image", "file"] },
+                "path": { "type": "string", "description": "Where the copy is in the project folder, relative to it." }
+              }
+            }
           }
         }
       }
