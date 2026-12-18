@@ -44,6 +44,7 @@ pub const CAPABILITIES: &[&str] = &[
     "exeat",
     "history",
     "attachments",
+    "previews",
 ];
 const MAX_MESSAGE: usize = 64 * 1024;
 const HISTORY: usize = 40;
@@ -217,6 +218,8 @@ pub struct Engine {
     ended_approvals: Mutex<std::collections::VecDeque<String>>,
     exeat_lock: tokio::sync::Mutex<()>,
     pub shutdown: CancellationToken,
+    /// What the agent made: files for the apps, share links, and checks by Kip on the Mac.
+    pub previews: crate::preview::Previews,
 }
 
 fn valid_id(prefix: &str, id: &str) -> bool {
@@ -269,7 +272,9 @@ impl Engine {
             eprintln!("planloopd: indexed {n} conversation(s)");
         }
         let (bus, _) = broadcast::channel(1024);
+        let previews = crate::preview::Previews::new(paths.home.join("previews"));
         Ok(Arc::new(Self {
+            previews,
             paths,
             index: Mutex::new(index),
             bus,
@@ -288,7 +293,7 @@ impl Engine {
         self.bus.subscribe()
     }
 
-    fn emit(&self, conv: &str, run: &str, json: Value) {
+    pub(crate) fn emit(&self, conv: &str, run: &str, json: Value) {
         let _ = self.bus.send(BusEvent {
             conv: conv.into(),
             run: run.into(),
@@ -308,7 +313,13 @@ impl Engine {
         Ok(t)
     }
 
-    fn append(&self, conv: &str, run: &str, ty: &str, fields: Value) -> Result<Value, String> {
+    pub(crate) fn append(
+        &self,
+        conv: &str,
+        run: &str,
+        ty: &str,
+        fields: Value,
+    ) -> Result<Value, String> {
         let t = self.trace(conv)?;
         // A plan change is also sent to the apps as the checklist they show (see `emit_plan`).
         let plan_rel = (ty == "file.change")
@@ -742,8 +753,13 @@ impl Engine {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
         }
-        let messages = transcript(&read_trace(&self.paths, conv));
+        let trace = read_trace(&self.paths, conv);
+        let previews = crate::preview::history(&trace);
+        let messages = transcript(&trace);
         let mut out = json!({"id": conv, "messages": messages});
+        if !previews.is_empty() {
+            out["previews"] = json!(previews);
+        }
         let active = lock(&self.active).get(conv).cloned();
         if let Some(active) = active {
             if lock(&self.runs).contains_key(&active) {
@@ -2372,6 +2388,13 @@ impl Engine {
             let raw = parsed.as_ref().cloned().unwrap_or(Value::Null);
             let (ok, text) = self.plan_update(conv, run, &raw, plan);
             finish(ok, &text, json!({}));
+            return (text, ok);
+        }
+        if tool == crate::preview::USER_SHOW || tool == crate::preview::PREVIEW_CHECK {
+            let (ok, summary, text) = self
+                .preview_tool(conv, run, tc, &tool, &args, cfg, cancel)
+                .await;
+            finish(ok, &summary, json!({}));
             return (text, ok);
         }
         if tool == USER_NOTIFY {

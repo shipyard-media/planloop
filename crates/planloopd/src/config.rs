@@ -81,6 +81,8 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
                 "exeat.edit",
                 "exeat.glob",
                 "exeat.grep",
+                "user.show",
+                "preview.check",
             ][..],
         ),
         ("web", &["exeat.web_fetch", "exeat.web_screenshot"][..]),

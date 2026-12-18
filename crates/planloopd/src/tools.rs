@@ -156,6 +156,19 @@ impl Toolbox {
                 tb.read_only.insert(dotted.into(), true);
             }
         }
+        // Showing what it made, and checking a page, need only a project folder.
+        if crate::preview::project_root(cfg).is_some() {
+            for (dotted, spec) in [
+                (crate::preview::USER_SHOW, crate::preview::show_spec()),
+                (crate::preview::PREVIEW_CHECK, crate::preview::check_spec()),
+            ] {
+                if cfg.tools.policy(dotted) != Policy::Deny {
+                    tb.specs.push(spec);
+                    tb.names.insert(function_name(dotted), dotted.into());
+                    tb.read_only.insert(dotted.into(), true);
+                }
+            }
+        }
         // The plain loop offers the model a checklist of its own. The enforced plan loop
         // (tools.plan_steps) has its own plan tools and does not get this one.
         if has_tools && !cfg.tools.plan_steps() && cfg.tools.policy(PLAN_UPDATE) != Policy::Deny {

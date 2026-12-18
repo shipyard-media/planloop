@@ -810,11 +810,14 @@ pub async fn serve_with(
         }
         let protected = router(engine.clone())
             .merge(device_router(dev_state.clone()))
+            .merge(crate::preview::router(engine.clone()))
             .layer(axum::middleware::from_fn_with_state(
                 devices.clone(),
                 crate::remote::require_device,
             ));
-        let app = pair_router(dev_state.clone()).merge(protected);
+        let app = pair_router(dev_state.clone())
+            .merge(crate::preview::share_router(engine.clone()))
+            .merge(protected);
         let stop = stop.clone();
         tokio::spawn(async move {
             axum::serve(r.listener, app)
@@ -826,8 +829,10 @@ pub async fn serve_with(
     let e2 = engine.clone();
     let e3 = engine.clone();
     let stop2 = stop.clone();
-    let socket_app = router(engine)
+    let socket_app = router(engine.clone())
         .merge(device_router(dev_state.clone()))
+        .merge(crate::preview::router(engine.clone()))
+        .merge(crate::preview::share_router(engine))
         .merge(pair_router(dev_state));
     let result = axum::serve(listener, socket_app)
         .with_graceful_shutdown(async move {
