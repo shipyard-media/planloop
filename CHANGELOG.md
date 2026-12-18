@@ -10,6 +10,12 @@ added when it is tagged.
 
 ### Added
 
+- Daily usage limit for the apps. `GET /v1/usage` shows today's model tokens against the
+  daily limit, when it resets, and an estimated cost for Anthropic models;
+  `PUT /v1/usage/limit` changes the limit and `POST /v1/usage/raise` adds tokens for today,
+  through exeat with no restart. Every app hears `usage` on the event stream. A run stopped
+  by the limit carries `limit` on its record so an app can offer Raise for Today, and the Kip
+  user guide explains it. Capability `usage_limit`.
 - GitHub connection for the apps. `/v1/connections` and everything under it pass straight
   through to exeat's host-only connection routes (GitHub sign-in, repositories, a pull
   request's status and checks, merge), for the socket and every paired device. Disconnecting

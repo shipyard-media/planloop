@@ -565,7 +565,7 @@ fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
 fn kip_guide_spec() -> Value {
     json!({"type": "function", "function": {
         "name": function_name(KIP_GUIDE),
-        "description": "Look something up in Kip's user guide: how to switch models, pair an iPhone or iPad, open previews and share links, send photos and files, dictate, allow websites, rename, delete or reorder conversations, and find the version. Use it whenever the user asks how Kip works.",
+        "description": "Look something up in Kip's user guide: how to switch models, pair an iPhone or iPad, open previews and share links, send photos and files, dictate, allow websites, see or change the daily usage limit, rename, delete or reorder conversations, and find the version. Use it whenever the user asks how Kip works.",
         "parameters": {"type": "object", "properties": {
             "topic": {"type": "string", "description": "A word or two for what they asked about, such as \"models\" or \"pairing\". Leave it out for the whole guide."}
         }}

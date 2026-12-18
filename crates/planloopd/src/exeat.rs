@@ -275,6 +275,9 @@ fn parse_head(buf: &mut Vec<u8>) -> Result<Option<Head>, String> {
     Ok(Some(head))
 }
 
+/// The name planloopd gives exeat on every egress call (`x-exeat-client`).
+pub const CLIENT: &str = "planloopd";
+
 impl Client {
     pub fn from_env() -> Option<Self> {
         socket_path().map(|socket| Self { socket })
