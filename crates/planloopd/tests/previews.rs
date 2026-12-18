@@ -430,6 +430,16 @@ async fn the_agent_shows_a_page_the_mac_checked_and_history_keeps_it() {
 
     // The model heard what the Mac saw, both times.
     let reqs = d.script.requests.lock().unwrap().clone();
+    // It was told how the user sees its work, in plain words, so it never sends them to a
+    // hosting site.
+    let system = reqs[0]["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(reqs[0]["messages"][0]["role"], "system");
+    assert!(
+        system.contains("show it to them with user__show"),
+        "{system}"
+    );
+    assert!(system.contains("never ask them to publish it"), "{system}");
+    assert!(system.contains("preview__check"), "{system}");
     let tool_text = |i: usize| {
         reqs[i]["messages"]
             .as_array()
