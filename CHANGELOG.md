@@ -203,6 +203,12 @@ added when it is tagged.
 
 ### Fixed
 
+- A command run through the `exeat` tools no longer runs out of time while it waits on your
+  approval. Its own time (120 seconds unless the call says otherwise) stops while an approval
+  of that call is open, as exeat's does, so the command gets its full time once you answer.
+- An exeat approval you answer through Planloop is no longer reported as expired when its
+  command ends. If exeat sends no event for your answer, Planloop closes the approval with it.
+  Waiting on approvals may take up to 30 minutes per call in all.
 - An exeat approval that was still waiting when its tool call or `exeat.run` ended stayed on
   the apps' screens until exeat expired it. planloopd now sends it on `/v1/events` as
   `expired` and leaves it out of `GET /v1/approvals`; exeat is not told, since only a person

@@ -230,6 +230,10 @@ pub struct Engine {
     /// pending until its own timeout, but answering one can no longer help, so the apps stop
     /// showing them (`GET /v1/approvals` leaves them out). The newest few hundred are kept.
     ended_approvals: Mutex<std::collections::VecDeque<String>>,
+    /// exeat approvals the person answered through planloopd, with "approved" or "denied". An
+    /// exeat that sends no event for a decision would otherwise leave them open until the call
+    /// ends, and they would be reported as expired. The newest few hundred are kept.
+    answered_approvals: Mutex<std::collections::VecDeque<(String, &'static str)>>,
     exeat_lock: tokio::sync::Mutex<()>,
     /// Held while a conversation's name or the list's order is read and written back.
     lists: Mutex<()>,
@@ -310,6 +314,7 @@ impl Engine {
             http: model::http_client(),
             approvals: Mutex::new(HashMap::new()),
             ended_approvals: Mutex::new(std::collections::VecDeque::new()),
+            answered_approvals: Mutex::new(std::collections::VecDeque::new()),
             exeat_lock: tokio::sync::Mutex::new(()),
             lists: Mutex::new(()),
             titling: Mutex::new(HashSet::new()),
@@ -899,6 +904,12 @@ impl Engine {
                 .await
                 .map_err(|e| ApiError::new(502, e))?;
             if r.ok() {
+                let mut answered = lock(&self.answered_approvals);
+                answered.retain(|(a, _)| a != id);
+                answered.push_back((id.to_string(), if approve { "approved" } else { "denied" }));
+                while answered.len() > 256 {
+                    answered.pop_front();
+                }
                 return Ok(r.json());
             }
             return Err(ApiError::new(r.status, redact_secrets(&r.error())));
@@ -3557,8 +3568,19 @@ impl Engine {
             _ => None,
         };
         let Some((mut events, client, t)) = stream else {
+            // No event stream, so planloopd cannot see an approval; a command that waits on one
+            // gets the whole allowance exeat gives it.
+            let limit = mcp::call_timeout(&args)
+                + if may_wait {
+                    mcp::APPROVAL_WAIT_CAP
+                } else {
+                    std::time::Duration::ZERO
+                };
+            let server = session.name.clone();
             return tokio::select! {
-                r = session.call(short, args) => r,
+                r = tokio::time::timeout(limit, session.call_unbounded(short, args)) => r.unwrap_or_else(|_| {
+                    Err(format!("{server}.{short} gave no answer within {}s", limit.as_secs()))
+                }),
                 _ = cancel.cancelled() => Err("cancelled".to_string()),
             };
         };
@@ -3568,13 +3590,27 @@ impl Engine {
         let mut theirs: Vec<String> = Vec::new();
         let mut open: Vec<String> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
-        let call = session.call(short, args);
+        // Two clocks: the call's own time (its `timeout_secs` and a margin) runs only while no
+        // approval of this call is open. While one is, the person's time is exeat's approval
+        // window, up to `mcp::APPROVAL_WAIT_CAP` in all; exeat pauses the command the same way.
+        let server = session.name.clone();
+        let own = mcp::call_timeout(&args);
+        let mut clock = CallClock::new(tokio::time::Instant::now(), own, mcp::APPROVAL_WAIT_CAP);
+        let call = session.call_unbounded(short, args);
         tokio::pin!(call);
         let mut events_open = true;
         let result = loop {
+            clock.update(!open.is_empty(), tokio::time::Instant::now());
             tokio::select! {
                 r = &mut call => break r,
                 _ = cancel.cancelled() => break Err("cancelled".to_string()),
+                _ = tokio::time::sleep_until(clock.stop_at()) => {
+                    break Err(if clock.is_paused() {
+                        format!("{server}.{short} was still waiting on an approval after {} minutes", mcp::APPROVAL_WAIT_CAP.as_secs() / 60)
+                    } else {
+                        format!("{server}.{short} gave no answer within {}s", own.as_secs())
+                    });
+                }
                 ev = events.recv(), if events_open => match ev {
                     Some(ev) => {
                         if let Some(sbx) = tools_sandbox(&client, &ev, &profile, &project, &mut ours, &mut theirs).await {
@@ -3605,9 +3641,25 @@ impl Engine {
     /// exeat approvals still open when their run or tool call ends: traced as expired, sent on
     /// `/v1/events` as expired so the apps take the card down, and left out of
     /// `GET /v1/approvals` from now on. exeat itself is not told: planloopd never answers an
-    /// approval for the person, and exeat expires it on its own clock.
+    /// approval for the person, and exeat expires it on its own clock. One the person already
+    /// answered through planloopd, with no event from exeat to say so, is closed with that
+    /// answer instead.
     fn end_open_approvals(&self, conv: &str, run: &str, open: Vec<String>, by: &str) {
         for ap in open {
+            let answer = lock(&self.answered_approvals)
+                .iter()
+                .find(|(a, _)| *a == ap)
+                .map(|(_, s)| *s);
+            if let Some(state) = answer {
+                let _ = self.append(
+                    conv,
+                    run,
+                    "approval.resolved",
+                    json!({"approval": ap, "state": state, "by": "you"}),
+                );
+                self.emit(conv, run, json!({"type": "approval", "conv": conv, "run": run, "approval": {"id": ap, "state": state}}));
+                continue;
+            }
             {
                 let mut ended = lock(&self.ended_approvals);
                 if !ended.contains(&ap) {
@@ -4011,6 +4063,81 @@ pub fn recover(paths: &Paths) -> Result<usize, String> {
 
 /// `exeat mcp`'s default limit for one `exec` command, in seconds.
 const EXEAT_EXEC_DEFAULT_SECS: u64 = 120;
+
+/// The two clocks of one `exeat` tool call. The call's own time runs only while none of its
+/// approvals is open; while one is, the call waits for the person, up to `wait_cap` in all.
+#[derive(Debug, Clone, Copy)]
+struct CallClock {
+    deadline: tokio::time::Instant,
+    ceiling: tokio::time::Instant,
+    paused_at: Option<tokio::time::Instant>,
+}
+
+impl CallClock {
+    fn new(
+        now: tokio::time::Instant,
+        own: std::time::Duration,
+        wait_cap: std::time::Duration,
+    ) -> Self {
+        Self {
+            deadline: now + own,
+            ceiling: now + own + wait_cap,
+            paused_at: None,
+        }
+    }
+
+    /// Stop the own clock when an approval opens, and move its deadline on by the wait when
+    /// the last one closes.
+    fn update(&mut self, waiting: bool, now: tokio::time::Instant) {
+        match (waiting, self.paused_at) {
+            (true, None) => self.paused_at = Some(now),
+            (false, Some(at)) => {
+                self.deadline += now.saturating_duration_since(at);
+                self.paused_at = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    /// When to give up: the own deadline, or while paused only the overall ceiling.
+    fn stop_at(&self) -> tokio::time::Instant {
+        if self.is_paused() {
+            self.ceiling
+        } else {
+            self.deadline.min(self.ceiling)
+        }
+    }
+}
+
+#[cfg(test)]
+mod call_clock_tests {
+    use super::CallClock;
+    use std::time::Duration;
+
+    #[test]
+    fn an_exeat_call_s_own_clock_stops_while_an_approval_is_open() {
+        let t0 = tokio::time::Instant::now();
+        let s = Duration::from_secs;
+        let mut c = CallClock::new(t0, s(135), s(1800));
+        assert_eq!(c.stop_at(), t0 + s(135));
+        // An approval opens at 10 s: only the ceiling applies while the person decides.
+        c.update(true, t0 + s(10));
+        assert!(c.is_paused());
+        assert_eq!(c.stop_at(), t0 + s(135 + 1800));
+        // Approved at 310 s: the 300 s wait is added, so 125 s of own time are left.
+        c.update(false, t0 + s(310));
+        assert!(!c.is_paused());
+        assert_eq!(c.stop_at(), t0 + s(435));
+        // A second wait longer than what is left of the cap ends at the ceiling.
+        c.update(true, t0 + s(400));
+        c.update(false, t0 + s(400 + 1700));
+        assert_eq!(c.stop_at(), t0 + s(135 + 1800));
+    }
+}
 
 /// A path compared the way exeat records it: resolved when it exists.
 fn same_path(p: &str) -> String {

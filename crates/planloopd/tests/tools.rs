@@ -1156,6 +1156,60 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     .await;
     assert!(e.contains("not a site name"), "{e}");
 
+    // 5b. an approval the person answers through Planloop, with no event back from exeat, is
+    // closed with that answer when its run ends, not reported as expired
+    *ex.mode.lock().unwrap() = "hang";
+    let runs_before = ex.runs.lock().unwrap().len();
+    model.push(call(
+        "exeat__run",
+        json!({"agent": "claude", "task": "Push it", "project": project}),
+    ));
+    let c = d.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c = d.client();
+    let conv2 = conv.clone();
+    let chat =
+        tokio::task::spawn_blocking(move || c.chat(Some(&conv2), None, "push it", |_| {}).unwrap());
+    let mut run_id = String::new();
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if ex.runs.lock().unwrap().len() == runs_before + 1 {
+            let c = d.client();
+            let v = blocking(move || c.call("GET", "/v1/conversations", None).unwrap()).await;
+            run_id = v["conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == json!(conv))
+                .unwrap()["active_run"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await; // let the approval arrive
+    let c = d.client();
+    blocking(move || {
+        c.call("POST", "/v1/approvals/ap_b55ede4be63b/approve", None)
+            .unwrap()
+    })
+    .await;
+    let c = d.client();
+    let rid = run_id.clone();
+    blocking(move || {
+        c.call("POST", &format!("/v1/runs/{rid}/cancel"), None)
+            .unwrap()
+    })
+    .await;
+    let r = chat.await.unwrap();
+    assert_eq!(r.state, "cancelled");
+    let evs = trace(&root, &r.conv);
+    let resolved = of_type(&evs, "approval.resolved");
+    assert_eq!(resolved.len(), 1, "{resolved:?}");
+    assert_eq!(resolved[0]["state"], "approved");
+    assert_eq!(resolved[0]["by"], "you");
+
     // 6. a run that exits 1 is a failed call: it is not evidence, and the step stays open
     *ex.mode.lock().unwrap() = "fail";
     write_config(
