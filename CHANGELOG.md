@@ -63,6 +63,10 @@ added when it is tagged.
 - The agent's instructions now ask it to say in plain words when something can't be done (for
   example "I couldn't open linkedin.com") and never mention the sandbox, proxy, policy, the
   pieces it is built from, tool names or error codes.
+- When the person answers Don't Allow on an "open this site?" card, or nobody answers in time,
+  the tool call's result says so ("You chose not to let me open example.org, so I skipped it."),
+  so the agent says what happened rather than guess why the site was refused. `web_screenshot`
+  calls now forward their site cards the way `exec` and `web_fetch` do.
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
   long-lived secret and one device can be removed without re-pairing the others. `planloopd
