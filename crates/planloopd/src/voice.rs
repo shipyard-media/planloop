@@ -98,13 +98,14 @@ impl Voice {
 
     /// What a product voice is told about the checklist its app shows. The app shows the
     /// conversation's plan as a live checklist, so the agent should not also describe it in
-    /// words ("the plan", "step 3", "the last plan step is still open"). Empty for Planloop.
+    /// words ("the plan", "step 3", "the last plan step is still open") or its step ids ("s10").
+    /// Empty for Planloop.
     pub fn checklist_rule(self) -> String {
         if !self.is_product() {
             return String::new();
         }
         format!(
-            "\n\nThe {name} app shows the user this task's checklist as you work: each step, and whether it is done, in progress or still to do. So never talk about the plan, the checklist or its steps in your replies, and never number them: do not write \"the plan\", \"step 3\", \"the next step\" or \"the last plan step is still open\". Say what you did and what you found, in plain words. When you need the user to do, check or decide something, ask them directly in one plain question that says what it is for, such as \"Does the demo load on your Mac?\" (use user__ask when you have it and need the answer before you can go on).",
+            "\n\nThe {name} app shows the user this task's checklist as you work: each step, and whether it is done, in progress or still to do. So never talk about the plan, the checklist or its steps in your replies, and never number them: do not write \"the plan\", \"step 3\", \"the next step\" or \"the last plan step is still open\". Each step has a short id such as s1, s5 or s10 so you can tick or change it; those ids are only for you, so never write one in a reply, not even in brackets. Say what you did and what you found, in plain words. Your final answer is for the user, not a report on the checklist: do not walk through the steps in order, and do not number your findings or give them headings that follow the steps. Lead with what matters most to them, and use a list only when the answer itself is a list, ordered by what matters, not by when you did it. When you need the user to do, check or decide something, ask them directly in one plain question that says what it is for, such as \"Does the demo load on your Mac?\" (use user__ask when you have it and need the answer before you can go on).",
             name = self.name()
         )
     }
@@ -381,6 +382,24 @@ mod tests {
             vision: false,
             egress: egress.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn the_checklist_rule_keeps_step_ids_out_of_replies() {
+        let rule = Voice::Kip.checklist_rule();
+        assert!(rule.contains("never write one in a reply"), "{rule}");
+        for id in ["s1", "s5", "s10"] {
+            assert!(rule.contains(id), "{id} not named in {rule}");
+        }
+        assert!(rule.contains("step 3"));
+        // The final answer answers the user instead of retelling the checklist in order.
+        assert!(
+            rule.contains("do not walk through the steps in order"),
+            "{rule}"
+        );
+        assert!(rule.contains("do not number your findings"), "{rule}");
+        assert_plain(&rule);
+        assert!(Voice::Planloop.checklist_rule().is_empty());
     }
 
     #[test]

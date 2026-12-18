@@ -110,7 +110,9 @@ added when it is tagged.
   the checklist for the latest request with step tags such as `(read)` taken off, and
   `GET /v1/conversations/{id}/messages` carries the same `plan`. A run started by Kip is told
   that the person sees the checklist, so it no longer talks about "the plan" or its steps and
-  asks the person directly when a step needs them.
+  asks the person directly when a step needs them. Its prompts and tool results give the steps
+  without numbers, and its final reply is told to answer the person instead of going through the
+  steps in order as a numbered list.
 
 ### Changed
 

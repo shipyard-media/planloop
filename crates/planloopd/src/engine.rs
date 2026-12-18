@@ -1434,6 +1434,7 @@ impl Engine {
                         &mut proven,
                         &mut refused,
                         &mut stuck,
+                        voice,
                     );
                     if ticked_turn.len() > ticked_before {
                         boundary = ledger.len();
@@ -2028,6 +2029,7 @@ impl Engine {
         proven: &mut std::collections::HashSet<String>,
         refused: &mut Option<(String, String, u32)>,
         stuck: &mut Option<String>,
+        voice: Voice,
     ) -> String {
         let t0 = Instant::now();
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
@@ -2053,8 +2055,8 @@ impl Engine {
                 Some((p, id)) if ticked.contains(&id) => (
                     false,
                     format!(
-                        "Not ticked: step {} was already ticked in this turn. Do the next step in your next message.",
-                        p + 1
+                        "Not ticked: {} was already ticked in this turn. Do the next step in your next message.",
+                        step_label(voice, p)
                     ),
                 ),
                 Some((p, id)) => match evidence::check_step(&run_steps[p].1, work, ledger, None) {
@@ -2065,7 +2067,11 @@ impl Engine {
                         ticked.push(id.clone());
                         *refused = None;
                         match run_steps.get(p + 1) {
+                            // In an app's voice the steps go unnumbered, so the reply has no
+                            // numbering to copy.
+                            Some((_, next)) if voice.is_product() => (true, format!("Ticked. Next step: {next}")),
                             Some((_, next)) => (true, format!("Ticked step {}. Next step {}: {next}", p + 1, p + 2)),
+                            None if voice.is_product() => (true, format!("Ticked. All steps are done. Now reply to the user's request in full, without calling a tool.{}", steps::FINAL_REPLY_SHAPE)),
                             None => (true, "Ticked. All steps are done. Now reply to the user's request in full, without calling a tool.".to_string()),
                         }
                     }
@@ -2086,8 +2092,8 @@ impl Engine {
                         (
                             false,
                             format!(
-                                "Not ticked: step {} is unproven: {why}.{}",
-                                p + 1,
+                                "Not ticked: {} is unproven: {why}.{}",
+                                step_label(voice, p),
                                 steps::refusal_advice(n)
                             ),
                         )
@@ -3284,6 +3290,16 @@ fn valid_site(site: &str) -> bool {
 /// behind it, so a refusal is told in plain words. Shared by both loops' system prompts, so
 /// it names none of those pieces itself (Kip's own instructions list what never to say).
 pub const PLAIN_WORDS: &str = "When something can't be done, such as a web page that couldn't be opened, tell the user in plain words what didn't happen, for example \"I couldn't open linkedin.com.\" Leave out the technical reason: no internal names, tool names or error codes. Many sites, LinkedIn among them, show little to a program that isn't signed in even when it is allowed to open them; if a page comes back empty or asks to sign in, say so plainly and offer to work from text the user pastes.";
+
+/// How a tool result names step p (0-based): unnumbered in an app's voice, where the person sees
+/// the checklist and numbers only end up copied into the reply.
+fn step_label(voice: Voice, p: usize) -> String {
+    if voice.is_product() {
+        "this step".to_string()
+    } else {
+        format!("step {}", p + 1)
+    }
+}
 
 /// The plain loop's system prompt. It holds nothing that changes during a run (the plan itself
 /// goes in messages), so it is byte-identical on every call and a prompt cache keeps working.

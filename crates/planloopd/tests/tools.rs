@@ -6693,6 +6693,8 @@ async fn the_apps_see_the_plan_as_a_live_checklist_and_kip_does_not_narrate_it()
         system.contains("never talk about the plan, the checklist or its steps"),
         "{system}"
     );
+    // Nor does its final answer retell the steps in order as a numbered list.
+    assert!(system.contains("do not number your findings"), "{system}");
     assert!(!system.contains("plans/"), "no plan file path: {system}");
     let update = reqs[0]["tools"]
         .as_array()
@@ -6708,4 +6710,50 @@ async fn the_apps_see_the_plan_as_a_live_checklist_and_kip_does_not_narrate_it()
         "{update}"
     );
     d.stop().await;
+}
+
+/// In Kip's voice the stepping prompts carry no step numbers, and the final step tells the model
+/// to answer the user instead of going through the steps in order, so the reply does not come
+/// back as "1. ... 2. ... 3. ..." mirroring the checklist the person already sees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kips_final_reply_is_not_told_the_step_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_config(&root, &model, &plan_mcp(&root));
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text(
+        "- (read) Read the notes\n- (reply) Tell the user how many items there are",
+    ));
+    model.push(call("fs__read", json!({}))); // the read ticks the first step
+    model.push(call("plan__done", json!({"checked": "replied"}))); // the reply step: refused
+    model.push(Turn::Text("There are 3 items in your notes."));
+    let c = d.client();
+    let r = blocking(move || {
+        let conv = c.create_conversation().unwrap();
+        kip_chat(&c, &conv, "how many items are in my notes?")
+    })
+    .await;
+    assert_eq!(r["state"], "success", "{r}");
+
+    let reqs = model.requests();
+    let first = last_of(&reqs[1]);
+    assert!(
+        first.contains("Current step: (read) Read the notes"),
+        "{first}"
+    );
+    assert!(first.contains("- [ ] (reply) Tell the user"), "{first}");
+    assert!(
+        !first.contains("1. [") && !first.contains("2. ["),
+        "{first}"
+    );
+    let last = reqs.last().unwrap();
+    let status = last_of(last);
+    assert!(status.contains("Current step: (reply)"), "{status}");
+    assert!(status.contains("do not number your findings"), "{status}");
+    assert!(!status.contains("Current step 2"), "{status}");
+    // The refusal on the way named no step number either.
+    let all = serde_json::to_string(&last["messages"]).unwrap();
+    assert!(all.contains("Not ticked: this step is unproven"), "{all}");
+    assert!(!all.contains("step 2"), "{all}");
 }

@@ -271,14 +271,22 @@ pub fn step_status(
     current: usize,
     voice: Voice,
 ) -> String {
+    // In an app's voice the user sees the checklist themselves, so the model gets it without
+    // numbers: numbered steps are what a final reply ends up mirroring ("1. ... 2. ... 3. ...").
+    let product = voice.is_product();
     let mut list = String::new();
     for (i, (done, text)) in checklist.iter().enumerate() {
         let mark = if *done { "x" } else { " " };
         let here = if i == current { "  <- current" } else { "" };
-        list.push_str(&format!("{}. [{mark}] {text}{here}\n", i + 1));
+        if product {
+            list.push_str(&format!("- [{mark}] {text}{here}\n"));
+        } else {
+            list.push_str(&format!("{}. [{mark}] {text}{here}\n", i + 1));
+        }
     }
     let text = checklist.get(current).map(|c| c.1.as_str()).unwrap_or("");
-    let how = match crate::evidence::kind_of(text) {
+    let kind = crate::evidence::kind_of(text);
+    let mut how = match kind {
         crate::evidence::StepKind::Final => {
             "This step is your final reply: write it now as your answer, without calling a tool."
         }
@@ -286,13 +294,29 @@ pub fn step_status(
             "Do the write first with a tool call. Once it has succeeded, write your final reply as your answer, without calling a tool."
         }
         _ => "Do this step now. Call a tool if it needs one; if it only needs thinking, give the result in your reply.",
+    }
+    .to_string();
+    let replying = matches!(
+        kind,
+        crate::evidence::StepKind::Final | crate::evidence::StepKind::WriteAndReply
+    );
+    if product && replying {
+        how.push_str(FINAL_REPLY_SHAPE);
+    }
+    let current_line = if product {
+        format!("Current step: {text}")
+    } else {
+        format!("Current step {}: {text}", current + 1)
     };
     format!(
-        "{} Goal: {goal}\n\nPlan:\n{list}\nCurrent step {}: {text}\n{how}",
-        voice.tag(),
-        current + 1
+        "{} Goal: {goal}\n\nPlan:\n{list}\n{current_line}\n{how}",
+        voice.tag()
     )
 }
+
+/// Added to the final step in an app's voice: the user already has the checklist, so the reply
+/// answers them instead of retelling the steps in order.
+pub const FINAL_REPLY_SHAPE: &str = " Write it for the user, not as a report on this checklist: do not go through the steps in order, do not number your findings, and do not give them headings that follow the steps. Start with what matters most to them, and use a list only when the answer itself is a list, ordered by importance.";
 
 /// Does a failed tool result carry a structured "nothing was done" signal? Only these count:
 /// a numeric status 429, or an errno/code of EBUSY or EAGAIN, as fields of a JSON object that
@@ -383,6 +407,40 @@ mod tests {
             Some("https://x.test/new/place")
         );
         assert_eq!(redirect_hint("all good"), None);
+    }
+
+    #[test]
+    fn in_an_apps_voice_the_final_reply_does_not_follow_the_steps() {
+        let list = [
+            (true, "(read) Check the Mac's disk".to_string()),
+            (true, "(read) Check the iPhone build".to_string()),
+            (
+                false,
+                "(reply) Tell the user what is out of date".to_string(),
+            ),
+        ];
+        let kip = step_status("Update everything", &list, 2, Voice::Kip);
+        // No numbers to copy: the checklist and the current step go unnumbered.
+        assert!(kip.contains("- [x] (read) Check the Mac's disk\n"), "{kip}");
+        assert!(kip.contains("Current step: (reply) Tell"), "{kip}");
+        for n in ["1.", "2.", "3.", "step 3"] {
+            assert!(!kip.contains(n), "{n} in {kip}");
+        }
+        assert!(
+            kip.contains("do not go through the steps in order"),
+            "{kip}"
+        );
+        assert!(kip.contains("do not number your findings"), "{kip}");
+        // A step that is not the reply gets no such line.
+        let mid = step_status("Update everything", &list, 1, Voice::Kip);
+        assert!(!mid.contains("do not number your findings"), "{mid}");
+        // Planloop's own CLI keeps its numbered checklist and says nothing more.
+        let cli = step_status("Update everything", &list, 2, Voice::Planloop);
+        assert!(
+            cli.contains("3. [ ] (reply)") && cli.contains("Current step 3:"),
+            "{cli}"
+        );
+        assert!(!cli.contains("do not number your findings"), "{cli}");
     }
 
     #[test]
