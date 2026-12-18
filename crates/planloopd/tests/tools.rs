@@ -688,6 +688,8 @@ struct ExeatState {
     mode: Arc<Mutex<&'static str>>,
     log_route: Arc<Mutex<bool>>,
     send_sandbox: Arc<Mutex<bool>>,
+    /// `GET /v1/setup`'s body; None answers 404, like an exeat from before that route.
+    setup: Arc<Mutex<Option<Value>>>,
 }
 
 async fn x_runs(State(st): State<ExeatState>, body: Bytes) -> Response {
@@ -753,6 +755,17 @@ async fn x_events(State(st): State<ExeatState>) -> Response {
         .header("content-type", "text/event-stream")
         .body(Body::from_stream(futures_util::StreamExt::chain(hello, s)))
         .unwrap()
+}
+
+async fn x_setup(State(st): State<ExeatState>) -> Response {
+    match st.setup.lock().unwrap().clone() {
+        Some(v) => axum::Json(v).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error":"no such route"})),
+        )
+            .into_response(),
+    }
 }
 
 async fn x_sessions(State(st): State<ExeatState>) -> Response {
@@ -831,11 +844,13 @@ async fn start_exeat(sock: &Path) -> ExeatState {
         mode: Arc::new(Mutex::new("quick")),
         log_route: Arc::new(Mutex::new(true)),
         send_sandbox: Arc::new(Mutex::new(false)),
+        setup: Arc::new(Mutex::new(None)),
     };
     let app = Router::new()
         .route("/v1/runs", post(x_runs))
         .route("/v1/events", get(x_events))
         .route("/v1/sessions", get(x_sessions))
+        .route("/v1/setup", get(x_setup))
         .route("/v1/sessions/{id}/stop", post(x_stop))
         .route("/v1/sessions/{id}/log", get(x_log))
         .route("/v1/approvals", get(x_approvals))
@@ -1181,6 +1196,96 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     let res = of_type(&evs, "tool.result")[0];
     assert_eq!(res["ok"], false, "{res}");
     assert_eq!(res["exit_code"], 1);
+
+    // 7. no agent named: Grok Build runs; when it isn't signed in, the first agent that is
+    // runs instead, and the result says so.
+    *ex.mode.lock().unwrap() = "quick";
+    model.state.script.lock().unwrap().clear(); // the turns step 6 didn't use
+    write_config(
+        &root,
+        &model,
+        &format!("exeat:\n  projects: [\"{}\"]\n", project.display()),
+    );
+    model.push(call(
+        "exeat__run",
+        json!({"task": "Fix the failing tests", "project": project}),
+    ));
+    model.push(Turn::Text("Done."));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "fix the tests", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    // An exeat with no setup report gets the default agent as is.
+    assert_eq!(ex.runs.lock().unwrap().last().unwrap()["agent"], "grok");
+    let evs = trace(&root, &r.conv);
+    let res = of_type(&evs, "tool.result")[0];
+    assert_eq!(res["agent"], "grok");
+    assert!(res.get("agent_note").is_none(), "{res}");
+    assert!(
+        res["summary"].as_str().unwrap().starts_with("Grok Build: "),
+        "{res}"
+    );
+
+    *ex.setup.lock().unwrap() = Some(json!({"ready": true, "agents": [
+        {"name":"claude","available":true,"auth":"subscription"},
+        {"name":"codex","available":true,"auth":"none"},
+        {"name":"grok","available":true,"auth":"none"},
+        {"name":"ollama","available":true,"auth":"not-needed"}
+    ]}));
+    model.push(call(
+        "exeat__run",
+        json!({"task": "Fix the failing tests", "project": project}),
+    ));
+    model.push(Turn::Text("Done."));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "fix the tests", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(ex.runs.lock().unwrap().last().unwrap()["agent"], "claude");
+    let evs = trace(&root, &r.conv);
+    let res = of_type(&evs, "tool.result")[0];
+    assert_eq!(res["agent"], "claude");
+    assert_eq!(
+        res["agent_note"],
+        "Grok Build isn't signed in, so Claude Code ran this instead."
+    );
+    let fed = model.requests().last().unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        fed.starts_with("Claude Code ran this")
+            && fed.contains("Grok Build isn't signed in, so Claude Code ran this instead."),
+        "{fed}"
+    );
+
+    // Nothing signed in: no run starts, and the reason reaches the model.
+    *ex.setup.lock().unwrap() = Some(json!({"ready": true, "agents": [
+        {"name":"claude","available":true,"auth":"none"},
+        {"name":"grok","available":false}
+    ]}));
+    let before = ex.runs.lock().unwrap().len();
+    model.push(call(
+        "exeat__run",
+        json!({"task": "Fix the failing tests", "project": project}),
+    ));
+    model.push(Turn::Text("I couldn't."));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "fix the tests", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(ex.runs.lock().unwrap().len(), before);
+    let evs = trace(&root, &r.conv);
+    let res = of_type(&evs, "tool.result")[0];
+    assert_eq!(res["ok"], false);
+    assert!(
+        res["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Grok Build isn't set up on this Mac, and no other coding agent is ready"),
+        "{res}"
+    );
     d.stop().await;
 }
 

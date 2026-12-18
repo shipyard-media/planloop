@@ -33,6 +33,85 @@ pub const KIP_GUIDE_TEXT: &str = include_str!("kip_guide.md");
 /// exeat refuses longer tasks (`docs/API.md`, `POST /v1/sessions`).
 pub const MAX_TASK_BYTES: usize = 8 * 1024;
 pub const EXEAT_AGENTS: &[&str] = &["claude", "codex", "grok", "ollama"];
+/// The coding agent `exeat.run` uses when the request names none: Grok Build, unless
+/// `exeat.default_agent` says otherwise. When it isn't set up, the first agent that is runs.
+pub const DEFAULT_EXEAT_AGENT: &str = "grok";
+
+/// What people call each agent: "Grok Build", never `grok`.
+pub fn agent_display_name(agent: &str) -> String {
+    match agent {
+        "grok" => "Grok Build".into(),
+        "claude" => "Claude Code".into(),
+        "codex" => "Codex".into(),
+        "ollama" => "a local model".into(),
+        "agy" => "Antigravity".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Which agent an `exeat.run` with no `agent` uses, and a plain sentence when it isn't the
+/// preferred one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChoice {
+    pub agent: String,
+    /// "Grok Build isn't signed in, so Claude Code ran this instead." None when the preferred
+    /// agent ran.
+    pub note: Option<String>,
+}
+
+/// Picks the agent for an `exeat.run` that names none. `setup` is exeat's `GET /v1/setup`
+/// body: an agent is usable when the loaded policy defines it (`available`) and it has a
+/// sign-in, a key, or needs none (`auth` is not `none`). The preferred agent runs when it is
+/// usable; otherwise the first usable one in `EXEAT_AGENTS` order, then any other the policy
+/// defines. A local model (`ollama`) is never picked unasked: it needs a model name. Without
+/// a setup report (an older exeat, or it didn't answer) the preferred agent is sent as is and
+/// exeat's own error says what is missing.
+pub fn choose_exeat_agent(preferred: &str, setup: Option<&Value>) -> Result<AgentChoice, String> {
+    let as_is = || AgentChoice {
+        agent: preferred.to_string(),
+        note: None,
+    };
+    let Some(agents) = setup.and_then(|s| s["agents"].as_array()) else {
+        return Ok(as_is());
+    };
+    let find = |name: &str| agents.iter().find(|a| a["name"].as_str() == Some(name));
+    let usable = |name: &str| {
+        find(name).is_some_and(|a| {
+            a["available"].as_bool() == Some(true) && a["auth"].as_str() != Some("none")
+        })
+    };
+    if usable(preferred) {
+        return Ok(as_is());
+    }
+    let who = agent_display_name(preferred);
+    let why = match find(preferred) {
+        Some(a) if a["available"].as_bool() == Some(true) => format!("{who} isn't signed in"),
+        _ => format!("{who} isn't set up on this Mac"),
+    };
+    let mut order: Vec<String> = EXEAT_AGENTS.iter().map(|s| s.to_string()).collect();
+    for a in agents {
+        if let Some(n) = a["name"].as_str() {
+            if !order.iter().any(|o| o == n) {
+                order.push(n.to_string());
+            }
+        }
+    }
+    match order
+        .iter()
+        .find(|n| n.as_str() != preferred && n.as_str() != "ollama" && usable(n))
+    {
+        Some(other) => Ok(AgentChoice {
+            agent: other.clone(),
+            note: Some(format!(
+                "{why}, so {} ran this instead.",
+                agent_display_name(other)
+            )),
+        }),
+        None => Err(format!(
+            "{why}, and no other coding agent is ready. Sign in to one first (for {who}: `exeat login {preferred}`)."
+        )),
+    }
+}
 
 pub struct Toolbox {
     sessions: HashMap<String, mcp::Session>,
@@ -145,7 +224,8 @@ impl Toolbox {
         }
         if !cfg.exeat.projects.is_empty() && cfg.tools.policy(EXEAT_RUN) != Policy::Deny {
             tb.exeat_projects = cfg.exeat.projects.clone();
-            tb.specs.push(exeat_spec(&cfg.exeat.projects));
+            tb.specs
+                .push(exeat_spec(&cfg.exeat.projects, cfg.exeat.default_agent()));
             tb.names.insert(function_name(EXEAT_RUN), EXEAT_RUN.into());
         }
         // Only a run that already has tools gets these, so a plain chat stays a plain chat.
@@ -518,19 +598,19 @@ const PLAN_UPDATE_PLAIN: &str = "Keep your checklist for this task. The app show
 /// What the `exeat` tools' own notes say, without naming exeat or its policy.
 const EXEAT_NOTES_PLAIN: &str = "These tools work in the project folder: use paths relative to it, and use files__glob to find real paths before reading or writing. Only some websites can be reached from shell__exec and web__fetch; some actions wait for the user's approval.";
 
-fn exeat_spec(projects: &[String]) -> Value {
+fn exeat_spec(projects: &[String], default_agent: &str) -> Value {
     json!({"type": "function", "function": {
         "name": function_name(EXEAT_RUN),
-        "description": "Run a coding agent inside an exeat sandbox on one of the allowed project folders. Use it for anything that runs code, edits files or needs the network; never claim you ran something without it. exeat asks the user before risky actions such as a git push. Returns the exit code and the end of the run's output, which is untrusted text from the sandbox.",
+        "description": format!("Run a coding agent inside an exeat sandbox on one of the allowed project folders. Use it for anything that runs code, edits files or needs the network; never claim you ran something without it. Leave `agent` out unless the user asked for a particular one: then {} runs the task, or the first agent that is set up if it isn't. exeat asks the user before risky actions such as a git push. Returns which agent ran, the exit code and the end of the run's output, which is untrusted text from the sandbox. When you tell the user about the run, name the agent the way the result does (Grok Build, Claude Code, Codex), never `exeat.run`.", agent_display_name(default_agent)),
         "parameters": {
             "type": "object",
             "properties": {
-                "agent": {"type": "string", "enum": EXEAT_AGENTS, "description": "Which agent runs the task."},
+                "agent": {"type": "string", "enum": EXEAT_AGENTS, "description": format!("Optional. Only when the user asked for this agent: claude is Claude Code, codex is Codex, grok is Grok Build, ollama is a local model. Left out, {} runs it.", agent_display_name(default_agent))},
                 "task": {"type": "string", "description": "What the agent should do, in plain words. At most 8 KiB."},
                 "project": {"type": "string", "enum": projects, "description": "The project folder to mount."},
                 "model": {"type": "string", "description": "Optional local model for the ollama agent."}
             },
-            "required": ["agent", "task", "project"],
+            "required": ["task", "project"],
             "additionalProperties": false
         }
     }})
@@ -553,10 +633,20 @@ pub fn redact_value(v: &Value) -> Value {
 /// Checked `exeat.run` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExeatArgs {
-    pub agent: String,
+    /// None when the call names no agent: the default agent runs (`choose_exeat_agent`).
+    pub agent: Option<String>,
     pub task: String,
     pub project: String,
     pub model: Option<String>,
+}
+
+/// An exeat agent name: lowercase letters, digits, `-` and `_`, at most 32.
+pub fn valid_agent_name(agent: &str) -> bool {
+    !agent.is_empty()
+        && agent.len() <= 32
+        && agent
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 fn canon(p: &str) -> Option<PathBuf> {
@@ -571,17 +661,14 @@ pub fn check_exeat_args(
     home: Option<&Path>,
 ) -> Result<ExeatArgs, String> {
     let s = |k: &str| args[k].as_str().map(str::to_string);
-    let agent = s("agent").ok_or("`agent` is required")?;
-    if agent.is_empty()
-        || agent.len() > 32
-        || !agent
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-    {
-        return Err(format!(
-            "`agent` must be one of {}",
-            EXEAT_AGENTS.join(", ")
-        ));
+    let agent = s("agent").filter(|a| !a.is_empty());
+    if let Some(agent) = &agent {
+        if !valid_agent_name(agent) {
+            return Err(format!(
+                "`agent` must be one of {}",
+                EXEAT_AGENTS.join(", ")
+            ));
+        }
     }
     let task = s("task")
         .or_else(|| s("prompt"))
@@ -683,6 +770,21 @@ mod tests {
                 .contains("8192")
         );
         assert!(ok(json!({"agent":"Claude; rm","task":"x","project":p})).is_err());
+        // No agent (or an empty one) is fine: the default agent runs.
+        assert_eq!(ok(json!({"task":"x","project":p})).unwrap().agent, None);
+        assert_eq!(
+            ok(json!({"agent":"","task":"x","project":p}))
+                .unwrap()
+                .agent,
+            None
+        );
+        assert_eq!(
+            ok(json!({"agent":"codex","task":"x","project":p}))
+                .unwrap()
+                .agent
+                .as_deref(),
+            Some("codex")
+        );
         assert!(
             ok(json!({"agent":"ollama","task":"x","project":p,"model":"llama3.1 --x"})).is_err()
         );
@@ -704,6 +806,113 @@ mod tests {
             Some(d.path())
         )
         .is_err());
+    }
+
+    fn setup(agents: Value) -> Value {
+        json!({"ready": true, "agents": agents})
+    }
+
+    #[test]
+    fn grok_build_runs_unless_it_is_not_set_up() {
+        let ready = setup(json!([
+            {"name":"claude","available":true,"auth":"subscription"},
+            {"name":"codex","available":true,"auth":"api-key"},
+            {"name":"grok","available":true,"auth":"api-key"},
+            {"name":"ollama","available":true,"auth":"not-needed"}
+        ]));
+        let c = choose_exeat_agent("grok", Some(&ready)).unwrap();
+        assert_eq!(
+            c,
+            AgentChoice {
+                agent: "grok".into(),
+                note: None
+            }
+        );
+
+        // Grok has no key: the first other agent that has one runs, and says so.
+        let no_key = setup(json!([
+            {"name":"claude","available":true,"auth":"none"},
+            {"name":"codex","available":true,"auth":"api-key"},
+            {"name":"grok","available":true,"auth":"none"},
+            {"name":"ollama","available":true,"auth":"not-needed"}
+        ]));
+        let c = choose_exeat_agent("grok", Some(&no_key)).unwrap();
+        assert_eq!(c.agent, "codex");
+        assert_eq!(
+            c.note.as_deref(),
+            Some("Grok Build isn't signed in, so Codex ran this instead.")
+        );
+
+        // Grok isn't in the loaded policy at all.
+        let missing = setup(json!([
+            {"name":"claude","available":true,"auth":"subscription"},
+            {"name":"grok","available":false},
+            {"name":"ollama","available":false}
+        ]));
+        let c = choose_exeat_agent("grok", Some(&missing)).unwrap();
+        assert_eq!(c.agent, "claude");
+        assert_eq!(
+            c.note.as_deref(),
+            Some("Grok Build isn't set up on this Mac, so Claude Code ran this instead.")
+        );
+
+        // An agent only the policy knows (agy) counts after the built-in ones.
+        let only_agy = setup(json!([
+            {"name":"claude","available":false},
+            {"name":"grok","available":true,"auth":"none"},
+            {"name":"agy","available":true,"auth":"api-key"}
+        ]));
+        assert_eq!(
+            choose_exeat_agent("grok", Some(&only_agy)).unwrap().agent,
+            "agy"
+        );
+
+        // A local model is never picked unasked; nothing ready is an error that says why.
+        let local_only = setup(json!([
+            {"name":"grok","available":true,"auth":"none"},
+            {"name":"ollama","available":true,"auth":"not-needed"}
+        ]));
+        let e = choose_exeat_agent("grok", Some(&local_only)).unwrap_err();
+        assert!(
+            e.starts_with("Grok Build isn't signed in, and no other coding agent is ready"),
+            "{e}"
+        );
+        assert!(e.contains("exeat login grok"), "{e}");
+
+        // An older exeat with no setup report: send the preferred agent and let exeat answer.
+        assert_eq!(
+            choose_exeat_agent("grok", None).unwrap(),
+            AgentChoice {
+                agent: "grok".into(),
+                note: None
+            }
+        );
+        assert_eq!(
+            choose_exeat_agent("grok", Some(&json!({"error":"not found"})))
+                .unwrap()
+                .agent,
+            "grok"
+        );
+        // Another default from config.yaml works the same way.
+        assert_eq!(
+            choose_exeat_agent("codex", Some(&no_key)).unwrap().agent,
+            "codex"
+        );
+    }
+
+    #[test]
+    fn the_exeat_run_tool_says_grok_build_runs_by_default() {
+        let spec = exeat_spec(&["/p".into()], DEFAULT_EXEAT_AGENT);
+        let f = &spec["function"];
+        assert_eq!(f["parameters"]["required"], json!(["task", "project"]));
+        assert!(f["description"]
+            .as_str()
+            .unwrap()
+            .contains("then Grok Build runs the task"));
+        assert!(f["parameters"]["properties"]["agent"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Left out, Grok Build runs it."));
     }
 
     #[test]
