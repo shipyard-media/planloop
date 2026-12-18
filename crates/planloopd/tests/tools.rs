@@ -873,6 +873,30 @@ async fn start_exeat(sock: &Path) -> ExeatState {
                 }
             }),
         )
+        .route(
+            "/v1/installs",
+            get(|| async {
+                axum::Json(
+                    json!({"allowed": [{"kind": "npm", "what": "Node packages"}], "kinds": []}),
+                )
+            }),
+        )
+        .route(
+            "/v1/installs/{kind}",
+            axum::routing::delete(|AxPath(kind): AxPath<String>| async move {
+                if kind == "npm" {
+                    axum::Json(json!({"allowed": [], "kinds": []})).into_response()
+                } else {
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        axum::Json(
+                            json!({"error": format!("{kind} installs are not always allowed")}),
+                        ),
+                    )
+                        .into_response()
+                }
+            }),
+        )
         .with_state(st.clone());
     let listener = tokio::net::UnixListener::bind(sock).unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1155,6 +1179,22 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     })
     .await;
     assert!(e.contains("not a site name"), "{e}");
+    // so do the kinds of software install allowed always
+    let c = d.client();
+    let installs = blocking(move || c.call("GET", "/v1/installs", None).unwrap()).await;
+    assert_eq!(
+        installs,
+        json!({"allowed": [{"kind": "npm", "what": "Node packages"}]})
+    );
+    let c = d.client();
+    let left = blocking(move || c.call("DELETE", "/v1/installs/npm", None).unwrap()).await;
+    assert_eq!(left, json!({"allowed": []}));
+    let c = d.client();
+    let e = blocking(move || c.call("DELETE", "/v1/installs/pip", None).unwrap_err()).await;
+    assert!(e.contains("not always allowed"), "{e}");
+    let c = d.client();
+    let e = blocking(move || c.call("DELETE", "/v1/installs/..%2Fx", None).unwrap_err()).await;
+    assert!(e.contains("not a kind of install"), "{e}");
 
     // 5b. an approval the person answers through Planloop, with no event back from exeat, is
     // closed with that answer when its run ends, not reported as expired

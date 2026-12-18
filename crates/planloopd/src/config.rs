@@ -116,7 +116,7 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
             ][..],
         ),
         ("web", &["exeat.web_fetch", "exeat.web_screenshot"][..]),
-        ("exec", &["exeat.exec"][..]),
+        ("exec", &["exeat.exec", "exeat.install"][..]),
         ("delegate", &["exeat.run"][..]),
         ("memory", &["musterbook.*"][..]),
         ("ask", &["user.ask"][..]),

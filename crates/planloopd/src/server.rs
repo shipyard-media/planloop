@@ -521,6 +521,14 @@ async fn remove_site(State(e): State<Arc<Engine>>, Path(site): Path<String>) -> 
     ok(e.remove_site(&site).await?)
 }
 
+async fn installs(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.list_installs().await?)
+}
+
+async fn remove_install(State(e): State<Arc<Engine>>, Path(kind): Path<String>) -> Api {
+    ok(e.remove_install(&kind).await?)
+}
+
 async fn deny(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
     ok(e.decide_approval(&id, false).await?)
 }
@@ -678,6 +686,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/usage/raise", post(raise_usage_limit))
         .route("/v1/sites", get(sites))
         .route("/v1/sites/{site}", axum::routing::delete(remove_site))
+        .route("/v1/installs", get(installs))
+        .route("/v1/installs/{kind}", axum::routing::delete(remove_install))
         .route("/v1/memory/search", get(memory_search))
         .route("/v1/runs/{id}", get(get_run))
         .route("/v1/runs/{id}/cancel", post(cancel_run))

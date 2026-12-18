@@ -27,6 +27,9 @@ const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// its `timeout_secs`. exeat gives a command two approval windows, at most 30 minutes.
 pub const APPROVAL_WAIT_CAP: Duration = Duration::from_secs(30 * 60);
 
+/// How long an `exeat.install` may run once it is allowed: exeat runs it for up to 600 s.
+pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(600 + 30);
+
 /// How long to wait for one call: `CALL_TIMEOUT`, or longer when the call names its own
 /// `timeout_secs` (a command run by `exeat.exec`), with a margin for the server to answer.
 pub fn call_timeout(args: &Value) -> Duration {

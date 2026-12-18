@@ -448,6 +448,25 @@ impl Toolbox {
         self.names.values().find(|d| *d == called).cloned()
     }
 
+    /// A toolbox offering these tools (function name, dotted name), for tests.
+    #[cfg(test)]
+    pub fn named(pairs: &[(&str, &str)]) -> Self {
+        let mut tb = Self::empty();
+        for (func, dotted) in pairs {
+            tb.names.insert(func.to_string(), dotted.to_string());
+            tb.specs.push(json!({"type": "function", "function": {"name": func, "description": "", "parameters": {"type": "object"}}}));
+        }
+        tb
+    }
+
+    /// The function name the model sees for a dotted name, when that tool is offered.
+    pub fn function_for(&self, dotted: &str) -> Option<String> {
+        self.names
+            .iter()
+            .find(|(_, d)| *d == dotted)
+            .map(|(func, _)| func.clone())
+    }
+
     /// True when at least one tool declared readOnlyHint, so writes can be told from reads.
     pub fn knows_read_only(&self) -> bool {
         !self.read_only.is_empty()
@@ -687,7 +706,7 @@ fn plan_update_spec() -> Value {
 const PLAN_UPDATE_PLAIN: &str = "Keep your checklist for this task. The app shows it to the user as a live checklist, so they can follow along without you describing it. Send the whole list every time, each item with its status; at most one item is in_progress. Use it for work with several steps; it changes nothing else.";
 
 /// What the `exeat` tools' own notes say, without naming exeat or its policy.
-const EXEAT_NOTES_PLAIN: &str = "These tools work in the project folder: use paths relative to it, and use files__glob to find real paths before reading or writing. Only some websites can be reached from shell__exec and web__fetch; some actions wait for the user's approval.";
+const EXEAT_NOTES_PLAIN: &str = "These tools work in the project folder: use paths relative to it, and use files__glob to find real paths before reading or writing. Only some websites can be reached from shell__exec and web__fetch; some actions wait for the user's approval. Node.js 22 with npm, and Python 3, are already in your workspace; install anything else with software__install.";
 
 fn exeat_spec(projects: &[String], default_agent: &str, added: &[String]) -> Value {
     let mut agents: Vec<String> = EXEAT_AGENTS.iter().map(|s| s.to_string()).collect();

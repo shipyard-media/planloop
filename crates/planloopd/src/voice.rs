@@ -96,6 +96,30 @@ impl Voice {
         p
     }
 
+    /// What a product voice is told about the workspace its shell commands run in, when it has
+    /// a shell (`shell`, the function name) and maybe an install tool (`install`). It does the
+    /// work there itself: it installs what a task needs, with the user's OK, and never hands
+    /// the user a command to run or calls its workspace "this Mac". Empty for Planloop.
+    pub fn workspace_rule(self, shell: &str, install: Option<&str>) -> String {
+        if !self.is_product() {
+            return String::new();
+        }
+        let name = self.name();
+        let mut p = format!(
+            "\n\nYour commands ({shell}) run in your own workspace, which shares the project folder with the user's Mac but is not their Mac. Never call it \"this Mac\" or \"your Mac\", and never tell the user what is or isn't installed there: that is yours to sort out."
+        );
+        match install {
+            Some(install) => p.push_str(&format!(
+                " It already has Node.js 22 with npm, and Python 3. When a task needs anything else, such as a project's own packages, a command-line tool, Rust, Go or a system package, install it yourself with {install}, with a few plain words in why: the user is asked to allow it, and what you install stays for later conversations. Commands like npm install, pip install, apt-get or curl | sh don't work from {shell}; use {install}. If the user chooses not to allow an install, or it fails, go on another way if there is one, and otherwise say plainly what you couldn't do."
+            )),
+            None => p.push_str(" It has Node.js 22 with npm, and Python 3."),
+        }
+        p.push_str(&format!(
+            " Never ask the user to run a command, install something or set anything up themselves: {name} does the work, or says plainly what it couldn't do and what it will try instead.\n\nFor a web project with a build step (Vite, React, three.js and the like), install its packages, build it to static files with relative paths (for Vite: npx vite build --base ./), and show the built index.html. A development server (npm run dev) can't be opened from the user's devices, so don't start one for them to visit, and don't swap the project for a plainer copy when you can build the real one."
+        ));
+        p
+    }
+
     /// What a product voice is told about the checklist its app shows. The app shows the
     /// conversation's plan as a live checklist, so the agent should not also describe it in
     /// words ("the plan", "step 3", "the last plan step is still open") or its step ids ("s10").
@@ -207,6 +231,7 @@ pub fn public_function(dotted: &str) -> Option<String> {
         ("exeat", "run") => "coding_agent__run".to_string(),
         ("exeat", "exec") => "shell__exec".to_string(),
         ("exeat", "web_fetch") => "web__fetch".to_string(),
+        ("exeat", "install") => "software__install".to_string(),
         ("exeat", t) => format!("files__{t}"),
         ("musterbook", t) if t.starts_with("memory__") => t.to_string(),
         ("musterbook", t) => format!("memory__{t}"),
@@ -464,6 +489,10 @@ mod tests {
         assert_eq!(public_function("exeat.read").unwrap(), "files__read");
         assert_eq!(public_function("exeat.exec").unwrap(), "shell__exec");
         assert_eq!(public_function("exeat.web_fetch").unwrap(), "web__fetch");
+        assert_eq!(
+            public_function("exeat.install").unwrap(),
+            "software__install"
+        );
         assert_eq!(public_function("exeat.run").unwrap(), "coding_agent__run");
         assert_eq!(
             public_function("musterbook.memory.search").unwrap(),
