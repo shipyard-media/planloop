@@ -497,9 +497,157 @@ pub fn update(paths: &Paths, rel: &str, f: impl Fn(&mut PlanDoc)) -> Result<Plan
     ))
 }
 
+/// What the apps show of a conversation's plan: the checklist for the latest request. The
+/// latest request is the last top-level step (each run adds one); its checklist is the indented
+/// steps under it. A request with no sub-steps has an empty list, and the apps show nothing.
+///
+/// `{"title", "steps": [{"id", "text", "state"}], "done", "total"}`. `state` is `done`,
+/// `active` or `pending`. While `running`, the step marked in progress, or else the first open
+/// one, is `active`; once the run has ended nothing is. Step text is cleaned for people: no
+/// `(read)`-style tag, no "(in progress)" note, no escaped comment marks.
+pub fn client_view(doc: &PlanDoc, running: bool) -> Value {
+    let lines: Vec<&str> = doc.body.lines().collect();
+    let indent = |line: usize| {
+        lines
+            .get(line.saturating_sub(1))
+            .map(|l| l.len() - l.trim_start().len())
+            .unwrap_or(0)
+    };
+    let steps = doc.steps();
+    let top = steps.iter().rposition(|s| indent(s.line) == 0);
+    let (title, kids): (String, Vec<&PlanStep>) = match top {
+        Some(i) => (
+            // The request in the person's own words: escapes undone, nothing else changed.
+            steps[i]
+                .text
+                .replace("&lt;!--", "<!--")
+                .replace("--&gt;", "-->"),
+            steps[i + 1..]
+                .iter()
+                .take_while(|s| indent(s.line) > 0)
+                .collect(),
+        ),
+        None => (String::new(), Vec::new()),
+    };
+    let mut rows: Vec<(String, String, &'static str, bool)> = kids
+        .iter()
+        .map(|s| {
+            let (text, in_progress) = display_text(&s.text);
+            let state = if s.done { "done" } else { "pending" };
+            (s.id.clone().unwrap_or_default(), text, state, in_progress)
+        })
+        .collect();
+    if running {
+        let marked = rows.iter().position(|r| r.2 == "pending" && r.3);
+        let first = rows.iter().position(|r| r.2 == "pending");
+        if let Some(i) = marked.or(first) {
+            rows[i].2 = "active";
+        }
+    }
+    let done = rows.iter().filter(|r| r.2 == "done").count();
+    let total = rows.len();
+    let steps: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, text, state, _)| serde_json::json!({"id": id, "text": text, "state": state}))
+        .collect();
+    serde_json::json!({"title": title, "steps": steps, "done": done, "total": total})
+}
+
+/// A step's text for people, and whether it was marked "(in progress)".
+fn display_text(raw: &str) -> (String, bool) {
+    let mut t = raw
+        .trim()
+        .replace("&lt;!--", "<!--")
+        .replace("--&gt;", "-->");
+    if let Some(cut) = t.strip_suffix(CUT_MARK.trim_start()) {
+        t = format!("{}\u{2026}", cut.trim_end());
+    }
+    let in_progress = t.ends_with("(in progress)");
+    if in_progress {
+        t = t.trim_end_matches("(in progress)").trim_end().to_string();
+    }
+    for tag in ["(read)", "(change)", "(reply)", "(think)"] {
+        if let Some(rest) = t.strip_prefix(tag) {
+            t = rest.trim_start().to_string();
+            break;
+        }
+    }
+    // A model's checklist item may itself start with a capital letter or not; show it as a
+    // sentence.
+    let mut chars = t.chars();
+    let t = match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => t,
+    };
+    (t, in_progress)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_view_shows_the_latest_requests_checklist() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        let doc = PlanDoc::create(&paths, "conv_01ABCD", "run_01ABCD", "Old ask").unwrap();
+        let mut doc = update(&paths, &doc.rel, |p| {
+            p.add_step("Old ask", "s1");
+            p.insert_step_after("s1", "(read) old step", "s2");
+            p.tick("s2");
+            p.tick("s1");
+            p.add_step("Build the demo", "s3");
+            p.insert_step_after("s3", "(read) Read src/main.rs", "s4");
+            p.insert_step_after("s4", "(change) write the fix", "s5");
+            p.insert_step_after("s5", "(reply) Say what changed", "s6");
+            p.tick("s4");
+        })
+        .unwrap();
+        let v = client_view(&doc, true);
+        assert_eq!(v["title"], "Build the demo");
+        assert_eq!(v["total"], 3);
+        assert_eq!(v["done"], 1);
+        let texts: Vec<&str> = v["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["Read src/main.rs", "Write the fix", "Say what changed"]
+        );
+        let states: Vec<&str> = v["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(states, vec!["done", "active", "pending"]);
+        // Once the run has ended nothing is active.
+        let v = client_view(&doc, false);
+        assert_eq!(v["steps"][1]["state"], "pending");
+
+        // A checklist from plan.update: its in-progress item is the active one.
+        let items = parse_update(&serde_json::json!({"plan": [
+            {"text": "look around", "status": "done"},
+            {"text": "check the demo loads", "status": "pending"},
+            {"text": "write the page", "status": "in_progress"},
+        ]}))
+        .unwrap();
+        doc.set_checklist("s3", &["s4".into(), "s5".into(), "s6".into()], &items);
+        let v = client_view(&doc, true);
+        assert_eq!(v["steps"][1]["text"], "Check the demo loads");
+        assert_eq!(v["steps"][1]["state"], "pending");
+        assert_eq!(v["steps"][2]["text"], "Write the page");
+        assert_eq!(v["steps"][2]["state"], "active");
+
+        // A request with no sub-steps shows nothing.
+        doc.add_step("Just a question", "s20");
+        let v = client_view(&doc, true);
+        assert_eq!(v["title"], "Just a question");
+        assert_eq!(v["total"], 0);
+    }
 
     #[test]
     fn create_add_tick_and_keep_human_edits() {

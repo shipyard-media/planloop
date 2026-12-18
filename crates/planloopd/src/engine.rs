@@ -296,11 +296,52 @@ impl Engine {
 
     fn append(&self, conv: &str, run: &str, ty: &str, fields: Value) -> Result<Value, String> {
         let t = self.trace(conv)?;
+        // A plan change is also sent to the apps as the checklist they show (see `emit_plan`).
+        let plan_rel = (ty == "file.change")
+            .then(|| fields["path"].as_str().map(str::to_string))
+            .flatten()
+            .filter(|p| p.starts_with("plans/"));
         let r = lock(&t).append(run, ty, fields);
         if let Err(e) = &r {
             eprintln!("planloopd: trace {conv}: {e}");
         }
+        if let (Ok(_), Some(rel)) = (&r, plan_rel) {
+            self.emit_plan(conv, run, &rel);
+        }
         r
+    }
+
+    /// Send the apps the conversation's checklist: `{"type": "plan", conv, run, plan}`, where
+    /// `plan` is [plan::client_view]. Sent whenever planloopd writes the plan file and when a
+    /// run ends, so the apps can show the plan live instead of the agent describing it.
+    fn emit_plan(&self, conv: &str, run: &str, rel: &str) {
+        let Ok(doc) = PlanDoc::load(&self.paths, rel) else {
+            return;
+        };
+        let running = lock(&self.runs)
+            .get(run)
+            .is_some_and(|r| r.state == "running");
+        let view = plan::client_view(&doc, running);
+        self.emit(
+            conv,
+            run,
+            json!({"type": "plan", "conv": conv, "run": run, "plan": view}),
+        );
+    }
+
+    /// The checklist of a conversation's latest plan, for `GET .../messages`, if it has one.
+    fn latest_plan(&self, conv: &str) -> Option<Value> {
+        let trace = read_trace(&self.paths, conv);
+        let start = trace.iter().rev().find(|e| e["type"] == "run.start")?;
+        let rel = start["plan"].as_str()?;
+        let run = start["run"].as_str().unwrap_or("");
+        let doc = PlanDoc::load(&self.paths, rel).ok()?;
+        let running = lock(&self.runs)
+            .get(run)
+            .is_some_and(|r| r.state == "running");
+        let mut view = plan::client_view(&doc, running);
+        view["run"] = json!(run);
+        Some(view)
     }
 
     pub fn health(&self) -> Value {
@@ -660,6 +701,10 @@ impl Engine {
             if lock(&self.runs).contains_key(&active) {
                 out["active_run"] = json!(active);
             }
+        }
+        // The checklist the apps show above the conversation (see `emit_plan`).
+        if let Some(plan) = self.latest_plan(conv) {
+            out["plan"] = plan;
         }
         Ok(out)
     }
@@ -1604,6 +1649,8 @@ impl Engine {
             }
         }
         self.emit(&conv, &run, json!({"type": "run", "run": info}));
+        // The run is over: the checklist no longer has an active step.
+        self.emit_plan(&conv, &run, &info.plan);
     }
 
     /// One model call through the alias chain (fallback only when a server cannot be reached).
@@ -3029,15 +3076,24 @@ fn system_prompt(plan_rel: &str, tools: &Toolbox, voice: Voice) -> String {
         v => v.opening(&today.to_string()),
     };
     p.push_str(&voice.identity(tools.resolve(EXEAT_RUN).is_some()));
-    p.push_str(&format!(
-        "\n\nThis conversation's plan is the Markdown file {plan_rel}. Its text is in the conversation, and is sent again whenever it changes on disk. The user may edit it at any time: treat ticked boxes and new or reworded steps as instructions."
-    ));
+    if voice.is_product() {
+        p.push_str("\n\nThis conversation's checklist is kept in a file. Its text is in the conversation, and is sent again whenever it changes. The user may change it: treat ticked boxes and new or reworded steps as instructions.");
+    } else {
+        p.push_str(&format!(
+            "\n\nThis conversation's plan is the Markdown file {plan_rel}. Its text is in the conversation, and is sent again whenever it changes on disk. The user may edit it at any time: treat ticked boxes and new or reworded steps as instructions."
+        ));
+    }
     if tools
         .resolve(&crate::tools::function_name(PLAN_UPDATE))
         .is_some()
     {
-        p.push_str("\n\nFor a task with several steps you may keep your own checklist with plan__update. It is saved to the plan file for the user to see. Send the whole list each time.");
+        if voice.is_product() {
+            p.push_str("\n\nFor a task with several steps, keep your checklist with plan__update so the user can follow along: send the whole list each time, with the step you are on marked in_progress. Write each step as a few plain words a person would understand.");
+        } else {
+            p.push_str("\n\nFor a task with several steps you may keep your own checklist with plan__update. It is saved to the plan file for the user to see. Send the whole list each time.");
+        }
     }
+    p.push_str(&voice.checklist_rule());
     if tools.specs.is_empty() {
         p.push_str("\n\nYou have no tools in this run, so answer directly and keep it short. Never claim to have run code or changed files.");
     } else {

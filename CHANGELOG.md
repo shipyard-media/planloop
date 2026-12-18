@@ -51,6 +51,13 @@ added when it is tagged.
   empty list, a bad status, multi-line text, two items in progress, …) is refused with a tool
   error and changes nothing. It is offered only to runs that have other tools, and is in the new
   built-in tool set `plan`.
+- The apps can show a conversation's plan as a live checklist. Every write to the plan file,
+  and the end of a run, sends a `plan` event on `GET /v1/events`
+  (`{conv, run, plan: {title, steps: [{id, text, state: done|active|pending}], done, total}}`),
+  the checklist for the latest request with step tags such as `(read)` taken off, and
+  `GET /v1/conversations/{id}/messages` carries the same `plan`. A run started by Kip is told
+  that the person sees the checklist, so it no longer talks about "the plan" or its steps and
+  asks the person directly when a step needs them.
 
 ### Changed
 

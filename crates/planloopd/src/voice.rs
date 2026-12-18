@@ -96,6 +96,19 @@ impl Voice {
         p
     }
 
+    /// What a product voice is told about the checklist its app shows. The app shows the
+    /// conversation's plan as a live checklist, so the agent should not also describe it in
+    /// words ("the plan", "step 3", "the last plan step is still open"). Empty for Planloop.
+    pub fn checklist_rule(self) -> String {
+        if !self.is_product() {
+            return String::new();
+        }
+        format!(
+            "\n\nThe {name} app shows the user this task's checklist as you work: each step, and whether it is done, in progress or still to do. So never talk about the plan, the checklist or its steps in your replies, and never number them: do not write \"the plan\", \"step 3\", \"the next step\" or \"the last plan step is still open\". Say what you did and what you found, in plain words. When you need the user to do, check or decide something, ask them directly in one plain question that says what it is for, such as \"Does the demo load on your Mac?\" (use user__ask when you have it and need the answer before you can go on).",
+            name = self.name()
+        )
+    }
+
     /// A plan file's text as the model reads it: a product voice gets its own name in the line
     /// every plan opens with (plan files written before keep Planloop's line on disk).
     pub fn plan_text(self, body: &str) -> String {

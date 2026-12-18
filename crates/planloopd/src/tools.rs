@@ -174,12 +174,17 @@ impl Toolbox {
             if let Some(public) = crate::voice::public_function(&dotted) {
                 if public != func && !self.names.contains_key(&public) {
                     self.names.remove(&func);
-                    self.names.insert(public.clone(), dotted);
+                    self.names.insert(public.clone(), dotted.clone());
                     spec["function"]["name"] = json!(public);
                 }
             }
             let desc = spec["function"]["description"].as_str().unwrap_or("");
-            let plain = crate::voice::plain(desc);
+            let plain = if dotted == PLAN_UPDATE {
+                // The app shows this checklist to the person, live; no plan file to speak of.
+                PLAN_UPDATE_PLAIN.to_string()
+            } else {
+                crate::voice::plain(desc)
+            };
             spec["function"]["description"] = json!(plain);
         }
         let notes = std::mem::take(&mut self.instructions);
@@ -338,6 +343,9 @@ fn plan_update_spec() -> Value {
         }
     }})
 }
+
+/// `plan.update` as a product voice describes it: the app shows the checklist as it changes.
+const PLAN_UPDATE_PLAIN: &str = "Keep your checklist for this task. The app shows it to the user as a live checklist, so they can follow along without you describing it. Send the whole list every time, each item with its status; at most one item is in_progress. Use it for work with several steps; it changes nothing else.";
 
 /// What the `exeat` tools' own notes say, without naming exeat or its policy.
 const EXEAT_NOTES_PLAIN: &str = "These tools work in the project folder: use paths relative to it, and use files__glob to find real paths before reading or writing. Only some websites can be reached from shell__exec and web__fetch; some actions wait for the user's approval.";

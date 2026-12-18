@@ -6446,3 +6446,120 @@ async fn a_kip_run_speaks_as_kip_names_its_model_and_hides_the_building_blocks()
         .contains("musterbook__memory__search"));
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_apps_see_the_plan_as_a_live_checklist_and_kip_does_not_narrate_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    musterbook_config(&root, &model, "");
+    model.push(call(
+        "plan__update",
+        json!({"plan": [
+            {"text": "(read) Search memory for surf spots", "status": "in_progress"},
+            {"text": "Check the demo loads", "status": "pending"},
+            {"text": "Reply with the best spot", "status": "pending"}
+        ]}),
+    ));
+    model.push(call("memory__search", json!({"query": "surf"})));
+    model.push(call(
+        "plan__update",
+        json!({"plan": [
+            {"text": "(read) Search memory for surf spots", "status": "done"},
+            {"text": "Check the demo loads", "status": "in_progress"},
+            {"text": "Reply with the best spot", "status": "pending"}
+        ]}),
+    ));
+    model.push(Turn::Text("Does the demo load on your Mac?"));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let (plans, history) = blocking(move || {
+        let conv = c.create_conversation().unwrap();
+        let events = c.events(&format!("conv={conv}")).unwrap();
+        // Collect plan events until the one sent after the run ended.
+        let collector = std::thread::spawn(move || {
+            let mut plans = Vec::new();
+            let mut ended = false;
+            for ev in events {
+                let ev = ev.unwrap();
+                if ev["type"] == "run" && ev["run"]["state"] != "running" {
+                    ended = true;
+                }
+                if ev["type"] == "plan" {
+                    plans.push(ev.clone());
+                    if ended {
+                        break;
+                    }
+                }
+            }
+            plans
+        });
+        let r = kip_chat(&c, &conv, "best surf spot?");
+        assert_eq!(r["state"], "success", "{r}");
+        let plans = collector.join().unwrap();
+        let history = c
+            .call("GET", &format!("/v1/conversations/{conv}/messages"), None)
+            .unwrap();
+        (plans, history)
+    })
+    .await;
+
+    // While the run went, the apps saw the checklist with the step in progress active.
+    let live = plans
+        .iter()
+        .rev()
+        .find(|p| p["plan"]["steps"][1]["state"] == "active")
+        .expect("a plan event with the second step active");
+    let texts: Vec<&str> = live["plan"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "Search memory for surf spots",
+            "Check the demo loads",
+            "Reply with the best spot"
+        ]
+    );
+    assert_eq!(live["plan"]["steps"][0]["state"], "done");
+    assert_eq!(live["plan"]["title"], "best surf spot?");
+    // Once the run ended nothing is active, and the history carries the same checklist.
+    let last = plans.last().unwrap();
+    assert!(
+        last["plan"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["state"] != "active"),
+        "{last}"
+    );
+    assert_eq!(history["plan"]["steps"], last["plan"]["steps"], "{history}");
+    assert_eq!(history["plan"]["done"], 1);
+    assert_eq!(history["plan"]["total"], 3);
+
+    // Kip's model is told the person sees the checklist, so it does not describe it.
+    let reqs = model.requests();
+    let system = system_of(&reqs[0]);
+    assert!(
+        system.contains("never talk about the plan, the checklist or its steps"),
+        "{system}"
+    );
+    assert!(!system.contains("plans/"), "no plan file path: {system}");
+    let update = reqs[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "plan__update")
+        .expect("plan__update offered");
+    assert!(
+        update["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("live checklist"),
+        "{update}"
+    );
+    d.stop().await;
+}
