@@ -10,6 +10,9 @@ added when it is tagged.
 
 ### Added
 
+- A conversation's history (`GET /v1/conversations/{id}/messages`) keeps what waited for the
+  person after it is answered: the agent's questions and the answers, approvals with what was
+  decided, and the agent's mid-run notes, in order, so every paired app shows the same record.
 - Photos and files with a message, for Kip's attach button. `POST
   /v1/conversations/{id}/attachments?name=…` keeps an upload (pictures known by their bytes, up
   to 20 MB; other files up to 50 MB; private keys and password files refused with
