@@ -2983,8 +2983,9 @@ fn valid_site(site: &str) -> bool {
 }
 
 /// How the agent talks about something it could not do. Kip's users never see the pieces
-/// behind it, so a refusal is told in plain words. Shared by both loops' system prompts.
-pub const PLAIN_WORDS: &str = "When something can't be done, such as a web page that couldn't be opened, tell the user in plain words what didn't happen, for example \"I couldn't open linkedin.com.\" Never mention a sandbox, a proxy, a policy, exeat, Planloop, tool names, or error codes such as 403. Many sites, LinkedIn among them, show little to a program that isn't signed in even when it is allowed to open them; if a page comes back empty or asks to sign in, say so plainly and offer to work from text the user pastes.";
+/// behind it, so a refusal is told in plain words. Shared by both loops' system prompts, so
+/// it names none of those pieces itself (Kip's own instructions list what never to say).
+pub const PLAIN_WORDS: &str = "When something can't be done, such as a web page that couldn't be opened, tell the user in plain words what didn't happen, for example \"I couldn't open linkedin.com.\" Leave out the technical reason: no internal names, tool names or error codes. Many sites, LinkedIn among them, show little to a program that isn't signed in even when it is allowed to open them; if a page comes back empty or asks to sign in, say so plainly and offer to work from text the user pastes.";
 
 /// The plain loop's system prompt. It holds nothing that changes during a run (the plan itself
 /// goes in messages), so it is byte-identical on every call and a prompt cache keeps working.
