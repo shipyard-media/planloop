@@ -1347,18 +1347,23 @@ impl Engine {
     }
 }
 
-/// What the model is told about showing its work, when it can: the user sees what it made
-/// in the app, so it never sends them to a hosting site or a tunnel. Empty without the tools.
-pub fn prompt_note(tools: &crate::tools::Toolbox) -> String {
+/// What the model is told about showing its work, when this request offers the tools: the user
+/// sees what it made in the app, so it never sends them to a hosting site or a tunnel.
+pub fn prompt_note(tools: &[Value]) -> String {
+    let offered = |name: &str| {
+        tools
+            .iter()
+            .any(|t| t["function"]["name"].as_str() == Some(name))
+    };
     let show = crate::tools::function_name(USER_SHOW);
-    if tools.resolve(&show).is_none() {
+    if !offered(&show) {
         return String::new();
     }
     let check = crate::tools::function_name(PREVIEW_CHECK);
     let mut note = format!(
         "\n\nWhen you make something the user can look at, such as a web page, a picture, a PDF or a document, show it to them with {show}. It appears as a card they open right in this app on their Mac, iPhone or iPad. That is how the user sees your work, so never ask them to publish it, upload it to a hosting site, set up a tunnel or open files themselves. When they ask to see something that is already in the project folder, show that file."
     );
-    if tools.resolve(&check).is_some() {
+    if offered(&check) {
         note.push_str(&format!(
             " Check a web page with {check} before you show it, and fix what it reports."
         ));
