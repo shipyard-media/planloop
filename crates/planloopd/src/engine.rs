@@ -45,6 +45,7 @@ pub const CAPABILITIES: &[&str] = &[
     "history",
     "attachments",
     "previews",
+    "work",
 ];
 const MAX_MESSAGE: usize = 64 * 1024;
 const HISTORY: usize = 40;
@@ -759,6 +760,12 @@ impl Engine {
         let mut out = json!({"id": conv, "messages": messages});
         if !previews.is_empty() {
             out["previews"] = json!(previews);
+        }
+        // What the agent did in each run, so the apps can show one line per reply ("Read 3
+        // files") after the conversation is reopened, as they do while it works.
+        let work = work(&trace);
+        if !work.is_empty() {
+            out["work"] = json!(work);
         }
         let active = lock(&self.active).get(conv).cloned();
         if let Some(active) = active {
@@ -2340,7 +2347,11 @@ impl Engine {
             "tool.call",
             json!({"tc": tc, "tool": tool, "args": args}),
         );
-        self.emit(conv, run, json!({"type": "tool", "conv": conv, "run": run, "tc": tc, "tool": tool, "state": "started"}));
+        let mut started = json!({"type": "tool", "conv": conv, "run": run, "tc": tc, "tool": tool, "state": "started"});
+        if let Some(target) = tool_target(&tool, &args) {
+            started["target"] = json!(target);
+        }
+        self.emit(conv, run, started);
 
         let finish = |ok: bool, summary: &str, extra: Value| {
             let mut fields = json!({"tc": tc, "ok": ok, "ms": t0.elapsed().as_millis() as u64, "summary": squash(&redact_secrets(summary), 300)});
@@ -3492,6 +3503,82 @@ fn is_tools_sandbox(
     })
 }
 
+/// Tools the apps never list as work: the checklist and talking to the person show up in
+/// their own ways (the plan bar, questions, notes and files).
+fn is_quiet_tool(tool: &str) -> bool {
+    tool.starts_with("plan.") || tool == crate::tools::USER_ASK || tool == crate::tools::USER_NOTIFY
+}
+
+/// A short, plain target for what a tool call is about, for the apps to show beside its
+/// plain-words label ("Reading" + "README.md"): a file's name, a site's host, a search, or the
+/// start of a command. Secrets are already redacted from `args`; this redacts again and keeps
+/// it to one short line. None when nothing fits, or for a tool whose arguments say nothing a
+/// person would recognise.
+pub(crate) fn tool_target(tool: &str, args: &Value) -> Option<String> {
+    if is_quiet_tool(tool) || tool == crate::tools::EXEAT_RUN {
+        return None;
+    }
+    let get = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| args.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let raw = if let Some(url) = get(&["url", "uri", "href"]) {
+        let rest = url.split_once("://").map_or(url, |(_, r)| r);
+        let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+        host.strip_prefix("www.").unwrap_or(host).to_string()
+    } else if let Some(path) = get(&["path", "file", "file_path", "filename", "dir", "directory"]) {
+        let path = path.trim_end_matches('/');
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if name.is_empty() {
+            path.to_string()
+        } else {
+            name.to_string()
+        }
+    } else if let Some(q) = get(&["query", "q", "pattern", "search", "key", "name", "title"]) {
+        q.to_string()
+    } else {
+        get(&["command", "cmd"])?.to_string()
+    };
+    let target = one_line(&redact_secrets(&raw), 60);
+    (!target.is_empty()).then_some(target)
+}
+
+/// What the agent did, run by run, read from the trace: `{run, tc, tool, target?, ok?, ts}`
+/// for every tool call the apps list as work (see [`is_quiet_tool`]), oldest first. `ok` is
+/// missing while a call is still going.
+pub(crate) fn work(events: &[Value]) -> Vec<Value> {
+    let mut rows: Vec<Value> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for e in events {
+        match e["type"].as_str() {
+            Some("tool.call") => {
+                let (Some(tool), Some(tc)) = (e["tool"].as_str(), e["tc"].as_str()) else {
+                    continue;
+                };
+                if is_quiet_tool(tool) {
+                    continue;
+                }
+                let mut row = json!({"run": e["run"], "tc": tc, "tool": tool, "ts": e["ts"]});
+                if let Some(target) = tool_target(tool, &e["args"]) {
+                    row["target"] = json!(target);
+                }
+                at.insert(tc.to_string(), rows.len());
+                rows.push(row);
+            }
+            Some("tool.result") => {
+                if let Some(i) = e["tc"].as_str().and_then(|tc| at.get(tc)) {
+                    rows[*i]["ok"] = e["ok"].clone();
+                }
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
 /// The rows of `GET /v1/conversations/{id}/messages`, oldest first: every user and assistant
 /// message, and the questions and approvals the person answered, so the apps keep them in the
 /// conversation after the card is gone. Every row has `seq, ts, run, role, content`; rows
@@ -3718,5 +3805,71 @@ mod site_note_tests {
         }))
         .unwrap();
         assert_eq!(a.site.as_deref(), Some("linkedin.com"));
+    }
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+
+    #[test]
+    fn targets_are_short_and_plain() {
+        let t = |tool: &str, args: Value| tool_target(tool, &args);
+        assert_eq!(
+            t("exeat.read", json!({"path": "/work/demo/README.md"})).as_deref(),
+            Some("README.md")
+        );
+        assert_eq!(
+            t("exeat.ls", json!({"path": "src/"})).as_deref(),
+            Some("src")
+        );
+        assert_eq!(
+            t("web.get", json!({"url": "https://www.example.com/a?b=c"})).as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            t("web.get", json!({"url": "https://me:pw@site.org/"})).as_deref(),
+            Some("site.org")
+        );
+        assert_eq!(
+            t("exeat.grep", json!({"pattern": "TODO"})).as_deref(),
+            Some("TODO")
+        );
+        assert_eq!(
+            t("exeat.exec", json!({"command": "npm test\nrm x"})).as_deref(),
+            Some("npm test")
+        );
+        let long = t("exeat.exec", json!({"command": "x".repeat(200)})).unwrap();
+        assert!(long.chars().count() <= 61 && long.ends_with('…'));
+        assert_eq!(t("exeat.exec", json!({})), None);
+        assert_eq!(
+            t(crate::tools::EXEAT_RUN, json!({"task": "build it"})),
+            None
+        );
+        assert_eq!(t("plan.update", json!({"path": "plans/x.md"})), None);
+        assert_eq!(t("user.ask", json!({"question": "?"})), None);
+    }
+
+    #[test]
+    fn work_lists_tool_calls_by_run_and_skips_the_quiet_ones() {
+        let events = vec![
+            json!({"type": "message", "role": "user", "run": "run_1", "content": "hi"}),
+            json!({"type": "tool.call", "run": "run_1", "ts": "t1", "tc": "tc_1", "tool": "exeat.read", "args": {"path": "a/README.md"}}),
+            json!({"type": "tool.result", "run": "run_1", "tc": "tc_1", "ok": true}),
+            json!({"type": "tool.call", "run": "run_1", "ts": "t2", "tc": "tc_2", "tool": "plan.update", "args": {}}),
+            json!({"type": "tool.call", "run": "run_1", "ts": "t3", "tc": "tc_3", "tool": "user.ask", "args": {"question": "?"}}),
+            json!({"type": "tool.call", "run": "run_2", "ts": "t4", "tc": "tc_4", "tool": "web.get", "args": {"url": "https://example.com"}}),
+            json!({"type": "tool.result", "run": "run_2", "tc": "tc_4", "ok": false}),
+            json!({"type": "tool.call", "run": "run_2", "ts": "t5", "tc": "tc_5", "tool": "exeat.exec", "args": {"command": "ls"}}),
+        ];
+        let w = work(&events);
+        assert_eq!(w.len(), 3);
+        assert_eq!(
+            w[0],
+            json!({"run": "run_1", "tc": "tc_1", "tool": "exeat.read", "ts": "t1", "target": "README.md", "ok": true})
+        );
+        assert_eq!(w[1]["ok"], json!(false));
+        assert_eq!(w[1]["target"], json!("example.com"));
+        assert!(w[2].get("ok").is_none(), "still going");
     }
 }
