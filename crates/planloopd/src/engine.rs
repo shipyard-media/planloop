@@ -1093,6 +1093,8 @@ impl Engine {
                 (
                     steps::step_system(&today, voice)
                         + &voice.identity(toolbox.resolve(EXEAT_RUN).is_some())
+                        + "\n\n"
+                        + PLAIN_WORDS
                         + &tool_notes(&toolbox, voice),
                     tools,
                 )
