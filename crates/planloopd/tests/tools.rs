@@ -131,6 +131,7 @@ struct Daemon {
 
 impl Daemon {
     async fn start(root: &Path) -> Daemon {
+        no_real_exeat();
         let paths = Paths::under(root);
         let (tx, rx) = oneshot::channel::<()>();
         let sock = paths.socket.clone();
@@ -7218,4 +7219,20 @@ fn kips_guide_names_no_building_blocks() {
         text,
         "no match: the whole guide"
     );
+}
+
+/// Never the real exeat on this computer: unless a test has already pointed `EXEAT_SOCKET` at
+/// its own mock, it points at a socket that doesn't exist, so no test here can reach a running
+/// exeat daemon (and hand it a test key) through `~/.exeat/exeat.sock`.
+fn no_real_exeat() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("EXEAT_SOCKET").is_none() {
+            let sock = std::env::temp_dir().join(format!(
+                "planloop-tests-no-exeat-{}.sock",
+                std::process::id()
+            ));
+            std::env::set_var("EXEAT_SOCKET", sock);
+        }
+    });
 }

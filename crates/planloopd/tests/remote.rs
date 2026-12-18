@@ -60,6 +60,7 @@ impl Daemon {
     }
 
     async fn start_with(root: &Path, tailscale: Tailscale) -> Daemon {
+        no_real_exeat();
         let model = start_mock().await;
         std::fs::write(
             root.join("config.yaml"),
@@ -770,7 +771,7 @@ async fn keys_go_only_through_the_macs_loopback_door() {
     let r = post(Some(phone.token.clone())).await;
     assert_eq!(r.status(), 403);
     assert_eq!(r.json::<Value>().await.unwrap()["code"], "mac_only");
-    // The Mac gets through to the sandbox, which isn't running in this test.
+    // The Mac gets through the door, and finds no exeat: this test never reaches a real one.
     let r = post(Some(d.token.clone())).await;
     assert_eq!(r.status(), 503);
     assert!(!r.text().await.unwrap().contains(key));
@@ -784,4 +785,20 @@ async fn keys_go_only_through_the_macs_loopback_door() {
         .unwrap();
     assert_eq!(r.status(), 404);
     d.stop().await;
+}
+
+/// Never the real exeat on this computer: unless a test has already pointed `EXEAT_SOCKET` at
+/// its own mock, it points at a socket that doesn't exist, so no test here can reach a running
+/// exeat daemon (and hand it a test key) through `~/.exeat/exeat.sock`.
+fn no_real_exeat() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("EXEAT_SOCKET").is_none() {
+            let sock = std::env::temp_dir().join(format!(
+                "planloop-tests-no-exeat-{}.sock",
+                std::process::id()
+            ));
+            std::env::set_var("EXEAT_SOCKET", sock);
+        }
+    });
 }

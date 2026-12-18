@@ -82,6 +82,7 @@ struct Daemon {
 
 impl Daemon {
     async fn start(root: &Path) -> Daemon {
+        no_real_exeat();
         let script = Script::default();
         let app = Router::new()
             .route("/v1/chat/completions", post(completions))
@@ -588,4 +589,20 @@ async fn without_the_mac_a_page_is_shown_unchecked_and_the_agent_is_told() {
     assert_eq!(previews[0]["title"], "index.html");
     assert!(previews[0].get("checked").is_none());
     d.stop().await;
+}
+
+/// Never the real exeat on this computer: unless a test has already pointed `EXEAT_SOCKET` at
+/// its own mock, it points at a socket that doesn't exist, so no test here can reach a running
+/// exeat daemon (and hand it a test key) through `~/.exeat/exeat.sock`.
+fn no_real_exeat() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("EXEAT_SOCKET").is_none() {
+            let sock = std::env::temp_dir().join(format!(
+                "planloop-tests-no-exeat-{}.sock",
+                std::process::id()
+            ));
+            std::env::set_var("EXEAT_SOCKET", sock);
+        }
+    });
 }
