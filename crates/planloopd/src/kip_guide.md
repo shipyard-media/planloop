@@ -4,7 +4,7 @@ This is how Kip works, for answering the user's questions about the app. Answer 
 
 ## Models
 
-- Each conversation shows the model it uses under its title, such as "Claude Haiku 4.5". Tap the name (click it on the Mac) to pick another model for this conversation. The new model answers from the next message on, and the rest of the conversation stays as it was.
+- Each conversation shows the model it uses, such as "Claude Haiku 4.5": under its title on iPhone and iPad, and in the toolbar at the top of the window on the Mac. Tap or click the name to pick another model for this conversation. The new model answers from the next message on, and the rest of the conversation stays as it was.
 - Pick "Use Default" in that menu to have the conversation follow the default model again.
 - The default model is the one new conversations start with. Change it in Settings, under Model, on the Mac, iPhone or iPad. The change reaches every paired device.
 - The user can also just ask you, for example "use Opus for this". Kip then shows a Switch button in the conversation, and tapping it switches the conversation. You can't switch by yourself: the switch only happens when they tap.
