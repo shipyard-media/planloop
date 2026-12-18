@@ -96,6 +96,18 @@ added when it is tagged.
   the person taps it. The prompt lists the models the conversation can use and which one is
   answering.
 
+- Signing coding agents in from Kip on the Mac: `/v1/coding-agents/{id}/sign-in` saves an API
+  key or token, or starts the xAI account sign-in for Grok Build. Only the socket and a
+  loopback-only door for the Mac's admin device serve it; the network listener refuses it for
+  every device, so a key never crosses the network. `GET /v1/devices/this-mac` gives the door.
+
+- `GET /v1/coding-agents` lists the coding agents the Mac can run, by the names people know
+  (Grok Build first), whether each is downloaded and signed in, and which is the default.
+  `POST /v1/coding-agents`, `POST /v1/coding-agents/{id}/update` and
+  `DELETE /v1/coding-agents/{id}` add, update and remove one through exeat; on the network only
+  an admin device may. Add-ons installed in exeat, such as OpenCode, can be named in
+  `exeat.run`.
+
 - `exeat.run`'s `agent` is optional, and Grok Build runs a coding task when the request names no
   agent. `exeat.default_agent` in `config.yaml` picks another. When exeat's `GET /v1/setup` shows
   the default isn't set up or signed in, the first agent that is runs instead, and the result

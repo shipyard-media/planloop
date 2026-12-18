@@ -46,6 +46,7 @@ pub fn agent_display_name(agent: &str) -> String {
         "codex" => "Codex".into(),
         "ollama" => "a local model".into(),
         "agy" => "Antigravity".into(),
+        "opencode" => "OpenCode".into(),
         other => other.to_string(),
     }
 }
@@ -112,6 +113,91 @@ pub fn choose_exeat_agent(preferred: &str, setup: Option<&Value>) -> Result<Agen
             "{why}, and no other coding agent is ready. Sign in to one first (for {who}: `exeat login {preferred}`)."
         )),
     }
+}
+
+/// `GET /v1/coding-agents` from exeat's `GET /v1/addons`: one list, exeat's own agents first
+/// (Grok Build leads), then add-ons. `state` is `added`, `adding`, `failed` or `not_added`.
+pub fn coding_agents_json(addons: &Value, default_agent: &str) -> Value {
+    let mut out = Vec::new();
+    let state = |row: &Value, added: bool| match row["build"]["state"].as_str() {
+        Some("building") => "adding",
+        Some("failed") if !added => "failed",
+        _ if added => "added",
+        _ => "not_added",
+    };
+    let error = |row: &Value| {
+        (row["build"]["state"].as_str() == Some("failed"))
+            .then(|| redact_secrets(row["build"]["error"].as_str().unwrap_or("")))
+    };
+    for row in addons["agents"].as_array().into_iter().flatten() {
+        let Some(id) = row["name"].as_str().filter(|n| valid_agent_name(n)) else {
+            continue;
+        };
+        let added = row["installed"].as_bool() == Some(true);
+        let mut v = json!({
+            "id": id,
+            "name": row["title"].as_str().map(str::to_string).unwrap_or_else(|| agent_display_name(id)),
+            "description": row["description"].as_str().unwrap_or(""),
+            "kind": "built-in",
+            "checked": true,
+            "added": added,
+            "signed_in": row["signed_in"].as_bool() == Some(true),
+            "default": id == default_agent,
+            "state": state(row, added),
+        });
+        if let Some(e) = error(row) {
+            v["error"] = json!(e);
+        }
+        out.push(v);
+    }
+    for row in addons["addons"].as_array().into_iter().flatten() {
+        let Some(id) = row["name"].as_str().filter(|n| valid_agent_name(n)) else {
+            continue;
+        };
+        let added = row["installed"].as_bool() == Some(true)
+            && row["image_present"].as_bool() != Some(false);
+        let mut v = json!({
+            "id": id,
+            "name": row["title"].as_str().map(str::to_string).unwrap_or_else(|| agent_display_name(id)),
+            "description": row["description"].as_str().unwrap_or(""),
+            "kind": "add-on",
+            "checked": row["checked"].as_bool() == Some(true),
+            "added": added,
+            "signed_in": row["signed_in"].as_array().is_some_and(|a| !a.is_empty()),
+            "default": id == default_agent,
+            "state": state(row, added),
+            "local_models": row["local_models"].as_bool() == Some(true),
+        });
+        if let Some(e) = error(row) {
+            v["error"] = json!(e);
+        }
+        out.push(v);
+    }
+    json!({ "agents": out, "default": default_agent })
+}
+
+/// Add-on agents installed through exeat (OpenCode and the like), so `exeat.run` can name them.
+/// Empty when exeat is not running or is older.
+pub async fn added_agents() -> Vec<String> {
+    let Some(client) = crate::exeat::Client::from_env() else {
+        return vec![];
+    };
+    let Ok(r) = client.request("GET", "/v1/addons", None).await else {
+        return vec![];
+    };
+    if !r.ok() {
+        return vec![];
+    }
+    r.json()["addons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["installed"].as_bool() == Some(true))
+        .filter_map(|a| a["name"].as_str())
+        .filter(|n| valid_agent_name(n) && !EXEAT_AGENTS.contains(n))
+        .map(str::to_string)
+        .take(16)
+        .collect()
 }
 
 pub struct Toolbox {
@@ -225,8 +311,12 @@ impl Toolbox {
         }
         if !cfg.exeat.projects.is_empty() && cfg.tools.policy(EXEAT_RUN) != Policy::Deny {
             tb.exeat_projects = cfg.exeat.projects.clone();
-            tb.specs
-                .push(exeat_spec(&cfg.exeat.projects, cfg.exeat.default_agent()));
+            let added = added_agents().await;
+            tb.specs.push(exeat_spec(
+                &cfg.exeat.projects,
+                cfg.exeat.default_agent(),
+                &added,
+            ));
             tb.names.insert(function_name(EXEAT_RUN), EXEAT_RUN.into());
         }
         // Only a run that already has tools gets these, so a plain chat stays a plain chat.
@@ -599,14 +689,22 @@ const PLAN_UPDATE_PLAIN: &str = "Keep your checklist for this task. The app show
 /// What the `exeat` tools' own notes say, without naming exeat or its policy.
 const EXEAT_NOTES_PLAIN: &str = "These tools work in the project folder: use paths relative to it, and use files__glob to find real paths before reading or writing. Only some websites can be reached from shell__exec and web__fetch; some actions wait for the user's approval.";
 
-fn exeat_spec(projects: &[String], default_agent: &str) -> Value {
+fn exeat_spec(projects: &[String], default_agent: &str, added: &[String]) -> Value {
+    let mut agents: Vec<String> = EXEAT_AGENTS.iter().map(|s| s.to_string()).collect();
+    agents.extend(added.iter().cloned());
+    let mut which =
+        "claude is Claude Code, codex is Codex, grok is Grok Build, agy is Antigravity (Gemini models), ollama is a local model"
+            .to_string();
+    for a in added {
+        which.push_str(&format!(", {a} is {}", agent_display_name(a)));
+    }
     json!({"type": "function", "function": {
         "name": function_name(EXEAT_RUN),
         "description": format!("Run a coding agent inside an exeat sandbox on one of the allowed project folders. Use it for anything that runs code, edits files or needs the network; never claim you ran something without it. Leave `agent` out unless the user asked for a particular one: then {} runs the task, or the first agent that is set up if it isn't. exeat asks the user before risky actions such as a git push. Returns which agent ran, the exit code and the end of the run's output, which is untrusted text from the sandbox. When you tell the user about the run, name the agent the way the result does (Grok Build, Claude Code, Codex), never `exeat.run`.", agent_display_name(default_agent)),
         "parameters": {
             "type": "object",
             "properties": {
-                "agent": {"type": "string", "enum": EXEAT_AGENTS, "description": format!("Optional. Only when the user asked for this agent: claude is Claude Code, codex is Codex, grok is Grok Build, agy is Antigravity (Gemini models), ollama is a local model. Left out, {} runs it.", agent_display_name(default_agent))},
+                "agent": {"type": "string", "enum": agents, "description": format!("Optional. Only when the user asked for this agent: {which}. Left out, {} runs it.", agent_display_name(default_agent))},
                 "task": {"type": "string", "description": "What the agent should do, in plain words. At most 8 KiB."},
                 "project": {"type": "string", "enum": projects, "description": "The project folder to mount."},
                 "model": {"type": "string", "description": "Optional local model for the ollama agent."}
@@ -740,7 +838,7 @@ mod tests {
 
     #[test]
     fn exeat_run_offers_every_exeat_agent_including_agy() {
-        let spec = exeat_spec(&["/tmp".to_string()], DEFAULT_EXEAT_AGENT);
+        let spec = exeat_spec(&["/tmp".to_string()], DEFAULT_EXEAT_AGENT, &[]);
         let agents = &spec["function"]["parameters"]["properties"]["agent"]["enum"];
         assert_eq!(
             agents,
@@ -913,8 +1011,55 @@ mod tests {
     }
 
     #[test]
+    fn coding_agents_list_in_plain_names_grok_build_first() {
+        let addons = json!({
+            "agents": [
+                {"name":"grok","title":"Grok Build","description":"xAI","installed":true,"signed_in":true},
+                {"name":"claude","title":"Claude Code","installed":false,"signed_in":false,"build":{"state":"building"}},
+                {"name":"codex","title":"Codex","installed":false,"build":{"state":"failed","error":"no network"}},
+                {"name":"Bad Name","title":"x"}
+            ],
+            "addons": [
+                {"name":"opencode","title":"OpenCode","checked":true,"installed":true,"image_present":false,"signed_in":["openrouter"],"local_models":true},
+                {"name":"mine","title":"Mine","checked":false,"installed":true,"image_present":true,"signed_in":[]}
+            ]
+        });
+        let v = coding_agents_json(&addons, "grok");
+        let a = v["agents"].as_array().unwrap();
+        let ids: Vec<&str> = a.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["grok", "claude", "codex", "opencode", "mine"]);
+        assert_eq!(a[0]["name"], "Grok Build");
+        assert_eq!(a[0]["default"], true);
+        assert_eq!(a[0]["state"], "added");
+        assert_eq!(a[1]["state"], "adding");
+        assert_eq!(a[2]["state"], "failed");
+        assert_eq!(a[2]["error"], "no network");
+        // The recipe is in, but its image isn't: not added yet.
+        assert_eq!(a[3]["added"], false);
+        assert_eq!(a[3]["signed_in"], true);
+        assert_eq!(a[3]["kind"], "add-on");
+        assert_eq!(a[4]["checked"], false);
+        assert_eq!(a[4]["added"], true);
+        assert_eq!(v["default"], "grok");
+    }
+
+    #[test]
+    fn the_exeat_run_tool_offers_added_agents_by_name() {
+        let spec = exeat_spec(&["/p".into()], DEFAULT_EXEAT_AGENT, &["opencode".into()]);
+        let agent = &spec["function"]["parameters"]["properties"]["agent"];
+        assert!(agent["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("opencode")));
+        assert!(agent["description"]
+            .as_str()
+            .unwrap()
+            .contains("opencode is OpenCode"));
+    }
+
+    #[test]
     fn the_exeat_run_tool_says_grok_build_runs_by_default() {
-        let spec = exeat_spec(&["/p".into()], DEFAULT_EXEAT_AGENT);
+        let spec = exeat_spec(&["/p".into()], DEFAULT_EXEAT_AGENT, &[]);
         let f = &spec["function"];
         assert_eq!(f["parameters"]["required"], json!(["task", "project"]));
         assert!(f["description"]

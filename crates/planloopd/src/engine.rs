@@ -180,6 +180,10 @@ fn approval_label(tool: &str, args: &Value) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError(pub u16, pub String);
 
+/// What the app shows when the coding agents can't be reached.
+const AGENTS_DOWN: &str =
+    "Coding agents aren't available right now: the sandbox on this Mac isn't running";
+
 impl ApiError {
     fn new(status: u16, msg: impl Into<String>) -> Self {
         Self(status, msg.into())
@@ -234,6 +238,14 @@ pub struct Engine {
     pub shutdown: CancellationToken,
     /// What the agent made: files for the apps, share links, and checks by Kip on the Mac.
     pub previews: crate::preview::Previews,
+}
+
+/// A sign-in method's id, such as `xai` or `grok-account`.
+fn valid_method(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 fn valid_id(prefix: &str, id: &str) -> bool {
@@ -476,6 +488,158 @@ impl Engine {
             }));
         }
         Ok(json!({"servers": servers, "memory_server": memory, "approvals": approvals}))
+    }
+
+    /// `GET /v1/coding-agents`: the coding agents a person can pick, by the names people know
+    /// them by, whether each is on this Mac and signed in, and which one runs when nobody picks
+    /// one. Built from exeat's `GET /v1/addons`; nothing here names exeat to the app.
+    pub async fn coding_agents(&self) -> Result<Value, ApiError> {
+        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let client = exeat::Client::from_env().ok_or_else(|| ApiError::new(503, AGENTS_DOWN))?;
+        let r = client
+            .request("GET", "/v1/addons", None)
+            .await
+            .map_err(|_| ApiError::new(503, AGENTS_DOWN))?;
+        if !r.ok() {
+            return Err(ApiError::new(
+                503,
+                format!("{AGENTS_DOWN} ({})", redact_secrets(&r.error())),
+            ));
+        }
+        Ok(crate::tools::coding_agents_json(
+            &r.json(),
+            cfg.exeat.default_agent(),
+        ))
+    }
+
+    /// `POST /v1/coding-agents`: `{"id": "opencode"}` adds one of the agents listed, and
+    /// `{"recipe": "...", "unchecked": true}` adds one from a recipe nobody has checked. The
+    /// download runs in the background; `GET /v1/coding-agents` shows when it's done.
+    pub async fn add_coding_agent(&self, body: &Value) -> Result<Value, ApiError> {
+        let forward = if let Some(recipe) = body["recipe"].as_str() {
+            if body["unchecked"].as_bool() != Some(true) {
+                return Err(ApiError::new(
+                    400,
+                    "an agent from a recipe hasn't been checked; send `unchecked: true` once the person has agreed to that",
+                ));
+            }
+            if recipe.len() > 64 * 1024 {
+                return Err(ApiError::new(400, "the recipe is longer than 64 KiB"));
+            }
+            json!({"recipe": recipe, "unchecked": true})
+        } else {
+            let id = body["id"].as_str().unwrap_or("");
+            if !crate::tools::valid_agent_name(id) {
+                return Err(ApiError::new(400, "`id` names the agent to add"));
+            }
+            json!({"name": id})
+        };
+        self.exeat_addons("POST", "/v1/addons", Some(&forward))
+            .await
+    }
+
+    /// `POST /v1/coding-agents/{id}/update`: download the agent's newest release.
+    pub async fn update_coding_agent(&self, id: &str) -> Result<Value, ApiError> {
+        if !crate::tools::valid_agent_name(id) {
+            return Err(ApiError::new(404, format!("no coding agent {id}")));
+        }
+        self.exeat_addons("POST", &format!("/v1/addons/{id}/update"), Some(&json!({})))
+            .await
+    }
+
+    /// `DELETE /v1/coding-agents/{id}`: remove it from this Mac. Its sign-in stays.
+    pub async fn remove_coding_agent(&self, id: &str) -> Result<Value, ApiError> {
+        if !crate::tools::valid_agent_name(id) {
+            return Err(ApiError::new(404, format!("no coding agent {id}")));
+        }
+        self.exeat_addons("DELETE", &format!("/v1/addons/{id}"), None)
+            .await
+    }
+
+    /// `GET /v1/coding-agents/{id}/sign-in`: the ways to sign the agent in and which are
+    /// saved, plus an account sign-in under way (an address and a code to show).
+    pub async fn coding_agent_sign_in(&self, id: &str) -> Result<Value, ApiError> {
+        if !crate::tools::valid_agent_name(id) {
+            return Err(ApiError::new(404, format!("no coding agent {id}")));
+        }
+        self.exeat_sign_in("GET", &format!("/v1/sign-in/{id}"), None)
+            .await
+    }
+
+    /// `POST /v1/coding-agents/{id}/sign-in`: `{"method", "value"}` saves a key or token;
+    /// `{"method"}` alone starts an account sign-in. Only the Mac's own door and the socket
+    /// serve it (`remote`), so a key never crosses the network. The value is passed on and
+    /// dropped; it is never logged or sent back.
+    pub async fn sign_in_coding_agent(&self, id: &str, body: &Value) -> Result<Value, ApiError> {
+        if !crate::tools::valid_agent_name(id) {
+            return Err(ApiError::new(404, format!("no coding agent {id}")));
+        }
+        let method = body["method"].as_str().unwrap_or("");
+        if !valid_method(method) {
+            return Err(ApiError::new(400, "`method` names the way to sign in"));
+        }
+        let mut forward = json!({ "method": method });
+        match &body["value"] {
+            Value::Null => {}
+            Value::String(v) if v.len() <= 4096 => forward["value"] = json!(v),
+            Value::String(_) => return Err(ApiError::new(400, "that's too long to be a key")),
+            _ => return Err(ApiError::new(400, "`value` is the key or token, as text")),
+        }
+        self.exeat_sign_in("POST", &format!("/v1/sign-in/{id}"), Some(&forward))
+            .await
+    }
+
+    /// `DELETE /v1/coding-agents/{id}/sign-in/{method}`: forget a saved key or token, or sign
+    /// out of the account.
+    pub async fn sign_out_coding_agent(&self, id: &str, method: &str) -> Result<Value, ApiError> {
+        if !crate::tools::valid_agent_name(id) || !valid_method(method) {
+            return Err(ApiError::new(404, "no such sign-in"));
+        }
+        self.exeat_sign_in("DELETE", &format!("/v1/sign-in/{id}/{method}"), None)
+            .await
+    }
+
+    async fn exeat_sign_in(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ApiError> {
+        let client = exeat::Client::from_env().ok_or_else(|| ApiError::new(503, AGENTS_DOWN))?;
+        let r = client
+            .request(method, path, body)
+            .await
+            .map_err(|_| ApiError::new(503, AGENTS_DOWN))?;
+        if !r.ok() {
+            return Err(ApiError::new(r.status, redact_secrets(&r.error())));
+        }
+        Ok(r.json())
+    }
+
+    async fn exeat_addons(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ApiError> {
+        let client = exeat::Client::from_env().ok_or_else(|| ApiError::new(503, AGENTS_DOWN))?;
+        let r = client
+            .request(method, path, body)
+            .await
+            .map_err(|_| ApiError::new(503, AGENTS_DOWN))?;
+        if !r.ok() {
+            let status = if r.status == 404 && method == "GET" {
+                503
+            } else {
+                r.status
+            };
+            return Err(ApiError::new(status, redact_secrets(&r.error())));
+        }
+        let v = r.json();
+        Ok(json!({
+            "adding": v["building"].as_bool().unwrap_or(false),
+            "removed": v["removed"].is_string(),
+        }))
     }
 
     /// Providers exeat's egress serves right now, asked only when config.yaml has a

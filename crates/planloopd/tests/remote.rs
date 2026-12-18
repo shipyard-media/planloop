@@ -381,6 +381,9 @@ async fn a_phone_pairs_with_a_code_and_can_be_removed_alone() {
         (reqwest::Method::POST, "/v1/devices/pairing"),
         (reqwest::Method::POST, "/v1/devices/pairing/tailscale"),
         (reqwest::Method::DELETE, "/v1/devices/dev_x"),
+        (reqwest::Method::POST, "/v1/coding-agents"),
+        (reqwest::Method::POST, "/v1/coding-agents/opencode/update"),
+        (reqwest::Method::DELETE, "/v1/coding-agents/opencode"),
     ] {
         let r = http
             .request(method, format!("{}{path}", d.base))
@@ -697,5 +700,88 @@ async fn a_phone_uploads_a_photo_and_downloads_it_back() {
     assert_eq!(r.headers()["content-type"], "image/jpeg");
     assert_eq!(r.bytes().await.unwrap().as_ref(), jpeg);
     assert!(d.paths.conv_dir(&conv).join("attachments").is_dir());
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_go_only_through_the_macs_loopback_door() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let http = reqwest::Client::new();
+    let phone = Devices::new(&d.paths).add("Phone", false).unwrap();
+    let key = "xai-test-key-never-echoed-1234";
+
+    // The network listener never serves sign-in, not even to the Mac's own admin token: a
+    // proxy in front would make a phone's request look like the Mac's.
+    for (method, path) in [
+        (reqwest::Method::GET, "/v1/coding-agents/grok/sign-in"),
+        (reqwest::Method::POST, "/v1/coding-agents/grok/sign-in"),
+        (
+            reqwest::Method::DELETE,
+            "/v1/coding-agents/grok/sign-in/xai",
+        ),
+    ] {
+        let r = d
+            .req(method, path)
+            .json(&json!({"method": "xai", "value": key}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{path}");
+        let body = r.text().await.unwrap();
+        assert!(body.contains("mac_only"), "{body}");
+        assert!(!body.contains(key));
+    }
+
+    // The Mac's admin device learns the door; a phone doesn't.
+    let r = http
+        .get(format!("{}/v1/devices/this-mac", d.base))
+        .bearer_auth(&phone.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let mac: Value = d
+        .req(reqwest::Method::GET, "/v1/devices/this-mac")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let door = mac["sign_in_url"].as_str().unwrap().to_string();
+    assert!(door.starts_with("http://127.0.0.1:"), "{door}");
+    assert_ne!(door, d.base);
+
+    let post = |token: Option<String>| {
+        let http = http.clone();
+        let door = door.clone();
+        async move {
+            let mut r = http
+                .post(format!("{door}/v1/coding-agents/grok/sign-in"))
+                .json(&json!({"method": "xai", "value": key}));
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            r.send().await.unwrap()
+        }
+    };
+    assert_eq!(post(None).await.status(), 401);
+    let r = post(Some(phone.token.clone())).await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "mac_only");
+    // The Mac gets through to the sandbox, which isn't running in this test.
+    let r = post(Some(d.token.clone())).await;
+    assert_eq!(r.status(), 503);
+    assert!(!r.text().await.unwrap().contains(key));
+
+    // The door serves sign-in and nothing else.
+    let r = http
+        .get(format!("{door}/v1/conversations"))
+        .bearer_auth(&d.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
     d.stop().await;
 }

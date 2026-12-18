@@ -270,6 +270,47 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// A coding agent's sign-in routes. Keys go through them, so the network listener never
+/// serves them, not even to an admin device: a proxy in front (`tailscale serve`) makes a
+/// phone's request look local. Kip on the Mac uses the loopback door instead.
+pub fn is_sign_in(path: &str) -> bool {
+    path.strip_prefix("/v1/coding-agents/")
+        .is_some_and(|rest| rest.split('/').nth(1) == Some("sign-in"))
+}
+
+/// The loopback sign-in door: an admin device's token, and nothing else.
+pub async fn require_admin_device(
+    State(devices): State<Arc<Devices>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let given = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    match given.and_then(|t| devices.check(t)) {
+        Some(c) if c.admin => next.run(req).await,
+        Some(_) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "coding agents are signed in with Kip on the Mac that runs them",
+                "code": "mac_only",
+            })),
+        )
+            .into_response(),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "this device isn't paired (missing or wrong token); pair it again",
+                "code": "unpaired",
+            })),
+        )
+            .into_response(),
+    }
+}
+
 /// Lets a request through only with `Authorization: Bearer <token>` of a paired device, and
 /// the device routes only for an admin device. The caller goes into the request's extensions.
 pub async fn require_device(
@@ -295,6 +336,28 @@ pub async fn require_device(
                 StatusCode::FORBIDDEN,
                 Json(json!({
                     "error": "only the Mac that runs the agent can manage paired devices",
+                    "code": "not_admin",
+                })),
+            )
+                .into_response()
+        }
+        Some(_) if is_sign_in(req.uri().path()) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "coding agents are signed in with Kip on the Mac that runs them",
+                "code": "mac_only",
+            })),
+        )
+            .into_response(),
+        Some(c)
+            if !c.admin
+                && req.uri().path().starts_with("/v1/coding-agents")
+                && req.method() != axum::http::Method::GET =>
+        {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "coding agents are added and removed on the Mac",
                     "code": "not_admin",
                 })),
             )
