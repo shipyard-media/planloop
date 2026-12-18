@@ -32,7 +32,8 @@ pub const KIP_SWITCH_MODEL: &str = "kip.switch_model";
 pub const KIP_GUIDE_TEXT: &str = include_str!("kip_guide.md");
 /// exeat refuses longer tasks (`docs/API.md`, `POST /v1/sessions`).
 pub const MAX_TASK_BYTES: usize = 8 * 1024;
-pub const EXEAT_AGENTS: &[&str] = &["claude", "codex", "grok", "ollama"];
+/// `agy` is Google's Antigravity CLI (Gemini models); it needs exeat with `policies/agy.yaml`.
+pub const EXEAT_AGENTS: &[&str] = &["claude", "codex", "grok", "agy", "ollama"];
 /// The coding agent `exeat.run` uses when the request names none: Grok Build, unless
 /// `exeat.default_agent` says otherwise. When it isn't set up, the first agent that is runs.
 pub const DEFAULT_EXEAT_AGENT: &str = "grok";
@@ -605,7 +606,7 @@ fn exeat_spec(projects: &[String], default_agent: &str) -> Value {
         "parameters": {
             "type": "object",
             "properties": {
-                "agent": {"type": "string", "enum": EXEAT_AGENTS, "description": format!("Optional. Only when the user asked for this agent: claude is Claude Code, codex is Codex, grok is Grok Build, ollama is a local model. Left out, {} runs it.", agent_display_name(default_agent))},
+                "agent": {"type": "string", "enum": EXEAT_AGENTS, "description": format!("Optional. Only when the user asked for this agent: claude is Claude Code, codex is Codex, grok is Grok Build, agy is Antigravity (Gemini models), ollama is a local model. Left out, {} runs it.", agent_display_name(default_agent))},
                 "task": {"type": "string", "description": "What the agent should do, in plain words. At most 8 KiB."},
                 "project": {"type": "string", "enum": projects, "description": "The project folder to mount."},
                 "model": {"type": "string", "description": "Optional local model for the ollama agent."}
@@ -736,6 +737,17 @@ pub fn check_exeat_args(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn exeat_run_offers_every_exeat_agent_including_agy() {
+        let spec = exeat_spec(&["/tmp".to_string()], DEFAULT_EXEAT_AGENT);
+        let agents = &spec["function"]["parameters"]["properties"]["agent"]["enum"];
+        assert_eq!(
+            agents,
+            &serde_json::json!(["claude", "codex", "grok", "agy", "ollama"])
+        );
+    }
+
     use super::*;
 
     #[test]

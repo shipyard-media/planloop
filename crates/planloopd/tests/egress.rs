@@ -44,6 +44,7 @@ fn allowed(provider: &str, path: &str) -> bool {
             "v1/models",
         ]
         .contains(&path),
+        "gemini" => ["v1/chat/completions", "v1/models"].contains(&path),
         _ => false,
     }
 }
@@ -293,14 +294,19 @@ async fn frontier_aliases_through_exeat_egress() {
     std::fs::write(&mcp, MCP).unwrap();
     std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = String::from(
-        "schema: 1\nmodels:\n  default: frontier/gpt\n  aliases:\n    frontier/claude: { via: exeat, provider: anthropic, model: claude-sonnet }\n    frontier/gpt: { via: exeat, provider: openai, model: gpt-x }\n    frontier/grok: { via: exeat, provider: xai, model: grok-x }\n    frontier/denied: { via: exeat, provider: openai, model: denied-model }\n    frontier/capped: { via: exeat, provider: xai, model: capped }\n    frontier/down: { via: exeat, provider: openai, model: down }\nconversations:\n  auto_title: false\n"
+        "schema: 1\nmodels:\n  default: frontier/gpt\n  aliases:\n    frontier/claude: { via: exeat, provider: anthropic, model: claude-sonnet }\n    frontier/gpt: { via: exeat, provider: openai, model: gpt-x }\n    frontier/grok: { via: exeat, provider: xai, model: grok-x }\n    frontier/gemini: { via: exeat, provider: gemini, model: gemini-x }\n    frontier/denied: { via: exeat, provider: openai, model: denied-model }\n    frontier/capped: { via: exeat, provider: xai, model: capped }\n    frontier/down: { via: exeat, provider: openai, model: down }\nconversations:\n  auto_title: false\n"
     );
     assert!(planloop_contract::validate_config_yaml(&cfg).is_empty());
     std::fs::write(root.join("config.yaml"), &cfg).unwrap();
     let d = Daemon::start(&root).await;
 
     // 1. discovery: no egress.v1 capability → blocked with the E1 error, nothing sent
-    *ex.providers.lock().unwrap() = vec!["openai".into(), "xai".into(), "anthropic".into()];
+    *ex.providers.lock().unwrap() = vec![
+        "openai".into(),
+        "xai".into(),
+        "anthropic".into(),
+        "gemini".into(),
+    ];
     let e = chat(&d, "frontier/gpt", "hi").await.unwrap_err();
     assert!(e.contains("E1"), "{e}");
     // capability but provider not listed → still blocked
@@ -312,10 +318,19 @@ async fn frontier_aliases_through_exeat_egress() {
         ex.calls.lock().unwrap().is_empty(),
         "discovery never probes egress routes"
     );
-    *ex.providers.lock().unwrap() = vec!["openai".into(), "xai".into(), "anthropic".into()];
+    *ex.providers.lock().unwrap() = vec![
+        "openai".into(),
+        "xai".into(),
+        "anthropic".into(),
+        "gemini".into(),
+    ];
 
-    // 2. openai and xai through chat/completions with their exact placeholders
-    for (alias, provider) in [("frontier/gpt", "openai"), ("frontier/grok", "xai")] {
+    // 2. openai, xai and gemini through chat/completions with their exact placeholders
+    for (alias, provider) in [
+        ("frontier/gpt", "openai"),
+        ("frontier/grok", "xai"),
+        ("frontier/gemini", "gemini"),
+    ] {
         let r = chat(&d, alias, "hello").await.unwrap();
         assert_eq!(r.state, "success", "{:?}", r.error);
         assert_eq!(r.content, format!("Hello from {provider}."));

@@ -152,9 +152,10 @@ models:
     frontier/claude: { via: exeat, provider: anthropic, model: "claude-sonnet-4-5" }
     frontier/gpt:    { via: exeat, provider: openai,    model: "gpt-5" }
     frontier/grok:   { via: exeat, provider: xai,       model: "grok-4" }
+    frontier/gemini: { via: exeat, provider: gemini,    model: "<a Gemini model id>" }
 ```
 
-`planloop chat --alias frontier/claude "…"` sends the call over the exeat socket to `POST /v1/egress/{provider}/…`. OpenAI and xAI use `v1/chat/completions`; Anthropic has no such route at exeat, so planloopd translates to the Messages API (`v1/messages`, `anthropic-version: 2023-06-01`), tools included. planloopd sends only fixed placeholders plus `x-exeat-client: planloopd`; exeat swaps in the real key.
+`planloop chat --alias frontier/claude "…"` sends the call over the exeat socket to `POST /v1/egress/{provider}/…`. OpenAI, xAI and Google Gemini use `v1/chat/completions` (Gemini needs an exeat with Gemini egress, which sends it to Google's OpenAI-compatible API); Anthropic has no such route at exeat, so planloopd translates to the Messages API (`v1/messages`, `anthropic-version: 2023-06-01`), tools included. planloopd sends only fixed placeholders plus `x-exeat-client: planloopd`; exeat swaps in the real key.
 
 An alias is usable only when exeat's `/v1/health` lists the `egress.v1` capability and the provider under `egress.providers`. If exeat refuses a call (403 `egress_denied`) or a daily cap is reached (429 `egress_cap_exceeded`), the run ends with that reason in the trace and is not retried. `planloop models` lists the aliases, which ones are usable now, and each provider's models.
 
@@ -209,7 +210,7 @@ Tool sets pick which tools a run is offered, the way Hermes toolsets and OpenCla
 
 ### Sandboxed work through exeat
 
-List the folders the model may work on under `exeat.projects`. The model then gets one more tool, `exeat.run {agent?, task, project, model?}`, with `agent` one of claude, codex, grok or ollama. The model names an agent only when you asked for one. Otherwise Grok Build runs the task (`exeat.default_agent` changes that). If exeat's `GET /v1/setup` shows Grok Build isn't in the loaded policy or has no sign-in or key, the first agent that is ready runs instead (Claude Code, then Codex, then any other the policy defines; never a local model unasked), and the result tells the model which one ran and why, so it can tell you. With no agent ready, no run starts and the error says what to sign in to. planloopd checks the project against the list, calls exeat over `~/.exeat/exeat.sock` (or `$EXEAT_SOCKET`), and forwards exeat's approval events to you as they are. You answer in the exeat app or with `planloop approve ap_…` / `planloop deny ap_…`. When the sandbox exits, the model gets the exit code and the end of the output, marked as untrusted text. Only one exeat run happens at a time.
+List the folders the model may work on under `exeat.projects`. The model then gets one more tool, `exeat.run {agent?, task, project, model?}`, with `agent` one of claude, codex, grok, agy (Google's Antigravity CLI, for Gemini models) or ollama. The model names an agent only when you asked for one. Otherwise Grok Build runs the task (`exeat.default_agent` changes that). If exeat's `GET /v1/setup` shows Grok Build isn't in the loaded policy or has no sign-in or key, the first agent that is ready runs instead (Claude Code, then Codex, then any other the policy defines; never a local model unasked), and the result tells the model which one ran and why, so it can tell you. With no agent ready, no run starts and the error says what to sign in to. planloopd checks the project against the list, calls exeat over `~/.exeat/exeat.sock` (or `$EXEAT_SOCKET`), and forwards exeat's approval events to you as they are. You answer in the exeat app or with `planloop approve ap_…` / `planloop deny ap_…`. When the sandbox exits, the model gets the exit code and the end of the output, marked as untrusted text. Only one exeat run happens at a time.
 
 ## The socket API
 

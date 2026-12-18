@@ -336,6 +336,10 @@ pub fn egress_headers(provider: &str) -> Vec<(&'static str, String)> {
             "Authorization",
             "Bearer exeat-egress-xai-placeholder".into(),
         )),
+        "gemini" => h.push((
+            "Authorization",
+            "Bearer exeat-egress-gemini-placeholder".into(),
+        )),
         _ => {}
     }
     h

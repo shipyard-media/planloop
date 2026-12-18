@@ -103,6 +103,10 @@ added when it is tagged.
   `tool` event, with `agent_name` such as "Grok Build" for the apps). With none ready, no run
   starts.
 
+- `exeat.run` offers `agy`, Google's Antigravity CLI for Gemini models, next to claude, codex,
+  grok and ollama. It needs an exeat with `policies/agy.yaml`.
+- `via: exeat` aliases can use `provider: gemini` for Google's Gemini models, through exeat's
+  Gemini egress. planloopd sends the `exeat-egress-gemini-placeholder` stand-in; exeat holds the key.
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
   long-lived secret and one device can be removed without re-pairing the others. `planloopd
