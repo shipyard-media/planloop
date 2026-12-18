@@ -645,9 +645,7 @@ impl Engine {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
         }
-        let trace = read_trace(&self.paths, conv);
-        let previews = crate::preview::history(&trace);
-        let messages: Vec<Value> = trace
+        let messages: Vec<Value> = read_trace(&self.paths, conv)
             .into_iter()
             .filter(|e| e["type"] == "message" && (e["role"] == "user" || e["role"] == "assistant"))
             .map(|e| {
@@ -658,6 +656,7 @@ impl Engine {
             })
             .collect();
         let mut out = json!({"id": conv, "messages": messages});
+        let previews = crate::preview::history(&read_trace(&self.paths, conv));
         if !previews.is_empty() {
             out["previews"] = json!(previews);
         }

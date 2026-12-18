@@ -10,20 +10,6 @@ added when it is tagged.
 
 ### Added
 
-- Previews of what the agent makes. Two tools, `user.show` and `preview.check`, come with the
-  `files` toolset whenever a project folder is set. `user.show` puts a file from the project in
-  front of the user as a card (a `preview` trace event and SSE event, and `previews` in
-  `GET /v1/conversations/{id}/messages`); `preview.check` has the Mac app open a page in a
-  hidden browser and report whether it loaded, what errors it showed, and a picture of it.
-  Paired devices read project files with `GET /v1/files/{path}` (read-only, Range supported).
-  Hidden files, files named like keys or credentials, symbolic links and `..` are refused, and
-  every path is opened one part at a time without following links. An admin device can make a
-  24-hour link to a page's folder (`POST /v1/shares`, `GET /v1/shares`,
-  `DELETE /v1/shares/{id}`), which other devices on the private network open at `/s/{token}/`
-  with no device token; pages there run in a sandboxed origin and text files holding secrets
-  are refused. The Mac app takes page checks with `GET /v1/renders/next` and answers them with
-  `POST /v1/renders/{id}` and `/v1/renders/{id}/image` (admin devices only).
-
 - Pairing links never point at `127.0.0.1` any more, which no phone can reach. With the
   listener on loopback and no `PLANLOOP_PUBLIC_URL`, planloopd asks the Tailscale CLI which https
   address `tailscale serve` answers for that port and links to it (never through Funnel). When
@@ -73,6 +59,20 @@ added when it is tagged.
   empty list, a bad status, multi-line text, two items in progress, …) is refused with a tool
   error and changes nothing. It is offered only to runs that have other tools, and is in the new
   built-in tool set `plan`.
+
+- Previews of what the agent makes. Two tools, `user.show` and `preview.check`, come with the
+  `files` toolset whenever a project folder is set. `user.show` puts a file from the project in
+  front of the user as a card (a `preview` trace event and SSE event, and `previews` in
+  `GET /v1/conversations/{id}/messages`); `preview.check` has the Mac app open a page in a
+  hidden browser and report whether it loaded, what errors it showed, and a picture of it.
+  Paired devices read project files with `GET /v1/files/{path}` (read-only, Range supported).
+  Hidden files, files named like keys or credentials, symbolic links and `..` are refused, and
+  every path is opened one part at a time without following links. An admin device can make a
+  24-hour link to a page's folder (`POST /v1/shares`, `GET /v1/shares`,
+  `DELETE /v1/shares/{id}`), which other devices on the private network open at `/s/{token}/`
+  with no device token; pages there run in a sandboxed origin and text files holding secrets
+  are refused. The Mac app takes page checks with `GET /v1/renders/next` and answers them with
+  `POST /v1/renders/{id}` and `/v1/renders/{id}/image` (admin devices only).
 
 ### Changed
 
