@@ -35,6 +35,13 @@ added when it is tagged.
   key refusal, and is recorded as a `file` trace event, sent on `/v1/events` as `{"type":"file",
   conv, run, tc, content, attachments}`, and listed in history as an assistant message with
   `attachments`. The `web` set names `exeat.web_screenshot` for an exeat that offers it.
+- Pairing links never point at `127.0.0.1` any more, which no phone can reach. With the
+  listener on loopback and no `PLANLOOP_PUBLIC_URL`, planloopd asks the Tailscale CLI which https
+  address `tailscale serve` answers for that port and links to it (never through Funnel). When
+  there's none, `POST /v1/devices/pairing` says why in `problem.code` (Tailscale missing, off,
+  HTTPS certificates off, or not serving this port) instead of handing out an unusable link, and
+  `POST /v1/devices/pairing/tailscale` lets the Mac app set up `tailscale serve` for the port.
+  `planloopd --pair` finds the address the same way.
 
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a

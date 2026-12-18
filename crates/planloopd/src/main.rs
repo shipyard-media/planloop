@@ -4,7 +4,8 @@
 use planloopd::devices::{device_json, Devices};
 use planloopd::paths::Paths;
 use planloopd::remote::Remote;
-use planloopd::{serve_with, RemoteListener, ServeOptions};
+use planloopd::tailscale::Tailscale;
+use planloopd::{serve_with, Reach, RemoteListener, ServeOptions};
 
 #[tokio::main]
 async fn main() {
@@ -24,6 +25,22 @@ async fn main() {
             // What a phone needs to connect: the address and a kip:// link with a one-time code.
             match Remote::from_env(&paths) {
                 Ok(Some(r)) => {
+                    // Never the loopback address: behind `tailscale serve`, its https address.
+                    let reach = Reach {
+                        addr: Some(r.addr),
+                        public_url: r.public_url.clone(),
+                        tailscale: Tailscale::from_env(),
+                    };
+                    let url = match reach.url().await {
+                        Ok(u) => u,
+                        Err(p) => {
+                            eprintln!(
+                                "planloopd: no address another device can reach: {}",
+                                p.message(r.addr.port())
+                            );
+                            std::process::exit(2);
+                        }
+                    };
                     let code = match Devices::new(&paths).new_code() {
                         Ok(c) => c,
                         Err(e) => {
@@ -31,8 +48,8 @@ async fn main() {
                             std::process::exit(1);
                         }
                     };
-                    println!("address {}", r.url(r.addr));
-                    println!("link    {}", r.pair_link(r.addr, &code.code));
+                    println!("address {url}");
+                    println!("link    {}", planloopd::remote::pair_link(&url, &code.code));
                     println!(
                         "Open the link on the device running Kip within 10 minutes. It works once."
                     );
@@ -62,7 +79,7 @@ async fn main() {
         }
         None => {}
         Some(other) => {
-            eprintln!("planloopd: unknown argument {other}\nusage: planloopd [--print-paths | --pair | --version | devices (list | add --name <name> [--admin] | remove <id>)]\nenv: PLANLOOP_HOME (default ~/Planloop), PLANLOOP_SOCKET, PLANLOOP_CACHE, PLANLOOP_LISTEN, PLANLOOP_PUBLIC_URL");
+            eprintln!("planloopd: unknown argument {other}\nusage: planloopd [--print-paths | --pair | --version | devices (list | add --name <name> [--admin] | remove <id>)]\nenv: PLANLOOP_HOME (default ~/Planloop), PLANLOOP_SOCKET, PLANLOOP_CACHE, PLANLOOP_LISTEN, PLANLOOP_PUBLIC_URL, PLANLOOP_TAILSCALE");
             std::process::exit(2);
         }
     }
@@ -85,6 +102,7 @@ async fn main() {
                 Some(RemoteListener {
                     listener,
                     public_url: r.public_url,
+                    tailscale: Tailscale::from_env(),
                 })
             }
             Err(e) => {
