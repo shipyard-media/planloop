@@ -172,7 +172,7 @@ fn write_config(root: &Path, model: &Model, extra: &str) {
     // Without `plan_steps` these tests run the default, the plain tool loop. The enforced plan
     // loop's tests turn it on with `plan_steps: true`.
     let text = format!(
-        "schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"{}\", model: \"mock-coder\" }}\n{extra}",
+        "schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"{}\", model: \"mock-coder\" }}\nconversations:\n  auto_title: false\n{extra}",
         model.base_url
     );
     assert!(

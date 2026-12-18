@@ -14,6 +14,24 @@ pub struct Config {
     /// M3: risky work through exeat. Absent or empty `projects` means no `exeat.run` tool.
     #[serde(default)]
     pub exeat: Exeat,
+    /// The conversation list: whether the model names a conversation after its first reply.
+    #[serde(default)]
+    pub conversations: Conversations,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Conversations {
+    /// After a conversation's first reply, ask the model that answered for a short name
+    /// (2 to 5 words) in one small extra call. Default true. A name the person gives always
+    /// wins and is never replaced.
+    #[serde(default)]
+    pub auto_title: Option<bool>,
+}
+
+impl Conversations {
+    pub fn auto_title(&self) -> bool {
+        self.auto_title.unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

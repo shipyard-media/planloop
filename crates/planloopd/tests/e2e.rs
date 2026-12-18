@@ -90,6 +90,21 @@ async fn completions(State(st): State<MockState>, headers: HeaderMap, body: Byte
             .body(Body::from_stream(stream::iter(chunks)))
             .unwrap()
     };
+    let naming = v["messages"][0]["content"]
+        .as_str()
+        .is_some_and(|c| c.starts_with("You name chat conversations"));
+    if naming {
+        if last.contains("NONAME") {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"error":{"message":"no names today"}})),
+            )
+                .into_response();
+        }
+        let mut chunks = vec![delta("\"Billing test fix.\"")];
+        chunks.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+        return event_stream(sse(chunks));
+    }
     if last.contains("FAIL500") {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -192,7 +207,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 fn write_config(root: &Path, mock: &Mock, default: &str, fallback: &[&str]) {
     let fb: Vec<String> = fallback.iter().map(|s| s.to_string()).collect();
     let text = format!(
-        "schema: 1\nmodels:\n  default: {default}\n  aliases:\n    local/coder: {{ base_url: \"{}\", model: \"mock-coder\" }}\n    local/dead: {{ base_url: \"http://127.0.0.1:9/v1\", model: \"nobody\" }}\n    frontier/default: {{ base_url: \"https://api.anthropic.com\", model: \"some-model\", secret: anthropic }}\n  fallback: [{}]\n",
+        "schema: 1\nmodels:\n  default: {default}\n  aliases:\n    local/coder: {{ base_url: \"{}\", model: \"mock-coder\" }}\n    local/dead: {{ base_url: \"http://127.0.0.1:9/v1\", model: \"nobody\" }}\n    frontier/default: {{ base_url: \"https://api.anthropic.com\", model: \"some-model\", secret: anthropic }}\n  fallback: [{}]\nconversations:\n  auto_title: false\n",
         mock.base_url,
         fb.join(", ")
     );
@@ -963,5 +978,371 @@ async fn finds_musterbook_through_mcp_config_only() {
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "hello", |_| {}).unwrap()).await;
     assert_eq!(r.state, "success");
+    d.stop().await;
+}
+
+// ---------- the conversation list: names, order, delete ----------
+
+fn list(d: &Daemon) -> Vec<Value> {
+    d.client().call("GET", "/v1/conversations", None).unwrap()["conversations"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn ids(rows: &[Value]) -> Vec<String> {
+    rows.iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn auto_title_on(root: &Path) {
+    let cfg = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+    let cfg = cfg.replace("auto_title: false", "auto_title: true");
+    assert!(
+        planloop_contract::validate_config_yaml(&cfg).is_empty(),
+        "{cfg}"
+    );
+    std::fs::write(root.join("config.yaml"), cfg).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conversations_can_be_renamed_and_kept_in_your_own_order() {
+    let (dir, _mock, d) = setup().await;
+    let root = dir.path().to_path_buf();
+    let c = d.client();
+    let (a, b, cc) = blocking(move || {
+        let a = c
+            .chat(None, None, "Make a threejs demo with a dog", |_| {})
+            .unwrap()
+            .conv;
+        let b = c.create_conversation().unwrap();
+        let cc = c.create_conversation().unwrap();
+        (a, b, cc)
+    })
+    .await;
+    assert_eq!(
+        ids(&list(&d)),
+        [cc.clone(), b.clone(), a.clone()],
+        "newest first"
+    );
+
+    // Watch the stream the apps watch.
+    let c = d.client();
+    let (subscribed_tx, subscribed_rx) = std::sync::mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        let events = c.events("").unwrap();
+        subscribed_tx.send(()).unwrap();
+        let mut seen = Vec::new();
+        for ev in events {
+            let ev = ev.unwrap();
+            if ev["type"] == "conversation" || ev["type"] == "conversations" {
+                seen.push(ev);
+                if seen.len() == 3 {
+                    return seen;
+                }
+            }
+        }
+        panic!("event stream closed");
+    });
+    subscribed_rx.recv().unwrap();
+
+    // Rename: the person's name wins, one line, and clearing it brings the first message back.
+    let c = d.client();
+    let path = format!("/v1/conversations/{a}");
+    let row = blocking(move || c.call("PATCH", &path, Some(&json!({"title": "  Dog\n demo  "}))))
+        .await
+        .unwrap();
+    assert_eq!(
+        (row["title"].as_str(), row["renamed"].as_bool()),
+        (Some("Dog demo"), Some(true))
+    );
+    let rows = list(&d);
+    let ra = rows.iter().find(|r| r["id"] == json!(a)).unwrap();
+    assert_eq!(ra["title"], "Dog demo");
+    assert_eq!(ra["runs"], 1, "the index's stats stay");
+
+    // Your own order, kept across a restart; ids it leaves out stay on top.
+    let c = d.client();
+    let order = json!({"ids": [a, cc]});
+    let reordered = blocking(move || c.call("PUT", "/v1/conversations/order", Some(&order)))
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(reordered["conversations"].as_array().unwrap()),
+        [b.clone(), a.clone(), cc.clone()]
+    );
+
+    let c = d.client();
+    let path = format!("/v1/conversations/{a}");
+    let row = blocking(move || c.call("PATCH", &path, Some(&json!({"title": null}))))
+        .await
+        .unwrap();
+    assert_eq!(row["title"], "Make a threejs demo with a dog");
+    assert!(row.get("renamed").is_none());
+
+    let seen = blocking(move || watcher.join().unwrap()).await;
+    assert_eq!(seen[0]["change"], "renamed");
+    assert_eq!(
+        (seen[0]["conv"].as_str(), seen[0]["title"].as_str()),
+        (Some(a.as_str()), Some("Dog demo"))
+    );
+    assert_eq!(seen[1]["change"], "reordered");
+    assert_eq!(seen[1]["order"], json!([b, a, cc]));
+    assert_eq!(seen[2]["change"], "renamed");
+    assert_eq!(seen[2]["renamed"], false);
+
+    // Bad requests.
+    let c = d.client();
+    let a2 = a.clone();
+    let (s1, s2, s3, s4) = blocking(move || {
+        (
+            c.request(
+                "PATCH",
+                "/v1/conversations/conv_01NOSUCHCONV",
+                Some(&json!({"title": "x"})),
+            )
+            .unwrap()
+            .0,
+            c.request(
+                "PATCH",
+                &format!("/v1/conversations/{a2}"),
+                Some(&json!({"title": 7})),
+            )
+            .unwrap()
+            .0,
+            c.request(
+                "PUT",
+                "/v1/conversations/order",
+                Some(&json!({"ids": ["../x"]})),
+            )
+            .unwrap()
+            .0,
+            c.request("PUT", "/v1/conversations/order", Some(&json!({})))
+                .unwrap()
+                .0,
+        )
+    })
+    .await;
+    assert_eq!((s1, s2, s3, s4), (404, 400, 400, 400));
+
+    d.stop().await;
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let new = blocking(move || c.create_conversation().unwrap()).await;
+    assert_eq!(
+        ids(&list(&d)),
+        [new, b, a, cc],
+        "a new conversation goes on top"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_conversation_stops_its_run_and_removes_its_files() {
+    let (dir, _mock, d) = setup().await;
+    let root = dir.path().to_path_buf();
+    let c = d.client();
+    let (kept, gone) = blocking(move || {
+        let kept = c.chat(None, None, "Keep this one", |_| {}).unwrap();
+        let gone = c.chat(None, None, "Fix the billing test", |_| {}).unwrap();
+        (kept, gone)
+    })
+    .await;
+    assert!(root.join(&gone.plan).exists());
+    let c = d.client();
+    let order = json!({"ids": [gone.conv, kept.conv]});
+    blocking(move || {
+        c.call("PUT", "/v1/conversations/order", Some(&order))
+            .unwrap()
+    })
+    .await;
+    let c = d.client();
+    let path = format!("/v1/conversations/{}", gone.conv);
+    blocking(move || {
+        c.call("PATCH", &path, Some(&json!({"title": "Billing"})))
+            .unwrap()
+    })
+    .await;
+
+    // Start slow work in it, then delete it mid-run.
+    let c = d.client();
+    let cv = gone.conv.clone();
+    let started = blocking(move || {
+        c.call(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "SLOW please"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = started["run"].as_str().unwrap().to_string();
+    let c = d.client();
+    let path = format!("/v1/conversations/{}", gone.conv);
+    let t0 = std::time::Instant::now();
+    let deleted = blocking(move || c.call("DELETE", &path, None))
+        .await
+        .unwrap();
+    assert_eq!(deleted["deleted"], true);
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "the run stopped quickly"
+    );
+
+    assert!(!root.join("sessions").join(&gone.conv).exists());
+    assert!(!root.join(&gone.plan).exists(), "its plan file goes too");
+    assert!(
+        root.join(&kept.plan).exists(),
+        "other conversations keep theirs"
+    );
+    assert_eq!(ids(&list(&d)), std::slice::from_ref(&kept.conv));
+    let order = std::fs::read_to_string(root.join("sessions/order.json")).unwrap();
+    assert!(!order.contains(&gone.conv), "{order}");
+
+    let c = d.client();
+    let cv = gone.conv.clone();
+    let (again, messages, post, run_status) = blocking(move || {
+        (
+            c.request("DELETE", &format!("/v1/conversations/{cv}"), None)
+                .unwrap()
+                .0,
+            c.request("GET", &format!("/v1/conversations/{cv}/messages"), None)
+                .unwrap()
+                .0,
+            c.request(
+                "POST",
+                &format!("/v1/conversations/{cv}/messages"),
+                Some(&json!({"content": "hi"})),
+            )
+            .unwrap()
+            .0,
+            c.request("GET", &format!("/v1/runs/{run}"), None)
+                .unwrap()
+                .0,
+        )
+    })
+    .await;
+    assert_eq!((again, messages, post, run_status), (404, 404, 404, 404));
+    assert_eq!(assert_all_traces_valid(&root), 1);
+
+    // Nothing comes back after a restart (the index is rebuilt from what's left).
+    d.stop().await;
+    let d = Daemon::start(&root).await;
+    assert_eq!(ids(&list(&d)), [kept.conv]);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_model_names_a_conversation_after_its_first_reply_unless_you_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = start_mock().await;
+    write_config(dir.path(), &mock, "local/coder", &[]);
+    auto_title_on(dir.path());
+    let d = Daemon::start(dir.path()).await;
+
+    let c = d.client();
+    let (subscribed_tx, subscribed_rx) = std::sync::mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        let events = c.events("").unwrap();
+        subscribed_tx.send(()).unwrap();
+        for ev in events {
+            let ev = ev.unwrap();
+            if ev["type"] == "conversation" && ev["change"] == "titled" {
+                return ev;
+            }
+        }
+        panic!("event stream closed");
+    });
+    subscribed_rx.recv().unwrap();
+
+    let c = d.client();
+    let r = blocking(move || {
+        c.chat(None, None, "Fix the failing billing test please", |_| {})
+            .unwrap()
+    })
+    .await;
+    let ev = blocking(move || watcher.join().unwrap()).await;
+    assert_eq!(
+        (ev["conv"].as_str(), ev["title"].as_str()),
+        (Some(r.conv.as_str()), Some("Billing test fix"))
+    );
+    let row = list(&d)
+        .into_iter()
+        .find(|v| v["id"] == json!(r.conv))
+        .unwrap();
+    assert_eq!(row["title"], "Billing test fix");
+    assert!(row.get("renamed").is_none());
+
+    // The naming call is its own small request, not part of the run's trace.
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2);
+    let naming = &reqs[1].1["messages"];
+    assert!(naming[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Fix the failing billing test please"));
+    assert!(naming[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Hello there."));
+    let evs = trace_events(dir.path(), &r.conv);
+    assert_eq!(
+        evs.iter().filter(|e| e["type"] == "model.request").count(),
+        1
+    );
+
+    // A name you give wins, and later replies never ask again.
+    let c = d.client();
+    let cv = r.conv.clone();
+    blocking(move || {
+        c.call(
+            "PATCH",
+            &format!("/v1/conversations/{cv}"),
+            Some(&json!({"title": "Billing"})),
+        )
+        .unwrap();
+        c.chat(Some(&cv), None, "and the next one", |_| {}).unwrap();
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mock.requests().len(), 3);
+    assert_eq!(list(&d)[0]["title"], "Billing");
+    // Clearing your name shows the suggested one again.
+    let c = d.client();
+    let cv = r.conv.clone();
+    let row = blocking(move || {
+        c.call(
+            "PATCH",
+            &format!("/v1/conversations/{cv}"),
+            Some(&json!({"title": ""})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(row["title"], "Billing test fix");
+
+    // When naming fails, the first message stays the name.
+    let c = d.client();
+    let r2 = blocking(move || c.chat(None, None, "NONAME hello", |_| {}).unwrap()).await;
+    for _ in 0..50 {
+        if mock.requests().len() == 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(mock.requests().len(), 5);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let row = list(&d)
+        .into_iter()
+        .find(|v| v["id"] == json!(r2.conv))
+        .unwrap();
+    assert_eq!(row["title"], "NONAME hello");
+    assert!(!dir
+        .path()
+        .join("sessions")
+        .join(&r2.conv)
+        .join("meta.json")
+        .exists());
     d.stop().await;
 }

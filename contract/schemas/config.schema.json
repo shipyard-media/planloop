@@ -81,6 +81,13 @@
           }
         }
       }
+    },
+    "conversations": {
+      "description": "PROPOSED: the conversation list.",
+      "type": "object",
+      "properties": {
+        "auto_title": { "type": "boolean", "description": "After a conversation's first reply, ask the model that answered for a 2 to 5 word name in one small extra call (default true). A name the person gives always wins." }
+      }
     }
   },
   "$defs": {

@@ -1,6 +1,6 @@
 //! The loop and its state: conversations, runs, plans, traces, events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, Resolved};
+use crate::conversations;
 use crate::evidence;
 use crate::exeat;
 use crate::index::Index;
@@ -41,6 +42,12 @@ pub const CAPABILITIES: &[&str] = &[
     "history",
 ];
 const MAX_MESSAGE: usize = 64 * 1024;
+/// What `active` holds for a conversation while it is being deleted, so no run starts in it.
+const DELETING: &str = "deleting";
+/// How long deleting a conversation waits for its running work to stop.
+const DELETE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long the small call that names a conversation may take.
+const AUTO_TITLE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 const HISTORY: usize = 40;
 /// Most tool output the model sees from one call.
 const MAX_TOOL_TEXT: usize = 16 * 1024;
@@ -192,6 +199,10 @@ pub struct Engine {
     /// showing them (`GET /v1/approvals` leaves them out). The newest few hundred are kept.
     ended_approvals: Mutex<std::collections::VecDeque<String>>,
     exeat_lock: tokio::sync::Mutex<()>,
+    /// Held while a conversation's name or the list's order is read and written back.
+    lists: Mutex<()>,
+    /// Conversations whose name is being asked of the model right now.
+    titling: Mutex<HashSet<String>>,
     pub shutdown: CancellationToken,
 }
 
@@ -256,6 +267,8 @@ impl Engine {
             approvals: Mutex::new(HashMap::new()),
             ended_approvals: Mutex::new(std::collections::VecDeque::new()),
             exeat_lock: tokio::sync::Mutex::new(()),
+            lists: Mutex::new(()),
+            titling: Mutex::new(HashSet::new()),
             shutdown: CancellationToken::new(),
         }))
     }
@@ -593,7 +606,8 @@ impl Engine {
         Ok(json!({"id": id, "created": now_ts()}))
     }
 
-    pub fn list_conversations(&self) -> Result<Value, ApiError> {
+    /// Every conversation's id, newest first.
+    fn conversation_ids(&self) -> Result<Vec<String>, ApiError> {
         let mut ids: Vec<String> = fs::read_dir(self.paths.sessions())
             .map_err(|e| ApiError::new(500, e.to_string()))?
             .flatten()
@@ -603,28 +617,230 @@ impl Engine {
             .collect();
         ids.sort();
         ids.reverse(); // ULIDs sort by time: newest first
-        let idx = lock(&self.index);
-        let convs: Vec<Value> = ids
-            .iter()
-            .map(|id| {
-                let row = idx.conv_stats(id).ok();
-                let mut v = serde_json::to_value(row).unwrap_or(Value::Null);
-                if v.is_null() {
-                    v = json!({"id": id, "runs": 0});
-                }
-                // `active` is taken before the plan is written and the run is registered, so a
-                // conversation is busy from that moment. Only report the run once it is
-                // registered: from then on its plan file exists and cancel/get find it.
-                let active = lock(&self.active).get(id).cloned();
-                if let Some(active) = active {
-                    if lock(&self.runs).contains_key(&active) {
-                        v["active_run"] = json!(active);
-                    }
-                }
-                v
-            })
-            .collect();
+        Ok(ids)
+    }
+
+    fn known_conversation(&self, conv: &str) -> Result<(), ApiError> {
+        if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
+            return Err(ApiError::new(404, format!("unknown conversation {conv}")));
+        }
+        Ok(())
+    }
+
+    /// One conversation's row in the list: what the index knows, the name to show (the
+    /// person's, else the suggested one, else the first message), and its running run.
+    fn conversation_row(&self, id: &str) -> Value {
+        let row = lock(&self.index).conv_stats(id).ok();
+        let mut v = serde_json::to_value(row).unwrap_or(Value::Null);
+        if v.is_null() {
+            v = json!({"id": id, "runs": 0});
+        }
+        let meta = conversations::read_meta(&self.paths, id);
+        if let Some(title) = meta.title.as_ref().or(meta.auto_title.as_ref()) {
+            v["title"] = json!(title);
+        }
+        if meta.title.is_some() {
+            v["renamed"] = json!(true);
+        }
+        // `active` is taken before the plan is written and the run is registered, so a
+        // conversation is busy from that moment. Only report the run once it is
+        // registered: from then on its plan file exists and cancel/get find it.
+        let active = lock(&self.active).get(id).cloned();
+        if let Some(active) = active {
+            if lock(&self.runs).contains_key(&active) {
+                v["active_run"] = json!(active);
+            }
+        }
+        v
+    }
+
+    /// `GET /v1/conversations`: in the person's order (`PUT /v1/conversations/order`), with
+    /// conversations the order doesn't place yet on top, newest first.
+    pub fn list_conversations(&self) -> Result<Value, ApiError> {
+        let ids = self.conversation_ids()?;
+        let order = conversations::arrange(&ids, &conversations::read_order(&self.paths));
+        let convs: Vec<Value> = order.iter().map(|id| self.conversation_row(id)).collect();
         Ok(json!({"conversations": convs}))
+    }
+
+    /// `PATCH /v1/conversations/{id}` `{"title": "…"}`: the person's own name for a
+    /// conversation. It always wins over the suggested one. `null` or blank clears it.
+    pub fn rename_conversation(&self, conv: &str, title: Option<&str>) -> Result<Value, ApiError> {
+        self.known_conversation(conv)?;
+        let renamed = {
+            let _g = lock(&self.lists);
+            let mut meta = conversations::read_meta(&self.paths, conv);
+            meta.title = title.and_then(conversations::clean_title);
+            conversations::write_meta(&self.paths, conv, &meta)
+                .map_err(|e| ApiError::new(500, e.to_string()))?;
+            meta.title.is_some()
+        };
+        let row = self.conversation_row(conv);
+        self.emit(
+            conv,
+            "",
+            json!({"type": "conversation", "change": "renamed", "conv": conv, "title": row["title"], "renamed": renamed}),
+        );
+        Ok(row)
+    }
+
+    /// `PUT /v1/conversations/order` `{"ids": [...]}`: the order the person keeps the list in,
+    /// top first. Conversations it leaves out keep their place above; unknown ids are dropped.
+    pub fn reorder_conversations(&self, ids: &[String]) -> Result<Value, ApiError> {
+        if let Some(bad) = ids.iter().find(|id| !valid_id("conv_", id)) {
+            return Err(ApiError::new(
+                400,
+                format!("{bad} is not a conversation id"),
+            ));
+        }
+        let order = {
+            let _g = lock(&self.lists);
+            let order = conversations::arrange(&self.conversation_ids()?, ids);
+            conversations::write_order(&self.paths, &order)
+                .map_err(|e| ApiError::new(500, e.to_string()))?;
+            order
+        };
+        self.emit(
+            "",
+            "",
+            json!({"type": "conversations", "change": "reordered", "order": order}),
+        );
+        self.list_conversations()
+    }
+
+    /// `DELETE /v1/conversations/{id}`: stops its running work, then removes what it said,
+    /// its plan files, its name and its place in the list.
+    pub async fn delete_conversation(&self, conv: &str) -> Result<Value, ApiError> {
+        self.known_conversation(conv)?;
+        let deadline = Instant::now() + DELETE_WAIT;
+        loop {
+            let running = {
+                let mut active = lock(&self.active);
+                match active.get(conv).cloned() {
+                    None => {
+                        active.insert(conv.to_string(), DELETING.to_string());
+                        break;
+                    }
+                    Some(r) if r == DELETING => {
+                        return Err(ApiError::new(
+                            409,
+                            format!("conversation {conv} is already being deleted"),
+                        ));
+                    }
+                    Some(run) => run,
+                }
+            };
+            if let Some(r) = lock(&self.runs).get(&running) {
+                if r.state == "running" {
+                    r.cancel.cancel();
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(ApiError::new(
+                    409,
+                    format!("conversation {conv} is still stopping its run {running}; try again in a moment"),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let removed = self.remove_conversation(conv);
+        lock(&self.active).remove(conv);
+        removed?;
+        self.emit(
+            conv,
+            "",
+            json!({"type": "conversation", "change": "deleted", "conv": conv}),
+        );
+        Ok(json!({"id": conv, "deleted": true}))
+    }
+
+    fn remove_conversation(&self, conv: &str) -> Result<(), ApiError> {
+        let err500 = |e: std::io::Error| ApiError::new(500, e.to_string());
+        let plans: Vec<String> = read_trace(&self.paths, conv)
+            .iter()
+            .filter(|e| e["type"] == "run.start")
+            .filter_map(|e| e["plan"].as_str().map(str::to_string))
+            .collect();
+        let _g = lock(&self.lists);
+        lock(&self.traces).remove(conv);
+        fs::remove_dir_all(self.paths.conv_dir(conv)).map_err(err500)?;
+        for p in conversations::own_plan_files(&self.paths, &plans) {
+            if let Err(e) = fs::remove_file(&p) {
+                eprintln!("planloopd: delete {}: {e}", p.display());
+            }
+        }
+        if let Err(e) = lock(&self.index).delete_conv(conv) {
+            eprintln!("planloopd: index {conv}: {e}");
+        }
+        lock(&self.runs).retain(|_, r| r.conv != conv);
+        let saved = conversations::read_order(&self.paths);
+        if saved.iter().any(|id| id == conv) {
+            let kept: Vec<String> = saved.into_iter().filter(|id| id != conv).collect();
+            conversations::write_order(&self.paths, &kept).map_err(err500)?;
+        }
+        Ok(())
+    }
+
+    /// After a reply, ask the model that gave it for a short name for the conversation, once,
+    /// unless it has one (the person's or an earlier suggestion) or config.yaml turns this off.
+    /// The call is not part of the run and is not in the trace. On any failure the first
+    /// message stays the name.
+    fn maybe_auto_title(
+        self: &Arc<Self>,
+        conv: &str,
+        chain: &[Resolved],
+        alias: &str,
+        reply: &str,
+    ) {
+        if !conversations::read_meta(&self.paths, conv).is_empty() || chain.is_empty() {
+            return;
+        }
+        let Some(first) = read_trace(&self.paths, conv)
+            .into_iter()
+            .find(|e| e["type"] == "message" && e["role"] == "user")
+            .and_then(|e| e["content"].as_str().map(str::to_string))
+        else {
+            return;
+        };
+        if !lock(&self.titling).insert(conv.to_string()) {
+            return;
+        }
+        let target = chain
+            .iter()
+            .find(|t| t.alias == alias)
+            .unwrap_or(&chain[0])
+            .clone();
+        let (me, conv, reply) = (self.clone(), conv.to_string(), reply.to_string());
+        tokio::spawn(async move {
+            let messages = conversations::auto_title_prompt(&first, &reply);
+            let cancel = me.shutdown.child_token();
+            let out = tokio::time::timeout(
+                AUTO_TITLE_WAIT,
+                model::stream_chat(&me.http, &target, &messages, &[], &cancel, |_| {}),
+            )
+            .await;
+            let title = match out {
+                Ok(Ok(o)) => conversations::clean_auto_title(&redact_secrets(&o.content)),
+                _ => None,
+            };
+            let saved = title.filter(|t| {
+                let _g = lock(&me.lists);
+                let mut meta = conversations::read_meta(&me.paths, &conv);
+                if !meta.is_empty() {
+                    return false; // renamed meanwhile: the person's name wins
+                }
+                meta.auto_title = Some(t.clone());
+                conversations::write_meta(&me.paths, &conv, &meta).is_ok()
+            });
+            lock(&me.titling).remove(&conv);
+            if let Some(t) = saved {
+                me.emit(
+                    &conv,
+                    "",
+                    json!({"type": "conversation", "change": "titled", "conv": conv, "title": t, "renamed": false}),
+                );
+            }
+        });
     }
 
     /// `GET /v1/conversations/{id}/messages`: what the person and the agent said, oldest
@@ -1465,6 +1681,7 @@ impl Engine {
         toolbox.stop().await;
 
         let ms = t0.elapsed().as_millis() as u64;
+        let mut replied: Option<(String, String)> = None;
         let (status, error) = match outcome {
             Ok((content, alias)) => {
                 let _ = self.append(
@@ -1518,6 +1735,7 @@ impl Engine {
                 self.write_summary(
                     &conv, &run, end_status, &alias, &plan_rel, &totals, &content,
                 );
+                replied = Some((alias.clone(), content.clone()));
                 (end_status, unproven)
             }
             Err(ModelError::Cancelled) => {
@@ -1579,6 +1797,11 @@ impl Engine {
             }
         }
         self.emit(&conv, &run, json!({"type": "run", "run": info}));
+        if let Some((alias, reply)) = replied {
+            if cfg.as_ref().is_some_and(|c| c.conversations.auto_title()) {
+                self.maybe_auto_title(&conv, &chain, &alias, &reply);
+            }
+        }
     }
 
     /// One model call through the alias chain (fallback only when a server cannot be reached).

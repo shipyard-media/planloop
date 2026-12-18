@@ -16,7 +16,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream, StreamExt};
 use serde_json::{json, Value};
@@ -207,6 +207,37 @@ async fn list_conversations(State(e): State<Arc<Engine>>) -> Api {
     ok(e.list_conversations()?)
 }
 
+async fn rename_conversation(
+    State(e): State<Arc<Engine>>,
+    Path(conv): Path<String>,
+    body: Bytes,
+) -> Api {
+    let v = parse_body(&body)?;
+    let title = match &v["title"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "`title` must be a string or null".into())),
+    };
+    ok(e.rename_conversation(&conv, title)?)
+}
+
+async fn delete_conversation(State(e): State<Arc<Engine>>, Path(conv): Path<String>) -> Api {
+    ok(e.delete_conversation(&conv).await?)
+}
+
+async fn reorder_conversations(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    let ids = v["ids"]
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .map(|x| x.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| ApiError(400, "`ids` (array of conversation ids) is required".into()))?;
+    ok(e.reorder_conversations(&ids)?)
+}
+
 async fn conversation_messages(State(e): State<Arc<Engine>>, Path(conv): Path<String>) -> Api {
     ok(e.conversation_messages(&conv)?)
 }
@@ -370,6 +401,11 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route(
             "/v1/conversations",
             get(list_conversations).post(create_conversation),
+        )
+        .route("/v1/conversations/order", put(reorder_conversations))
+        .route(
+            "/v1/conversations/{id}",
+            axum::routing::patch(rename_conversation).delete(delete_conversation),
         )
         .route(
             "/v1/conversations/{id}/messages",

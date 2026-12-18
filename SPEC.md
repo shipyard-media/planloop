@@ -115,7 +115,10 @@ Routes in **[contract: P, B]** list (request/response bodies are **[proposed]** 
 |---|---|
 | `GET /v1/health` | `{ok:true,name:"planloop",api_version:1,capabilities:["chat","sse","plans"],home,socket,index,config:{ok,default_alias,mcp_servers:[names]},exeat:{reachable,api_version?}}`. Shape from P; `capabilities` content proposed. exeat's own health lacks `api_version`/`capabilities` until ask E5 lands, so `exeat.reachable` is derived by a successful call [proposed] |
 | `POST /v1/conversations` | `{}` or `{"title"?}` → `201 {"id":"conv_…","created":ts}` |
-| `GET /v1/conversations` | `{"conversations":[{id,created,title?,last_run?}]}` [proposed; listed only for the CLI] |
+| `GET /v1/conversations` | Built: `{"conversations":[{id,title?,renamed?,runs,last_run?,updated?,active_run?}]}` in the person's order (below); conversations the order doesn't place yet come first, newest first. `title` is the person's name, else the name the model suggested, else the first message; `renamed: true` when it is the person's |
+| `PATCH /v1/conversations/{id}` | Built: `{"title":"…"}` names the conversation (one line, at most 80 characters, kept in `sessions/<conv>/meta.json`); `null` or blank clears the name. The person's name always wins over a suggested one and is never replaced. Returns the row; sends `{"type":"conversation","change":"renamed","conv","title","renamed"}` on events |
+| `PUT /v1/conversations/order` | Built: `{"ids":["conv_…",…]}`, top first, kept in `sessions/order.json` across restarts. Ids left out keep their place above; unknown ids are dropped. Returns the list; sends `{"type":"conversations","change":"reordered","order":[…]}` |
+| `DELETE /v1/conversations/{id}` | Built: cancels the running run and waits (up to 20 s, else 409) for it to stop; no new run can start meanwhile. Then removes `sessions/<conv>/`, the plan files its runs used, its index rows and its place in the order. `200 {id,deleted:true}`; 404 for an unknown conversation. Sends `{"type":"conversation","change":"deleted","conv"}` |
 | `GET /v1/conversations/{id}/messages` | Built: `{id, messages:[{seq,ts,run,role:"user"|"assistant",content}], active_run?}` from the trace, oldest first; 404 for an unknown conversation. For the native apps' history |
 | `POST /v1/conversations/{id}/messages` | `{"content":"…","alias"?}` → `202 {"run":"run_…","plan":"plans/….md"}`. Starts a run; progress arrives on events |
 | `GET /v1/runs/{id}` | `{id,conv,state:"running"|"success"|"error"|"cancelled",alias,plan,trace,started,ended?}` |
@@ -135,8 +138,10 @@ data: {"type":"message","conv":"conv_01JF8Q","run":"run_8fa2","role":"assistant"
 data: {"type":"tool","run":"run_8fa2","tc":"tc_0c1","tool":"shell.exec","state":"started"|"finished","ok":true,"summary":"…"}
 data: {"type":"approval","approval":{…exeat's record verbatim…}}     // forwarded
 data: {"type":"audit","event":{…exeat's record verbatim…}}          // forwarded
+data: {"type":"conversation","change":"renamed"|"titled"|"deleted","conv":"conv_01JF8Q","title"?:"…","renamed"?:true}  // built
+data: {"type":"conversations","change":"reordered","order":["conv_…",…]}                                             // built
 ```
-Every trace line is also an event source: the SSE `run`/`tool`/`message` events are derived from trace lines, so a client that misses events can resync from `trace.jsonl` [proposed]. `GET /v1/events?conv=conv_…` filters [proposed]; resume with `Last-Event-ID` equal to the trace `seq` [proposed].
+Every trace line is also an event source: the SSE `run`/`tool`/`message` events are derived from trace lines, so a client that misses events can resync from `trace.jsonl` [proposed]. **Names [built]**: after a conversation's first reply, planloopd asks the alias that answered for a 2 to 5 word name in one small extra call (no tools, 60 s at most, not in the trace and not counted in the run's tokens), unless the conversation already has a name. A name the person gives always wins. On any failure, or a reply that isn't a short name, the first message stays the name. `conversations: {auto_title: false}` in `config.yaml` turns it off. `GET /v1/events?conv=conv_…` filters [proposed]; resume with `Last-Event-ID` equal to the trace `seq` [proposed].
 
 ## 5. The loop
 

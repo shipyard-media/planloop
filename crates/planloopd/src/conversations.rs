@@ -1,0 +1,303 @@
+//! What the person changes about their conversations, kept beside the traces: a name they
+//! gave one (or one the model suggested), and the order they keep the list in.
+//!
+//! The trace stays the log of record for what was said; these files only hold choices about
+//! the list, so the derived index never needs them.
+//!
+//! - `sessions/<conv>/meta.json`: `{"title"?: "…", "auto_title"?: "…"}`. `title` is the
+//!   person's own name and always wins; `auto_title` is the short name the model suggested
+//!   after the first reply. Without either the list shows the first message.
+//! - `sessions/order.json`: `{"order": ["conv_…", …]}`, the person's order, top first.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::paths::Paths;
+use crate::util::atomic_write;
+
+/// The longest name kept, in characters. Longer names are cut.
+pub const TITLE_MAX: usize = 80;
+/// The longest name the model may suggest, in characters and words; longer means it didn't
+/// follow the prompt, and the first message stays the name.
+const AUTO_TITLE_MAX_CHARS: usize = 60;
+const AUTO_TITLE_MAX_WORDS: usize = 8;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Meta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_title: Option<String>,
+}
+
+impl Meta {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none() && self.auto_title.is_none()
+    }
+}
+
+fn meta_path(paths: &Paths, conv: &str) -> PathBuf {
+    paths.conv_dir(conv).join("meta.json")
+}
+
+fn order_path(paths: &Paths) -> PathBuf {
+    paths.sessions().join("order.json")
+}
+
+/// A conversation's meta; empty when there is none or it can't be read.
+pub fn read_meta(paths: &Paths, conv: &str) -> Meta {
+    fs::read(meta_path(paths, conv))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Writes a conversation's meta, or removes the file when nothing is left in it. Never makes
+/// the conversation's folder: a conversation deleted meanwhile stays deleted.
+pub fn write_meta(paths: &Paths, conv: &str, meta: &Meta) -> std::io::Result<()> {
+    let dir = paths.conv_dir(conv);
+    if !dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("unknown conversation {conv}"),
+        ));
+    }
+    let path = meta_path(paths, conv);
+    if meta.is_empty() {
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => return Ok(()),
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
+    atomic_write(&path, &bytes)
+}
+
+/// The person's order, top first, as saved. Empty when never saved.
+pub fn read_order(paths: &Paths) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        order: Vec<String>,
+    }
+    fs::read(order_path(paths))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<File>(&b).ok())
+        .map(|f| f.order)
+        .unwrap_or_default()
+}
+
+pub fn write_order(paths: &Paths, order: &[String]) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(&serde_json::json!({ "order": order }))
+        .map_err(std::io::Error::other)?;
+    atomic_write(&order_path(paths), &bytes)
+}
+
+/// The list in the person's order: conversations the saved order doesn't name yet come first,
+/// newest first (`existing` is newest first), then the saved order. Ids that no longer exist
+/// and repeats are dropped.
+pub fn arrange(existing: &[String], saved: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = existing
+        .iter()
+        .filter(|id| !saved.contains(id))
+        .cloned()
+        .collect();
+    for id in saved {
+        if existing.contains(id) && !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+/// A name the person typed, made fit for the list: one line, spaces squashed, at most
+/// `TITLE_MAX` characters. `None` when nothing is left (which clears the name).
+pub fn clean_title(text: &str) -> Option<String> {
+    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.is_empty() {
+        return None;
+    }
+    Some(
+        one.chars()
+            .take(TITLE_MAX)
+            .collect::<String>()
+            .trim_end()
+            .to_string(),
+    )
+}
+
+/// The model's suggested name, cleaned: thinking blocks, a "Title:" label, quotes, markup and
+/// a trailing full stop go. `None` when it isn't a short name.
+pub fn clean_auto_title(reply: &str) -> Option<String> {
+    let mut text = reply.to_string();
+    while let Some(start) = text.find("<think>") {
+        match text[start..].find("</think>") {
+            Some(end) => text.replace_range(start..start + end + "</think>".len(), ""),
+            None => text.truncate(start),
+        }
+    }
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut t = line.trim();
+    for label in ["title:", "Title:", "TITLE:"] {
+        if let Some(rest) = t.strip_prefix(label) {
+            t = rest.trim();
+        }
+    }
+    let t = t
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '*' | '#' | '_' | '“' | '”' | '‘' | '’' | '«' | '»'
+            ) || c.is_whitespace()
+        })
+        .trim_end_matches(['.', '!', '?', ':', ';', ',', '。']);
+    let t = clean_title(t)?;
+    let words = t.split_whitespace().count();
+    if words == 0 || words > AUTO_TITLE_MAX_WORDS || t.chars().count() > AUTO_TITLE_MAX_CHARS {
+        return None;
+    }
+    Some(t)
+}
+
+/// The messages for the one small model call that names a conversation.
+pub fn auto_title_prompt(first_message: &str, reply: &str) -> Vec<serde_json::Value> {
+    let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    vec![
+        serde_json::json!({
+            "role": "system",
+            "content": "You name chat conversations for a list, like a note's title. Reply with a title of 2 to 5 words for the conversation below, in the language it is written in. Name the subject, not the request: \"Three.js dog demo\", not \"Make a demo\". No quotes, no ending punctuation, no emoji, nothing else."
+        }),
+        serde_json::json!({
+            "role": "user",
+            "content": format!(
+                "The person wrote:\n{}\n\nThe reply began:\n{}",
+                cut(first_message, 1200),
+                cut(reply, 800)
+            )
+        }),
+    ]
+}
+
+/// Plan files a deleted conversation's runs used, as home-relative paths, kept only when
+/// they are plain files directly in the plans folder.
+pub fn own_plan_files(paths: &Paths, rels: &[String]) -> Vec<PathBuf> {
+    let plans = paths.plans();
+    let mut out = Vec::new();
+    for rel in rels {
+        let p = paths.home.join(rel);
+        let inside = p.parent() == Some(plans.as_path())
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".md") && !n.starts_with('.'));
+        if inside && !out.contains(&p) && is_plain_file(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn is_plain_file(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrange_puts_new_conversations_on_top_and_keeps_the_saved_order() {
+        let existing: Vec<String> = ["conv_D", "conv_C", "conv_B", "conv_A"]
+            .map(String::from)
+            .to_vec();
+        let saved: Vec<String> = ["conv_A", "conv_gone", "conv_C", "conv_A", "conv_B"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            arrange(&existing, &saved),
+            ["conv_D", "conv_A", "conv_C", "conv_B"]
+        );
+        assert_eq!(arrange(&existing, &[]), existing);
+    }
+
+    #[test]
+    fn typed_names_become_one_short_line() {
+        assert_eq!(
+            clean_title("  Dog   demo\n\tv2 "),
+            Some("Dog demo v2".into())
+        );
+        assert_eq!(clean_title(" \n "), None);
+        assert_eq!(
+            clean_title(&"x".repeat(200)).unwrap().chars().count(),
+            TITLE_MAX
+        );
+    }
+
+    #[test]
+    fn suggested_names_are_cleaned_or_refused() {
+        assert_eq!(
+            clean_auto_title("\"Three.js dog demo.\""),
+            Some("Three.js dog demo".into())
+        );
+        assert_eq!(
+            clean_auto_title("<think>they want a dog</think>\n\nTitle: **Dog demo**"),
+            Some("Dog demo".into())
+        );
+        assert_eq!(clean_auto_title("<think>never closed"), None);
+        assert_eq!(clean_auto_title(""), None);
+        assert_eq!(
+            clean_auto_title(
+                "Sure! Here is a title you could use for this conversation about dogs"
+            ),
+            None
+        );
+        assert_eq!(
+            clean_auto_title("Dog demo\nSecond line"),
+            Some("Dog demo".into())
+        );
+    }
+
+    #[test]
+    fn meta_round_trips_and_an_empty_one_removes_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let conv = "conv_01ABCDEF";
+        let meta = Meta {
+            title: Some("Dog demo".into()),
+            auto_title: None,
+        };
+        assert!(
+            write_meta(&paths, conv, &meta).is_err(),
+            "no folder, no file"
+        );
+        fs::create_dir_all(paths.conv_dir(conv)).unwrap();
+        write_meta(&paths, conv, &meta).unwrap();
+        assert_eq!(read_meta(&paths, conv), meta);
+        write_meta(&paths, conv, &Meta::default()).unwrap();
+        assert!(!paths.conv_dir(conv).join("meta.json").exists());
+        assert_eq!(read_meta(&paths, conv), Meta::default());
+    }
+
+    #[test]
+    fn only_plan_files_in_the_plans_folder_are_a_conversations_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        fs::create_dir_all(paths.plans()).unwrap();
+        fs::write(paths.plans().join("2026-12-17-dog.md"), "x").unwrap();
+        fs::write(dir.path().join("config.yaml"), "x").unwrap();
+        let rels: Vec<String> = [
+            "plans/2026-12-17-dog.md",
+            "plans/2026-12-17-dog.md",
+            "plans/../config.yaml",
+            "config.yaml",
+            "plans/missing.md",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            own_plan_files(&paths, &rels),
+            vec![paths.plans().join("2026-12-17-dog.md")]
+        );
+    }
+}
