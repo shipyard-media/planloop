@@ -251,10 +251,17 @@ async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, bo
             ))
         }
     };
+    // The app that sent the message (`kip`): the run speaks as that app. Absent: Planloop.
+    let client = match &v["client"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "`client` must be a string".into())),
+    };
+    let voice = crate::voice::Voice::from_client(client);
     Ok((
         StatusCode::ACCEPTED,
         Json(
-            e.post_message(&conv, content, alias, toolsets, attachments)
+            e.post_message(&conv, content, alias, toolsets, attachments, voice)
                 .await?,
         ),
     ))

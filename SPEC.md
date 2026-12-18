@@ -138,7 +138,9 @@ data: {"type":"tool","run":"run_8fa2","tc":"tc_0c1","tool":"shell.exec","state":
 data: {"type":"file","conv":"conv_01JF8Q","run":"run_8fa2","tc":"tc_0c2","content":"Here is the page.","attachments":[{id,name,type,size,kind,path}]}  // built: the agent sent a file
 data: {"type":"approval","approval":{…exeat's record verbatim…}}     // forwarded
 data: {"type":"audit","event":{…exeat's record verbatim…}}          // forwarded
+data: {"type":"plan","conv":"conv_01JF8Q","run":"run_8fa2","plan":{"title":"Fix billing","steps":[{"id":"s2","text":"Read the test","state":"done"|"active"|"pending"}],"done":1,"total":3}}
 ```
+Built: a `plan` event goes out on every write to the plan file and when a run ends. `plan` is the checklist for the conversation's latest request (the indented steps under the last top-level step), with tags such as `(read)` and the "(in progress)" note taken off; while the run is going, the step in progress (or else the first open one) is `active`. A request with no sub-steps has an empty `steps`. `GET /v1/conversations/{id}/messages` carries the same object as `plan`, with its `run`, when the conversation has a plan. The apps show it as a checklist, so a run started by an app is told not to describe the plan in words.
 Every trace line is also an event source: the SSE `run`/`tool`/`message` events are derived from trace lines, so a client that misses events can resync from `trace.jsonl` [proposed]. `GET /v1/events?conv=conv_…` filters [proposed]; resume with `Last-Event-ID` equal to the trace `seq` [proposed].
 
 ## 5. The loop
