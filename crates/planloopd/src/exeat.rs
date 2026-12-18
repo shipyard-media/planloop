@@ -41,6 +41,8 @@ pub struct Approval {
     pub created: Option<String>,
     pub state: String,
     pub host: Option<String>,
+    /// The site an "open this site?" ask is about (`linkedin.com`).
+    pub site: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

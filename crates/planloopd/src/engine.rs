@@ -2657,7 +2657,7 @@ impl Engine {
                     stopped = Some(format!("stopped after {} minutes (exeat.max_minutes)", max.as_secs() / 60));
                 }
                 ev = events.recv(), if events_open => match ev {
-                    Some(ev) => self.exeat_event(conv, run, tc, EXEAT_RUN, &sbx, &ev, &mut open),
+                    Some(ev) => { let _ = self.exeat_event(conv, run, tc, EXEAT_RUN, &sbx, &ev, &mut open); }
                     None => events_open = false,
                 },
                 _ = poll.tick() => {
@@ -2683,7 +2683,7 @@ impl Engine {
         };
         // Approval events can trail the exit by a moment; take what is already queued.
         while let Ok(ev) = events.try_recv() {
-            self.exeat_event(conv, run, tc, EXEAT_RUN, &sbx, &ev, &mut open);
+            let _ = self.exeat_event(conv, run, tc, EXEAT_RUN, &sbx, &ev, &mut open);
         }
         self.end_open_approvals(
             conv,
@@ -2766,8 +2766,9 @@ impl Engine {
         if short == "exec" && args.get("timeout_secs").is_none() {
             args["timeout_secs"] = json!(EXEAT_EXEC_DEFAULT_SECS);
         }
-        // Only commands and fetches reach the network or run `git push`; file tools never wait.
-        let may_wait = matches!(short, "exec" | "web_fetch");
+        // Only commands, fetches and screenshots reach the network or run `git push`; file
+        // tools never wait.
+        let may_wait = matches!(short, "exec" | "web_fetch" | "web_screenshot");
         let stream = match (tools.filter(|_| may_wait), exeat::Client::from_env()) {
             (Some(t), Some(client)) => match client.events().await {
                 Ok(rx) => Some((rx, client, t)),
@@ -2786,6 +2787,7 @@ impl Engine {
         let mut ours: Vec<String> = Vec::new();
         let mut theirs: Vec<String> = Vec::new();
         let mut open: Vec<String> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
         let call = session.call(short, args);
         tokio::pin!(call);
         let mut events_open = true;
@@ -2796,7 +2798,7 @@ impl Engine {
                 ev = events.recv(), if events_open => match ev {
                     Some(ev) => {
                         if let Some(sbx) = tools_sandbox(&client, &ev, &profile, &project, &mut ours, &mut theirs).await {
-                            self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open);
+                            notes.extend(self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open));
                         }
                     }
                     None => events_open = false,
@@ -2808,7 +2810,7 @@ impl Engine {
             if let Some(sbx) =
                 tools_sandbox(&client, &ev, &profile, &project, &mut ours, &mut theirs).await
             {
-                self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open);
+                notes.extend(self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open));
             }
         }
         self.end_open_approvals(
@@ -2817,7 +2819,7 @@ impl Engine {
             open,
             "planloopd: the tool call ended before this was answered",
         );
-        result
+        with_notes(result, &notes)
     }
 
     /// exeat approvals still open when their run or tool call ends: traced as expired, sent on
@@ -2847,6 +2849,8 @@ impl Engine {
 
     /// One event from exeat's stream during an exeat run or an `exeat` tool call. Approvals for
     /// this run are traced and forwarded verbatim on planloopd's own `/v1/events`.
+    /// Returns a note for the model when the person chose not to let it open a site, or
+    /// nobody answered in time, so it can say that rather than guess why.
     #[allow(clippy::too_many_arguments)]
     fn exeat_event(
         &self,
@@ -2857,20 +2861,21 @@ impl Engine {
         sbx: &str,
         ev: &Value,
         open: &mut Vec<String>,
-    ) {
+    ) -> Option<String> {
         if ev["type"] != "approval" {
-            return;
+            return None;
         }
         let Ok(a) = serde_json::from_value::<exeat::Approval>(ev["approval"].clone()) else {
-            return;
+            return None;
         };
         // Link by `sandbox` when exeat sends it. Without it, the one-run-at-a-time lock means
         // any approval during this run is ours.
         // TODO(exeat sandbox field): once every approval carries `sandbox`, drop the
         // single-run lock and link only by sandbox.
         if a.sandbox.as_deref().is_some_and(|s| s != sbx) {
-            return;
+            return None;
         }
+        let mut note = None;
         let valid_id = a.id.strip_prefix("ap_").is_some_and(|h| {
             (4..=32).contains(&h.len())
                 && h.chars()
@@ -2899,6 +2904,7 @@ impl Engine {
                         json!({"approval": a.id, "state": a.state, "by": "exeat"}),
                     );
                     open.retain(|x| *x != a.id);
+                    note = a.site.as_deref().and_then(|site| site_note(site, &a.state));
                 }
                 _ => {}
             }
@@ -2907,6 +2913,7 @@ impl Engine {
         fwd["conv"] = json!(conv);
         fwd["run"] = json!(run);
         self.emit(conv, run, fwd);
+        note
     }
 
     fn finish_plan(&self, conv: &str, run: &str, rel: &str, step: &str, status: &str) {
@@ -3079,7 +3086,43 @@ fn valid_site(site: &str) -> bool {
 /// How the agent talks about something it could not do. Kip's users never see the pieces
 /// behind it, so a refusal is told in plain words. Shared by both loops' system prompts, so
 /// it names none of those pieces itself (Kip's own instructions list what never to say).
-pub const PLAIN_WORDS: &str = "When something can't be done, such as a web page that couldn't be opened, tell the user in plain words what didn't happen, for example \"I couldn't open linkedin.com.\" Leave out the technical reason: no internal names, tool names or error codes. Many sites, LinkedIn among them, show little to a program that isn't signed in even when it is allowed to open them; if a page comes back empty or asks to sign in, say so plainly and offer to work from text the user pastes.";
+/// What the model is told when an "open this site?" ask ended without a yes: the person
+/// chose Don't Allow, or nobody answered in time. Without it the model only sees a refused
+/// connection and guesses why.
+fn site_note(site: &str, state: &str) -> Option<String> {
+    let site = one_line(site, 100);
+    match state {
+        "denied" => Some(format!(
+            "The user chose not to let you open {site}. If you mention it, say so plainly, for example \"You chose not to let me open {site}, so I skipped it.\""
+        )),
+        "expired" => Some(format!(
+            "Nobody answered in time about opening {site}, so it wasn't opened. If you mention it, say so plainly, for example \"I didn't hear back about opening {site}, so I skipped it.\""
+        )),
+        _ => None,
+    }
+}
+
+/// A tool call's result with the notes added as text after its own.
+fn with_notes(result: Result<Value, String>, notes: &[String]) -> Result<Value, String> {
+    if notes.is_empty() {
+        return result;
+    }
+    let mut notes = notes.to_vec();
+    notes.dedup();
+    match result {
+        Ok(mut v) => {
+            if let Some(content) = v.get_mut("content").and_then(Value::as_array_mut) {
+                for n in notes {
+                    content.push(json!({"type": "text", "text": n}));
+                }
+            }
+            Ok(v)
+        }
+        Err(e) => Err(format!("{e}\n{}", notes.join("\n"))),
+    }
+}
+
+pub const PLAIN_WORDS: &str = "When something can't be done, such as a web page that couldn't be opened, tell the user in plain words what didn't happen, for example \"I couldn't open linkedin.com.\" Leave out the technical reason: no internal names, tool names or error codes. If the user chose not to let you open a site, say that they chose not to, for example \"You chose not to let me open example.org, so I skipped it.\", never that it isn't allowed. Many sites, LinkedIn among them, show little to a program that isn't signed in even when it is allowed to open them; if a page comes back empty or asks to sign in, say so plainly and offer to work from text the user pastes.";
 
 /// The plain loop's system prompt. It holds nothing that changes during a run (the plan itself
 /// goes in messages), so it is byte-identical on every call and a prompt cache keeps working.
@@ -3307,5 +3350,64 @@ mod voice_tests {
         );
         assert_eq!(separator(Voice::Kip)["content"], "[Kip] Continue.");
         assert_eq!(separator(Voice::Planloop)["content"], ROLE_SEPARATOR);
+    }
+}
+
+#[cfg(test)]
+mod site_note_tests {
+    use super::*;
+
+    #[test]
+    fn dont_allow_tells_the_model_the_person_chose_it() {
+        let denied = site_note("example.org", "denied").unwrap();
+        assert!(
+            denied.contains("You chose not to let me open example.org, so I skipped it."),
+            "{denied}"
+        );
+        let late = site_note("example.org", "expired").unwrap();
+        assert!(
+            late.contains("I didn't hear back about opening example.org"),
+            "{late}"
+        );
+        assert_eq!(site_note("example.org", "approved"), None);
+        assert_eq!(site_note("example.org", "pending"), None);
+        for note in [&denied, &late] {
+            for word in [
+                "exeat", "planloop", "sandbox", "proxy", "policy", "list", "403",
+            ] {
+                assert!(!note.contains(word), "{word} in {note}");
+            }
+        }
+    }
+
+    #[test]
+    fn notes_follow_the_tool_result() {
+        let res =
+            Ok(json!({"content": [{"type": "text", "text": "could not fetch"}], "isError": true}));
+        let note = site_note("example.org", "denied").unwrap();
+        let out = with_notes(res, &[note.clone(), note.clone()]).unwrap();
+        let text = crate::mcp::result_text(&out);
+        assert!(text.starts_with("could not fetch"), "{text}");
+        assert_eq!(
+            text.matches("You chose not to let me open").count(),
+            1,
+            "{text}"
+        );
+        let err = with_notes(Err("refused".into()), std::slice::from_ref(&note)).unwrap_err();
+        assert!(
+            err.starts_with("refused\nThe user chose not to let you open example.org"),
+            "{err}"
+        );
+        let same = with_notes(Ok(json!({"content": []})), &[]).unwrap();
+        assert_eq!(same, json!({"content": []}));
+    }
+
+    #[test]
+    fn an_exeat_site_ask_carries_its_site() {
+        let a: exeat::Approval = serde_json::from_value(json!({
+            "id": "ap_0123abcd", "state": "denied", "site": "linkedin.com", "label": "open linkedin.com"
+        }))
+        .unwrap();
+        assert_eq!(a.site.as_deref(), Some("linkedin.com"));
     }
 }
