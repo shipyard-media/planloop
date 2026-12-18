@@ -18,12 +18,187 @@ pub const EXEAT_RUN: &str = "exeat.run";
 /// message that does not.
 pub const USER_ASK: &str = "user.ask";
 pub const USER_NOTIFY: &str = "user.notify";
+/// Sends the person a file from the project folder: a screenshot, a chart, a document.
+pub const USER_SEND: &str = "user.send_file";
 /// The plain loop's checklist tool: the model's own plan, saved to the plan file. planloopd
 /// handles it itself; it only writes the plan file and never runs anything.
 pub const PLAN_UPDATE: &str = "plan.update";
+/// Kip's own tools, offered only to runs that speak as Kip: its user guide, and a Switch button
+/// for another model. Neither changes anything by itself.
+pub const KIP_GUIDE: &str = "kip.guide";
+pub const KIP_SWITCH_MODEL: &str = "kip.switch_model";
+/// Kip's user guide: how the app works, in Kip's voice. A change to what people do in Kip updates
+/// it (CONTRIBUTING.md).
+pub const KIP_GUIDE_TEXT: &str = include_str!("kip_guide.md");
 /// exeat refuses longer tasks (`docs/API.md`, `POST /v1/sessions`).
 pub const MAX_TASK_BYTES: usize = 8 * 1024;
-pub const EXEAT_AGENTS: &[&str] = &["claude", "codex", "grok", "ollama"];
+/// `agy` is Google's Antigravity CLI (Gemini models); it needs exeat with `policies/agy.yaml`.
+pub const EXEAT_AGENTS: &[&str] = &["claude", "codex", "grok", "agy", "ollama"];
+/// The coding agent `exeat.run` uses when the request names none: Grok Build, unless
+/// `exeat.default_agent` says otherwise. When it isn't set up, the first agent that is runs.
+pub const DEFAULT_EXEAT_AGENT: &str = "grok";
+
+/// What people call each agent: "Grok Build", never `grok`.
+pub fn agent_display_name(agent: &str) -> String {
+    match agent {
+        "grok" => "Grok Build".into(),
+        "claude" => "Claude Code".into(),
+        "codex" => "Codex".into(),
+        "ollama" => "a local model".into(),
+        "agy" => "Antigravity".into(),
+        "opencode" => "OpenCode".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Which agent an `exeat.run` with no `agent` uses, and a plain sentence when it isn't the
+/// preferred one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChoice {
+    pub agent: String,
+    /// "Grok Build isn't signed in, so Claude Code ran this instead." None when the preferred
+    /// agent ran.
+    pub note: Option<String>,
+}
+
+/// Picks the agent for an `exeat.run` that names none. `setup` is exeat's `GET /v1/setup`
+/// body: an agent is usable when the loaded policy defines it (`available`) and it has a
+/// sign-in, a key, or needs none (`auth` is not `none`). The preferred agent runs when it is
+/// usable; otherwise the first usable one in `EXEAT_AGENTS` order, then any other the policy
+/// defines. A local model (`ollama`) is never picked unasked: it needs a model name. Without
+/// a setup report (an older exeat, or it didn't answer) the preferred agent is sent as is and
+/// exeat's own error says what is missing.
+pub fn choose_exeat_agent(preferred: &str, setup: Option<&Value>) -> Result<AgentChoice, String> {
+    let as_is = || AgentChoice {
+        agent: preferred.to_string(),
+        note: None,
+    };
+    let Some(agents) = setup.and_then(|s| s["agents"].as_array()) else {
+        return Ok(as_is());
+    };
+    let find = |name: &str| agents.iter().find(|a| a["name"].as_str() == Some(name));
+    let usable = |name: &str| {
+        find(name).is_some_and(|a| {
+            a["available"].as_bool() == Some(true) && a["auth"].as_str() != Some("none")
+        })
+    };
+    if usable(preferred) {
+        return Ok(as_is());
+    }
+    let who = agent_display_name(preferred);
+    let why = match find(preferred) {
+        Some(a) if a["available"].as_bool() == Some(true) => format!("{who} isn't signed in"),
+        _ => format!("{who} isn't set up on this Mac"),
+    };
+    let mut order: Vec<String> = EXEAT_AGENTS.iter().map(|s| s.to_string()).collect();
+    for a in agents {
+        if let Some(n) = a["name"].as_str() {
+            if !order.iter().any(|o| o == n) {
+                order.push(n.to_string());
+            }
+        }
+    }
+    match order
+        .iter()
+        .find(|n| n.as_str() != preferred && n.as_str() != "ollama" && usable(n))
+    {
+        Some(other) => Ok(AgentChoice {
+            agent: other.clone(),
+            note: Some(format!(
+                "{why}, so {} ran this instead.",
+                agent_display_name(other)
+            )),
+        }),
+        None => Err(format!(
+            "{why}, and no other coding agent is ready. Sign in to one first (for {who}: `exeat login {preferred}`)."
+        )),
+    }
+}
+
+/// `GET /v1/coding-agents` from exeat's `GET /v1/addons`: one list, exeat's own agents first
+/// (Grok Build leads), then add-ons. `state` is `added`, `adding`, `failed` or `not_added`.
+pub fn coding_agents_json(addons: &Value, default_agent: &str) -> Value {
+    let mut out = Vec::new();
+    let state = |row: &Value, added: bool| match row["build"]["state"].as_str() {
+        Some("building") => "adding",
+        Some("failed") if !added => "failed",
+        _ if added => "added",
+        _ => "not_added",
+    };
+    let error = |row: &Value| {
+        (row["build"]["state"].as_str() == Some("failed"))
+            .then(|| redact_secrets(row["build"]["error"].as_str().unwrap_or("")))
+    };
+    for row in addons["agents"].as_array().into_iter().flatten() {
+        let Some(id) = row["name"].as_str().filter(|n| valid_agent_name(n)) else {
+            continue;
+        };
+        let added = row["installed"].as_bool() == Some(true);
+        let mut v = json!({
+            "id": id,
+            "name": row["title"].as_str().map(str::to_string).unwrap_or_else(|| agent_display_name(id)),
+            "description": row["description"].as_str().unwrap_or(""),
+            "kind": "built-in",
+            "checked": true,
+            "added": added,
+            "signed_in": row["signed_in"].as_bool() == Some(true),
+            "default": id == default_agent,
+            "state": state(row, added),
+        });
+        if let Some(e) = error(row) {
+            v["error"] = json!(e);
+        }
+        out.push(v);
+    }
+    for row in addons["addons"].as_array().into_iter().flatten() {
+        let Some(id) = row["name"].as_str().filter(|n| valid_agent_name(n)) else {
+            continue;
+        };
+        let added = row["installed"].as_bool() == Some(true)
+            && row["image_present"].as_bool() != Some(false);
+        let mut v = json!({
+            "id": id,
+            "name": row["title"].as_str().map(str::to_string).unwrap_or_else(|| agent_display_name(id)),
+            "description": row["description"].as_str().unwrap_or(""),
+            "kind": "add-on",
+            "checked": row["checked"].as_bool() == Some(true),
+            "added": added,
+            "signed_in": row["signed_in"].as_array().is_some_and(|a| !a.is_empty()),
+            "default": id == default_agent,
+            "state": state(row, added),
+            "local_models": row["local_models"].as_bool() == Some(true),
+        });
+        if let Some(e) = error(row) {
+            v["error"] = json!(e);
+        }
+        out.push(v);
+    }
+    json!({ "agents": out, "default": default_agent })
+}
+
+/// Add-on agents installed through exeat (OpenCode and the like), so `exeat.run` can name them.
+/// Empty when exeat is not running or is older.
+pub async fn added_agents() -> Vec<String> {
+    let Some(client) = crate::exeat::Client::from_env() else {
+        return vec![];
+    };
+    let Ok(r) = client.request("GET", "/v1/addons", None).await else {
+        return vec![];
+    };
+    if !r.ok() {
+        return vec![];
+    }
+    r.json()["addons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["installed"].as_bool() == Some(true))
+        .filter_map(|a| a["name"].as_str())
+        .filter(|n| valid_agent_name(n) && !EXEAT_AGENTS.contains(n))
+        .map(str::to_string)
+        .take(16)
+        .collect()
+}
 
 pub struct Toolbox {
     sessions: HashMap<String, mcp::Session>,
@@ -40,6 +215,8 @@ pub struct Toolbox {
     read_only: HashMap<String, bool>,
     /// Dotted name to the MCP idempotentHint annotation.
     idempotent: HashMap<String, bool>,
+    /// The models `kip.switch_model` may offer (Kip runs only).
+    pub kip_models: Vec<ModelChoice>,
 }
 
 pub fn function_name(dotted: &str) -> String {
@@ -68,6 +245,7 @@ impl Toolbox {
             exeat_projects: vec![],
             read_only: HashMap::new(),
             idempotent: HashMap::new(),
+            kip_models: vec![],
         }
     }
 
@@ -133,17 +311,43 @@ impl Toolbox {
         }
         if !cfg.exeat.projects.is_empty() && cfg.tools.policy(EXEAT_RUN) != Policy::Deny {
             tb.exeat_projects = cfg.exeat.projects.clone();
-            tb.specs.push(exeat_spec(&cfg.exeat.projects));
+            let added = added_agents().await;
+            tb.specs.push(exeat_spec(
+                &cfg.exeat.projects,
+                cfg.exeat.default_agent(),
+                &added,
+            ));
             tb.names.insert(function_name(EXEAT_RUN), EXEAT_RUN.into());
         }
         // Only a run that already has tools gets these, so a plain chat stays a plain chat.
         let has_tools = !tb.specs.is_empty();
-        for (dotted, spec) in [(USER_ASK, ask_spec()), (USER_NOTIFY, notify_spec())] {
+        // Sending a file needs a project folder to send it from.
+        let send = cfg
+            .exeat
+            .project_folder()
+            .map(|_| (USER_SEND, send_file_spec()));
+        for (dotted, spec) in [(USER_ASK, ask_spec()), (USER_NOTIFY, notify_spec())]
+            .into_iter()
+            .chain(send)
+        {
             if has_tools && cfg.tools.policy(dotted) != Policy::Deny {
                 tb.specs.push(spec);
                 tb.names.insert(function_name(dotted), dotted.into());
                 // Talking to the person changes nothing, so it can never prove a (change) step.
                 tb.read_only.insert(dotted.into(), true);
+            }
+        }
+        // Showing what it made, and checking a page, need only a project folder.
+        if crate::preview::project_root(cfg).is_some() {
+            for (dotted, spec) in [
+                (crate::preview::USER_SHOW, crate::preview::show_spec()),
+                (crate::preview::PREVIEW_CHECK, crate::preview::check_spec()),
+            ] {
+                if cfg.tools.policy(dotted) != Policy::Deny {
+                    tb.specs.push(spec);
+                    tb.names.insert(function_name(dotted), dotted.into());
+                    tb.read_only.insert(dotted.into(), true);
+                }
             }
         }
         // The plain loop offers the model a checklist of its own. The enforced plan loop
@@ -154,6 +358,59 @@ impl Toolbox {
                 .insert(function_name(PLAN_UPDATE), PLAN_UPDATE.into());
         }
         tb
+    }
+
+    /// Show the tools to the model in a product voice: tools named after a building block get a
+    /// plain function name (`files__read`, `coding_agent__run`), and their descriptions and the
+    /// servers' notes are reworded so no building-block name reaches the model. Traces,
+    /// policies and approvals keep the dotted names. Planloop's own voice changes nothing.
+    pub fn present_as(&mut self, voice: crate::voice::Voice) {
+        if !voice.is_product() {
+            return;
+        }
+        for spec in &mut self.specs {
+            let Some(func) = spec["function"]["name"].as_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(dotted) = self.names.get(&func).cloned() else {
+                continue;
+            };
+            if let Some(public) = crate::voice::public_function(&dotted) {
+                if public != func && !self.names.contains_key(&public) {
+                    self.names.remove(&func);
+                    self.names.insert(public.clone(), dotted.clone());
+                    spec["function"]["name"] = json!(public);
+                }
+            }
+            let desc = spec["function"]["description"].as_str().unwrap_or("");
+            let plain = if dotted == PLAN_UPDATE {
+                // The app shows this checklist to the person, live; no plan file to speak of.
+                PLAN_UPDATE_PLAIN.to_string()
+            } else {
+                crate::voice::plain(desc)
+            };
+            spec["function"]["description"] = json!(plain);
+        }
+        let notes = std::mem::take(&mut self.instructions);
+        for (server, text) in notes {
+            let text = if server == "exeat" {
+                EXEAT_NOTES_PLAIN.to_string()
+            } else {
+                crate::voice::plain(&text)
+            };
+            let label = match server.as_str() {
+                "exeat" => "files, shell and web".to_string(),
+                "musterbook" => "memory".to_string(),
+                "hashmark" => "documents".to_string(),
+                other => other.to_string(),
+            };
+            self.instructions.insert(label, text);
+        }
+        self.problems = self
+            .problems
+            .iter()
+            .map(|p| crate::voice::plain(p))
+            .collect();
     }
 
     /// Keep only the tools the patterns name (`server.tool` or `server.*`).
@@ -189,6 +446,25 @@ impl Toolbox {
             return Some(d.clone());
         }
         self.names.values().find(|d| *d == called).cloned()
+    }
+
+    /// A toolbox offering these tools (function name, dotted name), for tests.
+    #[cfg(test)]
+    pub fn named(pairs: &[(&str, &str)]) -> Self {
+        let mut tb = Self::empty();
+        for (func, dotted) in pairs {
+            tb.names.insert(func.to_string(), dotted.to_string());
+            tb.specs.push(json!({"type": "function", "function": {"name": func, "description": "", "parameters": {"type": "object"}}}));
+        }
+        tb
+    }
+
+    /// The function name the model sees for a dotted name, when that tool is offered.
+    pub fn function_for(&self, dotted: &str) -> Option<String> {
+        self.names
+            .iter()
+            .find(|(_, d)| *d == dotted)
+            .map(|(func, _)| func.clone())
     }
 
     /// True when at least one tool declared readOnlyHint, so writes can be told from reads.
@@ -235,6 +511,125 @@ impl Toolbox {
     }
 }
 
+/// A model a Kip conversation may switch to: its alias and the name people know it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub alias: String,
+    pub name: String,
+    pub provider: String,
+}
+
+impl Toolbox {
+    /// Give a Kip run its guide and its Switch button (unless config.yaml denies them), and
+    /// tell it which models there are and which one this conversation uses. A plain chat gets
+    /// them too, since "how do I…?" comes up there most.
+    pub fn add_kip_tools(&mut self, cfg: &Config, models: &[ModelChoice], current: &str) {
+        let ro = self.knows_read_only();
+        if cfg.tools.policy(KIP_GUIDE) != Policy::Deny {
+            self.specs.push(kip_guide_spec());
+            self.names
+                .insert(function_name(KIP_GUIDE), KIP_GUIDE.into());
+            if ro {
+                self.read_only.insert(KIP_GUIDE.into(), true);
+            }
+        }
+        let switch = cfg.tools.policy(KIP_SWITCH_MODEL) != Policy::Deny && models.len() > 1;
+        if switch {
+            self.specs.push(kip_switch_spec(models));
+            self.names
+                .insert(function_name(KIP_SWITCH_MODEL), KIP_SWITCH_MODEL.into());
+            if ro {
+                self.read_only.insert(KIP_SWITCH_MODEL.into(), true);
+            }
+        }
+        self.instructions
+            .insert("Kip app".into(), kip_notes(models, current, switch));
+        self.kip_models = models.to_vec();
+    }
+
+    /// A model the Switch button may offer, by alias, model id or the name people say.
+    pub fn kip_model<'a>(models: &'a [ModelChoice], asked: &str) -> Option<&'a ModelChoice> {
+        let a = asked.trim().to_ascii_lowercase();
+        models
+            .iter()
+            .find(|m| m.alias.to_ascii_lowercase() == a || m.name.to_ascii_lowercase() == a)
+    }
+}
+
+fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
+    let mut p = String::from("When the user asks how Kip works or how to do something in it (switching models, pairing a phone, previews and sharing, photos and files, dictation, allowing websites, renaming or deleting conversations, which version they have), look it up with kip__guide first and answer from it in a sentence or two. Never send them hunting through menus you haven't looked up.");
+    if !models.is_empty() {
+        let list: Vec<String> = models
+            .iter()
+            .map(|m| {
+                let now = if m.alias == current {
+                    ", answering now"
+                } else {
+                    ""
+                };
+                format!("{} ({}{now}; alias \"{}\")", m.name, m.provider, m.alias)
+            })
+            .collect();
+        p.push_str(&format!(
+            "\nModels this conversation can use: {}.",
+            list.join(", ")
+        ));
+    }
+    if switch {
+        p.push_str(" When the user asks to use another model, call kip__switch_model with its alias: Kip shows them a Switch button, and the conversation switches when they tap it. Don't say it has switched before they tap. If they ask for a model that isn't listed, say it isn't set up on their Mac and name the ones that are.");
+    }
+    p
+}
+
+fn kip_guide_spec() -> Value {
+    json!({"type": "function", "function": {
+        "name": function_name(KIP_GUIDE),
+        "description": "Look something up in Kip's user guide: how to switch models, pair an iPhone or iPad, open previews and share links, send photos and files, dictate, allow websites, see or change the daily usage limit, rename, delete or reorder conversations, and find the version. Use it whenever the user asks how Kip works.",
+        "parameters": {"type": "object", "properties": {
+            "topic": {"type": "string", "description": "A word or two for what they asked about, such as \"models\" or \"pairing\". Leave it out for the whole guide."}
+        }}
+    }})
+}
+
+fn kip_switch_spec(models: &[ModelChoice]) -> Value {
+    let aliases: Vec<&str> = models.iter().map(|m| m.alias.as_str()).collect();
+    json!({"type": "function", "function": {
+        "name": function_name(KIP_SWITCH_MODEL),
+        "description": "Show the user a Switch button that moves this conversation to another model. Use it when they ask to use a different model. Nothing changes until they tap it.",
+        "parameters": {"type": "object", "required": ["alias"], "properties": {
+            "alias": {"type": "string", "enum": aliases, "description": "The alias of the model to offer."}
+        }}
+    }})
+}
+
+/// The part of Kip's guide about `topic`: the sections whose heading or text mention it, else
+/// the whole guide (it is short).
+pub fn kip_guide(topic: Option<&str>) -> String {
+    let words: Vec<String> = topic
+        .unwrap_or("")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2)
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    if words.is_empty() {
+        return KIP_GUIDE_TEXT.to_string();
+    }
+    let mut parts = KIP_GUIDE_TEXT.split("\n## ");
+    let intro = parts.next().unwrap_or("");
+    let stem = |w: &str| w.trim_end_matches('s').to_string();
+    let hits: Vec<String> = parts
+        .filter(|sec| {
+            let low = sec.to_ascii_lowercase();
+            words.iter().any(|w| low.contains(&stem(w)))
+        })
+        .map(|sec| format!("## {sec}"))
+        .collect();
+    if hits.is_empty() {
+        return KIP_GUIDE_TEXT.to_string();
+    }
+    format!("{}\n{}", intro.trim_end(), hits.join("\n"))
+}
+
 fn ask_spec() -> Value {
     json!({"type": "function", "function": {
         "name": function_name(USER_ASK),
@@ -256,6 +651,22 @@ fn notify_spec() -> Value {
             "type": "object",
             "properties": {"message": {"type": "string", "description": "The message, one or two sentences."}},
             "required": ["message"],
+            "additionalProperties": false
+        }
+    }})
+}
+
+fn send_file_spec() -> Value {
+    json!({"type": "function", "function": {
+        "name": function_name(USER_SEND),
+        "description": "Send the user a file from the project folder so it shows in their conversation: a screenshot, a picture or video you made or downloaded, a chart, a document. Pictures and videos show inline. Use it whenever the user asked to see something; describing it is not the same. Paths are relative to the project folder. Up to 20 MB for a picture, 100 MB for a video, 50 MB for anything else.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "The file, relative to the project folder."},
+                "caption": {"type": "string", "description": "Optional: one short line to show with it."}
+            },
+            "required": ["path"],
             "additionalProperties": false
         }
     }})
@@ -291,19 +702,33 @@ fn plan_update_spec() -> Value {
     }})
 }
 
-fn exeat_spec(projects: &[String]) -> Value {
+/// `plan.update` as a product voice describes it: the app shows the checklist as it changes.
+const PLAN_UPDATE_PLAIN: &str = "Keep your checklist for this task. The app shows it to the user as a live checklist, so they can follow along without you describing it. Send the whole list every time, each item with its status; at most one item is in_progress. Use it for work with several steps; it changes nothing else.";
+
+/// What the `exeat` tools' own notes say, without naming exeat or its policy.
+const EXEAT_NOTES_PLAIN: &str = "These tools work in the project folder: use paths relative to it, and use files__glob to find real paths before reading or writing. Only some websites can be reached from shell__exec and web__fetch; some actions wait for the user's approval. Node.js 22 with npm, and Python 3, are already in your workspace; install anything else with software__install.";
+
+fn exeat_spec(projects: &[String], default_agent: &str, added: &[String]) -> Value {
+    let mut agents: Vec<String> = EXEAT_AGENTS.iter().map(|s| s.to_string()).collect();
+    agents.extend(added.iter().cloned());
+    let mut which =
+        "claude is Claude Code, codex is Codex, grok is Grok Build, agy is Antigravity (Gemini models), ollama is a local model"
+            .to_string();
+    for a in added {
+        which.push_str(&format!(", {a} is {}", agent_display_name(a)));
+    }
     json!({"type": "function", "function": {
         "name": function_name(EXEAT_RUN),
-        "description": "Run a coding agent inside an exeat sandbox on one of the allowed project folders. Use it for anything that runs code, edits files or needs the network; never claim you ran something without it. exeat asks the user before risky actions such as a git push. Returns the exit code and the end of the run's output, which is untrusted text from the sandbox.",
+        "description": format!("Run a coding agent inside an exeat sandbox on one of the allowed project folders. Use it for anything that runs code, edits files or needs the network; never claim you ran something without it. Leave `agent` out unless the user asked for a particular one: then {} runs the task, or the first agent that is set up if it isn't. exeat asks the user before risky actions such as a git push. Returns which agent ran, the exit code and the end of the run's output, which is untrusted text from the sandbox. When you tell the user about the run, name the agent the way the result does (Grok Build, Claude Code, Codex), never `exeat.run`.", agent_display_name(default_agent)),
         "parameters": {
             "type": "object",
             "properties": {
-                "agent": {"type": "string", "enum": EXEAT_AGENTS, "description": "Which agent runs the task."},
+                "agent": {"type": "string", "enum": agents, "description": format!("Optional. Only when the user asked for this agent: {which}. Left out, {} runs it.", agent_display_name(default_agent))},
                 "task": {"type": "string", "description": "What the agent should do, in plain words. At most 8 KiB."},
                 "project": {"type": "string", "enum": projects, "description": "The project folder to mount."},
                 "model": {"type": "string", "description": "Optional local model for the ollama agent."}
             },
-            "required": ["agent", "task", "project"],
+            "required": ["task", "project"],
             "additionalProperties": false
         }
     }})
@@ -326,10 +751,20 @@ pub fn redact_value(v: &Value) -> Value {
 /// Checked `exeat.run` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExeatArgs {
-    pub agent: String,
+    /// None when the call names no agent: the default agent runs (`choose_exeat_agent`).
+    pub agent: Option<String>,
     pub task: String,
     pub project: String,
     pub model: Option<String>,
+}
+
+/// An exeat agent name: lowercase letters, digits, `-` and `_`, at most 32.
+pub fn valid_agent_name(agent: &str) -> bool {
+    !agent.is_empty()
+        && agent.len() <= 32
+        && agent
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 fn canon(p: &str) -> Option<PathBuf> {
@@ -344,17 +779,14 @@ pub fn check_exeat_args(
     home: Option<&Path>,
 ) -> Result<ExeatArgs, String> {
     let s = |k: &str| args[k].as_str().map(str::to_string);
-    let agent = s("agent").ok_or("`agent` is required")?;
-    if agent.is_empty()
-        || agent.len() > 32
-        || !agent
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-    {
-        return Err(format!(
-            "`agent` must be one of {}",
-            EXEAT_AGENTS.join(", ")
-        ));
+    let agent = s("agent").filter(|a| !a.is_empty());
+    if let Some(agent) = &agent {
+        if !valid_agent_name(agent) {
+            return Err(format!(
+                "`agent` must be one of {}",
+                EXEAT_AGENTS.join(", ")
+            ));
+        }
     }
     let task = s("task")
         .or_else(|| s("prompt"))
@@ -422,6 +854,17 @@ pub fn check_exeat_args(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn exeat_run_offers_every_exeat_agent_including_agy() {
+        let spec = exeat_spec(&["/tmp".to_string()], DEFAULT_EXEAT_AGENT, &[]);
+        let agents = &spec["function"]["parameters"]["properties"]["agent"]["enum"];
+        assert_eq!(
+            agents,
+            &serde_json::json!(["claude", "codex", "grok", "agy", "ollama"])
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -456,6 +899,21 @@ mod tests {
                 .contains("8192")
         );
         assert!(ok(json!({"agent":"Claude; rm","task":"x","project":p})).is_err());
+        // No agent (or an empty one) is fine: the default agent runs.
+        assert_eq!(ok(json!({"task":"x","project":p})).unwrap().agent, None);
+        assert_eq!(
+            ok(json!({"agent":"","task":"x","project":p}))
+                .unwrap()
+                .agent,
+            None
+        );
+        assert_eq!(
+            ok(json!({"agent":"codex","task":"x","project":p}))
+                .unwrap()
+                .agent
+                .as_deref(),
+            Some("codex")
+        );
         assert!(
             ok(json!({"agent":"ollama","task":"x","project":p,"model":"llama3.1 --x"})).is_err()
         );
@@ -477,6 +935,160 @@ mod tests {
             Some(d.path())
         )
         .is_err());
+    }
+
+    fn setup(agents: Value) -> Value {
+        json!({"ready": true, "agents": agents})
+    }
+
+    #[test]
+    fn grok_build_runs_unless_it_is_not_set_up() {
+        let ready = setup(json!([
+            {"name":"claude","available":true,"auth":"subscription"},
+            {"name":"codex","available":true,"auth":"api-key"},
+            {"name":"grok","available":true,"auth":"api-key"},
+            {"name":"ollama","available":true,"auth":"not-needed"}
+        ]));
+        let c = choose_exeat_agent("grok", Some(&ready)).unwrap();
+        assert_eq!(
+            c,
+            AgentChoice {
+                agent: "grok".into(),
+                note: None
+            }
+        );
+
+        // Grok has no key: the first other agent that has one runs, and says so.
+        let no_key = setup(json!([
+            {"name":"claude","available":true,"auth":"none"},
+            {"name":"codex","available":true,"auth":"api-key"},
+            {"name":"grok","available":true,"auth":"none"},
+            {"name":"ollama","available":true,"auth":"not-needed"}
+        ]));
+        let c = choose_exeat_agent("grok", Some(&no_key)).unwrap();
+        assert_eq!(c.agent, "codex");
+        assert_eq!(
+            c.note.as_deref(),
+            Some("Grok Build isn't signed in, so Codex ran this instead.")
+        );
+
+        // Grok isn't in the loaded policy at all.
+        let missing = setup(json!([
+            {"name":"claude","available":true,"auth":"subscription"},
+            {"name":"grok","available":false},
+            {"name":"ollama","available":false}
+        ]));
+        let c = choose_exeat_agent("grok", Some(&missing)).unwrap();
+        assert_eq!(c.agent, "claude");
+        assert_eq!(
+            c.note.as_deref(),
+            Some("Grok Build isn't set up on this Mac, so Claude Code ran this instead.")
+        );
+
+        // An agent only the policy knows (agy) counts after the built-in ones.
+        let only_agy = setup(json!([
+            {"name":"claude","available":false},
+            {"name":"grok","available":true,"auth":"none"},
+            {"name":"agy","available":true,"auth":"api-key"}
+        ]));
+        assert_eq!(
+            choose_exeat_agent("grok", Some(&only_agy)).unwrap().agent,
+            "agy"
+        );
+
+        // A local model is never picked unasked; nothing ready is an error that says why.
+        let local_only = setup(json!([
+            {"name":"grok","available":true,"auth":"none"},
+            {"name":"ollama","available":true,"auth":"not-needed"}
+        ]));
+        let e = choose_exeat_agent("grok", Some(&local_only)).unwrap_err();
+        assert!(
+            e.starts_with("Grok Build isn't signed in, and no other coding agent is ready"),
+            "{e}"
+        );
+        assert!(e.contains("exeat login grok"), "{e}");
+
+        // An older exeat with no setup report: send the preferred agent and let exeat answer.
+        assert_eq!(
+            choose_exeat_agent("grok", None).unwrap(),
+            AgentChoice {
+                agent: "grok".into(),
+                note: None
+            }
+        );
+        assert_eq!(
+            choose_exeat_agent("grok", Some(&json!({"error":"not found"})))
+                .unwrap()
+                .agent,
+            "grok"
+        );
+        // Another default from config.yaml works the same way.
+        assert_eq!(
+            choose_exeat_agent("codex", Some(&no_key)).unwrap().agent,
+            "codex"
+        );
+    }
+
+    #[test]
+    fn coding_agents_list_in_plain_names_grok_build_first() {
+        let addons = json!({
+            "agents": [
+                {"name":"grok","title":"Grok Build","description":"xAI","installed":true,"signed_in":true},
+                {"name":"claude","title":"Claude Code","installed":false,"signed_in":false,"build":{"state":"building"}},
+                {"name":"codex","title":"Codex","installed":false,"build":{"state":"failed","error":"no network"}},
+                {"name":"Bad Name","title":"x"}
+            ],
+            "addons": [
+                {"name":"opencode","title":"OpenCode","checked":true,"installed":true,"image_present":false,"signed_in":["openrouter"],"local_models":true},
+                {"name":"mine","title":"Mine","checked":false,"installed":true,"image_present":true,"signed_in":[]}
+            ]
+        });
+        let v = coding_agents_json(&addons, "grok");
+        let a = v["agents"].as_array().unwrap();
+        let ids: Vec<&str> = a.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["grok", "claude", "codex", "opencode", "mine"]);
+        assert_eq!(a[0]["name"], "Grok Build");
+        assert_eq!(a[0]["default"], true);
+        assert_eq!(a[0]["state"], "added");
+        assert_eq!(a[1]["state"], "adding");
+        assert_eq!(a[2]["state"], "failed");
+        assert_eq!(a[2]["error"], "no network");
+        // The recipe is in, but its image isn't: not added yet.
+        assert_eq!(a[3]["added"], false);
+        assert_eq!(a[3]["signed_in"], true);
+        assert_eq!(a[3]["kind"], "add-on");
+        assert_eq!(a[4]["checked"], false);
+        assert_eq!(a[4]["added"], true);
+        assert_eq!(v["default"], "grok");
+    }
+
+    #[test]
+    fn the_exeat_run_tool_offers_added_agents_by_name() {
+        let spec = exeat_spec(&["/p".into()], DEFAULT_EXEAT_AGENT, &["opencode".into()]);
+        let agent = &spec["function"]["parameters"]["properties"]["agent"];
+        assert!(agent["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("opencode")));
+        assert!(agent["description"]
+            .as_str()
+            .unwrap()
+            .contains("opencode is OpenCode"));
+    }
+
+    #[test]
+    fn the_exeat_run_tool_says_grok_build_runs_by_default() {
+        let spec = exeat_spec(&["/p".into()], DEFAULT_EXEAT_AGENT, &[]);
+        let f = &spec["function"];
+        assert_eq!(f["parameters"]["required"], json!(["task", "project"]));
+        assert!(f["description"]
+            .as_str()
+            .unwrap()
+            .contains("then Grok Build runs the task"));
+        assert!(f["parameters"]["properties"]["agent"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Left out, Grok Build runs it."));
     }
 
     #[test]

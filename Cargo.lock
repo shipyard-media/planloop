@@ -963,6 +963,7 @@ dependencies = [
  "libc",
  "planloop",
  "planloop-contract",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",

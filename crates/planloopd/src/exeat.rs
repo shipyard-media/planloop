@@ -41,6 +41,8 @@ pub struct Approval {
     pub created: Option<String>,
     pub state: String,
     pub host: Option<String>,
+    /// The site an "open this site?" ask is about (`linkedin.com`).
+    pub site: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -273,6 +275,9 @@ fn parse_head(buf: &mut Vec<u8>) -> Result<Option<Head>, String> {
     Ok(Some(head))
 }
 
+/// The name planloopd gives exeat on every egress call (`x-exeat-client`).
+pub const CLIENT: &str = "planloopd";
+
 impl Client {
     pub fn from_env() -> Option<Self> {
         socket_path().map(|socket| Self { socket })
@@ -320,6 +325,18 @@ impl Client {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Response, String> {
+        self.request_within(method, path, body, REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::request`] with its own time limit, for a call that takes a while (a clone).
+    pub async fn request_within(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        limit: Duration,
+    ) -> Result<Response, String> {
         let fut = async {
             let mut s = self
                 .send_request(method, path, body, "application/json")
@@ -343,7 +360,7 @@ impl Client {
                 body,
             })
         };
-        tokio::time::timeout(REQUEST_TIMEOUT, fut)
+        tokio::time::timeout(limit, fut)
             .await
             .map_err(|_| format!("exeat gave no answer to {method} {path}"))?
     }

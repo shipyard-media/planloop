@@ -26,8 +26,17 @@ mod ts_tests {
 }
 
 /// `prefix` + a ULID (26 Crockford base32 chars), e.g. `conv_01JF8Q…`.
+///
+/// Ids made in the same millisecond still sort in the order they were made, so
+/// "newest first" never swaps two conversations created back to back.
 pub fn new_id(prefix: &str) -> String {
-    format!("{prefix}{}", ulid::Ulid::new())
+    static IDS: std::sync::Mutex<ulid::Generator> = std::sync::Mutex::new(ulid::Generator::new());
+    let id = IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .generate()
+        .unwrap_or_else(|_| ulid::Ulid::new());
+    format!("{prefix}{id}")
 }
 
 /// FNV-1a 64-bit, hex. Change detection for `file.change` events, not security.
@@ -120,6 +129,14 @@ pub fn one_line(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids_made_together_keep_their_order() {
+        let ids: Vec<String> = (0..500).map(|_| new_id("conv_")).collect();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(ids, sorted);
+    }
 
     #[test]
     fn slugs() {

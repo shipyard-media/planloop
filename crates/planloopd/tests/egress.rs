@@ -31,6 +31,8 @@ struct Exeat {
     providers: Arc<Mutex<Vec<String>>>,
     capability: Arc<Mutex<bool>>,
     calls: Arc<Mutex<Vec<Call>>>,
+    /// Bodies sent to the usage routes, in order.
+    usage_calls: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
 fn allowed(provider: &str, path: &str) -> bool {
@@ -44,6 +46,7 @@ fn allowed(provider: &str, path: &str) -> bool {
             "v1/models",
         ]
         .contains(&path),
+        "gemini" => ["v1/chat/completions", "v1/models"].contains(&path),
         _ => false,
     }
 }
@@ -195,10 +198,57 @@ async fn health(State(st): State<Exeat>) -> Response {
     axum::Json(json!({"ok":true,"name":"exeat","session":"ses_1","capabilities":caps,"egress":{"providers":st.providers.lock().unwrap().clone()}})).into_response()
 }
 
+/// exeat's `GET /v1/usage`, and the limit routes, which answer with it.
+fn exeat_usage(limit: u64) -> Value {
+    json!({
+        "day": "2026-12-18", "resets_at": "2026-12-19T00:00:00Z",
+        "min_tokens": 10000, "max_tokens": 1000000000u64,
+        "clients": {"planloopd": {
+            "input_tokens": 180000, "output_tokens": 20000, "tokens": 200000,
+            "limit": limit, "daily_limit": 200000, "policy_limit": 200000, "raised_today": limit - 200000,
+            "models": {"claude-haiku-5-5": {"input_tokens": 180000, "output_tokens": 20000}},
+        }},
+    })
+}
+
+async fn usage_get() -> Response {
+    axum::Json(exeat_usage(200_000)).into_response()
+}
+
+async fn usage_limit(State(st): State<Exeat>, body: Bytes) -> Response {
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    st.usage_calls
+        .lock()
+        .unwrap()
+        .push(("limit".into(), v.clone()));
+    if v["daily_tokens"].as_u64().is_some_and(|t| t < 10_000) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(
+                json!({"error": "a daily token limit must be between 10000 and 1000000000"}),
+            ),
+        )
+            .into_response();
+    }
+    axum::Json(exeat_usage(200_000)).into_response()
+}
+
+async fn usage_raise(State(st): State<Exeat>, body: Bytes) -> Response {
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    st.usage_calls
+        .lock()
+        .unwrap()
+        .push(("raise".into(), v.clone()));
+    axum::Json(exeat_usage(200_000 + v["tokens"].as_u64().unwrap_or(0))).into_response()
+}
+
 async fn start_exeat(sock: &Path) -> Exeat {
     let st = Exeat::default();
     let app = Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/usage", get(usage_get))
+        .route("/v1/usage/limit", axum::routing::put(usage_limit))
+        .route("/v1/usage/raise", post(usage_raise))
         .route("/v1/egress/{provider}/v1/models", get(models))
         .route("/v1/egress/{provider}/{*path}", post(egress))
         .with_state(st.clone());
@@ -293,14 +343,19 @@ async fn frontier_aliases_through_exeat_egress() {
     std::fs::write(&mcp, MCP).unwrap();
     std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = String::from(
-        "schema: 1\nmodels:\n  default: frontier/gpt\n  aliases:\n    frontier/claude: { via: exeat, provider: anthropic, model: claude-sonnet }\n    frontier/gpt: { via: exeat, provider: openai, model: gpt-x }\n    frontier/grok: { via: exeat, provider: xai, model: grok-x }\n    frontier/denied: { via: exeat, provider: openai, model: denied-model }\n    frontier/capped: { via: exeat, provider: xai, model: capped }\n    frontier/down: { via: exeat, provider: openai, model: down }\n"
+        "schema: 1\nmodels:\n  default: frontier/gpt\n  aliases:\n    frontier/claude: { via: exeat, provider: anthropic, model: claude-sonnet }\n    frontier/gpt: { via: exeat, provider: openai, model: gpt-x }\n    frontier/grok: { via: exeat, provider: xai, model: grok-x }\n    frontier/gemini: { via: exeat, provider: gemini, model: gemini-x }\n    frontier/denied: { via: exeat, provider: openai, model: denied-model }\n    frontier/capped: { via: exeat, provider: xai, model: capped }\n    frontier/down: { via: exeat, provider: openai, model: down }\nconversations:\n  auto_title: false\n"
     );
     assert!(planloop_contract::validate_config_yaml(&cfg).is_empty());
     std::fs::write(root.join("config.yaml"), &cfg).unwrap();
     let d = Daemon::start(&root).await;
 
     // 1. discovery: no egress.v1 capability → blocked with the E1 error, nothing sent
-    *ex.providers.lock().unwrap() = vec!["openai".into(), "xai".into(), "anthropic".into()];
+    *ex.providers.lock().unwrap() = vec![
+        "openai".into(),
+        "xai".into(),
+        "anthropic".into(),
+        "gemini".into(),
+    ];
     let e = chat(&d, "frontier/gpt", "hi").await.unwrap_err();
     assert!(e.contains("E1"), "{e}");
     // capability but provider not listed → still blocked
@@ -312,10 +367,19 @@ async fn frontier_aliases_through_exeat_egress() {
         ex.calls.lock().unwrap().is_empty(),
         "discovery never probes egress routes"
     );
-    *ex.providers.lock().unwrap() = vec!["openai".into(), "xai".into(), "anthropic".into()];
+    *ex.providers.lock().unwrap() = vec![
+        "openai".into(),
+        "xai".into(),
+        "anthropic".into(),
+        "gemini".into(),
+    ];
 
-    // 2. openai and xai through chat/completions with their exact placeholders
-    for (alias, provider) in [("frontier/gpt", "openai"), ("frontier/grok", "xai")] {
+    // 2. openai, xai and gemini through chat/completions with their exact placeholders
+    for (alias, provider) in [
+        ("frontier/gpt", "openai"),
+        ("frontier/grok", "xai"),
+        ("frontier/gemini", "gemini"),
+    ] {
         let r = chat(&d, alias, "hello").await.unwrap();
         assert_eq!(r.state, "success", "{:?}", r.error);
         assert_eq!(r.content, format!("Hello from {provider}."));
@@ -438,6 +502,77 @@ async fn frontier_aliases_through_exeat_egress() {
         .unwrap();
     assert_eq!(note["reason"], "egress_cap_exceeded:daily_tokens");
     assert_eq!(note["resets_at"], "2026-12-12T08:00:00Z");
+    // The run record tells an app which limit stopped it, for its raise card.
+    let c = d.client();
+    let run_path = format!("/v1/runs/{}", r.run);
+    let run = tokio::task::spawn_blocking(move || c.call("GET", &run_path, None).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(run["limit"]["kind"], "tokens");
+    assert_eq!(run["limit"]["limit"], 200000.0);
+    assert_eq!(run["limit"]["used"], 200512.0);
+    assert_eq!(run["limit"]["resets_at"], "2026-12-12T08:00:00Z");
+
+    // 5b. Today's use and the limit, in an app's words, and changing it
+    let c = d.client();
+    let u = tokio::task::spawn_blocking(move || c.call("GET", "/v1/usage", None).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(u["available"], true);
+    assert_eq!(u["used"], 200000);
+    assert_eq!(u["limit"], 200000);
+    assert_eq!(u["standard_limit"], 200000);
+    assert_eq!(u["cost_usd"], 0.028);
+    assert_eq!(u["cost_complete"], true);
+    assert_eq!(u["models"][0]["model"], "claude-haiku-5-5");
+    let c = d.client();
+    let u = tokio::task::spawn_blocking(move || {
+        c.call("POST", "/v1/usage/raise", Some(&json!({"tokens": 200000})))
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(u["limit"], 400000);
+    assert_eq!(u["raised_today"], 200000);
+    let c = d.client();
+    tokio::task::spawn_blocking(move || {
+        c.call(
+            "PUT",
+            "/v1/usage/limit",
+            Some(&json!({"daily_tokens": null})),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let c = d.client();
+    let bad = tokio::task::spawn_blocking(move || {
+        c.call("PUT", "/v1/usage/limit", Some(&json!({"daily_tokens": 5})))
+    })
+    .await
+    .unwrap();
+    let bad = bad.unwrap_err();
+    assert!(
+        bad.contains("between 10,000 and 1 billion") && !bad.contains("exeat"),
+        "{bad}"
+    );
+    assert_eq!(
+        *ex.usage_calls.lock().unwrap(),
+        vec![
+            (
+                "raise".to_string(),
+                json!({"client": "planloopd", "tokens": 200000})
+            ),
+            (
+                "limit".to_string(),
+                json!({"client": "planloopd", "daily_tokens": null})
+            ),
+            (
+                "limit".to_string(),
+                json!({"client": "planloopd", "daily_tokens": 5})
+            ),
+        ]
+    );
 
     // 6. 502 upstream
     let r = chat(&d, "frontier/down", "hi").await.unwrap();

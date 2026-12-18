@@ -69,6 +69,7 @@
           "description": "Absolute project folders the model may hand to exeat.run. Empty by default."
         },
         "max_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+        "default_agent": { "type": "string", "pattern": "^[a-z0-9_-]{1,32}$", "description": "The coding agent exeat.run uses when the request names none (default grok, Grok Build). When it isn't set up in exeat, the first agent that is runs instead." },
         "tools": {
           "description": "The usual agent tools (exeat.read, write, edit, glob, grep, exec, web_fetch), each call run in an exeat sandbox by `exeat mcp`.",
           "type": "object",
@@ -80,6 +81,13 @@
             "profile": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$", "description": "exeat policy profile for the sandbox (default tools)." }
           }
         }
+      }
+    },
+    "conversations": {
+      "description": "PROPOSED: the conversation list.",
+      "type": "object",
+      "properties": {
+        "auto_title": { "type": "boolean", "description": "After a conversation's first reply, ask the model that answered for a 2 to 5 word name in one small extra call (default true). A name the person gives always wins." }
       }
     }
   },
@@ -94,7 +102,8 @@
         "secret":   { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$", "description": "Id in the exeat policy. Never a key value." },
         "tool_calls": { "enum": ["auto", "native", "text"], "description": "PROPOSED: how to do tool calls for this alias." },
         "via":      { "const": "exeat", "description": "PROPOSED (M5): model calls go over the exeat socket to exeat's egress (E1); exeat holds the key." },
-        "provider": { "enum": ["anthropic", "openai", "xai"], "description": "PROPOSED (M5): the exeat egress provider. Only with via: exeat." }
+        "provider": { "enum": ["anthropic", "openai", "xai", "gemini"], "description": "PROPOSED (M5): the exeat egress provider. Only with via: exeat." },
+        "vision":   { "type": "boolean", "description": "PROPOSED: the model takes pictures as input. Absent: guessed from the provider and the model's name." }
       },
       "allOf": [
         {

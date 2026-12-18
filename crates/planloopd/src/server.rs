@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream, StreamExt};
 use serde_json::{json, Value};
@@ -207,6 +208,37 @@ async fn list_conversations(State(e): State<Arc<Engine>>) -> Api {
     ok(e.list_conversations()?)
 }
 
+async fn rename_conversation(
+    State(e): State<Arc<Engine>>,
+    Path(conv): Path<String>,
+    body: Bytes,
+) -> Api {
+    let v = parse_body(&body)?;
+    let title = match &v["title"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "`title` must be a string or null".into())),
+    };
+    ok(e.rename_conversation(&conv, title)?)
+}
+
+async fn delete_conversation(State(e): State<Arc<Engine>>, Path(conv): Path<String>) -> Api {
+    ok(e.delete_conversation(&conv).await?)
+}
+
+async fn reorder_conversations(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    let ids = v["ids"]
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .map(|x| x.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| ApiError(400, "`ids` (array of conversation ids) is required".into()))?;
+    ok(e.reorder_conversations(&ids)?)
+}
+
 async fn conversation_messages(State(e): State<Arc<Engine>>, Path(conv): Path<String>) -> Api {
     ok(e.conversation_messages(&conv)?)
 }
@@ -236,26 +268,277 @@ async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, bo
             ))
         }
     };
+    let attachments = match &v["attachments"] {
+        Value::Null => Vec::new(),
+        Value::Array(a) => a
+            .iter()
+            .map(|x| x.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| ApiError(400, "`attachments` must be an array of ids".into()))?,
+        _ => {
+            return Err(ApiError(
+                400,
+                "`attachments` must be an array of ids".into(),
+            ))
+        }
+    };
+    // The app that sent the message (`kip`): the run speaks as that app. Absent: Planloop.
+    let client = match &v["client"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "`client` must be a string".into())),
+    };
+    let voice = crate::voice::Voice::from_client(client);
     Ok((
         StatusCode::ACCEPTED,
-        Json(e.post_message(&conv, content, alias, toolsets).await?),
+        Json(
+            e.post_message(&conv, content, alias, toolsets, attachments, voice)
+                .await?,
+        ),
     ))
+}
+
+/// `POST /v1/conversations/{id}/attachments?name=<file name>`: the body is the file itself,
+/// with its Content-Type. Answers `{id, name, type, size, kind}`; refusals carry a `code`
+/// (`too_large`, `secret_file`, `empty`) for the apps to put in their own words.
+async fn upload_attachment(
+    State(e): State<Arc<Engine>>,
+    Path(conv): Path<String>,
+    RawQuery(raw): RawQuery,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let name = query(raw)
+        .get("name")
+        .map(|v| percent_decode(v))
+        .unwrap_or_default();
+    let given = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let result =
+        tokio::task::spawn_blocking(move || e.upload(&conv, &name, given.as_deref(), &body));
+    match result.await {
+        Ok(Ok(meta)) => (StatusCode::CREATED, Json(meta.public())).into_response(),
+        Ok(Err(r)) => (
+            StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_REQUEST),
+            Json(json!({"error": r.message, "code": r.code})),
+        )
+            .into_response(),
+        Err(_) => ApiError(500, "upload failed".into()).into_response(),
+    }
+}
+
+async fn get_attachment(
+    State(e): State<Arc<Engine>>,
+    Path((conv, id)): Path<(String, String)>,
+) -> Response {
+    match e.attachment(&conv, &id) {
+        Ok((meta, bytes)) => (
+            [
+                (axum::http::header::CONTENT_TYPE, meta.mime.clone()),
+                (
+                    axum::http::header::CACHE_CONTROL,
+                    "private, max-age=31536000, immutable".into(),
+                ),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    format!("inline; filename*=UTF-8''{}", percent_encode(&meta.name)),
+                ),
+                (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 async fn tools(State(e): State<Arc<Engine>>) -> Api {
     ok(e.tools().await?)
 }
 
+async fn coding_agents(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.coding_agents().await?)
+}
+
+/// Adding, updating and removing agents changes the Mac, so on the network only an admin device
+/// gets this far (`remote::require_device`).
+async fn add_coding_agent(State(e): State<Arc<Engine>>, body: Bytes) -> Response {
+    let v = match parse_body(&body) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    match e.add_coding_agent(&v).await {
+        Ok(v) => (StatusCode::ACCEPTED, Json(v)).into_response(),
+        Err(err) => ApiError(err.0, err.1).into_response(),
+    }
+}
+
+async fn update_coding_agent(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Response {
+    match e.update_coding_agent(&id).await {
+        Ok(v) => (StatusCode::ACCEPTED, Json(v)).into_response(),
+        Err(err) => ApiError(err.0, err.1).into_response(),
+    }
+}
+
+async fn remove_coding_agent(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.remove_coding_agent(&id).await?)
+}
+
+async fn coding_agent_sign_in(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.coding_agent_sign_in(&id).await?)
+}
+
+/// Takes a key or token. Only the socket and the Mac's own loopback door serve it; the network
+/// listener refuses it before it gets here (`remote::require_device`).
+async fn sign_in_coding_agent(
+    State(e): State<Arc<Engine>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let v = match parse_body(&body) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    drop(body);
+    match e.sign_in_coding_agent(&id, &v).await {
+        Ok(v) if v["account"].is_object() && v.get("saved").is_none() => {
+            (StatusCode::ACCEPTED, Json(v)).into_response()
+        }
+        Ok(v) => Json(v).into_response(),
+        Err(err) => ApiError(err.0, err.1).into_response(),
+    }
+}
+
+async fn sign_out_coding_agent(
+    State(e): State<Arc<Engine>>,
+    Path((id, method)): Path<(String, String)>,
+) -> Api {
+    ok(e.sign_out_coding_agent(&id, &method).await?)
+}
+
+/// The sign-in routes alone: what the Mac's loopback door serves.
+fn sign_in_routes(engine: Arc<Engine>) -> Router {
+    Router::new()
+        .route(
+            "/v1/coding-agents/{id}/sign-in",
+            get(coding_agent_sign_in).post(sign_in_coding_agent),
+        )
+        .route(
+            "/v1/coding-agents/{id}/sign-in/{method}",
+            axum::routing::delete(sign_out_coding_agent),
+        )
+        .with_state(engine)
+}
+
 async fn models(State(e): State<Arc<Engine>>) -> Api {
     ok(e.models().await?)
+}
+
+/// `{"alias": "…"}` or `{"alias": null}`.
+fn alias_body(body: &Bytes) -> Result<Option<String>, ApiError> {
+    let v = parse_body(body)?;
+    match &v["alias"] {
+        Value::Null => Ok(None),
+        Value::String(s) if !s.trim().is_empty() => Ok(Some(s.clone())),
+        _ => Err(ApiError(
+            400,
+            "`alias` must be a model alias or null".into(),
+        )),
+    }
+}
+
+async fn set_default_model(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let alias = alias_body(&body)?;
+    ok(e.set_default_model(alias.as_deref()).await?)
+}
+
+/// `PUT /v1/default-agent` `{"agent": "claude"}` or `{"agent": null}`: any paired device may
+/// pick which added coding agent runs by default; adding and signing in stay on the Mac.
+async fn set_default_agent(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    let agent = match &v["agent"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "agent must be a string or null".into())),
+    };
+    ok(e.set_default_agent(agent).await?)
+}
+
+async fn set_conversation_model(
+    State(e): State<Arc<Engine>>,
+    Path(conv): Path<String>,
+    body: Bytes,
+) -> Api {
+    let alias = alias_body(&body)?;
+    ok(e.set_conversation_model(&conv, alias.as_deref()).await?)
 }
 
 async fn approvals(State(e): State<Arc<Engine>>) -> Api {
     ok(e.list_approvals().await)
 }
 
-async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
-    ok(e.decide_approval(&id, true).await?)
+/// Body optional: `{"always": true}` is "Always Allow" for an exeat ask.
+async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Bytes) -> Api {
+    let always = parse_body(&body)?["always"].as_bool().unwrap_or(false);
+    ok(e.decide_approval_with(&id, true, always).await?)
+}
+
+async fn usage(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.usage().await?)
+}
+
+/// `{"daily_tokens": 2000000}`, or `{"daily_tokens": null}` for the standard limit.
+async fn set_usage_limit(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    let tokens = match &v["daily_tokens"] {
+        Value::Null => None,
+        n => Some(n.as_u64().ok_or_else(|| {
+            ApiError(
+                400,
+                "`daily_tokens` must be a whole number of tokens or null".into(),
+            )
+        })?),
+    };
+    ok(e.set_usage_limit(tokens).await?)
+}
+
+/// `{"tokens": 1000000}`: more for today only.
+async fn raise_usage_limit(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    let tokens = v["tokens"]
+        .as_u64()
+        .ok_or_else(|| ApiError(400, "`tokens` must be a whole number".into()))?;
+    ok(e.raise_usage_limit(tokens).await?)
+}
+
+async fn sites(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.list_sites().await?)
+}
+
+async fn remove_site(State(e): State<Arc<Engine>>, Path(site): Path<String>) -> Api {
+    ok(e.remove_site(&site).await?)
+}
+
+async fn installs(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.list_installs().await?)
+}
+
+async fn remove_install(State(e): State<Arc<Engine>>, Path(kind): Path<String>) -> Api {
+    ok(e.remove_install(&kind).await?)
 }
 
 async fn deny(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
@@ -371,30 +654,208 @@ pub fn router(engine: Arc<Engine>) -> Router {
             "/v1/conversations",
             get(list_conversations).post(create_conversation),
         )
+        .route("/v1/conversations/order", put(reorder_conversations))
+        .route(
+            "/v1/conversations/{id}",
+            axum::routing::patch(rename_conversation).delete(delete_conversation),
+        )
         .route(
             "/v1/conversations/{id}/messages",
             get(conversation_messages).post(post_message),
         )
+        .route(
+            "/v1/conversations/{id}/attachments",
+            post(upload_attachment).layer(axum::extract::DefaultBodyLimit::max(
+                crate::attachments::BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/v1/conversations/{id}/attachments/{att}",
+            get(get_attachment),
+        )
+        .route(
+            "/v1/conversations/{id}/model",
+            axum::routing::put(set_conversation_model),
+        )
         .route("/v1/tools", get(tools))
+        .route(
+            "/v1/coding-agents",
+            get(coding_agents).post(add_coding_agent),
+        )
+        .route(
+            "/v1/coding-agents/{id}",
+            axum::routing::delete(remove_coding_agent),
+        )
+        .route("/v1/coding-agents/{id}/update", post(update_coding_agent))
         .route("/v1/models", get(models))
+        .route("/v1/models/default", axum::routing::put(set_default_model))
+        .route("/v1/default-agent", axum::routing::put(set_default_agent))
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/deny", post(deny))
         .route("/v1/approvals/{id}/answer", post(answer))
+        .route("/v1/usage", get(usage))
+        .route("/v1/usage/limit", put(set_usage_limit))
+        .route("/v1/usage/raise", post(raise_usage_limit))
+        .route("/v1/sites", get(sites))
+        .route("/v1/sites/{site}", axum::routing::delete(remove_site))
+        .route("/v1/installs", get(installs))
+        .route("/v1/installs/{kind}", axum::routing::delete(remove_install))
         .route("/v1/memory/search", get(memory_search))
         .route("/v1/runs/{id}", get(get_run))
         .route("/v1/runs/{id}/cancel", post(cancel_run))
         .route("/v1/events", get(events))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
-        .with_state(engine)
+        .with_state(engine.clone())
+        .merge(sign_in_routes(engine))
 }
 
-/// What the device routes need: the devices, and the address a pairing link points at.
+/// `/v1/connections…`: the GitHub connection exeat keeps on the Mac, passed through to exeat.
+/// The token never comes through here: a sign-in is a code the person types on GitHub, and the
+/// token stays in exeat. Forgetting the sign-in and cloning into a folder on the Mac are for the
+/// Mac (the socket or an admin device); status, sign-in, the repository list, a pull request's
+/// state and Merge work from any paired device, since Kip offers Merge where the person reads
+/// the result.
+fn connections_router() -> Router {
+    Router::new()
+        .route("/v1/connections", get(connections_pass))
+        .route(
+            "/v1/connections/{*rest}",
+            axum::routing::any(connections_pass),
+        )
+}
+
+/// The routes exeat serves under `/v1/connections`, and whether only the Mac may call them.
+pub(crate) fn connection_route(method: &str, path: &str) -> Option<bool> {
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let name_ok = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 100
+            && p != "."
+            && p != ".."
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let number_ok =
+        |p: &str| !p.is_empty() && p.len() <= 10 && p.bytes().all(|b| b.is_ascii_digit());
+    match (method, parts.as_slice()) {
+        ("GET", ["v1", "connections"]) | ("GET", ["v1", "connections", "github"]) => Some(false),
+        ("POST" | "DELETE", ["v1", "connections", "github", "sign-in"]) => Some(false),
+        ("POST", ["v1", "connections", "github", "repos", "refresh"]) => Some(false),
+        ("GET", ["v1", "connections", "github", "pulls", o, r, n])
+            if name_ok(o) && name_ok(r) && number_ok(n) =>
+        {
+            Some(false)
+        }
+        ("POST", ["v1", "connections", "github", "pulls", o, r, n, "merge"])
+            if name_ok(o) && name_ok(r) && number_ok(n) =>
+        {
+            Some(false)
+        }
+        ("DELETE", ["v1", "connections", "github"]) => Some(true),
+        ("POST", ["v1", "connections", "github", "clone"]) => Some(true),
+        _ => None,
+    }
+}
+
+async fn connections_pass(
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    caller: Option<axum::Extension<crate::devices::Caller>>,
+    body: Bytes,
+) -> Api {
+    let path = uri.path();
+    let Some(mac_only) = connection_route(method.as_str(), path) else {
+        return Err(ApiError(404, "no such route".into()));
+    };
+    if mac_only && caller.as_ref().is_some_and(|c| !c.0.admin) {
+        return Err(ApiError(
+            403,
+            "only the Mac that runs the agent can do that".into(),
+        ));
+    }
+    let v = parse_body(&body)?;
+    let c = crate::exeat::Client::from_env()
+        .ok_or_else(|| ApiError(503, "cannot find exeat's socket".into()))?;
+    let limit = if path.ends_with("/clone") {
+        Duration::from_secs(600)
+    } else {
+        Duration::from_secs(30)
+    };
+    let send = (method != axum::http::Method::GET).then_some(&v);
+    let r = c
+        .request_within(method.as_str(), path, send, limit)
+        .await
+        .map_err(|e| ApiError(503, planloop_contract::redact_secrets(&e)))?;
+    let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if r.ok() {
+        Ok((status, Json(r.json())))
+    } else {
+        Err(ApiError(
+            r.status,
+            planloop_contract::redact_secrets(&r.error()),
+        ))
+    }
+}
+
+/// What the device routes need: the devices, and how to find the address a pairing link
+/// points at.
 #[derive(Clone)]
 struct DeviceState {
     devices: Arc<Devices>,
-    url: Option<String>,
+    reach: Reach,
+    /// The Mac's own sign-in door, `http://127.0.0.1:<port>`, once it is listening.
+    door: Arc<std::sync::OnceLock<String>>,
+}
+
+/// Where a phone reaches the network listener. Worked out for each pairing code, because
+/// Tailscale can be turned on, off or set up while planloopd runs.
+#[derive(Clone, Debug, Default)]
+pub struct Reach {
+    /// The bound network listener, if there is one.
+    pub addr: Option<SocketAddr>,
+    /// `PLANLOOP_PUBLIC_URL`, which wins.
+    pub public_url: Option<String>,
+    pub tailscale: crate::tailscale::Tailscale,
+}
+
+impl Reach {
+    /// The address a pairing link points at, or why there's none. Never a loopback address,
+    /// which no other device can reach: a listener on loopback is reached through
+    /// `tailscale serve`, found with the Tailscale CLI.
+    pub async fn url(&self) -> Result<String, crate::tailscale::Problem> {
+        use crate::tailscale::Problem;
+        if let Some(u) = &self.public_url {
+            return Ok(u.clone());
+        }
+        let addr = self.addr.ok_or(Problem::NoListener)?;
+        if addr.ip().is_loopback() {
+            self.tailscale.url_for(addr.port()).await
+        } else {
+            Ok(crate::remote::Remote::base_url(addr))
+        }
+    }
+
+    /// The listener's port, for messages; 0 with none.
+    pub fn port(&self) -> u16 {
+        self.addr.map(|a| a.port()).unwrap_or(0)
+    }
+}
+
+/// `{url, link}` for a pairing code, or `{url: null, link: null, problem: {code, message}}`.
+fn pairing_fields(url: Result<String, crate::tailscale::Problem>, port: u16, code: &str) -> Value {
+    match url {
+        Ok(u) => json!({
+            "url": u,
+            "link": crate::remote::pair_link(&u, code),
+        }),
+        Err(p) => json!({
+            "url": null,
+            "link": null,
+            "problem": {"code": p.code(), "message": p.message(port)},
+        }),
+    }
 }
 
 /// `/v1/devices…`: list and remove paired devices and make pairing codes. On the socket for
@@ -403,8 +864,17 @@ fn device_router(state: DeviceState) -> Router {
     Router::new()
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/pairing", post(new_pairing_code))
+        .route("/v1/devices/pairing/tailscale", post(serve_with_tailscale))
+        .route("/v1/devices/this-mac", get(this_mac))
         .route("/v1/devices/{id}", axum::routing::delete(remove_device))
         .with_state(state)
+}
+
+/// `GET /v1/devices/this-mac`: where Kip on the Mac that runs planloopd signs coding agents
+/// in. That door listens on 127.0.0.1 only, so a phone can't reach it, even through a proxy in
+/// front of the network listener. Admin devices only, like every device route.
+async fn this_mac(State(s): State<DeviceState>) -> Api {
+    ok(json!({ "sign_in_url": s.door.get() }))
 }
 
 /// `POST /v1/pair`: a one-time pairing code for a new device's token. Needs no token itself.
@@ -439,15 +909,49 @@ async fn new_pairing_code(State(s): State<DeviceState>, body: Bytes) -> Api {
     let expires = jiff::Timestamp::from_second(code.expires as i64)
         .map(|t| t.to_string())
         .unwrap_or_default();
-    Ok((
-        StatusCode::CREATED,
+    let mut out = json!({ "code": code.code, "expires": expires });
+    let fields = pairing_fields(s.reach.url().await, s.reach.port(), &code.code);
+    if let (Some(o), Value::Object(f)) = (out.as_object_mut(), fields) {
+        o.extend(f);
+    }
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+/// `POST /v1/devices/pairing/tailscale`: has Tailscale serve the network listener's loopback
+/// port (`tailscale serve --bg <port>`), so phones on the tailnet can reach it. Only when
+/// Tailscale runs with HTTPS and serves nothing for this port yet; it never turns on Funnel.
+/// Answers `{url}`, or `409` with the `problem` that stands in the way.
+async fn serve_with_tailscale(State(s): State<DeviceState>, body: Bytes) -> Response {
+    if let Err(e) = parse_body(&body) {
+        return e.into_response();
+    }
+    use crate::tailscale::Problem;
+    let Some(addr) = s.reach.addr.filter(|a| a.ip().is_loopback()) else {
+        return problem_response(Problem::NoListener, s.reach.port());
+    };
+    if s.reach.public_url.is_some() {
+        return ApiError(
+            409,
+            "PLANLOOP_PUBLIC_URL already names the address devices use".into(),
+        )
+        .into_response();
+    }
+    match s.reach.tailscale.serve(addr.port()).await {
+        Ok(url) => Json(json!({ "url": url })).into_response(),
+        Err(p) => problem_response(p, addr.port()),
+    }
+}
+
+fn problem_response(p: crate::tailscale::Problem, port: u16) -> Response {
+    (
+        StatusCode::CONFLICT,
         Json(json!({
-            "code": code.code,
-            "expires": expires,
-            "url": s.url,
-            "link": s.url.as_deref().map(|u| crate::remote::pair_link(u, &code.code)),
+            "error": p.message(port),
+            "code": p.code(),
+            "problem": {"code": p.code(), "message": p.message(port)},
         })),
-    ))
+    )
+        .into_response()
 }
 
 async fn remove_device(State(s): State<DeviceState>, Path(id): Path<String>) -> Response {
@@ -497,6 +1001,8 @@ pub struct RemoteListener {
     pub listener: tokio::net::TcpListener,
     /// `PLANLOOP_PUBLIC_URL`, the address pairing links point at instead of the bound one.
     pub public_url: Option<String>,
+    /// The Tailscale CLI that finds the https address in front of a loopback listener.
+    pub tailscale: crate::tailscale::Tailscale,
 }
 
 /// Bind the socket and serve until `shutdown` resolves. Removes the socket on exit.
@@ -586,17 +1092,18 @@ pub async fn serve_with(
         });
     }
     let devices = Arc::new(Devices::new(&paths));
-    let url = remote.as_ref().and_then(|r| {
-        r.public_url.clone().or_else(|| {
-            r.listener
-                .local_addr()
-                .ok()
-                .map(crate::remote::Remote::base_url)
+    let reach = remote
+        .as_ref()
+        .map(|r| Reach {
+            addr: r.listener.local_addr().ok(),
+            public_url: r.public_url.clone(),
+            tailscale: r.tailscale.clone(),
         })
-    });
+        .unwrap_or_default();
     let dev_state = DeviceState {
         devices: devices.clone(),
-        url,
+        reach,
+        door: Arc::new(std::sync::OnceLock::new()),
     };
     let net = remote.map(|r| {
         let addr = r.listener.local_addr().ok();
@@ -608,12 +1115,40 @@ pub async fn serve_with(
         }
         let protected = router(engine.clone())
             .merge(device_router(dev_state.clone()))
+            .merge(connections_router())
+            .merge(crate::preview::router(engine.clone()))
             .layer(axum::middleware::from_fn_with_state(
                 devices.clone(),
                 crate::remote::require_device,
             ));
-        let app = pair_router(dev_state.clone()).merge(protected);
+        let app = pair_router(dev_state.clone())
+            .merge(crate::preview::share_router(engine.clone()))
+            .merge(protected);
         let stop = stop.clone();
+        // The sign-in door: the same admin token, on loopback only.
+        match std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| {
+            l.set_nonblocking(true)?;
+            tokio::net::TcpListener::from_std(l)
+        }) {
+            Ok(door) => {
+                if let Ok(addr) = door.local_addr() {
+                    let _ = dev_state.door.set(crate::remote::Remote::base_url(addr));
+                }
+                let doors = sign_in_routes(engine.clone()).layer(
+                    axum::middleware::from_fn_with_state(
+                        devices.clone(),
+                        crate::remote::require_admin_device,
+                    ),
+                );
+                let stop = stop.clone();
+                tokio::spawn(async move {
+                    let _ = axum::serve(door, doors)
+                        .with_graceful_shutdown(async move { stop.cancelled().await })
+                        .await;
+                });
+            }
+            Err(e) => eprintln!("planloopd: no sign-in door for Kip on this Mac: {e}"),
+        }
         tokio::spawn(async move {
             axum::serve(r.listener, app)
                 .with_graceful_shutdown(async move { stop.cancelled().await })
@@ -624,8 +1159,11 @@ pub async fn serve_with(
     let e2 = engine.clone();
     let e3 = engine.clone();
     let stop2 = stop.clone();
-    let socket_app = router(engine)
+    let socket_app = router(engine.clone())
         .merge(device_router(dev_state.clone()))
+        .merge(connections_router())
+        .merge(crate::preview::router(engine.clone()))
+        .merge(crate::preview::share_router(engine))
         .merge(pair_router(dev_state));
     let result = axum::serve(listener, socket_app)
         .with_graceful_shutdown(async move {
@@ -819,5 +1357,47 @@ mod bind_tests {
             t.join().unwrap();
         }
         assert!(names(d.path()).is_empty(), "{:?}", names(d.path()));
+    }
+}
+
+#[cfg(test)]
+mod connection_route_tests {
+    use super::connection_route;
+
+    #[test]
+    fn only_known_connection_routes_pass_and_some_are_for_the_mac() {
+        assert_eq!(connection_route("GET", "/v1/connections"), Some(false));
+        assert_eq!(
+            connection_route("POST", "/v1/connections/github/sign-in"),
+            Some(false)
+        );
+        assert_eq!(
+            connection_route(
+                "POST",
+                "/v1/connections/github/pulls/shipyard-media/kip/12/merge"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            connection_route("DELETE", "/v1/connections/github"),
+            Some(true)
+        );
+        assert_eq!(
+            connection_route("POST", "/v1/connections/github/clone"),
+            Some(true)
+        );
+        assert_eq!(
+            connection_route("GET", "/v1/connections/github/pulls/o/../12"),
+            None
+        );
+        assert_eq!(
+            connection_route("GET", "/v1/connections/github/pulls/o/r/x"),
+            None
+        );
+        assert_eq!(connection_route("POST", "/v1/connections/cloudflare"), None);
+        assert_eq!(
+            connection_route("PUT", "/v1/connections/github/pulls/o/r/1/merge"),
+            None
+        );
     }
 }

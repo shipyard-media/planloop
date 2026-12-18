@@ -154,6 +154,13 @@ impl Index {
                 }
                 "message" if title.is_none() && ev["role"] == "user" => {
                     title = ev["content"].as_str().map(|c| crate::util::one_line(c, 60));
+                    // Only photos or files: the first one's name.
+                    if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                        title = ev["attachments"][0]["name"]
+                            .as_str()
+                            .map(|n| crate::util::one_line(n, 60))
+                            .or(title);
+                    }
                 }
                 "run.end" => {
                     tx.execute(
@@ -206,6 +213,15 @@ impl Index {
             params![conv],
             |r| Ok(ConvRow { id: conv.to_string(), runs: r.get(0)?, title: r.get(1)?, last_run: r.get(2)?, updated: r.get(3)? }),
         )
+    }
+
+    /// Forget a deleted conversation.
+    pub fn delete_conv(&mut self, conv: &str) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM planloop_events WHERE conv=?1", params![conv])?;
+        tx.execute("DELETE FROM planloop_runs WHERE conv=?1", params![conv])?;
+        tx.execute("DELETE FROM planloop_traces WHERE conv=?1", params![conv])?;
+        tx.commit()
     }
 
     pub fn event_count(&self) -> rusqlite::Result<i64> {

@@ -23,6 +23,13 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// The longest a call that names its own `timeout_secs` may take.
 const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// The most time one call may also spend waiting on approvals, which does not count toward
+/// its `timeout_secs`. exeat gives a command two approval windows, at most 30 minutes.
+pub const APPROVAL_WAIT_CAP: Duration = Duration::from_secs(30 * 60);
+
+/// How long an `exeat.install` may run once it is allowed: exeat runs it for up to 600 s.
+pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(600 + 30);
+
 /// How long to wait for one call: `CALL_TIMEOUT`, or longer when the call names its own
 /// `timeout_secs` (a command run by `exeat.exec`), with a margin for the server to answer.
 pub fn call_timeout(args: &Value) -> Duration {
@@ -130,6 +137,13 @@ impl Session {
             }
             return Ok(v["result"].clone());
         }
+    }
+
+    /// `tools/call` with no time limit of its own: the caller keeps the clock. Used for an
+    /// `exeat` call, whose clock stops while a person decides on an approval.
+    pub async fn call_unbounded(&mut self, tool: &str, args: Value) -> Result<Value, String> {
+        self.request("tools/call", json!({"name": tool, "arguments": args}))
+            .await
     }
 
     /// `tools/call`. Returns the raw MCP result (`content`, `isError`, `structuredContent?`).

@@ -40,6 +40,7 @@ models:
     # frontier/claude: { via: exeat, provider: anthropic, model: "claude-sonnet-4-5" }
     # frontier/gpt:    { via: exeat, provider: openai,    model: "gpt-5" }
     # frontier/grok:   { via: exeat, provider: xai,       model: "grok-4" }
+    # frontier/gemini: { via: exeat, provider: gemini,    model: "<a Gemini model id from `planloop models`>" }
   fallback: []
 # Tools (optional). planloopd starts `trust: host` MCP servers itself, per run.
 # Memory writes always wait for you: `planloop approve tc_…` or `planloop deny tc_…`.
@@ -56,6 +57,7 @@ models:
 # Sandboxed work through exeat (socket ~/.exeat/exeat.sock or $EXEAT_SOCKET). No projects, no exeat.run tool.
 # exeat:
 #   projects: ["/Users/you/code/app"]
+#   default_agent: grok   # exeat.run's coding agent when the request names none (Grok Build)
 #   tools: { project: "/Users/you/code/app" }   # exeat.read/write/edit/glob/grep/exec/web_fetch, run by `exeat mcp`
 "#;
 

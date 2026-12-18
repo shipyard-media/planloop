@@ -221,10 +221,7 @@ pub async fn stream_chat(
     }
     out.tool_calls.retain(|c| !c.name.is_empty());
     if out.estimated {
-        let prompt_chars: usize = messages
-            .iter()
-            .map(|m| m["content"].as_str().map_or(0, str::len))
-            .sum();
+        let prompt_chars: usize = messages.iter().map(crate::attachments::text_len).sum();
         out.input_tokens = (prompt_chars / 4) as u64;
         out.output_tokens = (out.content.len() / 4) as u64;
     }
@@ -325,7 +322,7 @@ fn apply_chunk(
 /// The exact placeholder exeat expects for each provider. Not a key: exeat swaps in the real
 /// one, and refuses anything else with `403 bad_credential`.
 pub fn egress_headers(provider: &str) -> Vec<(&'static str, String)> {
-    let mut h = vec![("x-exeat-client", "planloopd".to_string())];
+    let mut h = vec![("x-exeat-client", crate::exeat::CLIENT.to_string())];
     match provider {
         "anthropic" => {
             h.push(("x-api-key", "exeat-egress-anthropic-placeholder".into()));
@@ -338,6 +335,10 @@ pub fn egress_headers(provider: &str) -> Vec<(&'static str, String)> {
         "xai" => h.push((
             "Authorization",
             "Bearer exeat-egress-xai-placeholder".into(),
+        )),
+        "gemini" => h.push((
+            "Authorization",
+            "Bearer exeat-egress-gemini-placeholder".into(),
         )),
         _ => {}
     }
@@ -399,6 +400,16 @@ pub fn to_anthropic(model: &str, messages: &[Value], tools: &[Value]) -> Value {
         let text = m["content"].as_str().unwrap_or("");
         match m["role"].as_str() {
             Some("system") => system.push(text.to_string()),
+            // A message with pictures: OpenAI-style parts to Anthropic blocks.
+            Some("user") if m["content"].is_array() => push(
+                "user",
+                m["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(anthropic_part)
+                    .collect(),
+            ),
             Some("user") => push(
                 "user",
                 if text.is_empty() {
@@ -446,6 +457,25 @@ pub fn to_anthropic(model: &str, messages: &[Value], tools: &[Value]) -> Value {
             .collect::<Vec<_>>());
     }
     body
+}
+
+/// One OpenAI-style content part as an Anthropic block: text, or a `data:` URL picture.
+fn anthropic_part(p: &Value) -> Option<Value> {
+    match p["type"].as_str()? {
+        "text" => {
+            let t = p["text"].as_str()?;
+            (!t.is_empty()).then(|| json!({"type": "text", "text": t}))
+        }
+        "image_url" => {
+            let url = p["image_url"]["url"].as_str()?;
+            let (head, data) = url.strip_prefix("data:")?.split_once(',')?;
+            let media = head.strip_suffix(";base64")?;
+            Some(
+                json!({"type": "image", "source": {"type": "base64", "media_type": media, "data": data}}),
+            )
+        }
+        _ => None,
+    }
 }
 
 const ANTHROPIC_MAX_TOKENS: u64 = 4096;
@@ -636,10 +666,7 @@ async fn stream_egress(
     }
     out.tool_calls.retain(|c| !c.name.is_empty());
     if out.estimated {
-        let prompt_chars: usize = messages
-            .iter()
-            .map(|m| m["content"].as_str().map_or(0, str::len))
-            .sum();
+        let prompt_chars: usize = messages.iter().map(crate::attachments::text_len).sum();
         out.input_tokens = (prompt_chars / 4) as u64;
         out.output_tokens = (out.content.len() / 4) as u64;
     }
@@ -699,6 +726,22 @@ mod tests {
         assert_eq!(b["tools"][0]["input_schema"], json!({"type":"object"}));
         assert_eq!(b["stream"], true);
         assert!(b["max_tokens"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn anthropic_adapter_turns_pictures_into_image_blocks() {
+        let msgs = vec![json!({"role": "user", "content": [
+            {"type": "text", "text": "What is this?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        ]})];
+        let b = to_anthropic("claude-x", &msgs, &[]);
+        assert_eq!(
+            b["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "What is this?"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+            ])
+        );
     }
 
     #[test]

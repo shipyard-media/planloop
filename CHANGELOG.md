@@ -10,6 +10,121 @@ added when it is tagged.
 
 ### Added
 
+- Daily usage limit for the apps. `GET /v1/usage` shows today's model tokens against the
+  daily limit, when it resets, and an estimated cost for Anthropic models;
+  `PUT /v1/usage/limit` changes the limit and `POST /v1/usage/raise` adds tokens for today,
+  through exeat with no restart. Every app hears `usage` on the event stream. A run stopped
+  by the limit carries `limit` on its record so an app can offer Raise for Today, and the Kip
+  user guide explains it. Capability `usage_limit`.
+- GitHub connection for the apps. `/v1/connections` and everything under it pass straight
+  through to exeat's host-only connection routes (GitHub sign-in, repositories, a pull
+  request's status and checks, merge), for the socket and every paired device. Disconnecting
+  GitHub and cloning a repository are for admin devices only (403 `{"code":"not_admin"}`
+  otherwise). Paths are checked before they reach exeat, and secrets are redacted from errors.
+
+- A conversation's history (`GET /v1/conversations/{id}/messages`) keeps what waited for the
+  person after it is answered: the agent's questions and the answers, approvals with what was
+  decided, and the agent's mid-run notes, in order, so every paired app shows the same record.
+- Photos and files with a message, for Kip's attach button. `POST
+  /v1/conversations/{id}/attachments?name=…` keeps an upload (pictures known by their bytes, up
+  to 20 MB; other files up to 50 MB; private keys and password files refused with
+  `secret_file`), and `POST …/messages` sends it with `"attachments": ["att_…"]`, with or
+  without text. Each attachment is copied into the project folder the agent's tools work in,
+  at `.kip/uploads/<name>`, through `openat` with `O_NOFOLLOW` so a link in the project can't
+  redirect the write, with a `.gitignore` that keeps the folder out of git; text files are
+  copied with secrets redacted. The model gets a line per attachment and the text of small text
+  files. Pictures go to it as image input when the alias takes pictures (new `vision` key, else
+  guessed from the provider and model name); the newest four per request, up to 5 MB each. A
+  model that can't see is told so in words it can pass on, and a model that refuses a request
+  with pictures gets it once more without them. History messages list their attachments, and
+  `GET …/attachments/{att}` returns the bytes for the apps. Health lists `attachments`.
+
+- Videos and files from the agent. Uploads can be videos (MP4, QuickTime, WebM, known by their
+  bytes, up to 100 MB, `kind: "video"`). A new `user.send_file {path, caption?}` tool, offered
+  when a project folder is set (in the `notify` set), lets the agent send the person a file from
+  the project folder, such as a screenshot it took: the file is read with `openat` and
+  `O_NOFOLLOW` at every step so a link can't reach outside, goes through the upload limits and
+  key refusal, and is recorded as a `file` trace event, sent on `/v1/events` as `{"type":"file",
+  conv, run, tc, content, attachments}`, and listed in history as an assistant message with
+  `attachments`. The `web` set names `exeat.web_screenshot` for an exeat that offers it.
+- Previews of what the agent makes. Two tools, `user.show` and `preview.check`, come with the
+  `files` toolset whenever a project folder is set. `user.show` puts a file from the project in
+  front of the user as a card (a `preview` trace event and SSE event, and `previews` in
+  `GET /v1/conversations/{id}/messages`); `preview.check` has the Mac app open a page in a
+  hidden browser and report whether it loaded, what errors it showed, and a picture of it.
+  Paired devices read project files with `GET /v1/files/{path}` (read-only, Range supported).
+  Hidden files, files named like keys or credentials, symbolic links and `..` are refused, and
+  every path is opened one part at a time without following links. An admin device can make a
+  24-hour link to a page's folder (`POST /v1/shares`, `GET /v1/shares`,
+  `DELETE /v1/shares/{id}`), which other devices on the private network open at `/s/{token}/`
+  with no device token; pages there run in a sandboxed origin and text files holding secrets
+  are refused. The Mac app takes page checks with `GET /v1/renders/next` and answers them with
+  `POST /v1/renders/{id}` and `/v1/renders/{id}/image` (admin devices only).
+
+- Pairing links never point at `127.0.0.1` any more, which no phone can reach. With the
+  listener on loopback and no `PLANLOOP_PUBLIC_URL`, planloopd asks the Tailscale CLI which https
+  address `tailscale serve` answers for that port and links to it (never through Funnel). When
+  there's none, `POST /v1/devices/pairing` says why in `problem.code` (Tailscale missing, off,
+  HTTPS certificates off, or not serving this port) instead of handing out an unusable link, and
+  `POST /v1/devices/pairing/tailscale` lets the Mac app set up `tailscale serve` for the port.
+  `planloopd --pair` finds the address the same way.
+
+- Sites the person allows. `POST /v1/approvals/ap_…/approve` takes `{"always":true}`, which
+  exeat keeps as Always Allow for a site its policy doesn't list. `GET /v1/sites` and
+  `DELETE /v1/sites/{site}` show and remove those sites, so the apps can list them in Settings.
+- The agent's instructions now ask it to say in plain words when something can't be done (for
+  example "I couldn't open linkedin.com") and never mention the sandbox, proxy, policy, the
+  pieces it is built from, tool names or error codes.
+- When the person answers Don't Allow on an "open this site?" card, or nobody answers in time,
+  the tool call's result says so ("You chose not to let me open example.org, so I skipped it."),
+  so the agent says what happened rather than guess why the site was refused. `web_screenshot`
+  calls now forward their site cards the way `exec` and `web_fetch` do.
+- Rename, reorder and delete conversations. `PATCH /v1/conversations/{id}` names one (`null`
+  clears the name), `PUT /v1/conversations/order` keeps the list in the person's own order across
+  restarts (new conversations go on top), and `DELETE /v1/conversations/{id}` stops its running
+  work, then removes its trace, plan files, page pictures and index rows. Each sends a
+  `conversation` or `conversations` event so other devices update.
+- Smarter names: after a conversation's first reply, the model that answered suggests a 2 to 5
+  word name in one small extra call. The person's own name always wins; the first message is
+  still the name if the call fails. `conversations: {auto_title: false}` in `config.yaml` turns
+  it off.
+
+- A model per conversation, and an app-wide default any paired device can change.
+  `PUT /v1/conversations/{id}/model` sets the model one conversation uses from its next message
+  (kept in `sessions/<conv>/model.json`); `PUT /v1/models/default` sets the default for the rest
+  (kept in `settings.json`, so `config.yaml` is never rewritten). A message that names its own
+  `alias` still wins. `GET /v1/models` gives each model a `name` people know ("Claude Opus 4.5")
+  and the `default` in effect; `/v1/conversations` rows carry their `alias`. Both changes go out
+  on `/v1/events`, and `/v1/health` lists the `model_choice` capability.
+- Kip runs get Kip's user guide (`kip__guide`, from `crates/planloopd/src/kip_guide.md`) and a
+  Switch button (`kip__switch_model`): asked how Kip works, the agent looks it up; asked to use
+  another model, it sends a `model.offer` event and Kip shows Switch, which changes nothing until
+  the person taps it. The prompt lists the models the conversation can use and which one is
+  answering.
+
+- Signing coding agents in from Kip on the Mac: `/v1/coding-agents/{id}/sign-in` saves an API
+  key or token, or starts the xAI account sign-in for Grok Build. Only the socket and a
+  loopback-only door for the Mac's admin device serve it; the network listener refuses it for
+  every device, so a key never crosses the network. `GET /v1/devices/this-mac` gives the door.
+
+- `GET /v1/coding-agents` lists the coding agents the Mac can run, by the names people know
+  (Grok Build first), whether each is downloaded and signed in, and which is the default.
+  `POST /v1/coding-agents`, `POST /v1/coding-agents/{id}/update` and
+  `DELETE /v1/coding-agents/{id}` add, update and remove one through exeat; on the network only
+  an admin device may. Add-ons installed in exeat, such as OpenCode, can be named in
+  `exeat.run`.
+
+- `exeat.run`'s `agent` is optional, and Grok Build runs a coding task when the request names no
+  agent. `exeat.default_agent` in `config.yaml` picks another. When exeat's `GET /v1/setup` shows
+  the default isn't set up or signed in, the first agent that is runs instead, and the result
+  says which one ran and why (`agent` and `agent_note` on `tool.result` and on the running
+  `tool` event, with `agent_name` such as "Grok Build" for the apps). With none ready, no run
+  starts.
+
+- `exeat.run` offers `agy`, Google's Antigravity CLI for Gemini models, next to claude, codex,
+  grok and ollama. It needs an exeat with `policies/agy.yaml`.
+- `via: exeat` aliases can use `provider: gemini` for Google's Gemini models, through exeat's
+  Gemini egress. planloopd sends the `exeat-egress-gemini-placeholder` stand-in; exeat holds the key.
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
   long-lived secret and one device can be removed without re-pairing the others. `planloopd
@@ -51,6 +166,15 @@ added when it is tagged.
   empty list, a bad status, multi-line text, two items in progress, …) is refused with a tool
   error and changes nothing. It is offered only to runs that have other tools, and is in the new
   built-in tool set `plan`.
+- The apps can show a conversation's plan as a live checklist. Every write to the plan file,
+  and the end of a run, sends a `plan` event on `GET /v1/events`
+  (`{conv, run, plan: {title, steps: [{id, text, state: done|active|pending}], done, total}}`),
+  the checklist for the latest request with step tags such as `(read)` taken off, and
+  `GET /v1/conversations/{id}/messages` carries the same `plan`. A run started by Kip is told
+  that the person sees the checklist, so it no longer talks about "the plan" or its steps and
+  asks the person directly when a step needs them. Its prompts and tool results give the steps
+  without numbers, and its final reply is told to answer the person instead of going through the
+  steps in order as a numbered list.
 
 ### Changed
 
@@ -71,6 +195,12 @@ added when it is tagged.
 
 ### Fixed
 
+- A command run through the `exeat` tools no longer runs out of time while it waits on your
+  approval. Its own time (120 seconds unless the call says otherwise) stops while an approval
+  of that call is open, as exeat's does, so the command gets its full time once you answer.
+- An exeat approval you answer through Planloop is no longer reported as expired when its
+  command ends. If exeat sends no event for your answer, Planloop closes the approval with it.
+  Waiting on approvals may take up to 30 minutes per call in all.
 - An exeat approval that was still waiting when its tool call or `exeat.run` ended stayed on
   the apps' screens until exeat expired it. planloopd now sends it on `/v1/events` as
   `expired` and leaves it out of `GET /v1/approvals`; exeat is not told, since only a person
@@ -326,7 +456,6 @@ The first release: three crates (`planloop-contract`, `planloopd`, `planloop`) a
   marker in the plan file. `planloop-contract` exposes it as `PlanStep.evidence`. It is a body
   comment, so the plan schema and `cases.json` are unchanged. `tools.plan_steps` in
   `config.schema.json` is unchanged and still on by default.
-
 
 ### Changed
 

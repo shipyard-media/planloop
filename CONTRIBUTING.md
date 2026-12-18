@@ -19,6 +19,7 @@ Rust 1.89 or newer (`rusqlite` 0.41 needs it). `cargo deny check` checks advisor
 - **Files on disk are the source of truth.** Markdown is written atomically (temp file, then rename). IDs use the prefixes `conv_`, `run_` and `tc_`.
 - **Schemas are a contract.** `contract/schemas` use ids `urn:planloop:schema:1:*`. `common` and `plan` are copied verbatim into Musterbook, so change them together with it.
 - **Config can only make tool policy stricter.** Memory write and append stay at `ask` or `deny`.
+- **Kip's guide stays current.** `crates/planloopd/src/kip_guide.md` is what Kip's agent reads when someone asks how Kip works. A change to what people see or do in Kip (here or in shipyard-media/kip) updates it in plain words, with no building-block names; `kips_guide_names_no_building_blocks` checks that.
 - Keep a change small enough to read, with a test. Commit as yourself and do not add `Co-authored-by` trailers for tools.
 
 ## Reporting a vulnerability
