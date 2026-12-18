@@ -4411,7 +4411,55 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
             _ => {}
         }
     }
-    rows
+    drop_resent_requests(events, rows)
+}
+
+/// A request the daily usage limit stopped before anything was done, and that the person then
+/// sent again as it was (Raise and Continue in Kip), shows once: the resend takes its place.
+/// A stopped run that got further than the request (a reply, a tool call, a question) keeps it.
+fn drop_resent_requests(events: &[Value], rows: Vec<Value>) -> Vec<Value> {
+    let capped: HashSet<&str> = events
+        .iter()
+        .filter(|e| {
+            e["type"] == "message"
+                && e["role"] == "system"
+                && e["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.starts_with("egress_cap_exceeded"))
+        })
+        .filter_map(|e| e["run"].as_str())
+        .collect();
+    if capped.is_empty() {
+        return rows;
+    }
+    let mut drop = vec![false; rows.len()];
+    for (i, r) in rows.iter().enumerate() {
+        let Some(run) = r["run"].as_str() else {
+            continue;
+        };
+        if !capped.contains(run) || r["role"] != "user" || r.get("kind").is_some() {
+            continue;
+        }
+        // Nothing else in the history came from that run.
+        if rows
+            .iter()
+            .enumerate()
+            .any(|(j, o)| j != i && o["run"].as_str() == Some(run))
+        {
+            continue;
+        }
+        drop[i] = rows[i + 1..].iter().any(|later| {
+            later["role"] == "user"
+                && later.get("kind").is_none()
+                && later["run"].as_str().is_some_and(|x| x != run)
+                && later["content"] == r["content"]
+                && later["attachments"] == r["attachments"]
+        });
+    }
+    rows.into_iter()
+        .zip(drop)
+        .filter_map(|(r, d)| (!d).then_some(r))
+        .collect()
 }
 
 #[cfg(test)]
@@ -4632,5 +4680,67 @@ mod work_tests {
         assert_eq!(w[1]["ok"], json!(false));
         assert_eq!(w[1]["target"], json!("example.com"));
         assert!(w[2].get("ok").is_none(), "still going");
+    }
+}
+
+#[cfg(test)]
+mod resend_tests {
+    use super::*;
+
+    fn user(seq: u64, run: &str, text: &str) -> Value {
+        json!({"type": "message", "seq": seq, "run": run, "role": "user", "content": text})
+    }
+
+    fn capped(seq: u64, run: &str) -> Value {
+        json!({"type": "message", "seq": seq, "run": run, "role": "system",
+               "content": "Model error: limit", "reason": "egress_cap_exceeded:daily_tokens"})
+    }
+
+    fn reply(seq: u64, run: &str, text: &str) -> Value {
+        json!({"type": "message", "seq": seq, "run": run, "role": "assistant", "content": text})
+    }
+
+    #[test]
+    fn a_request_sent_again_after_the_limit_shows_once() {
+        let trace = vec![
+            user(1, "run_a", "plan my surf"),
+            capped(2, "run_a"),
+            user(3, "run_b", "plan my surf"),
+            reply(4, "run_b", "Goldenwest at 7"),
+        ];
+        let rows = transcript(&trace);
+        let runs: Vec<&str> = rows.iter().map(|r| r["run"].as_str().unwrap()).collect();
+        assert_eq!(runs, ["run_b", "run_b"], "{rows:?}");
+    }
+
+    #[test]
+    fn a_stopped_request_stays_when_it_was_not_sent_again_or_got_further() {
+        // Not sent again: it stays, so the person sees what the limit stopped.
+        let alone = vec![user(1, "run_a", "plan my surf"), capped(2, "run_a")];
+        assert_eq!(transcript(&alone).len(), 1);
+        // Sent again with other words: both stay.
+        let other = vec![
+            user(1, "run_a", "plan my surf"),
+            capped(2, "run_a"),
+            user(3, "run_b", "plan my surf at noon"),
+        ];
+        assert_eq!(transcript(&other).len(), 2);
+        // The stopped run had already replied: its request stays with its reply.
+        let further = vec![
+            user(1, "run_a", "plan my surf"),
+            reply(2, "run_a", "Looking"),
+            capped(3, "run_a"),
+            user(4, "run_b", "plan my surf"),
+        ];
+        assert_eq!(transcript(&further).len(), 3);
+        // A run that stopped for another reason is not touched.
+        let mut error = capped(2, "run_a");
+        error["reason"] = json!("unproven_steps");
+        let other_stop = vec![
+            user(1, "run_a", "plan my surf"),
+            error,
+            user(3, "run_b", "plan my surf"),
+        ];
+        assert_eq!(transcript(&other_stop).len(), 2);
     }
 }
