@@ -10,6 +10,9 @@ added when it is tagged.
 
 ### Added
 
+- A conversation's history (`GET /v1/conversations/{id}/messages`) keeps what waited for the
+  person after it is answered: the agent's questions and the answers, approvals with what was
+  decided, and the agent's mid-run notes, in order, so every paired app shows the same record.
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
   long-lived secret and one device can be removed without re-pairing the others. `planloopd

@@ -352,6 +352,36 @@ async fn tools_run_in_the_loop_with_approvals_and_memory_events() {
         of_type(&evs, "approval.requested")[0]["approval"],
         calls[1]["tc"]
     );
+    // Both decisions stay in the conversation's history, after the card is gone.
+    let c = d.client();
+    let cv = r.conv.clone();
+    let history = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let decided: Vec<(&str, &str, &str)> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["kind"] == "approval")
+        .map(|m| {
+            (
+                m["state"].as_str().unwrap(),
+                m["label"].as_str().unwrap(),
+                m["role"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        decided,
+        [
+            ("approved", "musterbook.memory.write: Surf", "user"),
+            ("denied", "musterbook.memory.append: memory/surf.md", "user"),
+        ],
+        "{history}"
+    );
+
     let writes = of_type(&evs, "memory.write");
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0]["mem"], "mem_01JF8Q2K7Z3N4P5Q6R7S8T9V0W");
@@ -5494,6 +5524,41 @@ async fn the_model_asks_the_user_and_sends_a_message() {
         of_type(&evs, "notify")[0]["message"],
         "Checking the tide now."
     );
+    // The question and the answer stay in the conversation, in order, after the card is gone.
+    let c = d.client();
+    let cv = r.conv.clone();
+    let history = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let rows: Vec<(String, String, String)> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["role"].as_str().unwrap().to_string(),
+                m["kind"].as_str().unwrap_or("message").to_string(),
+                m["content"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let row = |role: &str, kind: &str, content: &str| (role.into(), kind.into(), content.into());
+    assert_eq!(
+        rows,
+        [
+            row("user", "message", "plan my surf"),
+            row("assistant", "question", "Which beach?"),
+            row("user", "answer", "Goldenwest"),
+            row("assistant", "note", "Checking the tide now."),
+            row("assistant", "message", "Goldenwest it is."),
+        ],
+        "{history}"
+    );
+    let answer = &history["messages"][2];
+    assert_eq!(answer["state"], "answered");
+    assert_eq!(answer["id"], history["messages"][1]["id"]);
     {
         let seen = seen.lock().unwrap();
         assert!(
@@ -5526,6 +5591,21 @@ async fn an_unanswered_question_expires_and_the_model_is_told() {
     );
     let evs = trace(&root, &r.conv);
     assert_eq!(of_type(&evs, "question.answered")[0]["state"], "expired");
+    let c = d.client();
+    let cv = r.conv.clone();
+    let history = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let answer = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["kind"] == "answer")
+        .expect("the unanswered question is still in the history");
+    assert_eq!(answer["state"], "expired");
+    assert_eq!(answer["content"], "");
     d.stop().await;
 }
 

@@ -629,21 +629,12 @@ impl Engine {
 
     /// `GET /v1/conversations/{id}/messages`: what the person and the agent said, oldest
     /// first, read from the trace (the log of record), plus the running run, if any. Tool
-    /// calls, plans and system notes stay in the trace.
+    /// calls, plans and system notes stay in the trace. See [`transcript`] for the rows.
     pub fn conversation_messages(&self, conv: &str) -> Result<Value, ApiError> {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
         }
-        let messages: Vec<Value> = read_trace(&self.paths, conv)
-            .into_iter()
-            .filter(|e| e["type"] == "message" && (e["role"] == "user" || e["role"] == "assistant"))
-            .map(|e| {
-                json!({
-                    "seq": e["seq"], "ts": e["ts"], "run": e["run"],
-                    "role": e["role"], "content": e["content"],
-                })
-            })
-            .collect();
+        let messages = transcript(&read_trace(&self.paths, conv));
         let mut out = json!({"id": conv, "messages": messages});
         let active = lock(&self.active).get(conv).cloned();
         if let Some(active) = active {
@@ -3049,6 +3040,74 @@ fn is_tools_sandbox(
             && s.agent.as_deref() == Some(profile)
             && s.project.as_deref().map(same_path).as_deref() == Some(project)
     })
+}
+
+/// The rows of `GET /v1/conversations/{id}/messages`, oldest first: every user and assistant
+/// message, and the questions and approvals the person answered, so the apps keep them in the
+/// conversation after the card is gone. Every row has `seq, ts, run, role, content`; rows
+/// that are not plain messages add `kind`, and all but notes add `id` (the question's tc_ or
+/// the approval's id):
+///
+/// - `kind: "note"`, role assistant: a note the agent sent mid-run (`user.notify`).
+/// - `kind: "question"`, role assistant: the agent's question (`content`), once asked.
+/// - `kind: "answer"`, role user: what the person said (`content`), with `state` answered,
+///   declined or expired (no answer; `content` is empty then).
+/// - `kind: "approval"`, role user: an approval once decided, with `state` approved, denied
+///   or expired, and the `tool` and `label` it was asked with (`content` is empty).
+pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
+    let mut asked: HashMap<String, (Value, Value)> = HashMap::new();
+    let mut rows = Vec::new();
+    for e in events {
+        let row = |role: &str, content: &Value| json!({"seq": e["seq"], "ts": e["ts"], "run": e["run"], "role": role, "content": content});
+        match e["type"].as_str() {
+            Some("message") if e["role"] == "user" || e["role"] == "assistant" => {
+                rows.push(row(e["role"].as_str().unwrap_or("user"), &e["content"]));
+            }
+            Some("notify") => {
+                let mut r = row("assistant", &e["message"]);
+                r["kind"] = json!("note");
+                rows.push(r);
+            }
+            Some("question.asked") => {
+                let mut r = row("assistant", &e["question"]);
+                r["kind"] = json!("question");
+                r["id"] = e["tc"].clone();
+                rows.push(r);
+            }
+            Some("question.answered") => {
+                let content = if e["state"] == "answered" {
+                    e["answer"].clone()
+                } else {
+                    json!("")
+                };
+                let mut r = row("user", &content);
+                r["kind"] = json!("answer");
+                r["id"] = e["tc"].clone();
+                r["state"] = e["state"].clone();
+                rows.push(r);
+            }
+            Some("approval.requested") => {
+                if let Some(id) = e["approval"].as_str() {
+                    asked.insert(id.to_string(), (e["tool"].clone(), e["label"].clone()));
+                }
+            }
+            Some("approval.resolved") => {
+                let Some(id) = e["approval"].as_str() else {
+                    continue;
+                };
+                let (tool, label) = asked.remove(id).unwrap_or((Value::Null, Value::Null));
+                let mut r = row("user", &json!(""));
+                r["kind"] = json!("approval");
+                r["id"] = json!(id);
+                r["state"] = e["state"].clone();
+                r["tool"] = tool;
+                r["label"] = label;
+                rows.push(r);
+            }
+            _ => {}
+        }
+    }
+    rows
 }
 
 #[cfg(test)]
