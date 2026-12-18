@@ -18,7 +18,7 @@ The rule for this design is the same one used for tools: **copy what working har
 | **planloop** | The core: the agent loop, sessions, context, model choice, talking to the person |
 | **exeat** | The hands and the keys: sandboxed tools (`exeat mcp`), model calls with keys kept out of the agent, approvals, audit |
 | **Musterbook** | What the agent remembers and knows how to do: memory and skills, over MCP |
-| **cronloop** | The clock: wakes the agent on a schedule, a ping or a file change |
+| **cronloop** | The clock: wakes the agent on a schedule, a ping or a file change. December 18: the schedule part is built into planloopd (`schedule.rs`: reminders and scheduled tasks); pings and file changes are not |
 | UI and channels (later) | The face: menu-bar app, messages |
 
 planloop never holds a key, never approves anything and never runs risky code on the host. That doesn't change.

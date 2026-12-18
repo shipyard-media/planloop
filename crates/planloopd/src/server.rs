@@ -289,6 +289,12 @@ async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, bo
         _ => return Err(ApiError(400, "`client` must be a string".into())),
     };
     let voice = crate::voice::Voice::from_client(client);
+    // The app's time zone (IANA), for reminders the run sets.
+    match &v["time_zone"] {
+        Value::Null => {}
+        Value::String(tz) => e.note_time_zone(&conv, tz),
+        _ => return Err(ApiError(400, "`time_zone` must be a string".into())),
+    }
     Ok((
         StatusCode::ACCEPTED,
         Json(
@@ -541,6 +547,25 @@ async fn remove_install(State(e): State<Arc<Engine>>, Path(kind): Path<String>) 
     ok(e.remove_install(&kind).await?)
 }
 
+/// `GET /v1/schedule[?conv=…][&finished=1]`: the reminders and scheduled tasks waiting (and
+/// with `finished`, those that went off or were cancelled this week), soonest first.
+async fn schedule(State(e): State<Arc<Engine>>, RawQuery(raw): RawQuery) -> Api {
+    let q = query(raw);
+    let finished = q.get("finished").is_some_and(|v| v == "1" || v == "true");
+    let items: Vec<Value> = e
+        .schedule
+        .list(q.get("conv").map(String::as_str), finished)
+        .iter()
+        .map(|i| i.view())
+        .collect();
+    ok(json!({ "items": items }))
+}
+
+/// `DELETE /v1/schedule/{id}`: cancels one that is still waiting.
+async fn cancel_scheduled(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.cancel_scheduled(&id)?)
+}
+
 async fn deny(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
     ok(e.decide_approval(&id, false).await?)
 }
@@ -701,6 +726,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/sites/{site}", axum::routing::delete(remove_site))
         .route("/v1/installs", get(installs))
         .route("/v1/installs/{kind}", axum::routing::delete(remove_install))
+        .route("/v1/schedule", get(schedule))
+        .route("/v1/schedule/{id}", axum::routing::delete(cancel_scheduled))
         .route("/v1/memory/search", get(memory_search))
         .route("/v1/runs/{id}", get(get_run))
         .route("/v1/runs/{id}/cancel", post(cancel_run))
@@ -1072,6 +1099,8 @@ pub async fn serve_with(
         std::fs::remove_file(&sock).map_err(|e| format!("remove stale {}: {e}", sock.display()))?;
     }
     let engine = Engine::open(paths.clone())?;
+    // The clock that fires reminders and scheduled tasks.
+    tokio::spawn(engine.clone().run_clock());
     // Create the socket 0600 from the start, so there is no window where it is open to other
     // users. The chmod below stays as belt-and-braces. See `bind_0600`: neither platform's way
     // disturbs files other threads create.

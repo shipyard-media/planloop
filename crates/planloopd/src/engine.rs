@@ -51,6 +51,7 @@ pub const CAPABILITIES: &[&str] = &[
     "attachments",
     "previews",
     "work",
+    "schedule",
 ];
 const MAX_MESSAGE: usize = 64 * 1024;
 /// What `active` holds for a conversation while it is being deleted, so no run starts in it.
@@ -248,6 +249,10 @@ pub struct Engine {
     pub shutdown: CancellationToken,
     /// What the agent made: files for the apps, share links, and checks by Kip on the Mac.
     pub previews: crate::preview::Previews,
+    /// Reminders and scheduled tasks, and the clock that fires them (`crate::schedule`).
+    pub schedule: crate::schedule::Schedule,
+    /// Each conversation's time zone (IANA), as its app last said with a message.
+    zones: Mutex<HashMap<String, String>>,
 }
 
 /// A sign-in method's id, such as `xai` or `grok-account`.
@@ -309,8 +314,11 @@ impl Engine {
         }
         let (bus, _) = broadcast::channel(1024);
         let previews = crate::preview::Previews::new(paths.home.join("previews"));
+        let schedule = crate::schedule::Schedule::open(paths.home.join("schedule.json"));
         Ok(Arc::new(Self {
             previews,
+            schedule,
+            zones: Mutex::new(HashMap::new()),
             paths,
             index: Mutex::new(index),
             bus,
@@ -1250,6 +1258,10 @@ impl Engine {
             eprintln!("planloopd: index {conv}: {e}");
         }
         lock(&self.runs).retain(|_, r| r.conv != conv);
+        lock(&self.zones).remove(conv);
+        for item in self.schedule.cancel_conv(conv) {
+            self.emit_schedule("cancelled", &item, "");
+        }
         let saved = conversations::read_order(&self.paths);
         if saved.iter().any(|id| id == conv) {
             let kept: Vec<String> = saved.into_iter().filter(|id| id != conv).collect();
@@ -1418,6 +1430,326 @@ impl Engine {
         }
     }
 
+    // ---------- reminders and scheduled tasks (`crate::schedule`) ----------
+
+    /// `DELETE /v1/schedule/{id}`.
+    pub fn cancel_scheduled(&self, id: &str) -> Result<Value, ApiError> {
+        if !id.starts_with("sch_") || id.len() > 40 {
+            return Err(ApiError::new(404, format!("unknown reminder {id}")));
+        }
+        match self.schedule.cancel(id) {
+            Some(item) => {
+                self.emit_schedule("cancelled", &item, "");
+                Ok(json!({"item": item.view()}))
+            }
+            None => match self.schedule.get(id) {
+                Some(item) => Ok(json!({"item": item.view()})),
+                None => Err(ApiError::new(404, format!("unknown reminder {id}"))),
+            },
+        }
+    }
+
+    /// The time zone an app says the person is in, kept for the conversation's runs.
+    pub fn note_time_zone(&self, conv: &str, tz: &str) {
+        if crate::schedule::zone(tz).is_some() {
+            lock(&self.zones).insert(conv.to_string(), tz.trim().to_string());
+        }
+    }
+
+    /// The conversation's time zone: what its app last said, else this Mac's own.
+    pub fn time_zone_for(&self, conv: &str) -> String {
+        lock(&self.zones)
+            .get(conv)
+            .cloned()
+            .unwrap_or_else(crate::schedule::system_zone_name)
+    }
+
+    fn emit_schedule(&self, change: &str, item: &crate::schedule::Item, run: &str) {
+        self.emit(
+            &item.conv,
+            run,
+            json!({"type": "schedule", "change": change, "conv": item.conv, "run": run, "item": item.view()}),
+        );
+    }
+
+    /// `schedule.add`, `schedule.list`, `schedule.cancel`: (ok, summary, text for the model).
+    fn schedule_tool(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        tool: &str,
+        args: &Value,
+    ) -> (bool, String, String) {
+        use crate::schedule::{parse_request, when_words, SCHEDULE_ADD, SCHEDULE_CANCEL};
+        let tz_name = self.time_zone_for(conv);
+        let tz = crate::schedule::zone(&tz_name).unwrap_or_else(jiff::tz::TimeZone::system);
+        let now = jiff::Zoned::now().with_time_zone(tz);
+        let clock = format!("It is {} now ({tz_name}).", when_words(&now, &now));
+        if tool == SCHEDULE_ADD {
+            let req = match parse_request(args, &now) {
+                Ok(r) => r,
+                Err(e) => return (false, e.clone(), format!("Error: {e} {clock}")),
+            };
+            let client = lock(&self.runs).get(run).and_then(|r| r.voice.client());
+            let item = match self.schedule.add(conv, req, &tz_name, client) {
+                Ok(i) => i,
+                Err(e) => return (false, e.clone(), format!("Error: {e}")),
+            };
+            let view = item.view();
+            let _ = self.append(
+                conv,
+                run,
+                "schedule.added",
+                json!({"tc": tc, "id": item.id, "item": view}),
+            );
+            self.emit_schedule("added", &item, run);
+            let when = view["repeats"]
+                .as_str()
+                .or(view["when"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let what = match item.kind {
+                crate::schedule::Kind::Reminder => "Reminder set",
+                crate::schedule::Kind::Task => "Task scheduled",
+            };
+            let first = view["when"].as_str().unwrap_or("").to_lowercase();
+            let text = if item.repeat.is_some() {
+                format!("{what}: {when}, first {first} (id {}). {clock} The user sees a card for it with a Cancel button, and gets a notification on their iPhone and Mac when it goes off. Tell them when in one short sentence.", item.id)
+            } else {
+                format!("{what} for {first} (id {}). {clock} The user sees a card for it with a Cancel button, and gets a notification on their iPhone and Mac when it goes off. Tell them when in one short sentence.", item.id)
+            };
+            return (true, format!("{what}: {when}"), text);
+        }
+        if tool == SCHEDULE_CANCEL {
+            let id = args["id"].as_str().unwrap_or("").trim();
+            return match self.schedule.cancel(id) {
+                Some(item) => {
+                    self.emit_schedule("cancelled", &item, run);
+                    (
+                        true,
+                        "cancelled".into(),
+                        format!("Cancelled: \"{}\". It won't go off.", item.text),
+                    )
+                }
+                None => match self.schedule.get(id) {
+                    Some(i) => (
+                        false,
+                        "already finished".into(),
+                        format!("\"{}\" isn't waiting any more ({}).", i.text, i.state),
+                    ),
+                    None => (
+                        false,
+                        "no such reminder".into(),
+                        "Error: there is no reminder or task with that id. Use schedule__list to find it.".into(),
+                    ),
+                },
+            };
+        }
+        // schedule.list
+        let items = self.schedule.list(None, false);
+        if items.is_empty() {
+            return (
+                true,
+                "none".into(),
+                format!("Nothing is scheduled. {clock}"),
+            );
+        }
+        let lines: Vec<String> = items
+            .iter()
+            .map(|i| {
+                let here = if i.conv == conv {
+                    ""
+                } else {
+                    " [another conversation]"
+                };
+                format!("{}{here}", i.line())
+            })
+            .collect();
+        (
+            true,
+            format!("{} waiting", items.len()),
+            format!("{clock}\n{}", lines.join("\n")),
+        )
+    }
+
+    /// The clock: fires what is due, then sleeps until the next one (at most 30 seconds, so a
+    /// Mac waking from sleep catches up promptly), until planloopd stops.
+    pub async fn run_clock(self: Arc<Self>) {
+        loop {
+            self.fire_due(jiff::Timestamp::now()).await;
+            let now = jiff::Timestamp::now().as_millisecond();
+            let wait_ms = self
+                .schedule
+                .next_due()
+                .map(|t| (t.as_millisecond() - now).clamp(0, 30_000))
+                .unwrap_or(30_000) as u64;
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                _ = self.schedule.wake.notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+            }
+        }
+    }
+
+    /// Fires everything due at `now`: reminders are written into their conversation, tasks
+    /// start a run. A task whose conversation is busy is tried again a minute later.
+    pub async fn fire_due(self: &Arc<Self>, now: jiff::Timestamp) {
+        use crate::schedule::{lateness, Kind, BUSY_RETRY_SECS, TASK_GRACE_SECS};
+        for item in self.schedule.due(now) {
+            if !self.paths.conv_dir(&item.conv).is_dir() {
+                if let Some(gone) = self.schedule.cancel(&item.id) {
+                    self.emit_schedule("cancelled", &gone, "");
+                }
+                continue;
+            }
+            let late = lateness(&item, now);
+            match item.kind {
+                Kind::Reminder => {
+                    self.fire_reminder(&item, late);
+                    if let Some(after) = self.schedule.advance(&item.id, now, true) {
+                        self.emit_schedule(
+                            if after.is_active() { "fired" } else { "done" },
+                            &after,
+                            "",
+                        );
+                    }
+                }
+                Kind::Task if late > TASK_GRACE_SECS => {
+                    self.note_skipped(&item);
+                    if let Some(after) = self.schedule.advance(&item.id, now, false) {
+                        self.emit_schedule(
+                            if after.is_active() { "skipped" } else { "done" },
+                            &after,
+                            "",
+                        );
+                    }
+                }
+                Kind::Task => {
+                    let voice = Voice::from_client(item.client.as_deref());
+                    let posted = self
+                        .post_message_for(
+                            &item.conv,
+                            &item.text,
+                            None,
+                            None,
+                            Vec::new(),
+                            voice,
+                            Some(&item.id),
+                        )
+                        .await;
+                    match posted {
+                        Ok(_) => {
+                            if let Some(after) = self.schedule.advance(&item.id, now, true) {
+                                self.emit_schedule(
+                                    if after.is_active() { "fired" } else { "done" },
+                                    &after,
+                                    "",
+                                );
+                            }
+                        }
+                        // Something is already running there: try again in a minute.
+                        Err(ApiError(409, _)) => {
+                            let until =
+                                jiff::Timestamp::from_second(now.as_second() + BUSY_RETRY_SECS)
+                                    .unwrap_or(now);
+                            self.schedule.hold(&item.id, until);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "planloopd: scheduled task {} did not start: {}",
+                                item.id, e.1
+                            );
+                            self.note_failed(&item, &e.1);
+                            if let Some(after) = self.schedule.advance(&item.id, now, false) {
+                                self.emit_schedule(
+                                    if after.is_active() { "skipped" } else { "done" },
+                                    &after,
+                                    "",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A short run of its own in the conversation that holds only `ty` (no model call), so the
+    /// trace keeps its shape: every event belongs to a started run.
+    fn quiet_run(&self, conv: &str, ty: &str, fields: Value) -> Option<String> {
+        let trace = read_trace(&self.paths, conv);
+        let last = trace.iter().rev().find(|e| e["type"] == "run.start")?;
+        let run = new_id("run_");
+        let mut start = json!({"alias": last["alias"], "plan": last["plan"], "quiet": true});
+        if let Some(c) = last.get("client") {
+            start["client"] = c.clone();
+        }
+        self.append(conv, &run, "run.start", start).ok()?;
+        let _ = self.append(conv, &run, ty, fields);
+        let _ = self.append(conv, &run, "run.end", json!({"status": "success"}));
+        Some(run)
+    }
+
+    fn fire_reminder(&self, item: &crate::schedule::Item, late: i64) {
+        let mut fields = json!({"id": item.id, "text": item.text});
+        if let Some(planned) = &item.next {
+            fields["planned"] = json!(planned);
+        }
+        if late > 120 {
+            fields["late"] = json!(true);
+        }
+        let run = self
+            .quiet_run(&item.conv, "reminder", fields.clone())
+            .unwrap_or_default();
+        let mut ev = json!({"type": "reminder", "conv": item.conv, "run": run, "ts": now_ts()});
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            ev[k] = v.clone();
+        }
+        self.emit(&item.conv, &run, ev);
+    }
+
+    fn note_line(&self, item: &crate::schedule::Item, message: String) {
+        let run = self
+            .quiet_run(
+                &item.conv,
+                "notify",
+                json!({"tc": format!("tc_{}", &item.id[4..]), "message": message}),
+            )
+            .unwrap_or_default();
+        self.emit(
+            &item.conv,
+            &run,
+            json!({"type": "notify", "conv": item.conv, "run": run, "message": message}),
+        );
+    }
+
+    fn note_skipped(&self, item: &crate::schedule::Item) {
+        let tz = crate::schedule::zone(&item.time_zone).unwrap_or_else(jiff::tz::TimeZone::system);
+        let now = jiff::Zoned::now().with_time_zone(tz.clone());
+        let when = item
+            .next
+            .as_deref()
+            .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+            .map(|t| crate::schedule::when_words(&t.to_zoned(tz), &now))
+            .unwrap_or_default();
+        self.note_line(
+            item,
+            format!(
+                "I didn't do \"{}\", set for {when}, because your Mac was asleep or off then.",
+                item.text
+            ),
+        );
+    }
+
+    fn note_failed(&self, item: &crate::schedule::Item, why: &str) {
+        let _ = why;
+        self.note_line(
+            item,
+            format!("I couldn't start \"{}\" when it was time.", item.text),
+        );
+    }
+
     /// Start a run for one user message. Returns as soon as the run is recorded; progress
     /// arrives on `GET /v1/events`.
     pub async fn post_message(
@@ -1428,6 +1760,23 @@ impl Engine {
         toolsets: Option<Vec<String>>,
         attachments: Vec<String>,
         voice: Voice,
+    ) -> Result<Value, ApiError> {
+        self.post_message_for(conv, content, alias, toolsets, attachments, voice, None)
+            .await
+    }
+
+    /// `post_message`, for a scheduled task too: `scheduled` is its id, kept on the message
+    /// so the apps can show the request came from the schedule and not from the person just now.
+    #[allow(clippy::too_many_arguments)]
+    async fn post_message_for(
+        self: &Arc<Self>,
+        conv: &str,
+        content: &str,
+        alias: Option<&str>,
+        toolsets: Option<Vec<String>>,
+        attachments: Vec<String>,
+        voice: Voice,
+        scheduled: Option<&str>,
     ) -> Result<Value, ApiError> {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
@@ -1476,7 +1825,9 @@ impl Engine {
         // The project folder the agent's tools work in gets a copy of each attachment.
         let project = cfg.exeat.project_folder().map(std::path::PathBuf::from);
         let atts = attachments::send(&self.paths, conv, atts, project.as_deref());
-        let started = self.start_run(conv, &run, content, chain, toolsets, &atts, voice);
+        let started = self.start_run(
+            conv, &run, content, chain, toolsets, &atts, voice, scheduled,
+        );
         if started.is_err() {
             lock(&self.active).remove(conv);
         }
@@ -1493,6 +1844,7 @@ impl Engine {
         toolsets: Option<Vec<String>>,
         atts: &[attachments::Meta],
         voice: Voice,
+        scheduled: Option<&str>,
     ) -> Result<Value, ApiError> {
         let typed = redact_secrets(content);
         // A message that is only attachments still names a step: what was sent.
@@ -1540,6 +1892,9 @@ impl Engine {
         }
         self.append(conv, run, "run.start", start).map_err(err500)?;
         let mut message = json!({"role": "user", "content": typed});
+        if let Some(id) = scheduled {
+            message["scheduled"] = json!(id);
+        }
         if !atts.is_empty() {
             message["attachments"] = json!(atts
                 .iter()
@@ -1607,6 +1962,10 @@ impl Engine {
             },
             None => Toolbox::empty(),
         };
+        // Reminders and scheduled tasks: before the run's tool sets narrow what it gets.
+        if let Some(c) = &cfg {
+            toolbox.add_schedule_tools(c, voice.is_product());
+        }
         if let (Some(c), Some(sets)) = (&cfg, &toolsets) {
             if let Ok(patterns) = c.tools.toolset_patterns(sets) {
                 toolbox.keep_only(&patterns);
@@ -1617,6 +1976,7 @@ impl Engine {
             let models = self.model_choices(c).await;
             toolbox.add_kip_tools(c, &models, &chain[0].alias);
         }
+
         for p in toolbox.problems.clone() {
             let _ = self.append(
                 &conv,
@@ -3056,6 +3416,11 @@ impl Engine {
                 true,
             );
         }
+        if tool.starts_with("schedule.") {
+            let (ok, summary, text) = self.schedule_tool(conv, run, tc, &tool, &args);
+            finish(ok, &summary, json!({}));
+            return (text, ok);
+        }
         if tool == USER_NOTIFY {
             let message = one_line(args["message"].as_str().unwrap_or("").trim(), 1000);
             if message.is_empty() {
@@ -4321,10 +4686,13 @@ fn is_tools_sandbox(
     })
 }
 
-/// Tools the apps never list as work: the checklist and talking to the person show up in
-/// their own ways (the plan bar, questions, notes and files).
+/// Tools the apps never list as work: the checklist, talking to the person and reminders show
+/// up in their own ways (the plan bar, questions, notes and files, reminder cards).
 fn is_quiet_tool(tool: &str) -> bool {
-    tool.starts_with("plan.") || tool == crate::tools::USER_ASK || tool == crate::tools::USER_NOTIFY
+    tool.starts_with("plan.")
+        || tool.starts_with("schedule.")
+        || tool == crate::tools::USER_ASK
+        || tool == crate::tools::USER_NOTIFY
 }
 
 /// A short, plain target for what a tool call is about, for the apps to show beside its
@@ -4421,6 +4789,11 @@ pub(crate) fn work(events: &[Value]) -> Vec<Value> {
 ///   declined or expired (no answer; `content` is empty then).
 /// - `kind: "approval"`, role user: an approval once decided, with `state` approved, denied
 ///   or expired, and the `tool` and `label` it was asked with (`content` is empty).
+/// - `kind: "schedule"`, role assistant: a reminder or task the agent set (`content` is its
+///   words, `schedule` the item as it was set; `GET /v1/schedule` says what became of it).
+/// - `kind: "reminder"`, role assistant: a reminder going off (`content` is its words; `late`
+///   and `planned` when the Mac was asleep at the time).
+/// - A user message a scheduled task posted carries `scheduled`, the task's id.
 pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
     let mut asked: HashMap<String, (Value, Value)> = HashMap::new();
     let mut rows = Vec::new();
@@ -4431,6 +4804,27 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
                 let mut r = row(e["role"].as_str().unwrap_or("user"), &e["content"]);
                 if e["attachments"].is_array() {
                     r["attachments"] = e["attachments"].clone();
+                }
+                // A request a scheduled task posted, not one the person just typed.
+                if e["scheduled"].is_string() {
+                    r["scheduled"] = e["scheduled"].clone();
+                }
+                rows.push(r);
+            }
+            Some("schedule.added") => {
+                let mut r = row("assistant", &e["item"]["text"]);
+                r["kind"] = json!("schedule");
+                r["id"] = e["id"].clone();
+                r["schedule"] = e["item"].clone();
+                rows.push(r);
+            }
+            Some("reminder") => {
+                let mut r = row("assistant", &e["text"]);
+                r["kind"] = json!("reminder");
+                r["id"] = e["id"].clone();
+                if e["late"] == true {
+                    r["late"] = json!(true);
+                    r["planned"] = e["planned"].clone();
                 }
                 rows.push(r);
             }

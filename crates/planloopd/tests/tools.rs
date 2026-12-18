@@ -394,8 +394,9 @@ async fn tools_run_in_the_loop_with_approvals_and_memory_events() {
     // the model got results back as tool messages, and the server's instructions
     let reqs = model.requests();
     assert_eq!(reqs.len(), 4);
-    // the server's four, plus user.ask, user.notify and the plain loop's plan.update
-    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 7);
+    // the server's four, plus user.ask, user.notify, the plain loop's plan.update, and the
+    // three reminder tools
+    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 10);
     assert!(reqs[0]["messages"][0]["content"]
         .as_str()
         .unwrap()
@@ -5979,6 +5980,9 @@ async fn exeat_tools_run_exeat_mcp_as_the_exeat_server() {
             "exeat__read",
             "exeat__write",
             "plan__update",
+            "schedule__add",
+            "schedule__cancel",
+            "schedule__list",
             "user__ask",
             "user__notify",
             "user__send_file"
@@ -7207,6 +7211,7 @@ fn kips_guide_names_no_building_blocks() {
         "## Photos",
         "## Dictation",
         "## Websites",
+        "## Reminders",
         "## Conversations",
         "## Version",
     ] {
@@ -7235,4 +7240,210 @@ fn no_real_exeat() {
             std::env::set_var("EXEAT_SOCKET", sock);
         }
     });
+}
+
+/// Kip sets a reminder and a scheduled task with the scheduling tools; the clock fires both
+/// on its own: the reminder is written into the conversation and sent to the apps, and the
+/// task posts its request as a new message the agent answers. The apps list and cancel them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kip_sets_reminders_and_tasks_and_the_clock_fires_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_two_models(&root, &model);
+    let d = Daemon::start(&root).await;
+
+    model.push(call(
+        "schedule__add",
+        json!({"kind": "reminder", "text": "Take the laundry out", "in_minutes": 0.05}),
+    ));
+    model.push(call(
+        "schedule__add",
+        json!({"kind": "task", "text": "Say good morning", "in_minutes": 0.1}),
+    ));
+    model.push(call(
+        "schedule__add",
+        json!({"kind": "reminder", "text": "Stand up", "at": "08:30", "repeat": {"every": "weekday"}}),
+    ));
+    model.push(call(
+        "schedule__add",
+        json!({"kind": "reminder", "text": "Too late", "at": "2020-01-01T09:00"}),
+    ));
+    model.push(call("schedule__list", json!({})));
+    model.push(Turn::Text("Done: three are set."));
+    // The scheduled task's own run.
+    model.push(Turn::Text("Good morning!"));
+    let c = d.client();
+    let (conv, r, events) = blocking(move || {
+        let conv = c.create_conversation().unwrap();
+        let mut events = c.events(&format!("conv={conv}")).unwrap();
+        let started = c
+            .call(
+                "POST",
+                &format!("/v1/conversations/{conv}/messages"),
+                Some(&json!({"content": "Remind me in a few seconds to take the laundry out", "client": "kip", "time_zone": "America/Los_Angeles"})),
+            )
+            .unwrap();
+        let run = started["run"].as_str().unwrap().to_string();
+        let mut r = Value::Null;
+        for _ in 0..800 {
+            r = c.call("GET", &format!("/v1/runs/{run}"), None).unwrap();
+            if r["state"] != "running" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Wait for the reminder to go off and the task's reply.
+        let mut seen = Vec::new();
+        let mut reminded = false;
+        let mut answered = false;
+        for _ in 0..400 {
+            let Some(Ok(e)) = events.next() else { break };
+            if e["type"] == "reminder" {
+                reminded = true;
+            }
+            if e["type"] == "message" && e["content"] == "Good morning!" {
+                answered = true;
+            }
+            seen.push(e);
+            if reminded && answered {
+                break;
+            }
+        }
+        (conv, r, seen)
+    })
+    .await;
+    assert_eq!(r["state"], "success", "{r}");
+
+    let reqs = model.requests();
+    let first = &reqs[0];
+    let names: Vec<&str> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    for n in ["schedule__add", "schedule__list", "schedule__cancel"] {
+        assert!(names.contains(&n), "{n} in {names:?}");
+    }
+    let system = system_of(first);
+    assert!(
+        system.contains("Never tell the user you can't remind them"),
+        "{system}"
+    );
+    assert!(leaks(&system).is_empty(), "{:?}", leaks(&system));
+    let tool_text = |i: usize| {
+        reqs[i]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(
+        tool_text(1).starts_with("Reminder set for today at"),
+        "{}",
+        tool_text(1)
+    );
+    assert!(
+        tool_text(1).contains("(America/Los_Angeles)"),
+        "{}",
+        tool_text(1)
+    );
+    assert!(
+        tool_text(2).starts_with("Task scheduled for"),
+        "{}",
+        tool_text(2)
+    );
+    assert!(
+        tool_text(3).starts_with("Reminder set: Every weekday at 8:30 AM"),
+        "{}",
+        tool_text(3)
+    );
+    assert!(tool_text(4).contains("already passed"), "{}", tool_text(4));
+    let list = tool_text(5);
+    assert!(
+        list.contains("Stand up") && list.contains("every weekday at 8:30 AM"),
+        "{list}"
+    );
+    for t in 1..=5 {
+        assert!(
+            leaks(&tool_text(t)).is_empty(),
+            "{:?}",
+            leaks(&tool_text(t))
+        );
+    }
+
+    // The apps heard each one set, the reminder go off, and the task's run.
+    let added: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "schedule" && e["change"] == "added")
+        .collect();
+    assert_eq!(added.len(), 3, "{events:?}");
+    assert_eq!(added[0]["item"]["kind"], "reminder");
+    assert_eq!(added[0]["item"]["upcoming"].as_array().unwrap().len(), 1);
+    assert_eq!(added[2]["item"]["upcoming"].as_array().unwrap().len(), 8);
+    let reminder = events.iter().find(|e| e["type"] == "reminder").unwrap();
+    assert_eq!(reminder["text"], "Take the laundry out");
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "schedule" && e["change"] == "done"));
+
+    // The conversation keeps the cards, the reminder, and the scheduled request.
+    let c = d.client();
+    let conv2 = conv.clone();
+    let (history, listed) = blocking(move || {
+        let h = c
+            .call("GET", &format!("/v1/conversations/{conv2}/messages"), None)
+            .unwrap();
+        let l = c.call("GET", "/v1/schedule?finished=1", None).unwrap();
+        (h, l)
+    })
+    .await;
+    let rows = history["messages"].as_array().unwrap();
+    let kinds: Vec<&str> = rows.iter().filter_map(|r| r["kind"].as_str()).collect();
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "schedule").count(),
+        3,
+        "{rows:?}"
+    );
+    assert!(kinds.contains(&"reminder"), "{rows:?}");
+    let asked = rows
+        .iter()
+        .find(|r| r["role"] == "user" && r["content"] == "Say good morning")
+        .expect("the task's request");
+    assert!(asked["scheduled"].as_str().unwrap().starts_with("sch_"));
+    assert!(rows.iter().any(|r| r["content"] == "Good morning!"));
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let waiting: Vec<&Value> = items.iter().filter(|i| i["state"] == "active").collect();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0]["repeats"], "Every weekday at 8:30 AM");
+
+    // Cancel from the app; deleting the conversation would cancel it too.
+    let id = waiting[0]["id"].as_str().unwrap().to_string();
+    let c = d.client();
+    let (gone, again, missing) = blocking(move || {
+        let g = c
+            .call("DELETE", &format!("/v1/schedule/{id}"), None)
+            .unwrap();
+        let a = c.call("GET", "/v1/schedule", None).unwrap();
+        let m = c.call("DELETE", "/v1/schedule/sch_NOPE0000", None);
+        (g, a, m)
+    })
+    .await;
+    assert_eq!(gone["item"]["state"], "cancelled");
+    assert!(again["items"].as_array().unwrap().is_empty());
+    assert!(missing.is_err());
+
+    // The trace still replays (`trace` checks): the reminder went off in a run of its own.
+    let evs = trace(&root, &conv);
+    assert_eq!(of_type(&evs, "reminder").len(), 1);
+
+    // A plain Planloop chat stays plain: no scheduling tools.
+    model.push(Turn::Text("Hi."));
+    let c = d.client();
+    let r = blocking(move || c.chat(Some(&conv), None, "hello", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success");
+    let last = model.requests().last().unwrap().clone();
+    assert!(!last.to_string().contains("schedule__"));
+    d.stop().await;
 }

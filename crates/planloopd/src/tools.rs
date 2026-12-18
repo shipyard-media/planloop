@@ -547,6 +547,38 @@ impl Toolbox {
         self.kip_models = models.to_vec();
     }
 
+    /// Give a run the reminder and scheduling tools (unless config.yaml denies them): every
+    /// app run, and any run that already has tools. A plain Planloop chat stays plain.
+    pub fn add_schedule_tools(&mut self, cfg: &Config, product: bool) {
+        use crate::schedule::{
+            add_spec, cancel_spec, list_spec, SCHEDULE_ADD, SCHEDULE_CANCEL, SCHEDULE_LIST,
+        };
+        if !product && self.specs.is_empty() {
+            return;
+        }
+        let ro = self.knows_read_only();
+        let mut any = false;
+        for (dotted, spec, read_only) in [
+            (SCHEDULE_ADD, add_spec(), false),
+            (SCHEDULE_LIST, list_spec(), true),
+            (SCHEDULE_CANCEL, cancel_spec(), false),
+        ] {
+            if cfg.tools.policy(dotted) == Policy::Deny {
+                continue;
+            }
+            self.specs.push(spec);
+            self.names.insert(function_name(dotted), dotted.into());
+            if ro {
+                self.read_only.insert(dotted.into(), read_only);
+            }
+            any = true;
+        }
+        if any {
+            self.instructions
+                .insert("Reminders".into(), crate::schedule::NOTES.into());
+        }
+    }
+
     /// A model the Switch button may offer, by alias, model id or the name people say.
     pub fn kip_model<'a>(models: &'a [ModelChoice], asked: &str) -> Option<&'a ModelChoice> {
         let a = asked.trim().to_ascii_lowercase();
@@ -584,7 +616,7 @@ fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
 fn kip_guide_spec() -> Value {
     json!({"type": "function", "function": {
         "name": function_name(KIP_GUIDE),
-        "description": "Look something up in Kip's user guide: how to switch models, pair an iPhone or iPad, open previews and share links, send photos and files, dictate, allow websites, see or change the daily usage limit, rename, delete or reorder conversations, and find the version. Use it whenever the user asks how Kip works.",
+        "description": "Look something up in Kip's user guide: how to switch models, pair an iPhone or iPad, open previews and share links, send photos and files, dictate, allow websites, see or change the daily usage limit, set and cancel reminders, rename, delete or reorder conversations, and find the version. Use it whenever the user asks how Kip works.",
         "parameters": {"type": "object", "properties": {
             "topic": {"type": "string", "description": "A word or two for what they asked about, such as \"models\" or \"pairing\". Leave it out for the whole guide."}
         }}
