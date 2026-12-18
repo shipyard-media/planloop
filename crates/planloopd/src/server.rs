@@ -347,8 +347,18 @@ async fn approvals(State(e): State<Arc<Engine>>) -> Api {
     ok(e.list_approvals().await)
 }
 
-async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
-    ok(e.decide_approval(&id, true).await?)
+/// Body optional: `{"always": true}` is "Always Allow" for an exeat ask.
+async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Bytes) -> Api {
+    let always = parse_body(&body)?["always"].as_bool().unwrap_or(false);
+    ok(e.decide_approval_with(&id, true, always).await?)
+}
+
+async fn sites(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.list_sites().await?)
+}
+
+async fn remove_site(State(e): State<Arc<Engine>>, Path(site): Path<String>) -> Api {
+    ok(e.remove_site(&site).await?)
 }
 
 async fn deny(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
@@ -484,6 +494,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/deny", post(deny))
         .route("/v1/approvals/{id}/answer", post(answer))
+        .route("/v1/sites", get(sites))
+        .route("/v1/sites/{site}", axum::routing::delete(remove_site))
         .route("/v1/memory/search", get(memory_search))
         .route("/v1/runs/{id}", get(get_run))
         .route("/v1/runs/{id}/cancel", post(cancel_run))
