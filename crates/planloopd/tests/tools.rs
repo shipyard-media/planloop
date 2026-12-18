@@ -775,8 +775,17 @@ async fn x_approvals() -> Response {
 async fn x_decide(
     State(st): State<ExeatState>,
     AxPath((id, verb)): AxPath<(String, String)>,
+    body: axum::body::Bytes,
 ) -> Response {
-    st.approved.lock().unwrap().push(format!("{id}/{verb}"));
+    let always = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v["always"].as_bool())
+        == Some(true);
+    let mark = if always { "+always" } else { "" };
+    st.approved
+        .lock()
+        .unwrap()
+        .push(format!("{id}/{verb}{mark}"));
     axum::Json(json!({"id": id, "state": if verb == "approve" { "approved" } else { "denied" }}))
         .into_response()
 }
@@ -801,6 +810,24 @@ async fn start_exeat(sock: &Path) -> ExeatState {
         .route("/v1/sessions/{id}/log", get(x_log))
         .route("/v1/approvals", get(x_approvals))
         .route("/v1/approvals/{id}/{verb}", post(x_decide))
+        .route(
+            "/v1/sites",
+            get(|| async { axum::Json(json!({"sites": ["linkedin.com"]})) }),
+        )
+        .route(
+            "/v1/sites/{site}",
+            axum::routing::delete(|AxPath(site): AxPath<String>| async move {
+                if site == "linkedin.com" {
+                    axum::Json(json!({"sites": []})).into_response()
+                } else {
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        axum::Json(json!({"error": format!("{site} is not an allowed site")})),
+                    )
+                        .into_response()
+                }
+            }),
+        )
         .with_state(st.clone());
     let listener = tokio::net::UnixListener::bind(sock).unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1045,6 +1072,44 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     })
     .await;
     assert!(e.contains("no pending approval"), "{e}");
+    // "Always Allow" passes `always` on to exeat; a plain approve does not.
+    let c = d.client();
+    blocking(move || {
+        c.call(
+            "POST",
+            "/v1/approvals/ap_aa12/approve",
+            Some(&json!({"always": true})),
+        )
+        .unwrap()
+    })
+    .await;
+    let c = d.client();
+    blocking(move || {
+        c.call("POST", "/v1/approvals/ap_aa13/approve", None)
+            .unwrap()
+    })
+    .await;
+    assert_eq!(
+        ex.approved.lock().unwrap().as_slice(),
+        ["ap_aa11/deny", "ap_aa12/approve+always", "ap_aa13/approve"]
+    );
+    // the allowed sites come from exeat, and can be removed
+    let c = d.client();
+    let sites = blocking(move || c.call("GET", "/v1/sites", None).unwrap()).await;
+    assert_eq!(sites, json!({"sites": ["linkedin.com"]}));
+    let c = d.client();
+    let left = blocking(move || c.call("DELETE", "/v1/sites/linkedin.com", None).unwrap()).await;
+    assert_eq!(left, json!({"sites": []}));
+    let c = d.client();
+    let e = blocking(move || c.call("DELETE", "/v1/sites/example.com", None).unwrap_err()).await;
+    assert!(e.contains("not an allowed site"), "{e}");
+    let c = d.client();
+    let e = blocking(move || {
+        c.call("DELETE", "/v1/sites/..%2Fapprovals", None)
+            .unwrap_err()
+    })
+    .await;
+    assert!(e.contains("not a site name"), "{e}");
 
     // 6. a run that exits 1 is a failed call: it is not evidence, and the step stays open
     *ex.mode.lock().unwrap() = "fail";

@@ -123,6 +123,8 @@ Routes in **[contract: P, B]** list (request/response bodies are **[proposed]** 
 | `GET /v1/events` | SSE. Each event is one JSON object on a `data:` line, tagged union with `type`, as exeat does |
 | `GET /v1/approvals` | Built (M3/M4): `{approvals:[Planloop host-tool asks], exeat?:[exeat's pending list], exeat_error?}` |
 | `POST /v1/approvals/{id}/approve\|deny` | Built. `tc_…`: resolves a Planloop host-tool ask (§10.2). `ap_…`: passed to exeat's own `POST /v1/approvals/{id}/approve\|deny` with the person's decision. Only a person calls this (`planloop approve|deny`); the model has no route to it, and Planloop never approves itself [contract: P] |
+| `POST /v1/approvals/{id}/approve` with `{"always":true}` | Built. Only for `ap_…`: passed to exeat as Always Allow. For an exeat approval that carries `site` (a site its policy does not list), exeat keeps that site in its own allowed-sites list; the policy file is not changed |
+| `GET /v1/sites`, `DELETE /v1/sites/{site}` | Built. Proxies exeat's list of sites the person always allows, and removal of one. `{"sites":[]}` when exeat isn't running. `{site}` must be a plain lower-case host name |
 | `GET /v1/tools` | Built in M2. Starts each `trust: host` MCP server from `config.yaml`, runs `initialize` + `tools/list`, stops it. Returns `{servers:[{name,trust,command,status:"ok"|"error"|"not started…",tools?:["server.tool"],error?}],memory_server}`. `memory_server` is the first server exposing `memory.search` (Musterbook when configured), else `null`. Sandbox servers are listed, not started [proposed] |
 | `GET /v1/memory/search?q=` | Built (M4): starts the first `trust: host` server that offers `memory.search` (Musterbook), calls it, returns `{server, result}`; 404 when none is configured [contract: P, B] |
 | `GET /v1/routines`, `POST /v1/routines/{name}/run` | Watch, later; out of v0.1 [contract: P] |
@@ -218,7 +220,7 @@ planloop/                      (repo name and org unchecked; Apache-2.0)
 
 exeat surface used [contract: Grok Bot's 11:57 AM note; X `docs/API.md`]:
 - **Socket:** `~/.exeat/exeat.sock`, or `$EXEAT_SOCKET` (0600). planloopd only connects to it and never opens anything else under `~/.exeat`.
-- **Routes:** `GET /v1/health`, `GET`/`POST /v1/sessions`, `POST /v1/runs`, `POST /v1/sessions/{id}/stop`, `GET /v1/stats`, `/v1/setup`, `/v1/ollama`, `GET /v1/approvals`, `POST /v1/approvals/{id}/approve|deny`, `GET /v1/decisions`, `GET /v1/audit`, `GET /v1/events` (SSE).
+- **Routes:** `GET /v1/health`, `GET`/`POST /v1/sessions`, `POST /v1/runs`, `POST /v1/sessions/{id}/stop`, `GET /v1/stats`, `/v1/setup`, `/v1/ollama`, `GET /v1/approvals`, `POST /v1/approvals/{id}/approve|deny`, `GET /v1/sites`, `DELETE /v1/sites/{site}`, `GET /v1/decisions`, `GET /v1/audit`, `GET /v1/events` (SSE).
 - **Approval events:** `{"type":"approval","approval":{id,session_id,label,detail,created,state:"pending"|"approved"|"denied"|"expired",host}}`.
 
 The loop [proposed]:

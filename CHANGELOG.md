@@ -10,6 +10,12 @@ added when it is tagged.
 
 ### Added
 
+- Sites the person allows. `POST /v1/approvals/ap_…/approve` takes `{"always":true}`, which
+  exeat keeps as Always Allow for a site its policy doesn't list. `GET /v1/sites` and
+  `DELETE /v1/sites/{site}` show and remove those sites, so the apps can list them in Settings.
+- The agent's instructions now ask it to say in plain words when something can't be done (for
+  example "I couldn't open linkedin.com") and never mention the sandbox, proxy, policy, the
+  pieces it is built from, tool names or error codes.
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
   long-lived secret and one device can be removed without re-pairing the others. `planloopd
