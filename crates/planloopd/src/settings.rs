@@ -6,7 +6,10 @@
 //! - `sessions/<conv>/model.json`: `{"alias": "…"}`, the model one conversation uses. It wins
 //!   over the app-wide default while that alias still exists.
 //!
-//! Both are set through the API (`PUT /v1/models/default`, `PUT /v1/conversations/{id}/model`),
+//! - `settings.json` also keeps `{"default_agent": "…"}`, the coding agent `exeat.run` uses
+//!   when a request names none. It wins over `exeat.default_agent` in `config.yaml`.
+//!
+//! All are set through the API (`PUT /v1/models/default`, `PUT /v1/conversations/{id}/model`),
 //! so a paired iPhone or iPad changes them as easily as the Mac. A message that names its own
 //! `alias` still wins over both, for that message only.
 
@@ -67,6 +70,26 @@ pub fn set_default(paths: &Paths, alias: Option<&str>) -> Result<(), String> {
 
 pub fn set_conv_alias(paths: &Paths, conv: &str, alias: Option<&str>) -> Result<(), String> {
     write_field(&conv_model_path(paths, conv), "alias", alias)
+}
+
+/// The default coding agent set in an app, if it's a valid agent name.
+pub fn stored_default_agent(paths: &Paths) -> Option<String> {
+    read_json(&settings_path(paths))["default_agent"]
+        .as_str()
+        .filter(|a| crate::tools::valid_agent_name(a))
+        .map(str::to_string)
+}
+
+pub fn set_default_agent(paths: &Paths, agent: Option<&str>) -> Result<(), String> {
+    write_field(&settings_path(paths), "default_agent", agent)
+}
+
+/// `config.yaml` with the choices made in the apps applied: the default coding agent.
+pub fn apply(paths: &Paths, mut cfg: Config) -> Config {
+    if let Some(agent) = stored_default_agent(paths) {
+        cfg.exeat.default_agent = Some(agent);
+    }
+    cfg
 }
 
 /// The app-wide default in effect: the one set in an app while config.yaml still has it, else
@@ -179,6 +202,28 @@ mod tests {
             provider: provider.map(str::to_string),
             vision: None,
         }
+    }
+
+    #[test]
+    fn the_default_agent_set_in_an_app_wins_over_config() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: d.path().to_path_buf(),
+            socket: d.path().join("s"),
+            cache_dir: d.path().join("c"),
+        };
+        let mut cfg: Config =
+            serde_yaml_ng::from_str("models:\n  default: a\n  aliases: {}\n").unwrap();
+        cfg.exeat.default_agent = Some("claude".into());
+        assert_eq!(apply(&paths, cfg.clone()).exeat.default_agent(), "claude");
+        set_default_agent(&paths, Some("codex")).unwrap();
+        assert_eq!(stored_default_agent(&paths).as_deref(), Some("codex"));
+        assert_eq!(apply(&paths, cfg.clone()).exeat.default_agent(), "codex");
+        // A name that isn't an agent is ignored, and null goes back to config.yaml's.
+        write_field(&settings_path(&paths), "default_agent", Some("../x")).unwrap();
+        assert_eq!(apply(&paths, cfg.clone()).exeat.default_agent(), "claude");
+        set_default_agent(&paths, None).unwrap();
+        assert_eq!(apply(&paths, cfg).exeat.default_agent(), "claude");
     }
 
     #[test]

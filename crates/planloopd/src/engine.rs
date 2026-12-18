@@ -409,7 +409,7 @@ impl Engine {
     }
 
     pub fn health(&self) -> Value {
-        let cfg = config::load(&self.paths.config());
+        let cfg = self.load_config();
         let exeat_sock = exeat::socket_path();
         // Only checks that something listens there. Nothing under ~/.exeat is ever read.
         let exeat_reachable = exeat_sock
@@ -442,7 +442,7 @@ impl Engine {
     /// by config; if it is absent the result just says so. `exeat.run` is listed when
     /// `exeat.projects` is set. `approvals` lists every live tool that is not plain `allow`.
     pub async fn tools(&self) -> Result<Value, ApiError> {
-        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let mut servers = Vec::new();
         let mut memory: Option<String> = None;
         let mut approvals = serde_json::Map::new();
@@ -505,7 +505,7 @@ impl Engine {
     /// them by, whether each is on this Mac and signed in, and which one runs when nobody picks
     /// one. Built from exeat's `GET /v1/addons`; nothing here names exeat to the app.
     pub async fn coding_agents(&self) -> Result<Value, ApiError> {
-        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let client = exeat::Client::from_env().ok_or_else(|| ApiError::new(503, AGENTS_DOWN))?;
         let r = client
             .request("GET", "/v1/addons", None)
@@ -673,7 +673,7 @@ impl Engine {
     /// `GET /v1/models`: every alias, whether it can be used now, and for usable exeat
     /// providers the provider's own model list (`GET /v1/egress/{provider}/v1/models`).
     pub async fn models(&self) -> Result<Value, ApiError> {
-        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let egress = self.egress_providers(&cfg).await;
         let default = settings::effective_default(&self.paths, &cfg);
         let mut aliases = Vec::new();
@@ -750,7 +750,7 @@ impl Engine {
 
     /// The model choices a person may make in an app: a known alias that can be used now.
     async fn choosable(&self, alias: &str) -> Result<(), ApiError> {
-        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let Some(a) = cfg.models.aliases.get(alias) else {
             let known: Vec<_> = cfg.models.aliases.keys().cloned().collect();
             return Err(ApiError::new(
@@ -774,12 +774,48 @@ impl Engine {
     /// `PUT /v1/models/default` `{"alias": "…"}`: the app-wide default model, kept in
     /// settings.json (config.yaml is left alone). `{"alias": null}` goes back to config.yaml's
     /// `models.default`. Every app hears `models.default` on the event stream.
+    /// `config.yaml`, with the choices made in the apps (`settings.json`) applied.
+    pub(crate) fn load_config(&self) -> Result<config::Config, String> {
+        config::load(&self.paths.config()).map(|c| settings::apply(&self.paths, c))
+    }
+
+    /// `PUT /v1/default-agent` `{"agent": "claude"}`: the coding agent used when a request names
+    /// none, from any paired device. `{"agent": null}` goes back to `config.yaml`'s choice. The
+    /// agent must be one the Mac has added; adding and signing in stay on the Mac.
+    pub async fn set_default_agent(&self, agent: Option<&str>) -> Result<Value, ApiError> {
+        if let Some(a) = agent {
+            if !crate::tools::valid_agent_name(a) {
+                return Err(ApiError::new(400, format!("{a} isn't a coding agent")));
+            }
+            let list = self.coding_agents().await?;
+            let added = list["agents"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["id"] == json!(a) && r["state"] == json!("added"))
+            });
+            if !added {
+                return Err(ApiError::new(
+                    409,
+                    format!("add {a} on the Mac before making it the default"),
+                ));
+            }
+        }
+        settings::set_default_agent(&self.paths, agent).map_err(|e| ApiError::new(500, e))?;
+        let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
+        let default = cfg.exeat.default_agent().to_string();
+        self.emit(
+            "",
+            "",
+            json!({"type": "coding_agents.default", "default": default}),
+        );
+        Ok(json!({"default": default}))
+    }
+
     pub async fn set_default_model(&self, alias: Option<&str>) -> Result<Value, ApiError> {
         if let Some(a) = alias {
             self.choosable(a).await?;
         }
         settings::set_default(&self.paths, alias).map_err(|e| ApiError::new(500, e))?;
-        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let default = settings::effective_default(&self.paths, &cfg);
         self.emit(
             "",
@@ -962,7 +998,7 @@ impl Engine {
         if q.trim().is_empty() {
             return Err(ApiError::new(400, "q is required"));
         }
-        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         for (name, srv) in cfg
             .tools
             .mcp_servers
@@ -1368,7 +1404,7 @@ impl Engine {
         if self.shutdown.is_cancelled() {
             return Err(ApiError::new(503, "planloopd is shutting down"));
         }
-        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         // The run's tool sets: the ones the message names, else config's default (none: all).
         let toolsets = toolsets.or_else(|| {
             (!cfg.tools.default_toolsets.is_empty()).then(|| cfg.tools.default_toolsets.clone())
@@ -1523,7 +1559,7 @@ impl Engine {
         let t0 = Instant::now();
         // config.yaml was valid a moment ago (post_message loaded it); a failure here only
         // means no tools for this run.
-        let cfg = config::load(&self.paths.config()).ok();
+        let cfg = self.load_config().ok();
         let mut toolbox = match &cfg {
             Some(c) => tokio::select! {
                 tb = Toolbox::open(c) => tb,

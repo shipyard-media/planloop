@@ -466,6 +466,18 @@ async fn set_default_model(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
     ok(e.set_default_model(alias.as_deref()).await?)
 }
 
+/// `PUT /v1/default-agent` `{"agent": "claude"}` or `{"agent": null}`: any paired device may
+/// pick which added coding agent runs by default; adding and signing in stay on the Mac.
+async fn set_default_agent(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    let agent = match &v["agent"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "agent must be a string or null".into())),
+    };
+    ok(e.set_default_agent(agent).await?)
+}
+
 async fn set_conversation_model(
     State(e): State<Arc<Engine>>,
     Path(conv): Path<String>,
@@ -669,6 +681,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/coding-agents/{id}/update", post(update_coding_agent))
         .route("/v1/models", get(models))
         .route("/v1/models/default", axum::routing::put(set_default_model))
+        .route("/v1/default-agent", axum::routing::put(set_default_agent))
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/deny", post(deny))
