@@ -202,7 +202,10 @@ async fn project_files_reach_paired_devices_and_nothing_else() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.headers()["content-type"], "text/javascript; charset=utf-8");
+    assert_eq!(
+        r.headers()["content-type"],
+        "text/javascript; charset=utf-8"
+    );
 
     // A range, the way video players ask.
     let r = d
@@ -253,7 +256,10 @@ async fn share_links_open_one_folder_without_a_token_until_stopped() {
         .await
         .unwrap();
     let link = made["path"].as_str().unwrap().to_string();
-    assert!(link.starts_with("/s/") && link.ends_with("/index.html"), "{made}");
+    assert!(
+        link.starts_with("/s/") && link.ends_with("/index.html"),
+        "{made}"
+    );
     let folder = link.trim_end_matches("index.html").to_string();
 
     let r = d.plain(&link).send().await.unwrap();
@@ -267,7 +273,11 @@ async fn share_links_open_one_folder_without_a_token_until_stopped() {
     // Text that holds a key isn't shared, and nothing outside the folder is.
     let r = d.plain(&format!("{folder}notes.txt")).send().await.unwrap();
     assert_eq!(r.status(), 403);
-    let r = d.plain(&format!("{folder}../big.mp4")).send().await.unwrap();
+    let r = d
+        .plain(&format!("{folder}../big.mp4"))
+        .send()
+        .await
+        .unwrap();
     assert_ne!(r.status(), 200);
     let r = d
         .plain(&format!("{folder}%2E%2E/big.mp4"))
@@ -312,7 +322,9 @@ async fn the_agent_shows_a_page_the_mac_checked_and_history_keeps_it() {
     {
         let mut t = d.script.turns.lock().unwrap();
         t.push_back(json!({"call": "preview__check", "args": {"path": "/work/demo/index.html"}}));
-        t.push_back(json!({"call": "user__show", "args": {"path": "demo", "title": "Dog by the pond"}}));
+        t.push_back(
+            json!({"call": "user__show", "args": {"path": "demo", "title": "Dog by the pond"}}),
+        );
         t.push_back(json!({"text": "It's ready to open."}));
     }
 
@@ -425,8 +437,16 @@ async fn the_agent_shows_a_page_the_mac_checked_and_history_keeps_it() {
             .unwrap()
             .to_string()
     };
-    assert!(tool_text(1).contains("dog.walk is not a function"), "{}", tool_text(1));
-    assert!(tool_text(2).starts_with("Shown to the user"), "{}", tool_text(2));
+    assert!(
+        tool_text(1).contains("dog.walk is not a function"),
+        "{}",
+        tool_text(1)
+    );
+    assert!(
+        tool_text(2).starts_with("Shown to the user"),
+        "{}",
+        tool_text(2)
+    );
 
     let history: Value = d
         .req(
@@ -459,8 +479,15 @@ async fn the_agent_shows_a_page_the_mac_checked_and_history_keeps_it() {
     assert_eq!(pic.headers()["content-type"], "image/png");
 
     let trace = std::fs::read_to_string(d.paths.trace(&conv)).unwrap();
-    assert!(validate_trace_replay(&trace).is_empty(), "{:?}", validate_trace_replay(&trace));
-    assert!(!d.project.join(".kip").exists(), "nothing is written to the project");
+    assert!(
+        validate_trace_replay(&trace).is_empty(),
+        "{:?}",
+        validate_trace_replay(&trace)
+    );
+    assert!(
+        !d.project.join(".kip").exists(),
+        "nothing is written to the project"
+    );
     d.stop().await;
 }
 
