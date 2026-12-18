@@ -170,20 +170,6 @@ added when it is tagged.
   without numbers, and its final reply is told to answer the person instead of going through the
   steps in order as a numbered list.
 
-- Previews of what the agent makes. Two tools, `user.show` and `preview.check`, come with the
-  `files` toolset whenever a project folder is set. `user.show` puts a file from the project in
-  front of the user as a card (a `preview` trace event and SSE event, and `previews` in
-  `GET /v1/conversations/{id}/messages`); `preview.check` has the Mac app open a page in a
-  hidden browser and report whether it loaded, what errors it showed, and a picture of it.
-  Paired devices read project files with `GET /v1/files/{path}` (read-only, Range supported).
-  Hidden files, files named like keys or credentials, symbolic links and `..` are refused, and
-  every path is opened one part at a time without following links. An admin device can make a
-  24-hour link to a page's folder (`POST /v1/shares`, `GET /v1/shares`,
-  `DELETE /v1/shares/{id}`), which other devices on the private network open at `/s/{token}/`
-  with no device token; pages there run in a sandboxed origin and text files holding secrets
-  are refused. The Mac app takes page checks with `GET /v1/renders/next` and answers them with
-  `POST /v1/renders/{id}` and `/v1/renders/{id}/image` (admin devices only).
-
 ### Changed
 
 - **The plain tool loop is the default** (`tools.plan_steps` now defaults to `false`). The model
@@ -464,7 +450,6 @@ The first release: three crates (`planloop-contract`, `planloopd`, `planloop`) a
   marker in the plan file. `planloop-contract` exposes it as `PlanStep.evidence`. It is a body
   comment, so the plan schema and `cases.json` are unchanged. `tools.plan_steps` in
   `config.schema.json` is unchanged and still on by default.
-
 
 ### Changed
 

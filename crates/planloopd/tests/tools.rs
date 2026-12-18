@@ -6920,7 +6920,7 @@ async fn kips_final_reply_is_not_told_the_step_numbers() {
 /// Two local models, so a Kip conversation has another one to switch to.
 fn write_two_models(root: &Path, model: &Model) {
     let text = format!(
-        "schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"{u}\", model: \"mock-coder\" }}\n    local/big: {{ base_url: \"{u}\", model: \"mock-big\" }}\n",
+        "schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"{u}\", model: \"mock-coder\" }}\n    local/big: {{ base_url: \"{u}\", model: \"mock-big\" }}\nconversations:\n  auto_title: false\n",
         u = model.base_url
     );
     assert!(planloop_contract::validate_config_yaml(&text).is_empty());

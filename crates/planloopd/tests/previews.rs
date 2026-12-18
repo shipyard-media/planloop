@@ -110,7 +110,7 @@ impl Daemon {
         std::fs::write(
             root.join("config.yaml"),
             format!(
-                "schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"{model}\", model: \"mock\" }}\nexeat:\n  tools: {{ project: \"{}\", command: /nonexistent/exeat }}\n",
+                "schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"{model}\", model: \"mock\" }}\nexeat:\n  tools: {{ project: \"{}\", command: /nonexistent/exeat }}\nconversations:\n  auto_title: false\n",
                 project.display()
             ),
         )

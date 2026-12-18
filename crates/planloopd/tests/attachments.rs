@@ -109,7 +109,7 @@ async fn setup() -> Setup {
     std::fs::write(
         root.join("config.yaml"),
         format!(
-            "schema: 1\nmodels:\n  default: local/text\n  aliases:\n    local/text: {{ base_url: \"{base}\", model: \"mock-coder\" }}\n    local/eyes: {{ base_url: \"{base}\", model: \"llava:7b\" }}\nexeat:\n  projects: [\"{}\"]\n",
+            "schema: 1\nmodels:\n  default: local/text\n  aliases:\n    local/text: {{ base_url: \"{base}\", model: \"mock-coder\" }}\n    local/eyes: {{ base_url: \"{base}\", model: \"llava:7b\" }}\nexeat:\n  projects: [\"{}\"]\nconversations:\n  auto_title: false\n",
             project.display()
         ),
     )

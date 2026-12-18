@@ -177,6 +177,7 @@ mod tests {
             secret: None,
             via: provider.map(|_| "exeat".to_string()),
             provider: provider.map(str::to_string),
+            vision: None,
         }
     }
 

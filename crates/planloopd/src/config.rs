@@ -264,7 +264,7 @@ pub struct Alias {
     /// `exeat`: calls go over the exeat socket to its egress (E1), which holds the key.
     #[serde(default)]
     pub via: Option<String>,
-    /// `anthropic | openai | xai`, with `via: exeat`.
+    /// `anthropic | openai | xai | gemini`, with `via: exeat`.
     #[serde(default)]
     pub provider: Option<String>,
     /// Whether the model takes pictures as input. Absent: guessed from the provider and the
