@@ -20,6 +20,7 @@ pub mod plan;
 pub mod preview;
 pub mod remote;
 pub mod server;
+pub mod settings;
 pub mod steps;
 pub mod tailscale;
 pub mod tools;

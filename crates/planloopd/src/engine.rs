@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use planloop_contract::{redact_secrets, validate_front_matter, FrontMatterKind};
 
+use crate::settings;
 use crate::voice::Voice;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -25,8 +26,8 @@ use crate::paths::Paths;
 use crate::plan::{self, PlanDoc};
 use crate::steps;
 use crate::tools::{
-    check_exeat_args, redact_value, Toolbox, EXEAT_RUN, PLAN_UPDATE, USER_ASK, USER_NOTIFY,
-    USER_SEND,
+    check_exeat_args, redact_value, Toolbox, EXEAT_RUN, KIP_GUIDE, KIP_SWITCH_MODEL, PLAN_UPDATE,
+    USER_ASK, USER_NOTIFY, USER_SEND,
 };
 use crate::trace::TraceFile;
 use crate::util::{fnv_hex, new_id, now_ts, one_line, squash};
@@ -34,6 +35,7 @@ use crate::util::{fnv_hex, new_id, now_ts, one_line, squash};
 pub const API_VERSION: u32 = 1;
 pub const CAPABILITIES: &[&str] = &[
     "chat",
+    "model_choice",
     "sse",
     "plans",
     "traces",
@@ -402,7 +404,7 @@ impl Engine {
             "config": match &cfg {
                 Ok(c) => json!({
                     "ok": true,
-                    "default_alias": c.models.default,
+                    "default_alias": settings::effective_default(&self.paths, c),
                     "mcp_servers": c.tools.mcp_servers.keys().collect::<Vec<_>>(),
                 }),
                 Err(e) => json!({"ok": false, "error": e}),
@@ -497,10 +499,13 @@ impl Engine {
     pub async fn models(&self) -> Result<Value, ApiError> {
         let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
         let egress = self.egress_providers(&cfg).await;
+        let default = settings::effective_default(&self.paths, &cfg);
         let mut aliases = Vec::new();
         for (name, a) in &cfg.models.aliases {
-            let mut v =
-                json!({"alias": name, "model": a.model, "default": *name == cfg.models.default});
+            let mut v = json!({
+                "alias": name, "model": a.model, "default": *name == default,
+                "name": settings::display_name(a), "provider_name": settings::provider_label(a),
+            });
             match a.egress_provider() {
                 Some(p) => {
                     v["via"] = json!("exeat");
@@ -541,7 +546,94 @@ impl Engine {
             };
             providers.insert(p.clone(), entry);
         }
-        Ok(json!({"aliases": aliases, "egress": {"providers": egress, "models": providers}}))
+        Ok(json!({
+            "aliases": aliases,
+            "default": default,
+            "config_default": cfg.models.default,
+            "egress": {"providers": egress, "models": providers},
+        }))
+    }
+
+    /// The models a Kip conversation can use right now, by the names people know them by.
+    async fn model_choices(&self, cfg: &config::Config) -> Vec<crate::tools::ModelChoice> {
+        let egress = self.egress_providers(cfg).await;
+        cfg.models
+            .aliases
+            .iter()
+            .filter(|(_, a)| match a.egress_provider() {
+                Some(p) => egress.iter().any(|e| e == p),
+                None => a.is_local(),
+            })
+            .map(|(name, a)| crate::tools::ModelChoice {
+                alias: name.clone(),
+                name: settings::display_name(a),
+                provider: settings::provider_label(a),
+            })
+            .collect()
+    }
+
+    /// The model choices a person may make in an app: a known alias that can be used now.
+    async fn choosable(&self, alias: &str) -> Result<(), ApiError> {
+        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let Some(a) = cfg.models.aliases.get(alias) else {
+            let known: Vec<_> = cfg.models.aliases.keys().cloned().collect();
+            return Err(ApiError::new(
+                400,
+                format!(
+                    "unknown model alias `{alias}`; config.yaml has: {}",
+                    known.join(", ")
+                ),
+            ));
+        };
+        let usable = match a.egress_provider() {
+            Some(p) => self.egress_providers(&cfg).await.iter().any(|e| e == p),
+            None => a.is_local(),
+        };
+        if !usable {
+            return Err(ApiError::new(409, config::frontier_error(alias, a)));
+        }
+        Ok(())
+    }
+
+    /// `PUT /v1/models/default` `{"alias": "…"}`: the app-wide default model, kept in
+    /// settings.json (config.yaml is left alone). `{"alias": null}` goes back to config.yaml's
+    /// `models.default`. Every app hears `models.default` on the event stream.
+    pub async fn set_default_model(&self, alias: Option<&str>) -> Result<Value, ApiError> {
+        if let Some(a) = alias {
+            self.choosable(a).await?;
+        }
+        settings::set_default(&self.paths, alias).map_err(|e| ApiError::new(500, e))?;
+        let cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let default = settings::effective_default(&self.paths, &cfg);
+        self.emit(
+            "",
+            "",
+            json!({"type": "models.default", "default": default}),
+        );
+        Ok(json!({"default": default}))
+    }
+
+    /// `PUT /v1/conversations/{id}/model` `{"alias": "…"}`: the model one conversation uses
+    /// from its next message on. `{"alias": null}` makes it follow the app-wide default again.
+    /// Every app hears `conversation.model` on the event stream.
+    pub async fn set_conversation_model(
+        &self,
+        conv: &str,
+        alias: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
+            return Err(ApiError::new(404, format!("unknown conversation {conv}")));
+        }
+        if let Some(a) = alias {
+            self.choosable(a).await?;
+        }
+        settings::set_conv_alias(&self.paths, conv, alias).map_err(|e| ApiError::new(500, e))?;
+        self.emit(
+            conv,
+            "",
+            json!({"type": "conversation.model", "conv": conv, "alias": alias}),
+        );
+        Ok(json!({"id": conv, "alias": alias}))
     }
 
     /// `GET /v1/approvals`: host-tool calls waiting for a person, plus exeat's pending list
@@ -760,6 +852,9 @@ impl Engine {
         }
         if meta.title.is_some() {
             v["renamed"] = json!(true);
+        }
+        if let Some(a) = settings::stored_conv_alias(&self.paths, id) {
+            v["alias"] = json!(a);
         }
         // `active` is taken before the plan is written and the run is registered, so a
         // conversation is busy from that moment. Only report the run once it is
@@ -981,6 +1076,9 @@ impl Engine {
         if !previews.is_empty() {
             out["previews"] = json!(previews);
         }
+        if let Some(a) = settings::stored_conv_alias(&self.paths, conv) {
+            out["alias"] = json!(a);
+        }
         let active = lock(&self.active).get(conv).cloned();
         if let Some(active) = active {
             if lock(&self.runs).contains_key(&active) {
@@ -1093,8 +1191,10 @@ impl Engine {
                 .map_err(|e| ApiError::new(400, e))?;
         }
         let egress = self.egress_providers(&cfg).await;
+        // The message's own alias, else the conversation's model, else the app-wide default.
+        let alias = settings::alias_for(&self.paths, &cfg, conv, alias);
         let chain = cfg
-            .resolve(alias, &egress)
+            .resolve(Some(&alias), &egress)
             .map_err(|e| ApiError::new(400, e))?;
         let atts = attachments::take(&self.paths, conv, &attachments)
             .map_err(|(status, e)| ApiError::new(status, e))?;
@@ -1248,6 +1348,10 @@ impl Engine {
             }
         }
         toolbox.present_as(voice);
+        if let (Voice::Kip, Some(c)) = (voice, &cfg) {
+            let models = self.model_choices(c).await;
+            toolbox.add_kip_tools(c, &models, &chain[0].alias);
+        }
         for p in toolbox.problems.clone() {
             let _ = self.append(
                 &conv,
@@ -2633,6 +2737,42 @@ impl Engine {
                 .await;
             finish(ok, &summary, json!({}));
             return (text, ok);
+        }
+        if tool == KIP_GUIDE {
+            let topic = args["topic"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            finish(true, "looked up", json!({"topic": topic}));
+            return (crate::tools::kip_guide(topic), true);
+        }
+        if tool == KIP_SWITCH_MODEL {
+            let asked = args["alias"].as_str().unwrap_or("");
+            let Some(m) = Toolbox::kip_model(&toolbox.kip_models, asked).cloned() else {
+                let names: Vec<String> =
+                    toolbox.kip_models.iter().map(|m| m.name.clone()).collect();
+                finish(false, "not a model Kip can offer", json!({}));
+                return (
+                    format!(
+                        "That model isn't set up on this Mac. The ones that are: {}.",
+                        names.join(", ")
+                    ),
+                    false,
+                );
+            };
+            let fields =
+                json!({"tc": tc, "alias": m.alias, "name": m.name, "provider": m.provider});
+            let _ = self.append(conv, run, "model.offer", fields.clone());
+            let mut ev = json!({"type": "model.offer", "conv": conv, "run": run});
+            for (k, v) in fields.as_object().into_iter().flatten() {
+                ev[k] = v.clone();
+            }
+            self.emit(conv, run, ev);
+            finish(true, "offered", json!({"alias": m.alias}));
+            return (
+                format!("Kip now shows the user a Switch button for {}. The conversation switches only if they tap it, from their next message on. Tell them that in one short sentence.", m.name),
+                true,
+            );
         }
         if tool == USER_NOTIFY {
             let message = one_line(args["message"].as_str().unwrap_or("").trim(), 1000);

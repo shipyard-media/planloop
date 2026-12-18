@@ -1,0 +1,69 @@
+# Kip user guide
+
+This is how Kip works, for answering the user's questions about the app. Answer from it in your own words, briefly, and only the part they asked about. If something isn't covered here, say you're not sure rather than guessing.
+
+## Models
+
+- Each conversation shows the model it uses, such as "Claude Haiku 4.5": under its title on iPhone and iPad, and in the toolbar at the top of the window on the Mac. Tap or click the name to pick another model for this conversation. The new model answers from the next message on, and the rest of the conversation stays as it was.
+- Pick "Use Default" in that menu to have the conversation follow the default model again.
+- The default model is the one new conversations start with. Change it in Settings, under Model, on the Mac, iPhone or iPad. The change reaches every paired device.
+- The user can also just ask you, for example "use Opus for this". Kip then shows a Switch button in the conversation, and tapping it switches the conversation. You can't switch by yourself: the switch only happens when they tap.
+- Only the models set up on their Mac are listed. A model that can't be reached right now shows as unavailable.
+
+## Pairing an iPhone or iPad
+
+- On the Mac, open Kip's Settings (Kip menu, Settings…, or Command-comma) and choose "Pair iPhone or iPad…". A QR code appears. It works once, for a few minutes.
+- In Kip on the iPhone or iPad, open Settings and tap Scan Code, then point the camera at the code. Kip asks "Pair with Your Mac?"; tap Pair.
+- The Camera app works too: point it at the code, tap the link that appears, then tap Pair in Kip. On the Mac, Copy Link gives a link to send to the device instead.
+- The phone reaches the Mac through Kip's own private connection, so it works away from home as well.
+- To unpair a device, open Settings on the Mac, find it under Paired Devices and choose Remove. On a phone, Disconnect in Settings makes it forget the Mac.
+
+## Previews and Share Link
+
+- When you build something, such as a web page, it shows up in the conversation as a card with a picture of it. Tap the card to open it in Kip: in its own window on the Mac (with Reload and Share Link…), full screen on iPhone and iPad (with Done).
+- Pictures, PDFs, videos and text open the same way. Other files offer Save a Copy.
+- Share Link… on the Mac makes a link that lasts 24 hours. Only the user's own devices signed in to their private network can open it, in a browser. Stop Sharing ends it early.
+
+## Photos, videos and files
+
+- Tap + beside the message field to add photos (from the library, or Take Photo on iPhone and iPad) or files. On the Mac and iPad they can also drag them in, and on the Mac paste them with Command-V.
+- They show above the message as thumbnails; the ✕ removes one. Send works with only a photo.
+- Kip removes a photo's location before sending it. Up to 10 items a message. Videos are made smaller before sending.
+- What you send back, like a screenshot of a web page, shows in the conversation the same way. Tap any of them to open it.
+
+## Dictation
+
+- Tap the microphone in the message field and speak. The words appear as they talk. Tap it again, tap Send, or start typing to stop.
+- By default each device turns speech into text by itself.
+- On iPhone and iPad, Settings › Dictation › Use Your Mac for Dictation uses the Mac's larger, more accurate speech model instead. On the Mac, Settings › Dictation › Use This Mac for Dictation downloads that model once.
+
+## Websites and permissions
+
+- When you need a website that isn't allowed yet, Kip asks with a card: Allow Once, Always Allow or Don't Allow.
+- Settings › Allowed Websites lists the sites allowed always. Removing one means Kip asks again next time.
+- Some steps, like running something on the Mac, also ask first with Allow and Don't Allow. A request that isn't answered in time stops by itself, and the card shows the time left.
+
+## Your plan
+
+- For a task with several steps, Kip shows a checklist pinned at the top of the conversation and ticks steps off as they're done.
+
+## Coding agents
+
+- For coding work you can hand a task to a coding agent, such as Grok Build, Claude Code or Codex. Grok Build is used unless they ask for another.
+- On the Mac, Settings lists the coding agents: Add, Update Now or Remove each one.
+
+## Conversations
+
+- New Message (the pencil button) starts a conversation. Kip gives it a short title after the first reply.
+- To rename a conversation, use its menu in the list (long-press on iPhone and iPad, right-click on the Mac) or tap its title.
+- To delete one, swipe it left in the list or use the same menu.
+- Drag conversations to put them in the order they like. The order, names and deletions reach every paired device.
+
+## Version and build
+
+- On iPhone and iPad, the bottom of Settings has About Kip, with the version, build number, build date and commit.
+- On the Mac, choose Kip › About Kip.
+
+## Getting help
+
+- If Kip can't reach the Mac, check that the Mac is on, awake and running Kip.

@@ -23,6 +23,13 @@ pub const USER_SEND: &str = "user.send_file";
 /// The plain loop's checklist tool: the model's own plan, saved to the plan file. planloopd
 /// handles it itself; it only writes the plan file and never runs anything.
 pub const PLAN_UPDATE: &str = "plan.update";
+/// Kip's own tools, offered only to runs that speak as Kip: its user guide, and a Switch button
+/// for another model. Neither changes anything by itself.
+pub const KIP_GUIDE: &str = "kip.guide";
+pub const KIP_SWITCH_MODEL: &str = "kip.switch_model";
+/// Kip's user guide: how the app works, in Kip's voice. A change to what people do in Kip updates
+/// it (CONTRIBUTING.md).
+pub const KIP_GUIDE_TEXT: &str = include_str!("kip_guide.md");
 /// exeat refuses longer tasks (`docs/API.md`, `POST /v1/sessions`).
 pub const MAX_TASK_BYTES: usize = 8 * 1024;
 pub const EXEAT_AGENTS: &[&str] = &["claude", "codex", "grok", "ollama"];
@@ -42,6 +49,8 @@ pub struct Toolbox {
     read_only: HashMap<String, bool>,
     /// Dotted name to the MCP idempotentHint annotation.
     idempotent: HashMap<String, bool>,
+    /// The models `kip.switch_model` may offer (Kip runs only).
+    pub kip_models: Vec<ModelChoice>,
 }
 
 pub fn function_name(dotted: &str) -> String {
@@ -70,6 +79,7 @@ impl Toolbox {
             exeat_projects: vec![],
             read_only: HashMap::new(),
             idempotent: HashMap::new(),
+            kip_models: vec![],
         }
     }
 
@@ -309,6 +319,125 @@ impl Toolbox {
             s.stop().await;
         }
     }
+}
+
+/// A model a Kip conversation may switch to: its alias and the name people know it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub alias: String,
+    pub name: String,
+    pub provider: String,
+}
+
+impl Toolbox {
+    /// Give a Kip run its guide and its Switch button (unless config.yaml denies them), and
+    /// tell it which models there are and which one this conversation uses. A plain chat gets
+    /// them too, since "how do I…?" comes up there most.
+    pub fn add_kip_tools(&mut self, cfg: &Config, models: &[ModelChoice], current: &str) {
+        let ro = self.knows_read_only();
+        if cfg.tools.policy(KIP_GUIDE) != Policy::Deny {
+            self.specs.push(kip_guide_spec());
+            self.names
+                .insert(function_name(KIP_GUIDE), KIP_GUIDE.into());
+            if ro {
+                self.read_only.insert(KIP_GUIDE.into(), true);
+            }
+        }
+        let switch = cfg.tools.policy(KIP_SWITCH_MODEL) != Policy::Deny && models.len() > 1;
+        if switch {
+            self.specs.push(kip_switch_spec(models));
+            self.names
+                .insert(function_name(KIP_SWITCH_MODEL), KIP_SWITCH_MODEL.into());
+            if ro {
+                self.read_only.insert(KIP_SWITCH_MODEL.into(), true);
+            }
+        }
+        self.instructions
+            .insert("Kip app".into(), kip_notes(models, current, switch));
+        self.kip_models = models.to_vec();
+    }
+
+    /// A model the Switch button may offer, by alias, model id or the name people say.
+    pub fn kip_model<'a>(models: &'a [ModelChoice], asked: &str) -> Option<&'a ModelChoice> {
+        let a = asked.trim().to_ascii_lowercase();
+        models
+            .iter()
+            .find(|m| m.alias.to_ascii_lowercase() == a || m.name.to_ascii_lowercase() == a)
+    }
+}
+
+fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
+    let mut p = String::from("When the user asks how Kip works or how to do something in it (switching models, pairing a phone, previews and sharing, photos and files, dictation, allowing websites, renaming or deleting conversations, which version they have), look it up with kip__guide first and answer from it in a sentence or two. Never send them hunting through menus you haven't looked up.");
+    if !models.is_empty() {
+        let list: Vec<String> = models
+            .iter()
+            .map(|m| {
+                let now = if m.alias == current {
+                    ", answering now"
+                } else {
+                    ""
+                };
+                format!("{} ({}{now}; alias \"{}\")", m.name, m.provider, m.alias)
+            })
+            .collect();
+        p.push_str(&format!(
+            "\nModels this conversation can use: {}.",
+            list.join(", ")
+        ));
+    }
+    if switch {
+        p.push_str(" When the user asks to use another model, call kip__switch_model with its alias: Kip shows them a Switch button, and the conversation switches when they tap it. Don't say it has switched before they tap. If they ask for a model that isn't listed, say it isn't set up on their Mac and name the ones that are.");
+    }
+    p
+}
+
+fn kip_guide_spec() -> Value {
+    json!({"type": "function", "function": {
+        "name": function_name(KIP_GUIDE),
+        "description": "Look something up in Kip's user guide: how to switch models, pair an iPhone or iPad, open previews and share links, send photos and files, dictate, allow websites, rename, delete or reorder conversations, and find the version. Use it whenever the user asks how Kip works.",
+        "parameters": {"type": "object", "properties": {
+            "topic": {"type": "string", "description": "A word or two for what they asked about, such as \"models\" or \"pairing\". Leave it out for the whole guide."}
+        }}
+    }})
+}
+
+fn kip_switch_spec(models: &[ModelChoice]) -> Value {
+    let aliases: Vec<&str> = models.iter().map(|m| m.alias.as_str()).collect();
+    json!({"type": "function", "function": {
+        "name": function_name(KIP_SWITCH_MODEL),
+        "description": "Show the user a Switch button that moves this conversation to another model. Use it when they ask to use a different model. Nothing changes until they tap it.",
+        "parameters": {"type": "object", "required": ["alias"], "properties": {
+            "alias": {"type": "string", "enum": aliases, "description": "The alias of the model to offer."}
+        }}
+    }})
+}
+
+/// The part of Kip's guide about `topic`: the sections whose heading or text mention it, else
+/// the whole guide (it is short).
+pub fn kip_guide(topic: Option<&str>) -> String {
+    let words: Vec<String> = topic
+        .unwrap_or("")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2)
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    if words.is_empty() {
+        return KIP_GUIDE_TEXT.to_string();
+    }
+    let mut parts = KIP_GUIDE_TEXT.split("\n## ");
+    let intro = parts.next().unwrap_or("");
+    let stem = |w: &str| w.trim_end_matches('s').to_string();
+    let hits: Vec<String> = parts
+        .filter(|sec| {
+            let low = sec.to_ascii_lowercase();
+            words.iter().any(|w| low.contains(&stem(w)))
+        })
+        .map(|sec| format!("## {sec}"))
+        .collect();
+    if hits.is_empty() {
+        return KIP_GUIDE_TEXT.to_string();
+    }
+    format!("{}\n{}", intro.trim_end(), hits.join("\n"))
 }
 
 fn ask_spec() -> Value {

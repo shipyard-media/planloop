@@ -1,0 +1,230 @@
+//! Model choices people make in the apps, kept apart from `config.yaml` (which a person edits by
+//! hand, with comments planloopd would lose if it rewrote it):
+//!
+//! - `$PLANLOOP_HOME/settings.json`: `{"default_alias": "…"}`, the app-wide default model. It
+//!   wins over `models.default` in `config.yaml` while that alias still exists there.
+//! - `sessions/<conv>/model.json`: `{"alias": "…"}`, the model one conversation uses. It wins
+//!   over the app-wide default while that alias still exists.
+//!
+//! Both are set through the API (`PUT /v1/models/default`, `PUT /v1/conversations/{id}/model`),
+//! so a paired iPhone or iPad changes them as easily as the Mac. A message that names its own
+//! `alias` still wins over both, for that message only.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use crate::config::{Alias, Config};
+use crate::paths::Paths;
+use crate::util::atomic_write;
+
+pub fn settings_path(paths: &Paths) -> PathBuf {
+    paths.home.join("settings.json")
+}
+
+pub fn conv_model_path(paths: &Paths, conv: &str) -> PathBuf {
+    paths.conv_dir(conv).join("model.json")
+}
+
+fn read_json(path: &Path) -> Value {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn write_field(path: &Path, key: &str, value: Option<&str>) -> Result<(), String> {
+    let mut v = read_json(path);
+    match value {
+        Some(a) => v[key] = json!(a),
+        None => {
+            v.as_object_mut().map(|o| o.remove(key));
+        }
+    }
+    let mut bytes = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    atomic_write(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// The app-wide default set in an app, as stored (it may name an alias config.yaml dropped).
+pub fn stored_default(paths: &Paths) -> Option<String> {
+    read_json(&settings_path(paths))["default_alias"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// A conversation's own model, as stored.
+pub fn stored_conv_alias(paths: &Paths, conv: &str) -> Option<String> {
+    read_json(&conv_model_path(paths, conv))["alias"]
+        .as_str()
+        .map(str::to_string)
+}
+
+pub fn set_default(paths: &Paths, alias: Option<&str>) -> Result<(), String> {
+    write_field(&settings_path(paths), "default_alias", alias)
+}
+
+pub fn set_conv_alias(paths: &Paths, conv: &str, alias: Option<&str>) -> Result<(), String> {
+    write_field(&conv_model_path(paths, conv), "alias", alias)
+}
+
+/// The app-wide default in effect: the one set in an app while config.yaml still has it, else
+/// config.yaml's `models.default`.
+pub fn effective_default(paths: &Paths, cfg: &Config) -> String {
+    stored_default(paths)
+        .filter(|a| cfg.models.aliases.contains_key(a))
+        .unwrap_or_else(|| cfg.models.default.clone())
+}
+
+/// A conversation's own model while config.yaml still has it. `None` means it follows the
+/// app-wide default.
+pub fn conv_alias(paths: &Paths, cfg: &Config, conv: &str) -> Option<String> {
+    stored_conv_alias(paths, conv).filter(|a| cfg.models.aliases.contains_key(a))
+}
+
+/// The alias a message uses: the one it names, else its conversation's, else the default.
+pub fn alias_for(paths: &Paths, cfg: &Config, conv: &str, requested: Option<&str>) -> String {
+    requested
+        .map(str::to_string)
+        .or_else(|| conv_alias(paths, cfg, conv))
+        .unwrap_or_else(|| effective_default(paths, cfg))
+}
+
+/// The name a person knows a model by: "Claude Opus 4.5" for `claude-opus-4-5`, "GPT-5.1" for
+/// `gpt-5.1`, "Grok 4" for `grok-4`. A local model keeps its own name (`qwen3:14b`), which is
+/// how Ollama and LM Studio show it.
+pub fn display_name(a: &Alias) -> String {
+    let id = a.model.trim();
+    let id = id.rsplit('/').next().unwrap_or(id);
+    if a.egress_provider().is_none() || id.contains(':') {
+        return id.to_string();
+    }
+    let mut words: Vec<String> = Vec::new();
+    for part in id.split(['-', '_']).filter(|p| !p.is_empty()) {
+        // A date stamp (`20250929`) or `latest` says nothing to a person.
+        if (part.len() == 8 && part.chars().all(|c| c.is_ascii_digit())) || part == "latest" {
+            continue;
+        }
+        let numeric = part.chars().all(|c| c.is_ascii_digit() || c == '.');
+        if numeric {
+            // `4-5` is version 4.5: join a number onto the number before it.
+            if let Some(last) = words.last_mut() {
+                if last.chars().all(|c| c.is_ascii_digit() || c == '.') && !last.contains('.') {
+                    last.push('.');
+                    last.push_str(part);
+                    continue;
+                }
+            }
+            words.push(part.to_string());
+            continue;
+        }
+        let w = match part.to_ascii_lowercase().as_str() {
+            "gpt" => "GPT".to_string(),
+            "o1" | "o3" | "o4" => part.to_string(),
+            p => {
+                let mut c = p.chars();
+                match c.next() {
+                    Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                    None => String::new(),
+                }
+            }
+        };
+        words.push(w);
+    }
+    if words.is_empty() {
+        return id.to_string();
+    }
+    // GPT joins its version with a hyphen, as OpenAI writes it ("GPT-5.1").
+    let mut out = String::new();
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            if words[i - 1] == "GPT" {
+                out.push('-');
+            } else {
+                out.push(' ');
+            }
+        }
+        out.push_str(w);
+    }
+    out
+}
+
+/// Who serves a model, in plain words: "Anthropic", or "On this Mac" for a local model.
+pub fn provider_label(a: &Alias) -> String {
+    match a.egress_provider() {
+        Some("anthropic") => "Anthropic".into(),
+        Some("openai") => "OpenAI".into(),
+        Some("xai") => "xAI".into(),
+        Some("google") | Some("gemini") => "Google".into(),
+        Some(p) => p.to_string(),
+        None => "On this Mac".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alias(provider: Option<&str>, model: &str) -> Alias {
+        Alias {
+            base_url: if provider.is_some() {
+                String::new()
+            } else {
+                "http://127.0.0.1:11434/v1".into()
+            },
+            model: model.into(),
+            secret: None,
+            via: provider.map(|_| "exeat".to_string()),
+            provider: provider.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn model_names_read_the_way_people_say_them() {
+        let a = |m: &str| display_name(&alias(Some("anthropic"), m));
+        assert_eq!(a("claude-opus-4-5"), "Claude Opus 4.5");
+        assert_eq!(a("claude-haiku-4-5-20251001"), "Claude Haiku 4.5");
+        assert_eq!(a("claude-sonnet-4-5"), "Claude Sonnet 4.5");
+        assert_eq!(a("claude-opus-5"), "Claude Opus 5");
+        assert_eq!(display_name(&alias(Some("openai"), "gpt-5.1")), "GPT-5.1");
+        assert_eq!(display_name(&alias(Some("openai"), "gpt-4o")), "GPT-4o");
+        assert_eq!(display_name(&alias(Some("xai"), "grok-4")), "Grok 4");
+        assert_eq!(
+            display_name(&alias(Some("xai"), "grok-code-fast-1")),
+            "Grok Code Fast 1"
+        );
+        assert_eq!(display_name(&alias(None, "qwen3:14b")), "qwen3:14b");
+        assert_eq!(provider_label(&alias(None, "qwen3:14b")), "On this Mac");
+        assert_eq!(provider_label(&alias(Some("anthropic"), "x")), "Anthropic");
+    }
+
+    #[test]
+    fn a_conversations_model_wins_over_the_default_and_a_message_over_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::create_dir_all(paths.conv_dir("conv_A")).unwrap();
+        let cfg: Config = serde_yaml_ng::from_str(
+            "models:\n  default: fast\n  aliases:\n    fast: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\n    big: { via: exeat, provider: anthropic, model: claude-opus-4-5 }\n",
+        )
+        .unwrap();
+        assert_eq!(alias_for(&paths, &cfg, "conv_A", None), "fast");
+
+        set_default(&paths, Some("big")).unwrap();
+        assert_eq!(effective_default(&paths, &cfg), "big");
+        set_default(&paths, Some("gone")).unwrap();
+        assert_eq!(
+            effective_default(&paths, &cfg),
+            "fast",
+            "an alias config.yaml dropped"
+        );
+        set_default(&paths, None).unwrap();
+        assert_eq!(stored_default(&paths), None);
+
+        set_conv_alias(&paths, "conv_A", Some("big")).unwrap();
+        assert_eq!(alias_for(&paths, &cfg, "conv_A", None), "big");
+        assert_eq!(alias_for(&paths, &cfg, "conv_A", Some("fast")), "fast");
+        set_conv_alias(&paths, "conv_A", None).unwrap();
+        assert_eq!(conv_alias(&paths, &cfg, "conv_A"), None);
+    }
+}
