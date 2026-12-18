@@ -320,6 +320,18 @@ impl Client {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Response, String> {
+        self.request_within(method, path, body, REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::request`] with its own time limit, for a call that takes a while (a clone).
+    pub async fn request_within(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        limit: Duration,
+    ) -> Result<Response, String> {
         let fut = async {
             let mut s = self
                 .send_request(method, path, body, "application/json")
@@ -343,7 +355,7 @@ impl Client {
                 body,
             })
         };
-        tokio::time::timeout(REQUEST_TIMEOUT, fut)
+        tokio::time::timeout(limit, fut)
             .await
             .map_err(|_| format!("exeat gave no answer to {method} {path}"))?
     }

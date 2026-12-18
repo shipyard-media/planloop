@@ -10,6 +10,12 @@ added when it is tagged.
 
 ### Added
 
+- GitHub connection for the apps. `/v1/connections` and everything under it pass straight
+  through to exeat's host-only connection routes (GitHub sign-in, repositories, a pull
+  request's status and checks, merge), for the socket and every paired device. Disconnecting
+  GitHub and cloning a repository are for admin devices only (403 `{"code":"not_admin"}`
+  otherwise). Paths are checked before they reach exeat, and secrets are redacted from errors.
+
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
   long-lived secret and one device can be removed without re-pairing the others. `planloopd

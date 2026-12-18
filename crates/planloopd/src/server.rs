@@ -390,6 +390,94 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .with_state(engine)
 }
 
+/// `/v1/connections…`: the GitHub connection exeat keeps on the Mac, passed through to exeat.
+/// The token never comes through here: a sign-in is a code the person types on GitHub, and the
+/// token stays in exeat. Forgetting the sign-in and cloning into a folder on the Mac are for the
+/// Mac (the socket or an admin device); status, sign-in, the repository list, a pull request's
+/// state and Merge work from any paired device, since Kip offers Merge where the person reads
+/// the result.
+fn connections_router() -> Router {
+    Router::new()
+        .route("/v1/connections", get(connections_pass))
+        .route(
+            "/v1/connections/{*rest}",
+            axum::routing::any(connections_pass),
+        )
+}
+
+/// The routes exeat serves under `/v1/connections`, and whether only the Mac may call them.
+pub(crate) fn connection_route(method: &str, path: &str) -> Option<bool> {
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let name_ok = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 100
+            && p != "."
+            && p != ".."
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let number_ok =
+        |p: &str| !p.is_empty() && p.len() <= 10 && p.bytes().all(|b| b.is_ascii_digit());
+    match (method, parts.as_slice()) {
+        ("GET", ["v1", "connections"]) | ("GET", ["v1", "connections", "github"]) => Some(false),
+        ("POST" | "DELETE", ["v1", "connections", "github", "sign-in"]) => Some(false),
+        ("POST", ["v1", "connections", "github", "repos", "refresh"]) => Some(false),
+        ("GET", ["v1", "connections", "github", "pulls", o, r, n])
+            if name_ok(o) && name_ok(r) && number_ok(n) =>
+        {
+            Some(false)
+        }
+        ("POST", ["v1", "connections", "github", "pulls", o, r, n, "merge"])
+            if name_ok(o) && name_ok(r) && number_ok(n) =>
+        {
+            Some(false)
+        }
+        ("DELETE", ["v1", "connections", "github"]) => Some(true),
+        ("POST", ["v1", "connections", "github", "clone"]) => Some(true),
+        _ => None,
+    }
+}
+
+async fn connections_pass(
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    caller: Option<axum::Extension<crate::devices::Caller>>,
+    body: Bytes,
+) -> Api {
+    let path = uri.path();
+    let Some(mac_only) = connection_route(method.as_str(), path) else {
+        return Err(ApiError(404, "no such route".into()));
+    };
+    if mac_only && caller.as_ref().is_some_and(|c| !c.0.admin) {
+        return Err(ApiError(
+            403,
+            "only the Mac that runs the agent can do that".into(),
+        ));
+    }
+    let v = parse_body(&body)?;
+    let c = crate::exeat::Client::from_env()
+        .ok_or_else(|| ApiError(503, "cannot find exeat's socket".into()))?;
+    let limit = if path.ends_with("/clone") {
+        Duration::from_secs(600)
+    } else {
+        Duration::from_secs(30)
+    };
+    let send = (method != axum::http::Method::GET).then_some(&v);
+    let r = c
+        .request_within(method.as_str(), path, send, limit)
+        .await
+        .map_err(|e| ApiError(503, planloop_contract::redact_secrets(&e)))?;
+    let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if r.ok() {
+        Ok((status, Json(r.json())))
+    } else {
+        Err(ApiError(
+            r.status,
+            planloop_contract::redact_secrets(&r.error()),
+        ))
+    }
+}
+
 /// What the device routes need: the devices, and the address a pairing link points at.
 #[derive(Clone)]
 struct DeviceState {
@@ -608,6 +696,7 @@ pub async fn serve_with(
         }
         let protected = router(engine.clone())
             .merge(device_router(dev_state.clone()))
+            .merge(connections_router())
             .layer(axum::middleware::from_fn_with_state(
                 devices.clone(),
                 crate::remote::require_device,
@@ -626,6 +715,7 @@ pub async fn serve_with(
     let stop2 = stop.clone();
     let socket_app = router(engine)
         .merge(device_router(dev_state.clone()))
+        .merge(connections_router())
         .merge(pair_router(dev_state));
     let result = axum::serve(listener, socket_app)
         .with_graceful_shutdown(async move {
@@ -819,5 +909,47 @@ mod bind_tests {
             t.join().unwrap();
         }
         assert!(names(d.path()).is_empty(), "{:?}", names(d.path()));
+    }
+}
+
+#[cfg(test)]
+mod connection_route_tests {
+    use super::connection_route;
+
+    #[test]
+    fn only_known_connection_routes_pass_and_some_are_for_the_mac() {
+        assert_eq!(connection_route("GET", "/v1/connections"), Some(false));
+        assert_eq!(
+            connection_route("POST", "/v1/connections/github/sign-in"),
+            Some(false)
+        );
+        assert_eq!(
+            connection_route(
+                "POST",
+                "/v1/connections/github/pulls/shipyard-media/kip/12/merge"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            connection_route("DELETE", "/v1/connections/github"),
+            Some(true)
+        );
+        assert_eq!(
+            connection_route("POST", "/v1/connections/github/clone"),
+            Some(true)
+        );
+        assert_eq!(
+            connection_route("GET", "/v1/connections/github/pulls/o/../12"),
+            None
+        );
+        assert_eq!(
+            connection_route("GET", "/v1/connections/github/pulls/o/r/x"),
+            None
+        );
+        assert_eq!(connection_route("POST", "/v1/connections/cloudflare"), None);
+        assert_eq!(
+            connection_route("PUT", "/v1/connections/github/pulls/o/r/1/merge"),
+            None
+        );
     }
 }
