@@ -1312,6 +1312,7 @@ impl Engine {
                         &mut proven,
                         &mut refused,
                         &mut stuck,
+                        voice,
                     );
                     if ticked_turn.len() > ticked_before {
                         boundary = ledger.len();
@@ -1889,6 +1890,7 @@ impl Engine {
         proven: &mut std::collections::HashSet<String>,
         refused: &mut Option<(String, String, u32)>,
         stuck: &mut Option<String>,
+        voice: Voice,
     ) -> String {
         let t0 = Instant::now();
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
@@ -1914,8 +1916,8 @@ impl Engine {
                 Some((p, id)) if ticked.contains(&id) => (
                     false,
                     format!(
-                        "Not ticked: step {} was already ticked in this turn. Do the next step in your next message.",
-                        p + 1
+                        "Not ticked: {} was already ticked in this turn. Do the next step in your next message.",
+                        step_label(voice, p)
                     ),
                 ),
                 Some((p, id)) => match evidence::check_step(&run_steps[p].1, work, ledger, None) {
@@ -1926,7 +1928,11 @@ impl Engine {
                         ticked.push(id.clone());
                         *refused = None;
                         match run_steps.get(p + 1) {
+                            // In an app's voice the steps go unnumbered, so the reply has no
+                            // numbering to copy.
+                            Some((_, next)) if voice.is_product() => (true, format!("Ticked. Next step: {next}")),
                             Some((_, next)) => (true, format!("Ticked step {}. Next step {}: {next}", p + 1, p + 2)),
+                            None if voice.is_product() => (true, format!("Ticked. All steps are done. Now reply to the user's request in full, without calling a tool.{}", steps::FINAL_REPLY_SHAPE)),
                             None => (true, "Ticked. All steps are done. Now reply to the user's request in full, without calling a tool.".to_string()),
                         }
                     }
@@ -1947,8 +1953,8 @@ impl Engine {
                         (
                             false,
                             format!(
-                                "Not ticked: step {} is unproven: {why}.{}",
-                                p + 1,
+                                "Not ticked: {} is unproven: {why}.{}",
+                                step_label(voice, p),
                                 steps::refusal_advice(n)
                             ),
                         )
@@ -3062,6 +3068,16 @@ fn insert_after(
         .unwrap_or(run_steps.len());
     for (k, s) in added.into_iter().enumerate() {
         run_steps.insert(at + k, s);
+    }
+}
+
+/// How a tool result names step p (0-based): unnumbered in an app's voice, where the person sees
+/// the checklist and numbers only end up copied into the reply.
+fn step_label(voice: Voice, p: usize) -> String {
+    if voice.is_product() {
+        "this step".to_string()
+    } else {
+        format!("step {}", p + 1)
     }
 }
 
