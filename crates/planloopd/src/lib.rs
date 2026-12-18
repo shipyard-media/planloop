@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod model;
 pub use planloop_contract::paths;
 pub mod plan;
+pub mod preview;
 pub mod remote;
 pub mod server;
 pub mod steps;

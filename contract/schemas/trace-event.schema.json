@@ -444,6 +444,70 @@
       "if": {
         "properties": {
           "type": {
+            "const": "preview"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "tc",
+          "preview",
+          "path",
+          "kind"
+        ],
+        "properties": {
+          "tc": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
+          },
+          "preview": {
+            "type": "string",
+            "pattern": "^pv_[0-9A-Za-z]{4,32}$",
+            "description": "PROPOSED: the preview's id; its picture, when Kip on the Mac checked the page, is GET /v1/previews/{id}/image."
+          },
+          "path": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/relPath"
+          },
+          "title": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "page",
+              "image",
+              "pdf",
+              "video",
+              "audio",
+              "text",
+              "file"
+            ]
+          },
+          "checked": {
+            "type": "boolean"
+          },
+          "loaded": {
+            "type": "boolean"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10
+          },
+          "image": {
+            "type": "boolean"
+          }
+        },
+        "description": "PROPOSED: something the model showed the person with user.show, from the project folder."
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
             "const": "approval.resolved"
           }
         },
