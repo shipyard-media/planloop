@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -390,11 +391,61 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .with_state(engine)
 }
 
-/// What the device routes need: the devices, and the address a pairing link points at.
+/// What the device routes need: the devices, and how to find the address a pairing link
+/// points at.
 #[derive(Clone)]
 struct DeviceState {
     devices: Arc<Devices>,
-    url: Option<String>,
+    reach: Reach,
+}
+
+/// Where a phone reaches the network listener. Worked out for each pairing code, because
+/// Tailscale can be turned on, off or set up while planloopd runs.
+#[derive(Clone, Debug, Default)]
+pub struct Reach {
+    /// The bound network listener, if there is one.
+    pub addr: Option<SocketAddr>,
+    /// `PLANLOOP_PUBLIC_URL`, which wins.
+    pub public_url: Option<String>,
+    pub tailscale: crate::tailscale::Tailscale,
+}
+
+impl Reach {
+    /// The address a pairing link points at, or why there's none. Never a loopback address,
+    /// which no other device can reach: a listener on loopback is reached through
+    /// `tailscale serve`, found with the Tailscale CLI.
+    pub async fn url(&self) -> Result<String, crate::tailscale::Problem> {
+        use crate::tailscale::Problem;
+        if let Some(u) = &self.public_url {
+            return Ok(u.clone());
+        }
+        let addr = self.addr.ok_or(Problem::NoListener)?;
+        if addr.ip().is_loopback() {
+            self.tailscale.url_for(addr.port()).await
+        } else {
+            Ok(crate::remote::Remote::base_url(addr))
+        }
+    }
+
+    /// The listener's port, for messages; 0 with none.
+    pub fn port(&self) -> u16 {
+        self.addr.map(|a| a.port()).unwrap_or(0)
+    }
+}
+
+/// `{url, link}` for a pairing code, or `{url: null, link: null, problem: {code, message}}`.
+fn pairing_fields(url: Result<String, crate::tailscale::Problem>, port: u16, code: &str) -> Value {
+    match url {
+        Ok(u) => json!({
+            "url": u,
+            "link": crate::remote::pair_link(&u, code),
+        }),
+        Err(p) => json!({
+            "url": null,
+            "link": null,
+            "problem": {"code": p.code(), "message": p.message(port)},
+        }),
+    }
 }
 
 /// `/v1/devices…`: list and remove paired devices and make pairing codes. On the socket for
@@ -403,6 +454,7 @@ fn device_router(state: DeviceState) -> Router {
     Router::new()
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/pairing", post(new_pairing_code))
+        .route("/v1/devices/pairing/tailscale", post(serve_with_tailscale))
         .route("/v1/devices/{id}", axum::routing::delete(remove_device))
         .with_state(state)
 }
@@ -439,15 +491,49 @@ async fn new_pairing_code(State(s): State<DeviceState>, body: Bytes) -> Api {
     let expires = jiff::Timestamp::from_second(code.expires as i64)
         .map(|t| t.to_string())
         .unwrap_or_default();
-    Ok((
-        StatusCode::CREATED,
+    let mut out = json!({ "code": code.code, "expires": expires });
+    let fields = pairing_fields(s.reach.url().await, s.reach.port(), &code.code);
+    if let (Some(o), Value::Object(f)) = (out.as_object_mut(), fields) {
+        o.extend(f);
+    }
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+/// `POST /v1/devices/pairing/tailscale`: has Tailscale serve the network listener's loopback
+/// port (`tailscale serve --bg <port>`), so phones on the tailnet can reach it. Only when
+/// Tailscale runs with HTTPS and serves nothing for this port yet; it never turns on Funnel.
+/// Answers `{url}`, or `409` with the `problem` that stands in the way.
+async fn serve_with_tailscale(State(s): State<DeviceState>, body: Bytes) -> Response {
+    if let Err(e) = parse_body(&body) {
+        return e.into_response();
+    }
+    use crate::tailscale::Problem;
+    let Some(addr) = s.reach.addr.filter(|a| a.ip().is_loopback()) else {
+        return problem_response(Problem::NoListener, s.reach.port());
+    };
+    if s.reach.public_url.is_some() {
+        return ApiError(
+            409,
+            "PLANLOOP_PUBLIC_URL already names the address devices use".into(),
+        )
+        .into_response();
+    }
+    match s.reach.tailscale.serve(addr.port()).await {
+        Ok(url) => Json(json!({ "url": url })).into_response(),
+        Err(p) => problem_response(p, addr.port()),
+    }
+}
+
+fn problem_response(p: crate::tailscale::Problem, port: u16) -> Response {
+    (
+        StatusCode::CONFLICT,
         Json(json!({
-            "code": code.code,
-            "expires": expires,
-            "url": s.url,
-            "link": s.url.as_deref().map(|u| crate::remote::pair_link(u, &code.code)),
+            "error": p.message(port),
+            "code": p.code(),
+            "problem": {"code": p.code(), "message": p.message(port)},
         })),
-    ))
+    )
+        .into_response()
 }
 
 async fn remove_device(State(s): State<DeviceState>, Path(id): Path<String>) -> Response {
@@ -497,6 +583,8 @@ pub struct RemoteListener {
     pub listener: tokio::net::TcpListener,
     /// `PLANLOOP_PUBLIC_URL`, the address pairing links point at instead of the bound one.
     pub public_url: Option<String>,
+    /// The Tailscale CLI that finds the https address in front of a loopback listener.
+    pub tailscale: crate::tailscale::Tailscale,
 }
 
 /// Bind the socket and serve until `shutdown` resolves. Removes the socket on exit.
@@ -586,17 +674,17 @@ pub async fn serve_with(
         });
     }
     let devices = Arc::new(Devices::new(&paths));
-    let url = remote.as_ref().and_then(|r| {
-        r.public_url.clone().or_else(|| {
-            r.listener
-                .local_addr()
-                .ok()
-                .map(crate::remote::Remote::base_url)
+    let reach = remote
+        .as_ref()
+        .map(|r| Reach {
+            addr: r.listener.local_addr().ok(),
+            public_url: r.public_url.clone(),
+            tailscale: r.tailscale.clone(),
         })
-    });
+        .unwrap_or_default();
     let dev_state = DeviceState {
         devices: devices.clone(),
-        url,
+        reach,
     };
     let net = remote.map(|r| {
         let addr = r.listener.local_addr().ok();

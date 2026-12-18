@@ -19,8 +19,9 @@ pub mod preview;
 pub mod remote;
 pub mod server;
 pub mod steps;
+pub mod tailscale;
 pub mod tools;
 pub mod trace;
 pub mod util;
 
-pub use server::{serve, serve_with, RemoteListener, ServeOptions};
+pub use server::{serve, serve_with, Reach, RemoteListener, ServeOptions};

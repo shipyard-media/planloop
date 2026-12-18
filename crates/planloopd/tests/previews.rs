@@ -18,6 +18,7 @@ use planloop_contract::validate_trace_replay;
 use planloopd::devices::Devices;
 use planloopd::paths::Paths;
 use planloopd::remote::Remote;
+use planloopd::tailscale::Tailscale;
 use planloopd::{serve_with, RemoteListener, ServeOptions};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -131,6 +132,10 @@ impl Daemon {
             Some(RemoteListener {
                 listener,
                 public_url: None,
+                // No Tailscale CLI: pairing links aren't what these tests are about.
+                tailscale: Tailscale {
+                    cli: Some(root.join("no-tailscale-here")),
+                },
             }),
             async move {
                 let _ = rx.await;
