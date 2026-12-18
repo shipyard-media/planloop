@@ -10,6 +10,19 @@ added when it is tagged.
 
 ### Added
 
+- A model per conversation, and an app-wide default any paired device can change.
+  `PUT /v1/conversations/{id}/model` sets the model one conversation uses from its next message
+  (kept in `sessions/<conv>/model.json`); `PUT /v1/models/default` sets the default for the rest
+  (kept in `settings.json`, so `config.yaml` is never rewritten). A message that names its own
+  `alias` still wins. `GET /v1/models` gives each model a `name` people know ("Claude Opus 4.5")
+  and the `default` in effect; `/v1/conversations` rows carry their `alias`. Both changes go out
+  on `/v1/events`, and `/v1/health` lists the `model_choice` capability.
+- Kip runs get Kip's user guide (`kip__guide`, from `crates/planloopd/src/kip_guide.md`) and a
+  Switch button (`kip__switch_model`): asked how Kip works, the agent looks it up; asked to use
+  another model, it sends a `model.offer` event and Kip shows Switch, which changes nothing until
+  the person taps it. The prompt lists the models the conversation can use and which one is
+  answering.
+
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
   long-lived secret and one device can be removed without re-pairing the others. `planloopd

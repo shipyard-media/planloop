@@ -260,6 +260,33 @@ async fn models(State(e): State<Arc<Engine>>) -> Api {
     ok(e.models().await?)
 }
 
+/// `{"alias": "…"}` or `{"alias": null}`.
+fn alias_body(body: &Bytes) -> Result<Option<String>, ApiError> {
+    let v = parse_body(body)?;
+    match &v["alias"] {
+        Value::Null => Ok(None),
+        Value::String(s) if !s.trim().is_empty() => Ok(Some(s.clone())),
+        _ => Err(ApiError(
+            400,
+            "`alias` must be a model alias or null".into(),
+        )),
+    }
+}
+
+async fn set_default_model(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let alias = alias_body(&body)?;
+    ok(e.set_default_model(alias.as_deref()).await?)
+}
+
+async fn set_conversation_model(
+    State(e): State<Arc<Engine>>,
+    Path(conv): Path<String>,
+    body: Bytes,
+) -> Api {
+    let alias = alias_body(&body)?;
+    ok(e.set_conversation_model(&conv, alias.as_deref()).await?)
+}
+
 async fn approvals(State(e): State<Arc<Engine>>) -> Api {
     ok(e.list_approvals().await)
 }
@@ -385,8 +412,13 @@ pub fn router(engine: Arc<Engine>) -> Router {
             "/v1/conversations/{id}/messages",
             get(conversation_messages).post(post_message),
         )
+        .route(
+            "/v1/conversations/{id}/model",
+            axum::routing::put(set_conversation_model),
+        )
         .route("/v1/tools", get(tools))
         .route("/v1/models", get(models))
+        .route("/v1/models/default", axum::routing::put(set_default_model))
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/deny", post(deny))

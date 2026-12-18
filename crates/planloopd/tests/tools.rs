@@ -6446,3 +6446,266 @@ async fn a_kip_run_speaks_as_kip_names_its_model_and_hides_the_building_blocks()
         .contains("musterbook__memory__search"));
     d.stop().await;
 }
+
+/// Two local models, so a Kip conversation has another one to switch to.
+fn write_two_models(root: &Path, model: &Model) {
+    let text = format!(
+        "schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"{u}\", model: \"mock-coder\" }}\n    local/big: {{ base_url: \"{u}\", model: \"mock-big\" }}\n",
+        u = model.base_url
+    );
+    assert!(planloop_contract::validate_config_yaml(&text).is_empty());
+    std::fs::write(root.join("config.yaml"), text).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conversation_keeps_its_own_model_and_any_device_can_change_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_two_models(&root, &model);
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let (a, b, models, bad, unknown_conv) = blocking(move || {
+        let a = c.create_conversation().unwrap();
+        let b = c.create_conversation().unwrap();
+        let models = c.call("GET", "/v1/models", None).unwrap();
+        // Conversation A switches to the big model; B keeps following the default.
+        let set = c
+            .call(
+                "PUT",
+                &format!("/v1/conversations/{a}/model"),
+                Some(&json!({"alias": "local/big"})),
+            )
+            .unwrap();
+        assert_eq!(set["alias"], "local/big");
+        let bad = c
+            .request(
+                "PUT",
+                &format!("/v1/conversations/{a}/model"),
+                Some(&json!({"alias": "nope"})),
+            )
+            .unwrap();
+        let unknown_conv = c
+            .request(
+                "PUT",
+                "/v1/conversations/conv_01JZZZZZZZZZZZZZZZZZZZZZZZ/model",
+                Some(&json!({"alias": "local/big"})),
+            )
+            .unwrap();
+        (a, b, models, bad, unknown_conv)
+    })
+    .await;
+    assert_eq!(models["default"], "local/coder");
+    let names: Vec<&str> = models["aliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"mock-big"), "{names:?}");
+    assert_eq!(bad.0, 400, "{:?}", bad.1);
+    assert_eq!(unknown_conv.0, 404);
+
+    model.push(Turn::Text("big"));
+    model.push(Turn::Text("coder"));
+    let c = d.client();
+    let (a2, b2) = (a.clone(), b.clone());
+    let list = blocking(move || {
+        let ra = c.chat(Some(&a2), None, "one", |_| {}).unwrap();
+        let rb = c.chat(Some(&b2), None, "two", |_| {}).unwrap();
+        assert_eq!(ra.state, "success");
+        assert_eq!(rb.state, "success");
+        c.call("GET", "/v1/conversations", None).unwrap()
+    })
+    .await;
+    let reqs = model.requests();
+    assert_eq!(reqs[0]["model"], "mock-big", "A uses its own model");
+    assert_eq!(reqs[1]["model"], "mock-coder", "B follows the default");
+    let row = |id: &str| {
+        list["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(row(&a)["alias"], "local/big");
+    assert!(row(&b).get("alias").is_none());
+
+    // The default changes from any device (the API is the same on the network listener), is
+    // kept outside config.yaml, and B follows it. A keeps its own. Every app hears of it.
+    let c = d.client();
+    let (b2, a2) = (b.clone(), a.clone());
+    model.push(Turn::Text("b on big"));
+    model.push(Turn::Text("a back on default"));
+    let (models, health, ev) = blocking(move || {
+        let mut events = c.events("").unwrap();
+        let set = c
+            .call(
+                "PUT",
+                "/v1/models/default",
+                Some(&json!({"alias": "local/big"})),
+            )
+            .unwrap();
+        assert_eq!(set["default"], "local/big");
+        let ev = loop {
+            let e = events.next().unwrap().unwrap();
+            if e["type"] == "models.default" {
+                break e;
+            }
+        };
+        let rb = c.chat(Some(&b2), None, "three", |_| {}).unwrap();
+        assert_eq!(rb.state, "success");
+        // A follows the default again; then the default goes back to config.yaml's.
+        c.call(
+            "PUT",
+            &format!("/v1/conversations/{a2}/model"),
+            Some(&json!({"alias": null})),
+        )
+        .unwrap();
+        c.call("PUT", "/v1/models/default", Some(&json!({"alias": null})))
+            .unwrap();
+        let ra = c.chat(Some(&a2), None, "four", |_| {}).unwrap();
+        assert_eq!(ra.state, "success");
+        (
+            c.call("GET", "/v1/models", None).unwrap(),
+            c.call("GET", "/v1/health", None).unwrap(),
+            ev,
+        )
+    })
+    .await;
+    assert_eq!(ev["default"], "local/big");
+    let reqs = model.requests();
+    assert_eq!(reqs[2]["model"], "mock-big", "B follows the new default");
+    assert_eq!(
+        reqs[3]["model"], "mock-coder",
+        "A follows the default again"
+    );
+    assert_eq!(models["default"], "local/coder");
+    assert_eq!(health["config"]["default_alias"], "local/coder");
+    assert!(health["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("model_choice")));
+    let cfg = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+    assert!(
+        cfg.contains("default: local/coder"),
+        "config.yaml is left alone"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kip_looks_up_its_guide_and_offers_a_switch_button() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_two_models(&root, &model);
+    let d = Daemon::start(&root).await;
+
+    // The model looks up the guide, offers the big model, then answers.
+    model.push(call("kip__guide", json!({"topic": "models"})));
+    model.push(call("kip__switch_model", json!({"alias": "local/big"})));
+    model.push(call("kip__switch_model", json!({"alias": "claude-opus"})));
+    model.push(Turn::Text("Tap Switch to use mock-big."));
+    let c = d.client();
+    let (conv, r, offer) = blocking(move || {
+        let conv = c.create_conversation().unwrap();
+        let mut events = c.events(&format!("conv={conv}")).unwrap();
+        let r = kip_chat(
+            &c,
+            &conv,
+            "How can I get you to use the big model for this?",
+        );
+        let offer = loop {
+            let e = events.next().unwrap().unwrap();
+            if e["type"] == "model.offer" {
+                break e;
+            }
+        };
+        (conv, r, offer)
+    })
+    .await;
+    assert_eq!(r["state"], "success", "{r}");
+    assert_eq!(offer["alias"], "local/big");
+    assert_eq!(offer["name"], "mock-big");
+    assert_eq!(offer["conv"], conv.as_str());
+
+    let reqs = model.requests();
+    let first = &reqs[0];
+    let system = system_of(first);
+    assert!(system.contains("look it up with kip__guide"), "{system}");
+    assert!(
+        system.contains("mock-coder (On this Mac, answering now; alias \"local/coder\")"),
+        "{system}"
+    );
+    assert!(system.contains("kip__switch_model"), "{system}");
+    assert!(leaks(&system).is_empty(), "{:?}", leaks(&system));
+    let names: Vec<&str> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"kip__guide") && names.contains(&"kip__switch_model"));
+
+    let tool_text = |i: usize| {
+        reqs[i]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let guide = tool_text(1);
+    assert!(guide.contains("## Models"), "{guide}");
+    assert!(
+        !guide.contains("## Pairing"),
+        "only the sections about models"
+    );
+    assert!(leaks(&guide).is_empty(), "{:?}", leaks(&guide));
+    assert!(tool_text(2).contains("Switch button for mock-big"));
+    assert!(tool_text(3).contains("isn't set up on this Mac"));
+
+    // Offering changes nothing: the conversation keeps its model until the person taps.
+    assert!(!root
+        .join("sessions")
+        .join(&conv)
+        .join("model.json")
+        .exists());
+    let evs = trace(&root, &conv);
+    assert_eq!(of_type(&evs, "model.offer").len(), 1);
+
+    // A run without `client` gets neither tool.
+    model.push(Turn::Text("Hi."));
+    let c = d.client();
+    let r = blocking(move || c.chat(Some(&conv), None, "hello", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success");
+    let last = model.requests().last().unwrap().clone();
+    assert!(!last.to_string().contains("kip__"));
+    d.stop().await;
+}
+
+#[test]
+fn kips_guide_names_no_building_blocks() {
+    let text = planloopd::tools::KIP_GUIDE_TEXT;
+    assert!(leaks(text).is_empty(), "{:?}", leaks(text));
+    for section in [
+        "## Models",
+        "## Pairing",
+        "## Previews",
+        "## Photos",
+        "## Dictation",
+        "## Websites",
+        "## Conversations",
+        "## Version",
+    ] {
+        assert!(text.contains(section), "{section}");
+    }
+    let models = planloopd::tools::kip_guide(Some("switch model"));
+    assert!(models.contains("## Models") && !models.contains("## Pairing"));
+    assert_eq!(
+        planloopd::tools::kip_guide(Some("zzz")),
+        text,
+        "no match: the whole guide"
+    );
+}

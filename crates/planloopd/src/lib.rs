@@ -17,6 +17,7 @@ pub use planloop_contract::paths;
 pub mod plan;
 pub mod remote;
 pub mod server;
+pub mod settings;
 pub mod steps;
 pub mod tools;
 pub mod trace;
