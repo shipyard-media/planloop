@@ -10,6 +10,12 @@ added when it is tagged.
 
 ### Added
 
+- GitHub connection for the apps. `/v1/connections` and everything under it pass straight
+  through to exeat's host-only connection routes (GitHub sign-in, repositories, a pull
+  request's status and checks, merge), for the socket and every paired device. Disconnecting
+  GitHub and cloning a repository are for admin devices only (403 `{"code":"not_admin"}`
+  otherwise). Paths are checked before they reach exeat, and secrets are redacted from errors.
+
 - A conversation's history (`GET /v1/conversations/{id}/messages`) keeps what waited for the
   person after it is answered: the agent's questions and the answers, approvals with what was
   decided, and the agent's mid-run notes, in order, so every paired app shows the same record.
