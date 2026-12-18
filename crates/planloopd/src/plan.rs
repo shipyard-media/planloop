@@ -27,6 +27,9 @@ fn box_end(line: &str) -> Option<usize> {
 }
 
 /// Marks a step whose text was longer than STEP_TEXT_MAX and was cut.
+/// The line a new plan file opens with, under its title.
+pub const INTRO: &str = "Planloop keeps this plan. Tick a box, add a step, or reword one; Planloop reads your edits before it answers.";
+
 pub const CUT_MARK: &str = " [step text cut]";
 
 /// A step's text as stored, cut only past STEP_TEXT_MAX, and then visibly.
@@ -125,8 +128,12 @@ impl PlanDoc {
             front.insert(Yaml::from(k), v);
         }
         let body = format!(
-            "# {}\n\nPlanloop keeps this plan. Tick a box, add a step, or reword one; Planloop reads your edits before it answers.\n\n",
-            if title.is_empty() { "Chat".to_string() } else { title }
+            "# {}\n\n{INTRO}\n\n",
+            if title.is_empty() {
+                "Chat".to_string()
+            } else {
+                title
+            }
         );
         let doc = Self {
             rel: paths.rel(&path),

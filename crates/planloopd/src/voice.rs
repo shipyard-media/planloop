@@ -1,0 +1,471 @@
+//! Who the agent says it is. A run started by Planloop's own CLI speaks as Planloop. A run
+//! started by an app built on Planloop (today Kip, which sends `client: "kip"` with the message)
+//! speaks as that app: it names itself and the model answering, and never the building blocks
+//! behind it (planloop, exeat, Musterbook, Hashmark), their tool ids, sandbox or policy details,
+//! or HTTP status codes. Its tools get plain names, and the error text it reads is reworded.
+
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde_json::Value;
+
+use crate::config::Resolved;
+
+/// The voice a run speaks in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Voice {
+    /// Planloop's own CLI and API: unchanged.
+    #[default]
+    Planloop,
+    /// Kip, the Mac, iPhone and iPad app.
+    Kip,
+}
+
+/// Stands in the system prompt where the model answering goes. [with_model] puts in the model
+/// of each call target, so a fallback model is named correctly too.
+pub const MODEL_MARK: &str = "\u{27e6}model\u{27e7}";
+
+impl Voice {
+    /// The voice for the `client` a message names. Unknown clients get Planloop's voice.
+    pub fn from_client(client: Option<&str>) -> Voice {
+        match client.map(|c| c.trim().to_ascii_lowercase()) {
+            Some(c) if c == "kip" => Voice::Kip,
+            _ => Voice::Planloop,
+        }
+    }
+
+    /// The `client` value recorded on `run.start`, for a product voice.
+    pub fn client(self) -> Option<&'static str> {
+        match self {
+            Voice::Planloop => None,
+            Voice::Kip => Some("kip"),
+        }
+    }
+
+    /// An app on top of Planloop, whose users never see the building blocks.
+    pub fn is_product(self) -> bool {
+        self != Voice::Planloop
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Voice::Planloop => "Planloop",
+            Voice::Kip => "Kip",
+        }
+    }
+
+    /// The tag on notes the engine puts in the conversation (the plan, a step, a separator).
+    pub fn tag(self) -> &'static str {
+        match self {
+            Voice::Planloop => "[planloop]",
+            Voice::Kip => "[Kip]",
+        }
+    }
+
+    /// The opening line of every system prompt.
+    pub fn opening(self, today: &str) -> String {
+        match self {
+            Voice::Planloop => {
+                format!("You are Planloop, an agent on the user's own computer. Today is {today}.")
+            }
+            Voice::Kip => format!(
+                "You are Kip, a personal assistant that runs on the user's own Mac. They talk to you in the Kip app on their Mac, iPhone or iPad. Today is {today}."
+            ),
+        }
+    }
+
+    /// What a product voice says about itself: the model answering (as [MODEL_MARK]), the
+    /// coding agents it can hand work to, and the names it never says. Empty for Planloop.
+    pub fn identity(self, coding_agents: bool) -> String {
+        if !self.is_product() {
+            return String::new();
+        }
+        let name = self.name();
+        let mut p = format!(
+            "\n\nYou are answering with the model {MODEL_MARK}. When the user asks which model you are or what you run on, tell them that, in plain words. If an earlier message in this conversation named another model, the user has switched models since; the model named here is the one answering now."
+        );
+        if coding_agents {
+            p.push_str(&format!(
+                "\n\nFor coding work you can hand a task to a coding agent: {}. It works with its own model. When you use one, say which in plain words, such as \"I asked Grok Build to fix the test\".",
+                agent_list()
+            ));
+        }
+        p.push_str(&format!(
+            "\n\nYou are {name}. Speak about yourself only as {name}. Never name the software {name} is built from or its parts: do not say planloop, planloopd, exeat, Musterbook or Hashmark. Never say the names you call tools by (such as files__read), ids such as tc_ or sbx_, or anything about sandboxes, proxies, policies, sockets, config files or HTTP status codes. Say what you did and what happened in everyday words: \"I read the file\", \"I couldn't open that site because it isn't allowed yet\", \"I couldn't reach the model\". If the user asks what you are built on, say you are {name}, an assistant that runs on their Mac with the model named above."
+        ));
+        p
+    }
+
+    /// A plan file's text as the model reads it: a product voice gets its own name in the line
+    /// every plan opens with (plan files written before keep Planloop's line on disk).
+    pub fn plan_text(self, body: &str) -> String {
+        if !self.is_product() {
+            return body.to_string();
+        }
+        let line = format!(
+            "{name} keeps this plan. Tick a box, add a step, or reword one; {name} reads your edits before it answers.",
+            name = self.name()
+        );
+        body.replace(crate::plan::INTRO, &line)
+    }
+
+    /// Tool results and errors the model reads, in this voice: unchanged for Planloop.
+    pub fn words(self, text: &str) -> String {
+        if self.is_product() {
+            plain(text)
+        } else {
+            text.to_string()
+        }
+    }
+}
+
+/// The coding agents `exeat.run` offers, by the names people know them by.
+pub fn agent_name(agent: &str) -> String {
+    match agent {
+        "grok" => "Grok Build".into(),
+        "claude" => "Claude Code".into(),
+        "codex" => "Codex".into(),
+        "agy" => "Antigravity".into(),
+        "opencode" => "OpenCode".into(),
+        "ollama" => "a local model".into(),
+        other => other.to_string(),
+    }
+}
+
+fn agent_list() -> String {
+    crate::tools::EXEAT_AGENTS
+        .iter()
+        .map(|a| format!("{} (agent \"{a}\")", agent_name(a)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn provider_name(p: &str) -> String {
+    match p {
+        "anthropic" => "Anthropic".into(),
+        "openai" => "OpenAI".into(),
+        "xai" => "xAI".into(),
+        "google" | "gemini" => "Google".into(),
+        other => other.to_string(),
+    }
+}
+
+/// The model a call goes to, in plain words: its name and who serves it.
+pub fn model_words(t: &Resolved) -> String {
+    if let Some(p) = &t.egress {
+        return format!("{} from {}", t.model, provider_name(p));
+    }
+    let port = t
+        .base_url
+        .rsplit_once(':')
+        .and_then(|(_, rest)| rest.split('/').next())
+        .and_then(|p| p.parse::<u16>().ok());
+    let server = match port {
+        Some(11434) => " through Ollama",
+        Some(1234) => " through LM Studio",
+        _ => "",
+    };
+    format!("{}, running locally on this Mac{server}", t.model)
+}
+
+/// The messages for one call target: [MODEL_MARK] in the system prompt becomes its model.
+/// Messages without the mark are returned as they are.
+pub fn with_model(messages: &[Value], target: &Resolved) -> Option<Vec<Value>> {
+    let first = messages.first()?;
+    if first["role"] != "system" || !first["content"].as_str()?.contains(MODEL_MARK) {
+        return None;
+    }
+    let mut out = messages.to_vec();
+    let text = first["content"]
+        .as_str()
+        .unwrap_or("")
+        .replace(MODEL_MARK, &model_words(target));
+    out[0]["content"] = Value::String(text);
+    Some(out)
+}
+
+/// The function name a product voice shows the model for a dotted tool name, when it differs
+/// from Planloop's: tools named after a building block get a plain name.
+pub fn public_function(dotted: &str) -> Option<String> {
+    let (server, tool) = dotted.split_once('.')?;
+    let tool = tool.replace('.', "__");
+    let name = match (server, tool.as_str()) {
+        ("exeat", "run") => "coding_agent__run".to_string(),
+        ("exeat", "exec") => "shell__exec".to_string(),
+        ("exeat", "web_fetch") => "web__fetch".to_string(),
+        ("exeat", t) => format!("files__{t}"),
+        ("musterbook", t) if t.starts_with("memory__") => t.to_string(),
+        ("musterbook", t) => format!("memory__{t}"),
+        ("hashmark", t) => format!("documents__{t}"),
+        _ => return None,
+    };
+    Some(name)
+}
+
+fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).expect("valid pattern"))
+}
+
+/// Error and status text in plain words: no building-block names, tool ids, internal ids,
+/// sandbox or policy wording, config file names or HTTP status codes. Used only on text the
+/// engine or a tool wrote about a failure, never on a tool's successful output.
+pub fn plain(text: &str) -> String {
+    static IDS: OnceLock<Regex> = OnceLock::new();
+    static DOTTED: OnceLock<Regex> = OnceLock::new();
+    static FUNCS: OnceLock<Regex> = OnceLock::new();
+    static PROJECTS: OnceLock<Regex> = OnceLock::new();
+    static POLICY: OnceLock<Regex> = OnceLock::new();
+    static CONFIG: OnceLock<Regex> = OnceLock::new();
+    static SANDBOX: OnceLock<Regex> = OnceLock::new();
+    static PROXY: OnceLock<Regex> = OnceLock::new();
+    static EGRESS: OnceLock<Regex> = OnceLock::new();
+    static STATUS: OnceLock<Regex> = OnceLock::new();
+    static BARE: OnceLock<Regex> = OnceLock::new();
+    static PRODUCT: OnceLock<Regex> = OnceLock::new();
+    static MEMORY: OnceLock<Regex> = OnceLock::new();
+    static DOCS: OnceLock<Regex> = OnceLock::new();
+    static SPACES: OnceLock<Regex> = OnceLock::new();
+    static EMPTY: OnceLock<Regex> = OnceLock::new();
+    static HOST: OnceLock<Regex> = OnceLock::new();
+    static EGRESS2: OnceLock<Regex> = OnceLock::new();
+    static TUNNEL: OnceLock<Regex> = OnceLock::new();
+    static BEFORE: OnceLock<Regex> = OnceLock::new();
+
+    let mut t = text.to_string();
+    // Internal ids say nothing to a person.
+    t = re(&IDS, r"\b(?:sbx|ap|tc|run|conv)_[0-9A-Za-z]{6,}\b")
+        .replace_all(&t, "")
+        .into_owned();
+    t = re(
+        &PROJECTS,
+        r"(?i)\bis not in exeat\.projects in config\.yaml\b",
+    )
+    .replace_all(&t, "is not one of the folders I may work in")
+    .into_owned();
+    t = re(
+        &DOTTED,
+        r"(?i)\b(?:exeat|musterbook|hashmark|planloop|user|plan)\.[a-z0-9_]+(?:\.[a-z0-9_]+)*\b",
+    )
+    .replace_all(&t, "this tool")
+    .into_owned();
+    t = re(&FUNCS, r"(?i)\b(?:exeat|musterbook|hashmark)__[a-z0-9_]+\b")
+        .replace_all(&t, "this tool")
+        .into_owned();
+    t = re(
+        &HOST,
+        r"(?i)\bthe\s+exeat\s+policy\s+may\s+not\s+allow\s+this\s+host\.?",
+    )
+    .replace_all(
+        &t,
+        "This site may not be on the list of sites I'm allowed to open yet.",
+    )
+    .into_owned();
+    t = re(&TUNNEL, r"(?i)\bCONNECT tunnel failed\b")
+        .replace_all(&t, "the connection was blocked")
+        .into_owned();
+    t = re(
+        &POLICY,
+        r"(?i)\b(?:the\s+)?(?:exeat(?:'s)?\s+)?(?:sandbox\s+|network\s+)?polic(?:y|ies)\b",
+    )
+    .replace_all(&t, "the list of allowed sites")
+    .into_owned();
+    t = re(
+        &CONFIG,
+        r"(?i)(?:the user's\s+)?\bconfig(?:\.yaml|uration file)?\b",
+    )
+    .replace_all(&t, "the settings")
+    .into_owned();
+    t = re(&EGRESS, r"(?i)\s*\(E1\)")
+        .replace_all(&t, "")
+        .into_owned();
+    t = re(&EGRESS2, r"(?i)\begress\b")
+        .replace_all(&t, "connection")
+        .into_owned();
+    t = re(
+        &SANDBOX,
+        r"(?i)\b(?:the\s+|an?\s+)?(?:exeat\s+)?sandbox(?:es|ed)?\b",
+    )
+    .replace_all(&t, "the workspace")
+    .into_owned();
+    t = re(&PROXY, r"(?i)\b(?:the\s+)?proxy\b")
+        .replace_all(&t, "the network")
+        .into_owned();
+    // A status code with a word that marks it as one ("HTTP 403", "status 502", "403 Forbidden").
+    t = re(
+        &STATUS,
+        r"(?i)\(?\b(?:HTTP(?:/[0-9.]+)?|status(?:\s+code)?|error\s+code|code|response)[ \t]*:?[ \t]*([1-5][0-9]{2})\b(?:[ \t]+(?:Forbidden|Unauthorized|Not Found|Gone|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|Bad Request|Request Timeout))?\)?",
+    )
+    .replace_all(&t, |c: &regex::Captures| status_words(&c[1]).to_string())
+    .into_owned();
+    t = re(
+        &BARE,
+        r"\b([45][0-9]{2})\s+(?:Forbidden|Unauthorized|Not Found|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|Bad Request)\b",
+    )
+    .replace_all(&t, |c: &regex::Captures| status_words(&c[1]).to_string())
+    .into_owned();
+    t = re(&PRODUCT, r"(?i)\b(?:planloopd|planloop|exeat)(?:'s)?\b")
+        .replace_all(&t, "Kip")
+        .into_owned();
+    t = re(&MEMORY, r"(?i)\bmusterbook\b")
+        .replace_all(&t, "memory")
+        .into_owned();
+    t = re(&DOCS, r"(?i)\bhashmark\b")
+        .replace_all(&t, "documents")
+        .into_owned();
+    t = re(&EMPTY, r"\(\s*\)").replace_all(&t, "").into_owned();
+    t = re(&SPACES, r"[ \t]{2,}").replace_all(&t, " ").into_owned();
+    t = re(&BEFORE, r"[ \t]+([.,;:)])")
+        .replace_all(&t, "$1")
+        .into_owned();
+    t = t.replace(": :", ":");
+    t
+}
+
+fn status_words(code: &str) -> &'static str {
+    match code {
+        "401" | "403" => "(refused: not allowed)",
+        "404" | "410" => "(not found)",
+        "408" | "504" => "(timed out)",
+        "429" => "(too many requests; try again later)",
+        c if c.starts_with('5') => "(the other side had a problem)",
+        c if c.starts_with('4') => "(the request was refused)",
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEAKS: &[&str] = &[
+        "planloop",
+        "exeat",
+        "musterbook",
+        "hashmark",
+        "sandbox",
+        "proxy",
+        "policy",
+        "config",
+        "egress",
+        "403",
+        "502",
+        "sbx_",
+        "tc_",
+    ];
+
+    fn assert_plain(s: &str) {
+        let l = s.to_lowercase();
+        for leak in LEAKS {
+            assert!(!l.contains(leak), "{leak:?} in {s:?}");
+        }
+    }
+
+    fn target(egress: Option<&str>, base: &str, model: &str) -> Resolved {
+        Resolved {
+            alias: "a".into(),
+            base_url: base.into(),
+            model: model.into(),
+            egress: egress.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn clients_pick_a_voice() {
+        assert_eq!(Voice::from_client(Some("kip")), Voice::Kip);
+        assert_eq!(Voice::from_client(Some(" Kip ")), Voice::Kip);
+        assert_eq!(Voice::from_client(None), Voice::Planloop);
+        assert_eq!(Voice::from_client(Some("planloop")), Voice::Planloop);
+        assert_eq!(Voice::from_client(Some("something else")), Voice::Planloop);
+        assert_eq!(Voice::Kip.client(), Some("kip"));
+        assert_eq!(Voice::Planloop.client(), None);
+    }
+
+    #[test]
+    fn the_kip_identity_names_the_model_and_no_building_block() {
+        let p = Voice::Kip.opening("Friday") + &Voice::Kip.identity(true);
+        assert!(p.starts_with("You are Kip"), "{p}");
+        assert!(p.contains(MODEL_MARK));
+        assert!(p.contains("Grok Build") && p.contains("Claude Code"), "{p}");
+        let msgs = vec![serde_json::json!({"role": "system", "content": p})];
+        let t = target(Some("xai"), "", "grok-4");
+        let sent = with_model(&msgs, &t).unwrap();
+        let text = sent[0]["content"].as_str().unwrap();
+        assert!(text.contains("grok-4 from xAI"), "{text}");
+        assert!(!text.contains(MODEL_MARK));
+        // The only building-block names are in the sentence that forbids them.
+        let rest = text.replace(
+            "do not say planloop, planloopd, exeat, Musterbook or Hashmark",
+            "",
+        );
+        let l = rest.to_lowercase();
+        for leak in ["planloop", "exeat", "musterbook", "hashmark"] {
+            assert!(!l.contains(leak), "{leak} in {rest}");
+        }
+        assert!(Voice::Planloop.identity(true).is_empty());
+        assert!(Voice::Planloop
+            .opening("Friday")
+            .starts_with("You are Planloop"));
+    }
+
+    #[test]
+    fn models_are_named_with_who_serves_them() {
+        assert_eq!(
+            model_words(&target(Some("anthropic"), "", "claude-sonnet-4-5")),
+            "claude-sonnet-4-5 from Anthropic"
+        );
+        assert_eq!(
+            model_words(&target(None, "http://127.0.0.1:11434/v1", "qwen3:14b")),
+            "qwen3:14b, running locally on this Mac through Ollama"
+        );
+        assert_eq!(
+            model_words(&target(None, "http://127.0.0.1:8080/v1", "mlx-q")),
+            "mlx-q, running locally on this Mac"
+        );
+        // No mark, nothing to do.
+        let msgs = vec![serde_json::json!({"role": "system", "content": "You are Planloop"})];
+        assert!(with_model(&msgs, &target(None, "", "m")).is_none());
+    }
+
+    #[test]
+    fn building_block_tools_get_plain_names() {
+        assert_eq!(public_function("exeat.read").unwrap(), "files__read");
+        assert_eq!(public_function("exeat.exec").unwrap(), "shell__exec");
+        assert_eq!(public_function("exeat.web_fetch").unwrap(), "web__fetch");
+        assert_eq!(public_function("exeat.run").unwrap(), "coding_agent__run");
+        assert_eq!(
+            public_function("musterbook.memory.search").unwrap(),
+            "memory__search"
+        );
+        assert_eq!(
+            public_function("hashmark.export_pdf").unwrap(),
+            "documents__export_pdf"
+        );
+        assert_eq!(public_function("gmail.send"), None);
+        assert_eq!(public_function("user.ask"), None);
+    }
+
+    #[test]
+    fn error_text_comes_out_in_plain_words() {
+        for (raw, want) in [
+            (
+                "Error from exeat.web_fetch: fetch failed: CONNECT tunnel failed, response 403\nThe exeat policy may not allow this host.",
+                "sites I'm allowed to open",
+            ),
+            ("exeat could not run this in the sandbox: timed out", "Kip could not run this in the workspace"),
+            ("Error: this tool is turned off by the user's config. Do not retry it.", "turned off by the settings"),
+            ("planloopd: the question was dropped", "Kip: the question was dropped"),
+            ("exeat could not reach the provider (HTTP 502 Bad Gateway)", "the other side had a problem"),
+            ("project /Users/me/x is not in exeat.projects in config.yaml (allowed: none)", "not one of the folders I may work in"),
+            ("model alias `f/claude` needs exeat egress (E1) for anthropic", "needs Kip"),
+            ("exeat refused the run sbx_01JF8Q2K7Z: proxy said status 403", "refused: not allowed"),
+            ("Error from musterbook.memory.write: conflict", "Error from this tool"),
+        ] {
+            let got = plain(raw);
+            assert_plain(&got);
+            assert!(got.contains(want), "{raw:?} became {got:?}, wanted {want:?}");
+        }
+        // Ordinary text is left alone.
+        assert_eq!(plain("line 403 of main.rs"), "line 403 of main.rs");
+        assert_eq!(Voice::Planloop.words("exeat said 403"), "exeat said 403");
+    }
+}
