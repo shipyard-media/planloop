@@ -30,6 +30,7 @@ futures-util.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 jiff.workspace = true
+regex.workspace = true
 ulid.workspace = true
 libc = "0.2"
 sha2 = "0.10"

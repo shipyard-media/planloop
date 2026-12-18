@@ -21,5 +21,6 @@ pub mod steps;
 pub mod tools;
 pub mod trace;
 pub mod util;
+pub mod voice;
 
 pub use server::{serve, serve_with, RemoteListener, ServeOptions};

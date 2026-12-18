@@ -6379,3 +6379,135 @@ async fn enforced_plan_mode_never_sends_two_messages_of_the_same_role_in_a_row()
     );
     d.stop().await;
 }
+
+// ---------- Kip's voice ----------
+
+/// Posts one message as the Kip app would (`client: "kip"`) and waits for the run to end.
+fn kip_chat(c: &Client, conv: &str, content: &str) -> Value {
+    let started = c
+        .call(
+            "POST",
+            &format!("/v1/conversations/{conv}/messages"),
+            Some(&json!({"content": content, "client": "kip"})),
+        )
+        .unwrap();
+    let run = started["run"].as_str().unwrap().to_string();
+    for _ in 0..800 {
+        let r = c.call("GET", &format!("/v1/runs/{run}"), None).unwrap();
+        if r["state"] != "running" {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("run {run} did not end");
+}
+
+/// Building-block names that must not reach a Kip run's model outside the one sentence that
+/// tells it never to say them.
+fn leaks(text: &str) -> Vec<&'static str> {
+    let rest = text
+        .replace(
+            "do not say planloop, planloopd, exeat, Musterbook or Hashmark",
+            "",
+        )
+        .replace("anything about sandboxes, proxies", "");
+    let l = rest.to_lowercase();
+    ["planloop", "exeat", "musterbook", "hashmark", "sandbox"]
+        .into_iter()
+        .filter(|w| l.contains(w))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kip_run_speaks_as_kip_names_its_model_and_hides_the_building_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    let (script, log) = mock_mcp(&root);
+    write_config(&root, &model, &format!(
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+        script.display(), log.display()
+    ));
+    let d = Daemon::start(&root).await;
+
+    // The model calls the memory tool by its Kip name, then by its old name, then answers.
+    model.push(call("memory__search", json!({"query": "surf"})));
+    model.push(call("musterbook__memory__search", json!({"query": "surf"})));
+    model.push(Turn::Text("I'm Kip, answering with mock-coder."));
+    let c2 = d.client();
+    let (conv, r): (String, Value) = blocking(move || {
+        let conv = c2.create_conversation().unwrap();
+        let r = kip_chat(&c2, &conv, "Which model are you running?");
+        (conv, r)
+    })
+    .await;
+    assert_eq!(r["state"], "success", "{r}");
+    assert_eq!(mcp_log(&log), ["search"], "the Kip name runs the real tool");
+
+    let reqs = model.requests();
+    let first = &reqs[0];
+    let system = system_of(first);
+    assert!(system.starts_with("You are Kip"), "{system}");
+    assert!(
+        system.contains("You are answering with the model mock-coder, running locally on this Mac"),
+        "{system}"
+    );
+    assert!(
+        !system.contains('\u{27e6}'),
+        "the model mark is filled in: {system}"
+    );
+    assert!(
+        leaks(&system).is_empty(),
+        "{:?} in {system}",
+        leaks(&system)
+    );
+    let names: Vec<&str> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"memory__search"), "{names:?}");
+    assert!(names.iter().all(|n| !n.contains("musterbook")), "{names:?}");
+    let all_tools = first["tools"].to_string();
+    assert!(leaks(&all_tools).is_empty(), "{all_tools}");
+    // The plan goes in under Kip's tag, not planloop's.
+    let request = first["messages"][1]["content"].as_str().unwrap();
+    assert!(request.starts_with("[Kip] The plan file"), "{request}");
+
+    // The failed call (an old tool name) comes back in plain words.
+    let third = &reqs[2];
+    let msgs = third["messages"].as_array().unwrap();
+    let failed = msgs.last().unwrap()["content"].as_str().unwrap();
+    assert!(failed.contains("there is no tool named"), "{failed}");
+    assert!(leaks(failed).is_empty(), "{failed}");
+    for m in msgs {
+        let text = m["content"].as_str().unwrap_or("");
+        if m["role"] != "system" {
+            assert!(leaks(text).is_empty(), "{text}");
+        }
+    }
+
+    // The trace keeps the real tool names and records who started the run.
+    let evs = trace(&root, &conv);
+    let start = of_type(&evs, "run.start")[0];
+    assert_eq!(start["client"], "kip");
+    let call0 = of_type(&evs, "tool.call")[0];
+    assert_eq!(call0["tool"], "musterbook.memory.search");
+
+    // A message without `client` still speaks as Planloop, with the old tool names.
+    model.push(Turn::Text("Hi."));
+    let c3 = d.client();
+    let r = blocking(move || c3.chat(Some(&conv), None, "hello", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success");
+    let last = model.requests().last().unwrap().clone();
+    assert!(
+        system_of(&last).starts_with("You are Planloop"),
+        "{}",
+        system_of(&last)
+    );
+    assert!(last["tools"]
+        .to_string()
+        .contains("musterbook__memory__search"));
+    d.stop().await;
+}
