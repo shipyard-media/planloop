@@ -215,7 +215,7 @@ impl Daemon {
 
 fn config(root: &Path) {
     std::fs::create_dir_all(root).unwrap();
-    let cfg = "schema: 1\nmodels:\n  default: frontier/gpt\n  aliases:\n    frontier/gpt: { via: exeat, provider: openai, model: gpt-4o }\n    frontier/claude: { via: exeat, provider: anthropic, model: claude-sonnet-4-5 }\n    frontier/grok: { via: exeat, provider: xai, model: grok-4 }\n    frontier/denied: { via: exeat, provider: openai, model: o1 }\n    frontier/mystery: { via: exeat, provider: openai, model: gpt-unknown-9 }\n";
+    let cfg = "schema: 1\nmodels:\n  default: frontier/gpt\n  aliases:\n    frontier/gpt: { via: exeat, provider: openai, model: gpt-4o }\n    frontier/claude: { via: exeat, provider: anthropic, model: claude-sonnet-4-5 }\n    frontier/grok: { via: exeat, provider: xai, model: grok-4 }\n    frontier/denied: { via: exeat, provider: openai, model: o1 }\n    frontier/mystery: { via: exeat, provider: openai, model: gpt-unknown-9 }\nconversations:\n  auto_title: false\n";
     assert!(planloop_contract::validate_config_yaml(cfg).is_empty());
     std::fs::write(root.join("config.yaml"), cfg).unwrap();
 }

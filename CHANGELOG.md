@@ -67,6 +67,16 @@ added when it is tagged.
   the tool call's result says so ("You chose not to let me open example.org, so I skipped it."),
   so the agent says what happened rather than guess why the site was refused. `web_screenshot`
   calls now forward their site cards the way `exec` and `web_fetch` do.
+- Rename, reorder and delete conversations. `PATCH /v1/conversations/{id}` names one (`null`
+  clears the name), `PUT /v1/conversations/order` keeps the list in the person's own order across
+  restarts (new conversations go on top), and `DELETE /v1/conversations/{id}` stops its running
+  work, then removes its trace, plan files, page pictures and index rows. Each sends a
+  `conversation` or `conversations` event so other devices update.
+- Smarter names: after a conversation's first reply, the model that answered suggests a 2 to 5
+  word name in one small extra call. The person's own name always wins; the first message is
+  still the name if the call fails. `conversations: {auto_title: false}` in `config.yaml` turns
+  it off.
+
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
   long-lived secret and one device can be removed without re-pairing the others. `planloopd

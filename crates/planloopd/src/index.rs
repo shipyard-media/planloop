@@ -215,6 +215,15 @@ impl Index {
         )
     }
 
+    /// Forget a deleted conversation.
+    pub fn delete_conv(&mut self, conv: &str) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM planloop_events WHERE conv=?1", params![conv])?;
+        tx.execute("DELETE FROM planloop_runs WHERE conv=?1", params![conv])?;
+        tx.execute("DELETE FROM planloop_traces WHERE conv=?1", params![conv])?;
+        tx.commit()
+    }
+
     pub fn event_count(&self) -> rusqlite::Result<i64> {
         self.conn
             .query_row("SELECT COUNT(*) FROM planloop_events", [], |r| r.get(0))

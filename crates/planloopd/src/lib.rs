@@ -7,6 +7,7 @@
 
 pub mod attachments;
 pub mod config;
+pub mod conversations;
 pub mod devices;
 pub mod engine;
 pub mod evidence;

@@ -223,6 +223,11 @@ curl --unix-socket "$S" http://planloop/v1/runs/run_…
 curl --unix-socket "$S" -X POST http://planloop/v1/runs/run_…/cancel
 curl --unix-socket "$S" http://planloop/v1/conversations
 curl --unix-socket "$S" http://planloop/v1/conversations/conv_…/messages                  # what you and the agent said
+curl --unix-socket "$S" -X PATCH -H 'content-type: application/json' \
+     -d '{"title":"Dog demo"}' http://planloop/v1/conversations/conv_…                   # rename; null clears
+curl --unix-socket "$S" -X PUT -H 'content-type: application/json' \
+     -d '{"ids":["conv_…","conv_…"]}' http://planloop/v1/conversations/order             # your own order, top first
+curl --unix-socket "$S" -X DELETE http://planloop/v1/conversations/conv_…                 # stops its run, removes its files
 curl --unix-socket "$S" http://planloop/v1/tools                                         # MCP servers and exeat.run
 curl --unix-socket "$S" http://planloop/v1/models                                        # aliases and exeat egress model lists
 curl --unix-socket "$S" http://planloop/v1/approvals                                     # waiting for you (planloop and exeat)
@@ -235,7 +240,7 @@ curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
 curl --unix-socket "$S" "http://planloop/v1/memory/search?q=surf"                        # Musterbook's memory.search
 ```
 
-Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, approval (questions are approvals with `kind: question`) and notify events, and takes `?conv=` or `?run=`. A message body may carry `"toolsets": ["files", "web"]`.
+Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, approval (questions are approvals with `kind: question`), notify, conversation (renamed, titled, deleted) and conversations (reordered) events, and takes `?conv=` or `?run=`. A message body may carry `"toolsets": ["files", "web"]`.
 
 ## Reaching planloopd from your phone
 

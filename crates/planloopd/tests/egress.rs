@@ -293,7 +293,7 @@ async fn frontier_aliases_through_exeat_egress() {
     std::fs::write(&mcp, MCP).unwrap();
     std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = String::from(
-        "schema: 1\nmodels:\n  default: frontier/gpt\n  aliases:\n    frontier/claude: { via: exeat, provider: anthropic, model: claude-sonnet }\n    frontier/gpt: { via: exeat, provider: openai, model: gpt-x }\n    frontier/grok: { via: exeat, provider: xai, model: grok-x }\n    frontier/denied: { via: exeat, provider: openai, model: denied-model }\n    frontier/capped: { via: exeat, provider: xai, model: capped }\n    frontier/down: { via: exeat, provider: openai, model: down }\n"
+        "schema: 1\nmodels:\n  default: frontier/gpt\n  aliases:\n    frontier/claude: { via: exeat, provider: anthropic, model: claude-sonnet }\n    frontier/gpt: { via: exeat, provider: openai, model: gpt-x }\n    frontier/grok: { via: exeat, provider: xai, model: grok-x }\n    frontier/denied: { via: exeat, provider: openai, model: denied-model }\n    frontier/capped: { via: exeat, provider: xai, model: capped }\n    frontier/down: { via: exeat, provider: openai, model: down }\nconversations:\n  auto_title: false\n"
     );
     assert!(planloop_contract::validate_config_yaml(&cfg).is_empty());
     std::fs::write(root.join("config.yaml"), &cfg).unwrap();

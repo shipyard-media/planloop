@@ -63,7 +63,7 @@ impl Daemon {
         let model = start_mock().await;
         std::fs::write(
             root.join("config.yaml"),
-            format!("schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"{model}\", model: \"mock\" }}\n"),
+            format!("schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"{model}\", model: \"mock\" }}\nconversations:\n  auto_title: false\n"),
         )
         .unwrap();
         let paths = Paths::under(root);
