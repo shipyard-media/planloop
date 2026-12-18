@@ -10,6 +10,11 @@ added when it is tagged.
 
 ### Added
 
+- Signing coding agents in from Kip on the Mac: `/v1/coding-agents/{id}/sign-in` saves an API
+  key or token, or starts the xAI account sign-in for Grok Build. Only the socket and a
+  loopback-only door for the Mac's admin device serve it; the network listener refuses it for
+  every device, so a key never crosses the network. `GET /v1/devices/this-mac` gives the door.
+
 - `GET /v1/coding-agents` lists the coding agents the Mac can run, by the names people know
   (Grok Build first), whether each is downloaded and signed in, and which is the default.
   `POST /v1/coding-agents`, `POST /v1/coding-agents/{id}/update` and

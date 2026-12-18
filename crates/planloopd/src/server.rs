@@ -274,6 +274,52 @@ async fn remove_coding_agent(State(e): State<Arc<Engine>>, Path(id): Path<String
     ok(e.remove_coding_agent(&id).await?)
 }
 
+async fn coding_agent_sign_in(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.coding_agent_sign_in(&id).await?)
+}
+
+/// Takes a key or token. Only the socket and the Mac's own loopback door serve it; the network
+/// listener refuses it before it gets here (`remote::require_device`).
+async fn sign_in_coding_agent(
+    State(e): State<Arc<Engine>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let v = match parse_body(&body) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    drop(body);
+    match e.sign_in_coding_agent(&id, &v).await {
+        Ok(v) if v["account"].is_object() && v.get("saved").is_none() => {
+            (StatusCode::ACCEPTED, Json(v)).into_response()
+        }
+        Ok(v) => Json(v).into_response(),
+        Err(err) => ApiError(err.0, err.1).into_response(),
+    }
+}
+
+async fn sign_out_coding_agent(
+    State(e): State<Arc<Engine>>,
+    Path((id, method)): Path<(String, String)>,
+) -> Api {
+    ok(e.sign_out_coding_agent(&id, &method).await?)
+}
+
+/// The sign-in routes alone: what the Mac's loopback door serves.
+fn sign_in_routes(engine: Arc<Engine>) -> Router {
+    Router::new()
+        .route(
+            "/v1/coding-agents/{id}/sign-in",
+            get(coding_agent_sign_in).post(sign_in_coding_agent),
+        )
+        .route(
+            "/v1/coding-agents/{id}/sign-in/{method}",
+            axum::routing::delete(sign_out_coding_agent),
+        )
+        .with_state(engine)
+}
+
 async fn models(State(e): State<Arc<Engine>>) -> Api {
     ok(e.models().await?)
 }
@@ -424,7 +470,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/events", get(events))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
-        .with_state(engine)
+        .with_state(engine.clone())
+        .merge(sign_in_routes(engine))
 }
 
 /// What the device routes need: the devices, and the address a pairing link points at.
@@ -432,6 +479,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
 struct DeviceState {
     devices: Arc<Devices>,
     url: Option<String>,
+    /// The Mac's own sign-in door, `http://127.0.0.1:<port>`, once it is listening.
+    door: Arc<std::sync::OnceLock<String>>,
 }
 
 /// `/v1/devices…`: list and remove paired devices and make pairing codes. On the socket for
@@ -440,8 +489,16 @@ fn device_router(state: DeviceState) -> Router {
     Router::new()
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/pairing", post(new_pairing_code))
+        .route("/v1/devices/this-mac", get(this_mac))
         .route("/v1/devices/{id}", axum::routing::delete(remove_device))
         .with_state(state)
+}
+
+/// `GET /v1/devices/this-mac`: where Kip on the Mac that runs planloopd signs coding agents
+/// in. That door listens on 127.0.0.1 only, so a phone can't reach it, even through a proxy in
+/// front of the network listener. Admin devices only, like every device route.
+async fn this_mac(State(s): State<DeviceState>) -> Api {
+    ok(json!({ "sign_in_url": s.door.get() }))
 }
 
 /// `POST /v1/pair`: a one-time pairing code for a new device's token. Needs no token itself.
@@ -634,6 +691,7 @@ pub async fn serve_with(
     let dev_state = DeviceState {
         devices: devices.clone(),
         url,
+        door: Arc::new(std::sync::OnceLock::new()),
     };
     let net = remote.map(|r| {
         let addr = r.listener.local_addr().ok();
@@ -651,6 +709,30 @@ pub async fn serve_with(
             ));
         let app = pair_router(dev_state.clone()).merge(protected);
         let stop = stop.clone();
+        // The sign-in door: the same admin token, on loopback only.
+        match std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| {
+            l.set_nonblocking(true)?;
+            tokio::net::TcpListener::from_std(l)
+        }) {
+            Ok(door) => {
+                if let Ok(addr) = door.local_addr() {
+                    let _ = dev_state.door.set(crate::remote::Remote::base_url(addr));
+                }
+                let doors = sign_in_routes(engine.clone()).layer(
+                    axum::middleware::from_fn_with_state(
+                        devices.clone(),
+                        crate::remote::require_admin_device,
+                    ),
+                );
+                let stop = stop.clone();
+                tokio::spawn(async move {
+                    let _ = axum::serve(door, doors)
+                        .with_graceful_shutdown(async move { stop.cancelled().await })
+                        .await;
+                });
+            }
+            Err(e) => eprintln!("planloopd: no sign-in door for Kip on this Mac: {e}"),
+        }
         tokio::spawn(async move {
             axum::serve(r.listener, app)
                 .with_graceful_shutdown(async move { stop.cancelled().await })

@@ -200,6 +200,14 @@ pub struct Engine {
     pub shutdown: CancellationToken,
 }
 
+/// A sign-in method's id, such as `xai` or `grok-account`.
+fn valid_method(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 fn valid_id(prefix: &str, id: &str) -> bool {
     id.strip_prefix(prefix).is_some_and(|b| {
         (4..=32).contains(&b.len()) && b.chars().all(|c| c.is_ascii_alphanumeric())
@@ -455,6 +463,66 @@ impl Engine {
         }
         self.exeat_addons("DELETE", &format!("/v1/addons/{id}"), None)
             .await
+    }
+
+    /// `GET /v1/coding-agents/{id}/sign-in`: the ways to sign the agent in and which are
+    /// saved, plus an account sign-in under way (an address and a code to show).
+    pub async fn coding_agent_sign_in(&self, id: &str) -> Result<Value, ApiError> {
+        if !crate::tools::valid_agent_name(id) {
+            return Err(ApiError::new(404, format!("no coding agent {id}")));
+        }
+        self.exeat_sign_in("GET", &format!("/v1/sign-in/{id}"), None)
+            .await
+    }
+
+    /// `POST /v1/coding-agents/{id}/sign-in`: `{"method", "value"}` saves a key or token;
+    /// `{"method"}` alone starts an account sign-in. Only the Mac's own door and the socket
+    /// serve it (`remote`), so a key never crosses the network. The value is passed on and
+    /// dropped; it is never logged or sent back.
+    pub async fn sign_in_coding_agent(&self, id: &str, body: &Value) -> Result<Value, ApiError> {
+        if !crate::tools::valid_agent_name(id) {
+            return Err(ApiError::new(404, format!("no coding agent {id}")));
+        }
+        let method = body["method"].as_str().unwrap_or("");
+        if !valid_method(method) {
+            return Err(ApiError::new(400, "`method` names the way to sign in"));
+        }
+        let mut forward = json!({ "method": method });
+        match &body["value"] {
+            Value::Null => {}
+            Value::String(v) if v.len() <= 4096 => forward["value"] = json!(v),
+            Value::String(_) => return Err(ApiError::new(400, "that's too long to be a key")),
+            _ => return Err(ApiError::new(400, "`value` is the key or token, as text")),
+        }
+        self.exeat_sign_in("POST", &format!("/v1/sign-in/{id}"), Some(&forward))
+            .await
+    }
+
+    /// `DELETE /v1/coding-agents/{id}/sign-in/{method}`: forget a saved key or token, or sign
+    /// out of the account.
+    pub async fn sign_out_coding_agent(&self, id: &str, method: &str) -> Result<Value, ApiError> {
+        if !crate::tools::valid_agent_name(id) || !valid_method(method) {
+            return Err(ApiError::new(404, "no such sign-in"));
+        }
+        self.exeat_sign_in("DELETE", &format!("/v1/sign-in/{id}/{method}"), None)
+            .await
+    }
+
+    async fn exeat_sign_in(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ApiError> {
+        let client = exeat::Client::from_env().ok_or_else(|| ApiError::new(503, AGENTS_DOWN))?;
+        let r = client
+            .request(method, path, body)
+            .await
+            .map_err(|_| ApiError::new(503, AGENTS_DOWN))?;
+        if !r.ok() {
+            return Err(ApiError::new(r.status, redact_secrets(&r.error())));
+        }
+        Ok(r.json())
     }
 
     async fn exeat_addons(
