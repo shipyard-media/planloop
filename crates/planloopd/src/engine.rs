@@ -756,15 +756,20 @@ impl Engine {
 
     fn remove_conversation(&self, conv: &str) -> Result<(), ApiError> {
         let err500 = |e: std::io::Error| ApiError::new(500, e.to_string());
-        let plans: Vec<String> = read_trace(&self.paths, conv)
+        let trace = read_trace(&self.paths, conv);
+        let plans: Vec<String> = trace
             .iter()
             .filter(|e| e["type"] == "run.start")
             .filter_map(|e| e["plan"].as_str().map(str::to_string))
             .collect();
+        let pictures = conversations::preview_pictures(&self.paths, &trace);
         let _g = lock(&self.lists);
         lock(&self.traces).remove(conv);
         fs::remove_dir_all(self.paths.conv_dir(conv)).map_err(err500)?;
-        for p in conversations::own_plan_files(&self.paths, &plans) {
+        for p in conversations::own_plan_files(&self.paths, &plans)
+            .into_iter()
+            .chain(pictures)
+        {
             if let Err(e) = fs::remove_file(&p) {
                 eprintln!("planloopd: delete {}: {e}", p.display());
             }

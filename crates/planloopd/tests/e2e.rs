@@ -1150,6 +1150,18 @@ async fn deleting_a_conversation_stops_its_run_and_removes_its_files() {
     })
     .await;
     assert!(root.join(&gone.plan).exists());
+    // A card it showed with a picture of the page, as the preview step records it.
+    let previews = root.join("previews");
+    std::fs::create_dir_all(&previews).unwrap();
+    std::fs::write(previews.join("pv_GONE1.png"), b"\x89PNG").unwrap();
+    std::fs::write(previews.join("pv_KEPT1.png"), b"\x89PNG").unwrap();
+    let card = json!({"type": "preview", "conv": gone.conv, "preview": "pv_GONE1", "image": true});
+    let mut trace = std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("sessions").join(&gone.conv).join("trace.jsonl"))
+        .unwrap();
+    std::io::Write::write_all(&mut trace, format!("{card}\n").as_bytes()).unwrap();
+    drop(trace);
     let c = d.client();
     let order = json!({"ids": [gone.conv, kept.conv]});
     blocking(move || {
@@ -1192,6 +1204,11 @@ async fn deleting_a_conversation_stops_its_run_and_removes_its_files() {
 
     assert!(!root.join("sessions").join(&gone.conv).exists());
     assert!(!root.join(&gone.plan).exists(), "its plan file goes too");
+    assert!(
+        !previews.join("pv_GONE1.png").exists(),
+        "its page pictures go too"
+    );
+    assert!(previews.join("pv_KEPT1.png").exists());
     assert!(
         root.join(&kept.plan).exists(),
         "other conversations keep theirs"

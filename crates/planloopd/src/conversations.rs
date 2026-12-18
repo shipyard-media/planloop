@@ -180,6 +180,29 @@ pub fn auto_title_prompt(first_message: &str, reply: &str) -> Vec<serde_json::Va
     ]
 }
 
+/// Where the pictures of checked pages are kept (`<home>/previews/<id>.png`).
+pub const PREVIEWS_DIR: &str = "previews";
+
+/// The page pictures a deleted conversation's cards showed: the `preview` events in its
+/// trace, kept only for well-formed ids whose picture is a plain file.
+pub fn preview_pictures(paths: &Paths, trace: &[serde_json::Value]) -> Vec<PathBuf> {
+    let dir = paths.home.join(PREVIEWS_DIR);
+    let mut out: Vec<PathBuf> = trace
+        .iter()
+        .filter(|e| e["type"] == "preview")
+        .filter_map(|e| e["preview"].as_str())
+        .filter(|id| {
+            id.strip_prefix("pv_").is_some_and(|b| {
+                (4..=32).contains(&b.len()) && b.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+        })
+        .map(|id| dir.join(format!("{id}.png")))
+        .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+        .collect();
+    out.dedup();
+    out
+}
+
 /// Plan files a deleted conversation's runs used, as home-relative paths, kept only when
 /// they are plain files directly in the plans folder.
 pub fn own_plan_files(paths: &Paths, rels: &[String]) -> Vec<PathBuf> {
@@ -205,6 +228,25 @@ fn is_plain_file(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_its_own_well_formed_pictures_are_picked() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let dir = home.path().join(PREVIEWS_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("pv_AAAA1.png"), b"x").unwrap();
+        let trace = vec![
+            serde_json::json!({"type": "preview", "preview": "pv_AAAA1"}),
+            serde_json::json!({"type": "preview", "preview": "pv_NOPIC1"}),
+            serde_json::json!({"type": "preview", "preview": "../escape"}),
+            serde_json::json!({"type": "tool.result", "preview": "pv_AAAA1"}),
+        ];
+        assert_eq!(
+            preview_pictures(&paths, &trace),
+            vec![dir.join("pv_AAAA1.png")]
+        );
+    }
 
     #[test]
     fn arrange_puts_new_conversations_on_top_and_keeps_the_saved_order() {
