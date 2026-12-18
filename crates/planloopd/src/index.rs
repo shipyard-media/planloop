@@ -154,6 +154,13 @@ impl Index {
                 }
                 "message" if title.is_none() && ev["role"] == "user" => {
                     title = ev["content"].as_str().map(|c| crate::util::one_line(c, 60));
+                    // Only photos or files: the first one's name.
+                    if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                        title = ev["attachments"][0]["name"]
+                            .as_str()
+                            .map(|n| crate::util::one_line(n, 60))
+                            .or(title);
+                    }
                 }
                 "run.end" => {
                     tx.execute(

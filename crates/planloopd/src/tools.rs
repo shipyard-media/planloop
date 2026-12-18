@@ -18,6 +18,8 @@ pub const EXEAT_RUN: &str = "exeat.run";
 /// message that does not.
 pub const USER_ASK: &str = "user.ask";
 pub const USER_NOTIFY: &str = "user.notify";
+/// Sends the person a file from the project folder: a screenshot, a chart, a document.
+pub const USER_SEND: &str = "user.send_file";
 /// The plain loop's checklist tool: the model's own plan, saved to the plan file. planloopd
 /// handles it itself; it only writes the plan file and never runs anything.
 pub const PLAN_UPDATE: &str = "plan.update";
@@ -138,12 +140,33 @@ impl Toolbox {
         }
         // Only a run that already has tools gets these, so a plain chat stays a plain chat.
         let has_tools = !tb.specs.is_empty();
-        for (dotted, spec) in [(USER_ASK, ask_spec()), (USER_NOTIFY, notify_spec())] {
+        // Sending a file needs a project folder to send it from.
+        let send = cfg
+            .exeat
+            .project_folder()
+            .map(|_| (USER_SEND, send_file_spec()));
+        for (dotted, spec) in [(USER_ASK, ask_spec()), (USER_NOTIFY, notify_spec())]
+            .into_iter()
+            .chain(send)
+        {
             if has_tools && cfg.tools.policy(dotted) != Policy::Deny {
                 tb.specs.push(spec);
                 tb.names.insert(function_name(dotted), dotted.into());
                 // Talking to the person changes nothing, so it can never prove a (change) step.
                 tb.read_only.insert(dotted.into(), true);
+            }
+        }
+        // Showing what it made, and checking a page, need only a project folder.
+        if crate::preview::project_root(cfg).is_some() {
+            for (dotted, spec) in [
+                (crate::preview::USER_SHOW, crate::preview::show_spec()),
+                (crate::preview::PREVIEW_CHECK, crate::preview::check_spec()),
+            ] {
+                if cfg.tools.policy(dotted) != Policy::Deny {
+                    tb.specs.push(spec);
+                    tb.names.insert(function_name(dotted), dotted.into());
+                    tb.read_only.insert(dotted.into(), true);
+                }
             }
         }
         // The plain loop offers the model a checklist of its own. The enforced plan loop
@@ -154,6 +177,59 @@ impl Toolbox {
                 .insert(function_name(PLAN_UPDATE), PLAN_UPDATE.into());
         }
         tb
+    }
+
+    /// Show the tools to the model in a product voice: tools named after a building block get a
+    /// plain function name (`files__read`, `coding_agent__run`), and their descriptions and the
+    /// servers' notes are reworded so no building-block name reaches the model. Traces,
+    /// policies and approvals keep the dotted names. Planloop's own voice changes nothing.
+    pub fn present_as(&mut self, voice: crate::voice::Voice) {
+        if !voice.is_product() {
+            return;
+        }
+        for spec in &mut self.specs {
+            let Some(func) = spec["function"]["name"].as_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(dotted) = self.names.get(&func).cloned() else {
+                continue;
+            };
+            if let Some(public) = crate::voice::public_function(&dotted) {
+                if public != func && !self.names.contains_key(&public) {
+                    self.names.remove(&func);
+                    self.names.insert(public.clone(), dotted.clone());
+                    spec["function"]["name"] = json!(public);
+                }
+            }
+            let desc = spec["function"]["description"].as_str().unwrap_or("");
+            let plain = if dotted == PLAN_UPDATE {
+                // The app shows this checklist to the person, live; no plan file to speak of.
+                PLAN_UPDATE_PLAIN.to_string()
+            } else {
+                crate::voice::plain(desc)
+            };
+            spec["function"]["description"] = json!(plain);
+        }
+        let notes = std::mem::take(&mut self.instructions);
+        for (server, text) in notes {
+            let text = if server == "exeat" {
+                EXEAT_NOTES_PLAIN.to_string()
+            } else {
+                crate::voice::plain(&text)
+            };
+            let label = match server.as_str() {
+                "exeat" => "files, shell and web".to_string(),
+                "musterbook" => "memory".to_string(),
+                "hashmark" => "documents".to_string(),
+                other => other.to_string(),
+            };
+            self.instructions.insert(label, text);
+        }
+        self.problems = self
+            .problems
+            .iter()
+            .map(|p| crate::voice::plain(p))
+            .collect();
     }
 
     /// Keep only the tools the patterns name (`server.tool` or `server.*`).
@@ -261,6 +337,22 @@ fn notify_spec() -> Value {
     }})
 }
 
+fn send_file_spec() -> Value {
+    json!({"type": "function", "function": {
+        "name": function_name(USER_SEND),
+        "description": "Send the user a file from the project folder so it shows in their conversation: a screenshot, a picture or video you made or downloaded, a chart, a document. Pictures and videos show inline. Use it whenever the user asked to see something; describing it is not the same. Paths are relative to the project folder. Up to 20 MB for a picture, 100 MB for a video, 50 MB for anything else.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "The file, relative to the project folder."},
+                "caption": {"type": "string", "description": "Optional: one short line to show with it."}
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }
+    }})
+}
+
 fn plan_update_spec() -> Value {
     use crate::plan::{MAX_PLAN_ITEMS, STEP_TEXT_MAX};
     json!({"type": "function", "function": {
@@ -290,6 +382,12 @@ fn plan_update_spec() -> Value {
         }
     }})
 }
+
+/// `plan.update` as a product voice describes it: the app shows the checklist as it changes.
+const PLAN_UPDATE_PLAIN: &str = "Keep your checklist for this task. The app shows it to the user as a live checklist, so they can follow along without you describing it. Send the whole list every time, each item with its status; at most one item is in_progress. Use it for work with several steps; it changes nothing else.";
+
+/// What the `exeat` tools' own notes say, without naming exeat or its policy.
+const EXEAT_NOTES_PLAIN: &str = "These tools work in the project folder: use paths relative to it, and use files__glob to find real paths before reading or writing. Only some websites can be reached from shell__exec and web__fetch; some actions wait for the user's approval.";
 
 fn exeat_spec(projects: &[String]) -> Value {
     json!({"type": "function", "function": {

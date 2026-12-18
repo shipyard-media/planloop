@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -236,10 +237,102 @@ async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, bo
             ))
         }
     };
+    let attachments = match &v["attachments"] {
+        Value::Null => Vec::new(),
+        Value::Array(a) => a
+            .iter()
+            .map(|x| x.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| ApiError(400, "`attachments` must be an array of ids".into()))?,
+        _ => {
+            return Err(ApiError(
+                400,
+                "`attachments` must be an array of ids".into(),
+            ))
+        }
+    };
+    // The app that sent the message (`kip`): the run speaks as that app. Absent: Planloop.
+    let client = match &v["client"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "`client` must be a string".into())),
+    };
+    let voice = crate::voice::Voice::from_client(client);
     Ok((
         StatusCode::ACCEPTED,
-        Json(e.post_message(&conv, content, alias, toolsets).await?),
+        Json(
+            e.post_message(&conv, content, alias, toolsets, attachments, voice)
+                .await?,
+        ),
     ))
+}
+
+/// `POST /v1/conversations/{id}/attachments?name=<file name>`: the body is the file itself,
+/// with its Content-Type. Answers `{id, name, type, size, kind}`; refusals carry a `code`
+/// (`too_large`, `secret_file`, `empty`) for the apps to put in their own words.
+async fn upload_attachment(
+    State(e): State<Arc<Engine>>,
+    Path(conv): Path<String>,
+    RawQuery(raw): RawQuery,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let name = query(raw)
+        .get("name")
+        .map(|v| percent_decode(v))
+        .unwrap_or_default();
+    let given = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let result =
+        tokio::task::spawn_blocking(move || e.upload(&conv, &name, given.as_deref(), &body));
+    match result.await {
+        Ok(Ok(meta)) => (StatusCode::CREATED, Json(meta.public())).into_response(),
+        Ok(Err(r)) => (
+            StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_REQUEST),
+            Json(json!({"error": r.message, "code": r.code})),
+        )
+            .into_response(),
+        Err(_) => ApiError(500, "upload failed".into()).into_response(),
+    }
+}
+
+async fn get_attachment(
+    State(e): State<Arc<Engine>>,
+    Path((conv, id)): Path<(String, String)>,
+) -> Response {
+    match e.attachment(&conv, &id) {
+        Ok((meta, bytes)) => (
+            [
+                (axum::http::header::CONTENT_TYPE, meta.mime.clone()),
+                (
+                    axum::http::header::CACHE_CONTROL,
+                    "private, max-age=31536000, immutable".into(),
+                ),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    format!("inline; filename*=UTF-8''{}", percent_encode(&meta.name)),
+                ),
+                (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 async fn tools(State(e): State<Arc<Engine>>) -> Api {
@@ -254,8 +347,18 @@ async fn approvals(State(e): State<Arc<Engine>>) -> Api {
     ok(e.list_approvals().await)
 }
 
-async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
-    ok(e.decide_approval(&id, true).await?)
+/// Body optional: `{"always": true}` is "Always Allow" for an exeat ask.
+async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Bytes) -> Api {
+    let always = parse_body(&body)?["always"].as_bool().unwrap_or(false);
+    ok(e.decide_approval_with(&id, true, always).await?)
+}
+
+async fn sites(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.list_sites().await?)
+}
+
+async fn remove_site(State(e): State<Arc<Engine>>, Path(site): Path<String>) -> Api {
+    ok(e.remove_site(&site).await?)
 }
 
 async fn deny(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
@@ -375,12 +478,24 @@ pub fn router(engine: Arc<Engine>) -> Router {
             "/v1/conversations/{id}/messages",
             get(conversation_messages).post(post_message),
         )
+        .route(
+            "/v1/conversations/{id}/attachments",
+            post(upload_attachment).layer(axum::extract::DefaultBodyLimit::max(
+                crate::attachments::BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/v1/conversations/{id}/attachments/{att}",
+            get(get_attachment),
+        )
         .route("/v1/tools", get(tools))
         .route("/v1/models", get(models))
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/deny", post(deny))
         .route("/v1/approvals/{id}/answer", post(answer))
+        .route("/v1/sites", get(sites))
+        .route("/v1/sites/{site}", axum::routing::delete(remove_site))
         .route("/v1/memory/search", get(memory_search))
         .route("/v1/runs/{id}", get(get_run))
         .route("/v1/runs/{id}/cancel", post(cancel_run))
@@ -478,11 +593,61 @@ async fn connections_pass(
     }
 }
 
-/// What the device routes need: the devices, and the address a pairing link points at.
+/// What the device routes need: the devices, and how to find the address a pairing link
+/// points at.
 #[derive(Clone)]
 struct DeviceState {
     devices: Arc<Devices>,
-    url: Option<String>,
+    reach: Reach,
+}
+
+/// Where a phone reaches the network listener. Worked out for each pairing code, because
+/// Tailscale can be turned on, off or set up while planloopd runs.
+#[derive(Clone, Debug, Default)]
+pub struct Reach {
+    /// The bound network listener, if there is one.
+    pub addr: Option<SocketAddr>,
+    /// `PLANLOOP_PUBLIC_URL`, which wins.
+    pub public_url: Option<String>,
+    pub tailscale: crate::tailscale::Tailscale,
+}
+
+impl Reach {
+    /// The address a pairing link points at, or why there's none. Never a loopback address,
+    /// which no other device can reach: a listener on loopback is reached through
+    /// `tailscale serve`, found with the Tailscale CLI.
+    pub async fn url(&self) -> Result<String, crate::tailscale::Problem> {
+        use crate::tailscale::Problem;
+        if let Some(u) = &self.public_url {
+            return Ok(u.clone());
+        }
+        let addr = self.addr.ok_or(Problem::NoListener)?;
+        if addr.ip().is_loopback() {
+            self.tailscale.url_for(addr.port()).await
+        } else {
+            Ok(crate::remote::Remote::base_url(addr))
+        }
+    }
+
+    /// The listener's port, for messages; 0 with none.
+    pub fn port(&self) -> u16 {
+        self.addr.map(|a| a.port()).unwrap_or(0)
+    }
+}
+
+/// `{url, link}` for a pairing code, or `{url: null, link: null, problem: {code, message}}`.
+fn pairing_fields(url: Result<String, crate::tailscale::Problem>, port: u16, code: &str) -> Value {
+    match url {
+        Ok(u) => json!({
+            "url": u,
+            "link": crate::remote::pair_link(&u, code),
+        }),
+        Err(p) => json!({
+            "url": null,
+            "link": null,
+            "problem": {"code": p.code(), "message": p.message(port)},
+        }),
+    }
 }
 
 /// `/v1/devices…`: list and remove paired devices and make pairing codes. On the socket for
@@ -491,6 +656,7 @@ fn device_router(state: DeviceState) -> Router {
     Router::new()
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/pairing", post(new_pairing_code))
+        .route("/v1/devices/pairing/tailscale", post(serve_with_tailscale))
         .route("/v1/devices/{id}", axum::routing::delete(remove_device))
         .with_state(state)
 }
@@ -527,15 +693,49 @@ async fn new_pairing_code(State(s): State<DeviceState>, body: Bytes) -> Api {
     let expires = jiff::Timestamp::from_second(code.expires as i64)
         .map(|t| t.to_string())
         .unwrap_or_default();
-    Ok((
-        StatusCode::CREATED,
+    let mut out = json!({ "code": code.code, "expires": expires });
+    let fields = pairing_fields(s.reach.url().await, s.reach.port(), &code.code);
+    if let (Some(o), Value::Object(f)) = (out.as_object_mut(), fields) {
+        o.extend(f);
+    }
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+/// `POST /v1/devices/pairing/tailscale`: has Tailscale serve the network listener's loopback
+/// port (`tailscale serve --bg <port>`), so phones on the tailnet can reach it. Only when
+/// Tailscale runs with HTTPS and serves nothing for this port yet; it never turns on Funnel.
+/// Answers `{url}`, or `409` with the `problem` that stands in the way.
+async fn serve_with_tailscale(State(s): State<DeviceState>, body: Bytes) -> Response {
+    if let Err(e) = parse_body(&body) {
+        return e.into_response();
+    }
+    use crate::tailscale::Problem;
+    let Some(addr) = s.reach.addr.filter(|a| a.ip().is_loopback()) else {
+        return problem_response(Problem::NoListener, s.reach.port());
+    };
+    if s.reach.public_url.is_some() {
+        return ApiError(
+            409,
+            "PLANLOOP_PUBLIC_URL already names the address devices use".into(),
+        )
+        .into_response();
+    }
+    match s.reach.tailscale.serve(addr.port()).await {
+        Ok(url) => Json(json!({ "url": url })).into_response(),
+        Err(p) => problem_response(p, addr.port()),
+    }
+}
+
+fn problem_response(p: crate::tailscale::Problem, port: u16) -> Response {
+    (
+        StatusCode::CONFLICT,
         Json(json!({
-            "code": code.code,
-            "expires": expires,
-            "url": s.url,
-            "link": s.url.as_deref().map(|u| crate::remote::pair_link(u, &code.code)),
+            "error": p.message(port),
+            "code": p.code(),
+            "problem": {"code": p.code(), "message": p.message(port)},
         })),
-    ))
+    )
+        .into_response()
 }
 
 async fn remove_device(State(s): State<DeviceState>, Path(id): Path<String>) -> Response {
@@ -585,6 +785,8 @@ pub struct RemoteListener {
     pub listener: tokio::net::TcpListener,
     /// `PLANLOOP_PUBLIC_URL`, the address pairing links point at instead of the bound one.
     pub public_url: Option<String>,
+    /// The Tailscale CLI that finds the https address in front of a loopback listener.
+    pub tailscale: crate::tailscale::Tailscale,
 }
 
 /// Bind the socket and serve until `shutdown` resolves. Removes the socket on exit.
@@ -674,17 +876,17 @@ pub async fn serve_with(
         });
     }
     let devices = Arc::new(Devices::new(&paths));
-    let url = remote.as_ref().and_then(|r| {
-        r.public_url.clone().or_else(|| {
-            r.listener
-                .local_addr()
-                .ok()
-                .map(crate::remote::Remote::base_url)
+    let reach = remote
+        .as_ref()
+        .map(|r| Reach {
+            addr: r.listener.local_addr().ok(),
+            public_url: r.public_url.clone(),
+            tailscale: r.tailscale.clone(),
         })
-    });
+        .unwrap_or_default();
     let dev_state = DeviceState {
         devices: devices.clone(),
-        url,
+        reach,
     };
     let net = remote.map(|r| {
         let addr = r.listener.local_addr().ok();
@@ -697,11 +899,14 @@ pub async fn serve_with(
         let protected = router(engine.clone())
             .merge(device_router(dev_state.clone()))
             .merge(connections_router())
+            .merge(crate::preview::router(engine.clone()))
             .layer(axum::middleware::from_fn_with_state(
                 devices.clone(),
                 crate::remote::require_device,
             ));
-        let app = pair_router(dev_state.clone()).merge(protected);
+        let app = pair_router(dev_state.clone())
+            .merge(crate::preview::share_router(engine.clone()))
+            .merge(protected);
         let stop = stop.clone();
         tokio::spawn(async move {
             axum::serve(r.listener, app)
@@ -713,9 +918,11 @@ pub async fn serve_with(
     let e2 = engine.clone();
     let e3 = engine.clone();
     let stop2 = stop.clone();
-    let socket_app = router(engine)
+    let socket_app = router(engine.clone())
         .merge(device_router(dev_state.clone()))
         .merge(connections_router())
+        .merge(crate::preview::router(engine.clone()))
+        .merge(crate::preview::share_router(engine))
         .merge(pair_router(dev_state));
     let result = axum::serve(listener, socket_app)
         .with_graceful_shutdown(async move {

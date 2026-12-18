@@ -14,6 +14,7 @@ use futures_util::{stream, StreamExt};
 use planloopd::devices::Devices;
 use planloopd::paths::Paths;
 use planloopd::remote::Remote;
+use planloopd::tailscale::Tailscale;
 use planloopd::{serve_with, RemoteListener, ServeOptions};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -55,6 +56,10 @@ struct Daemon {
 
 impl Daemon {
     async fn start(root: &Path) -> Daemon {
+        Daemon::start_with(root, no_tailscale(root)).await
+    }
+
+    async fn start_with(root: &Path, tailscale: Tailscale) -> Daemon {
         let model = start_mock().await;
         std::fs::write(
             root.join("config.yaml"),
@@ -77,6 +82,7 @@ impl Daemon {
             Some(RemoteListener {
                 listener,
                 public_url: None,
+                tailscale,
             }),
             async move {
                 let _ = rx.await;
@@ -304,10 +310,12 @@ fn ev_conv(ev: &Value) -> Option<&str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_phone_pairs_with_a_code_and_can_be_removed_alone() {
     let dir = tempfile::tempdir().unwrap();
-    let d = Daemon::start(dir.path()).await;
+    let d = Daemon::start_with(dir.path(), fake_tailscale(dir.path(), true)).await;
+    serve_port(dir.path(), &d);
     let http = reqwest::Client::new();
 
-    // The Mac (an admin device) makes a pairing code; the link points at the listener.
+    // The Mac (an admin device) makes a pairing code; the link points at the https address
+    // Tailscale serves in front of the listener, never at 127.0.0.1.
     let made = d
         .req(reqwest::Method::POST, "/v1/devices/pairing")
         .send()
@@ -316,10 +324,11 @@ async fn a_phone_pairs_with_a_code_and_can_be_removed_alone() {
     assert_eq!(made.status(), 201);
     let made: Value = made.json().await.unwrap();
     let code = made["code"].as_str().unwrap().to_string();
+    assert_eq!(made["url"], "https://todds-mac.tail1234.ts.net");
     assert!(made["link"]
         .as_str()
         .unwrap()
-        .starts_with("kip://pair?url=http%3A%2F%2F127.0.0.1%3A"));
+        .starts_with("kip://pair?url=https%3A%2F%2Ftodds-mac.tail1234.ts.net&code="));
     assert!(made["link"]
         .as_str()
         .unwrap()
@@ -370,6 +379,7 @@ async fn a_phone_pairs_with_a_code_and_can_be_removed_alone() {
     for (method, path) in [
         (reqwest::Method::GET, "/v1/devices"),
         (reqwest::Method::POST, "/v1/devices/pairing"),
+        (reqwest::Method::POST, "/v1/devices/pairing/tailscale"),
         (reqwest::Method::DELETE, "/v1/devices/dev_x"),
     ] {
         let r = http
@@ -483,5 +493,209 @@ async fn a_device_paired_with_the_old_shared_token_keeps_working() {
     assert_eq!(r.status(), 200);
     let list: Value = r.json().await.unwrap();
     assert_eq!(list["devices"][0]["id"], "dev_legacy");
+    d.stop().await;
+}
+
+/// A stand-in for the Tailscale CLI: `status --json` says it runs, with HTTPS on when `https`;
+/// `serve status --json` shows what `serve --bg <port>` set up (`serve_port` does the same).
+fn fake_tailscale(dir: &Path, https: bool) -> Tailscale {
+    let bin = dir.join("fake-tailscale");
+    std::fs::create_dir_all(&bin).unwrap();
+    let certs = if https {
+        "[\"todds-mac.tail1234.ts.net\"]"
+    } else {
+        "null"
+    };
+    std::fs::write(
+        bin.join("status.json"),
+        format!("{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"todds-mac.tail1234.ts.net.\"}},\"CertDomains\":{certs}}}"),
+    )
+    .unwrap();
+    let script = bin.join("tailscale");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+d=$(dirname "$0")
+serve() {
+  printf '{"TCP":{"443":{"HTTPS":true}},"Web":{"todds-mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:%s"}}}}}' "$1"
+}
+case "$1 $2" in
+  "status --json") cat "$d/status.json" ;;
+  "serve status")
+    if [ -f "$d/serving" ]; then serve "$(cat "$d/serving")"; else echo '{}'; fi ;;
+  "serve --bg") echo "$3" > "$d/serving"; echo "Available within your tailnet" ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Tailscale { cli: Some(script) }
+}
+
+/// As if `tailscale serve --bg <port>` had already been run for this daemon.
+fn serve_port(dir: &Path, d: &Daemon) {
+    let port = d.base.rsplit(':').next().unwrap();
+    std::fs::write(dir.join("fake-tailscale/serving"), port).unwrap();
+}
+
+/// A Tailscale CLI that isn't there.
+fn no_tailscale(dir: &Path) -> Tailscale {
+    Tailscale {
+        cli: Some(dir.join("no-tailscale-here")),
+    }
+}
+
+async fn new_code(d: &Daemon) -> Value {
+    let r = d
+        .req(reqwest::Method::POST, "/v1/devices/pairing")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    r.json().await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loopback_listener_without_tailscale_gives_no_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let made = new_code(&d).await;
+    assert!(made["code"].is_string());
+    assert!(made["link"].is_null(), "{made}");
+    assert!(made["url"].is_null(), "{made}");
+    assert_eq!(made["problem"]["code"], "tailscale_missing");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tailscale_with_https_off_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start_with(dir.path(), fake_tailscale(dir.path(), false)).await;
+    let made = new_code(&d).await;
+    assert!(made["link"].is_null(), "{made}");
+    assert_eq!(made["problem"]["code"], "tailscale_https_off");
+    // Setting up serve can't fix that, so it isn't tried.
+    let r = d
+        .req(reqwest::Method::POST, "/v1/devices/pairing/tailscale")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["code"],
+        "tailscale_https_off"
+    );
+    assert!(!dir.path().join("fake-tailscale/serving").exists());
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mac_can_have_tailscale_serve_its_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start_with(dir.path(), fake_tailscale(dir.path(), true)).await;
+    let made = new_code(&d).await;
+    assert_eq!(made["problem"]["code"], "tailscale_not_serving", "{made}");
+
+    // A phone may not do this: it's a device route.
+    let code = made["code"].as_str().unwrap();
+    let phone: Value = reqwest::Client::new()
+        .post(format!("{}/v1/pair", d.base))
+        .json(&json!({"code": code, "name": "Todd's iPhone"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/devices/pairing/tailscale", d.base))
+        .bearer_auth(phone["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert!(!dir.path().join("fake-tailscale/serving").exists());
+
+    let r = d
+        .req(reqwest::Method::POST, "/v1/devices/pairing/tailscale")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["url"],
+        "https://todds-mac.tail1234.ts.net"
+    );
+    let port = d.base.rsplit(':').next().unwrap().to_string();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("fake-tailscale/serving"))
+            .unwrap()
+            .trim(),
+        port
+    );
+    let made = new_code(&d).await;
+    assert!(made["problem"].is_null(), "{made}");
+    assert!(made["link"]
+        .as_str()
+        .unwrap()
+        .starts_with("kip://pair?url=https%3A%2F%2Ftodds-mac.tail1234.ts.net&code="));
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_uploads_a_photo_and_downloads_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let made: Value = d
+        .req(reqwest::Method::POST, "/v1/conversations")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv = made["id"].as_str().unwrap().to_string();
+    let jpeg: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4];
+    let path = format!("/v1/conversations/{conv}/attachments?name=Beach%20day.jpg");
+
+    let r = reqwest::Client::new()
+        .post(format!("{}{path}", d.base))
+        .header("content-type", "image/jpeg")
+        .body(jpeg.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "an upload without a token");
+
+    let r = d
+        .req(reqwest::Method::POST, &path)
+        .header("content-type", "image/jpeg")
+        .body(jpeg.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let att: Value = r.json().await.unwrap();
+    assert_eq!(att["name"], "Beach day.jpg");
+    assert_eq!(att["kind"], "image");
+
+    let r = d
+        .req(
+            reqwest::Method::GET,
+            &format!(
+                "/v1/conversations/{conv}/attachments/{}",
+                att["id"].as_str().unwrap()
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "image/jpeg");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), jpeg);
+    assert!(d.paths.conv_dir(&conv).join("attachments").is_dir());
     d.stop().await;
 }

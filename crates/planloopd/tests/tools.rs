@@ -352,6 +352,36 @@ async fn tools_run_in_the_loop_with_approvals_and_memory_events() {
         of_type(&evs, "approval.requested")[0]["approval"],
         calls[1]["tc"]
     );
+    // Both decisions stay in the conversation's history, after the card is gone.
+    let c = d.client();
+    let cv = r.conv.clone();
+    let history = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let decided: Vec<(&str, &str, &str)> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["kind"] == "approval")
+        .map(|m| {
+            (
+                m["state"].as_str().unwrap(),
+                m["label"].as_str().unwrap(),
+                m["role"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        decided,
+        [
+            ("approved", "musterbook.memory.write: Surf", "user"),
+            ("denied", "musterbook.memory.append: memory/surf.md", "user"),
+        ],
+        "{history}"
+    );
+
     let writes = of_type(&evs, "memory.write");
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0]["mem"], "mem_01JF8Q2K7Z3N4P5Q6R7S8T9V0W");
@@ -775,8 +805,17 @@ async fn x_approvals() -> Response {
 async fn x_decide(
     State(st): State<ExeatState>,
     AxPath((id, verb)): AxPath<(String, String)>,
+    body: axum::body::Bytes,
 ) -> Response {
-    st.approved.lock().unwrap().push(format!("{id}/{verb}"));
+    let always = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v["always"].as_bool())
+        == Some(true);
+    let mark = if always { "+always" } else { "" };
+    st.approved
+        .lock()
+        .unwrap()
+        .push(format!("{id}/{verb}{mark}"));
     axum::Json(json!({"id": id, "state": if verb == "approve" { "approved" } else { "denied" }}))
         .into_response()
 }
@@ -801,6 +840,24 @@ async fn start_exeat(sock: &Path) -> ExeatState {
         .route("/v1/sessions/{id}/log", get(x_log))
         .route("/v1/approvals", get(x_approvals))
         .route("/v1/approvals/{id}/{verb}", post(x_decide))
+        .route(
+            "/v1/sites",
+            get(|| async { axum::Json(json!({"sites": ["linkedin.com"]})) }),
+        )
+        .route(
+            "/v1/sites/{site}",
+            axum::routing::delete(|AxPath(site): AxPath<String>| async move {
+                if site == "linkedin.com" {
+                    axum::Json(json!({"sites": []})).into_response()
+                } else {
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        axum::Json(json!({"error": format!("{site} is not an allowed site")})),
+                    )
+                        .into_response()
+                }
+            }),
+        )
         .with_state(st.clone());
     let listener = tokio::net::UnixListener::bind(sock).unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1045,6 +1102,44 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     })
     .await;
     assert!(e.contains("no pending approval"), "{e}");
+    // "Always Allow" passes `always` on to exeat; a plain approve does not.
+    let c = d.client();
+    blocking(move || {
+        c.call(
+            "POST",
+            "/v1/approvals/ap_aa12/approve",
+            Some(&json!({"always": true})),
+        )
+        .unwrap()
+    })
+    .await;
+    let c = d.client();
+    blocking(move || {
+        c.call("POST", "/v1/approvals/ap_aa13/approve", None)
+            .unwrap()
+    })
+    .await;
+    assert_eq!(
+        ex.approved.lock().unwrap().as_slice(),
+        ["ap_aa11/deny", "ap_aa12/approve+always", "ap_aa13/approve"]
+    );
+    // the allowed sites come from exeat, and can be removed
+    let c = d.client();
+    let sites = blocking(move || c.call("GET", "/v1/sites", None).unwrap()).await;
+    assert_eq!(sites, json!({"sites": ["linkedin.com"]}));
+    let c = d.client();
+    let left = blocking(move || c.call("DELETE", "/v1/sites/linkedin.com", None).unwrap()).await;
+    assert_eq!(left, json!({"sites": []}));
+    let c = d.client();
+    let e = blocking(move || c.call("DELETE", "/v1/sites/example.com", None).unwrap_err()).await;
+    assert!(e.contains("not an allowed site"), "{e}");
+    let c = d.client();
+    let e = blocking(move || {
+        c.call("DELETE", "/v1/sites/..%2Fapprovals", None)
+            .unwrap_err()
+    })
+    .await;
+    assert!(e.contains("not a site name"), "{e}");
 
     // 6. a run that exits 1 is a failed call: it is not evidence, and the step stays open
     *ex.mode.lock().unwrap() = "fail";
@@ -5494,6 +5589,41 @@ async fn the_model_asks_the_user_and_sends_a_message() {
         of_type(&evs, "notify")[0]["message"],
         "Checking the tide now."
     );
+    // The question and the answer stay in the conversation, in order, after the card is gone.
+    let c = d.client();
+    let cv = r.conv.clone();
+    let history = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let rows: Vec<(String, String, String)> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["role"].as_str().unwrap().to_string(),
+                m["kind"].as_str().unwrap_or("message").to_string(),
+                m["content"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let row = |role: &str, kind: &str, content: &str| (role.into(), kind.into(), content.into());
+    assert_eq!(
+        rows,
+        [
+            row("user", "message", "plan my surf"),
+            row("assistant", "question", "Which beach?"),
+            row("user", "answer", "Goldenwest"),
+            row("assistant", "note", "Checking the tide now."),
+            row("assistant", "message", "Goldenwest it is."),
+        ],
+        "{history}"
+    );
+    let answer = &history["messages"][2];
+    assert_eq!(answer["state"], "answered");
+    assert_eq!(answer["id"], history["messages"][1]["id"]);
     {
         let seen = seen.lock().unwrap();
         assert!(
@@ -5526,6 +5656,21 @@ async fn an_unanswered_question_expires_and_the_model_is_told() {
     );
     let evs = trace(&root, &r.conv);
     assert_eq!(of_type(&evs, "question.answered")[0]["state"], "expired");
+    let c = d.client();
+    let cv = r.conv.clone();
+    let history = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let answer = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["kind"] == "answer")
+        .expect("the unanswered question is still in the history");
+    assert_eq!(answer["state"], "expired");
+    assert_eq!(answer["content"], "");
     d.stop().await;
 }
 
@@ -5635,7 +5780,8 @@ async fn exeat_tools_run_exeat_mcp_as_the_exeat_server() {
             "exeat__write",
             "plan__update",
             "user__ask",
-            "user__notify"
+            "user__notify",
+            "user__send_file"
         ]
     );
     assert!(model.requests()[1]
@@ -6311,6 +6457,255 @@ async fn enforced_plan_mode_never_sends_two_messages_of_the_same_role_in_a_row()
                 .unwrap_or("")
                 .contains("did not call a tool")),
         "the nudge was sent"
+    );
+    d.stop().await;
+}
+
+// ---------- Kip's voice ----------
+
+/// Posts one message as the Kip app would (`client: "kip"`) and waits for the run to end.
+fn kip_chat(c: &Client, conv: &str, content: &str) -> Value {
+    let started = c
+        .call(
+            "POST",
+            &format!("/v1/conversations/{conv}/messages"),
+            Some(&json!({"content": content, "client": "kip"})),
+        )
+        .unwrap();
+    let run = started["run"].as_str().unwrap().to_string();
+    for _ in 0..800 {
+        let r = c.call("GET", &format!("/v1/runs/{run}"), None).unwrap();
+        if r["state"] != "running" {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("run {run} did not end");
+}
+
+/// Building-block names that must not reach a Kip run's model outside the one sentence that
+/// tells it never to say them.
+fn leaks(text: &str) -> Vec<&'static str> {
+    let rest = text
+        .replace(
+            "do not say planloop, planloopd, exeat, Musterbook or Hashmark",
+            "",
+        )
+        .replace("anything about sandboxes, proxies", "");
+    let l = rest.to_lowercase();
+    ["planloop", "exeat", "musterbook", "hashmark", "sandbox"]
+        .into_iter()
+        .filter(|w| l.contains(w))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kip_run_speaks_as_kip_names_its_model_and_hides_the_building_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    let (script, log) = mock_mcp(&root);
+    write_config(&root, &model, &format!(
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+        script.display(), log.display()
+    ));
+    let d = Daemon::start(&root).await;
+
+    // The model calls the memory tool by its Kip name, then by its old name, then answers.
+    model.push(call("memory__search", json!({"query": "surf"})));
+    model.push(call("musterbook__memory__search", json!({"query": "surf"})));
+    model.push(Turn::Text("I'm Kip, answering with mock-coder."));
+    let c2 = d.client();
+    let (conv, r): (String, Value) = blocking(move || {
+        let conv = c2.create_conversation().unwrap();
+        let r = kip_chat(&c2, &conv, "Which model are you running?");
+        (conv, r)
+    })
+    .await;
+    assert_eq!(r["state"], "success", "{r}");
+    assert_eq!(mcp_log(&log), ["search"], "the Kip name runs the real tool");
+
+    let reqs = model.requests();
+    let first = &reqs[0];
+    let system = system_of(first);
+    assert!(system.starts_with("You are Kip"), "{system}");
+    assert!(
+        system.contains("You are answering with the model mock-coder, running locally on this Mac"),
+        "{system}"
+    );
+    assert!(
+        !system.contains('\u{27e6}'),
+        "the model mark is filled in: {system}"
+    );
+    assert!(
+        leaks(&system).is_empty(),
+        "{:?} in {system}",
+        leaks(&system)
+    );
+    let names: Vec<&str> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"memory__search"), "{names:?}");
+    assert!(names.iter().all(|n| !n.contains("musterbook")), "{names:?}");
+    let all_tools = first["tools"].to_string();
+    assert!(leaks(&all_tools).is_empty(), "{all_tools}");
+    // The plan goes in under Kip's tag, not planloop's.
+    let request = first["messages"][1]["content"].as_str().unwrap();
+    assert!(request.starts_with("[Kip] The plan file"), "{request}");
+
+    // The failed call (an old tool name) comes back in plain words.
+    let third = &reqs[2];
+    let msgs = third["messages"].as_array().unwrap();
+    let failed = msgs.last().unwrap()["content"].as_str().unwrap();
+    assert!(failed.contains("there is no tool named"), "{failed}");
+    assert!(leaks(failed).is_empty(), "{failed}");
+    for m in msgs {
+        let text = m["content"].as_str().unwrap_or("");
+        if m["role"] != "system" {
+            assert!(leaks(text).is_empty(), "{text}");
+        }
+    }
+
+    // The trace keeps the real tool names and records who started the run.
+    let evs = trace(&root, &conv);
+    let start = of_type(&evs, "run.start")[0];
+    assert_eq!(start["client"], "kip");
+    let call0 = of_type(&evs, "tool.call")[0];
+    assert_eq!(call0["tool"], "musterbook.memory.search");
+
+    // A message without `client` still speaks as Planloop, with the old tool names.
+    model.push(Turn::Text("Hi."));
+    let c3 = d.client();
+    let r = blocking(move || c3.chat(Some(&conv), None, "hello", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success");
+    let last = model.requests().last().unwrap().clone();
+    assert!(
+        system_of(&last).starts_with("You are Planloop"),
+        "{}",
+        system_of(&last)
+    );
+    assert!(last["tools"]
+        .to_string()
+        .contains("musterbook__memory__search"));
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_apps_see_the_plan_as_a_live_checklist_and_kip_does_not_narrate_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    musterbook_config(&root, &model, "");
+    model.push(call(
+        "plan__update",
+        json!({"plan": [
+            {"text": "(read) Search memory for surf spots", "status": "in_progress"},
+            {"text": "Check the demo loads", "status": "pending"},
+            {"text": "Reply with the best spot", "status": "pending"}
+        ]}),
+    ));
+    model.push(call("memory__search", json!({"query": "surf"})));
+    model.push(call(
+        "plan__update",
+        json!({"plan": [
+            {"text": "(read) Search memory for surf spots", "status": "done"},
+            {"text": "Check the demo loads", "status": "in_progress"},
+            {"text": "Reply with the best spot", "status": "pending"}
+        ]}),
+    ));
+    model.push(Turn::Text("Does the demo load on your Mac?"));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let (plans, history) = blocking(move || {
+        let conv = c.create_conversation().unwrap();
+        let events = c.events(&format!("conv={conv}")).unwrap();
+        // Collect plan events until the one sent after the run ended.
+        let collector = std::thread::spawn(move || {
+            let mut plans = Vec::new();
+            let mut ended = false;
+            for ev in events {
+                let ev = ev.unwrap();
+                if ev["type"] == "run" && ev["run"]["state"] != "running" {
+                    ended = true;
+                }
+                if ev["type"] == "plan" {
+                    plans.push(ev.clone());
+                    if ended {
+                        break;
+                    }
+                }
+            }
+            plans
+        });
+        let r = kip_chat(&c, &conv, "best surf spot?");
+        assert_eq!(r["state"], "success", "{r}");
+        let plans = collector.join().unwrap();
+        let history = c
+            .call("GET", &format!("/v1/conversations/{conv}/messages"), None)
+            .unwrap();
+        (plans, history)
+    })
+    .await;
+
+    // While the run went, the apps saw the checklist with the step in progress active.
+    let live = plans
+        .iter()
+        .rev()
+        .find(|p| p["plan"]["steps"][1]["state"] == "active")
+        .expect("a plan event with the second step active");
+    let texts: Vec<&str> = live["plan"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "Search memory for surf spots",
+            "Check the demo loads",
+            "Reply with the best spot"
+        ]
+    );
+    assert_eq!(live["plan"]["steps"][0]["state"], "done");
+    assert_eq!(live["plan"]["title"], "best surf spot?");
+    // Once the run ended nothing is active, and the history carries the same checklist.
+    let last = plans.last().unwrap();
+    assert!(
+        last["plan"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["state"] != "active"),
+        "{last}"
+    );
+    assert_eq!(history["plan"]["steps"], last["plan"]["steps"], "{history}");
+    assert_eq!(history["plan"]["done"], 1);
+    assert_eq!(history["plan"]["total"], 3);
+
+    // Kip's model is told the person sees the checklist, so it does not describe it.
+    let reqs = model.requests();
+    let system = system_of(&reqs[0]);
+    assert!(
+        system.contains("never talk about the plan, the checklist or its steps"),
+        "{system}"
+    );
+    assert!(!system.contains("plans/"), "no plan file path: {system}");
+    let update = reqs[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "plan__update")
+        .expect("plan__update offered");
+    assert!(
+        update["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("live checklist"),
+        "{update}"
     );
     d.stop().await;
 }

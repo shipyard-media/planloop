@@ -31,6 +31,17 @@ pub struct Exeat {
     pub tools: Option<ExeatTools>,
 }
 
+impl Exeat {
+    /// The folder the agent's files live in: the tools' project, else the first of
+    /// `projects`. Kip's photos and files are copied here, and `user.send_file` sends from it.
+    pub fn project_folder(&self) -> Option<String> {
+        self.tools
+            .as_ref()
+            .map(|t| t.project.clone())
+            .or_else(|| self.projects.first().cloned())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExeatTools {
     /// Absolute host folder the tools work in; it is `/work` in the sandbox.
@@ -70,14 +81,16 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
                 "exeat.edit",
                 "exeat.glob",
                 "exeat.grep",
+                "user.show",
+                "preview.check",
             ][..],
         ),
-        ("web", &["exeat.web_fetch"][..]),
+        ("web", &["exeat.web_fetch", "exeat.web_screenshot"][..]),
         ("exec", &["exeat.exec"][..]),
         ("delegate", &["exeat.run"][..]),
         ("memory", &["musterbook.*"][..]),
         ("ask", &["user.ask"][..]),
-        ("notify", &["user.notify"][..]),
+        ("notify", &["user.notify", "user.send_file"][..]),
         ("plan", &["plan.update"][..]),
     ]
     .into_iter()
@@ -224,6 +237,10 @@ pub struct Alias {
     /// `anthropic | openai | xai`, with `via: exeat`.
     #[serde(default)]
     pub provider: Option<String>,
+    /// Whether the model takes pictures as input. Absent: guessed from the provider and the
+    /// model's name (`vision_guess`).
+    #[serde(default)]
+    pub vision: Option<bool>,
 }
 
 /// One endpoint to try, in order.
@@ -234,9 +251,54 @@ pub struct Resolved {
     pub model: String,
     /// `Some(provider)`: through exeat egress (`POST /v1/egress/{provider}/…` on the socket).
     pub egress: Option<String>,
+    /// The model takes pictures as input (`Alias::sees_images`).
+    pub vision: bool,
+}
+
+/// Whether a model takes pictures, when config doesn't say. Claude models do; OpenAI's
+/// GPT-4o, 4.1, 5 and o-series do; xAI's Grok 4 and vision models do; local models only when
+/// their name says so (llava, `-vl`, `vision`, gemma3, llama4, …). Anything else: no, so a
+/// text-only model never gets a request it would refuse.
+pub fn vision_guess(provider: Option<&str>, model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    match provider {
+        Some("anthropic") => true,
+        Some("openai") => {
+            has(&["gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-5", "chatgpt-4o"])
+                || m.starts_with("o1")
+                || m.starts_with("o3")
+                || m.starts_with("o4")
+        }
+        Some("xai") => has(&["vision", "grok-4", "grok-5"]) && !has(&["code"]),
+        _ => has(&[
+            "llava",
+            "vision",
+            "-vl",
+            "vl:",
+            "qwen2.5vl",
+            "qwen3vl",
+            "gemma3",
+            "gemma-3",
+            "gemma4",
+            "llama4",
+            "llama-4",
+            "minicpm-v",
+            "moondream",
+            "pixtral",
+            "mistral-small3.1",
+            "mistral-small3.2",
+        ]),
+    }
 }
 
 impl Alias {
+    /// Config's `vision`, else `vision_guess`.
+    pub fn sees_images(&self) -> bool {
+        self.vision
+            .unwrap_or_else(|| vision_guess(self.provider.as_deref(), &self.model))
+    }
+
     /// Loopback http only. Anything else needs a key, which only exeat may hold.
     pub fn egress_provider(&self) -> Option<&str> {
         if self.via.as_deref() == Some("exeat") {
@@ -312,6 +374,7 @@ impl Config {
             base_url: a.base_url.clone(),
             model: a.model.clone(),
             egress: a.egress_provider().map(str::to_string),
+            vision: a.sees_images(),
         };
         if !usable(primary) {
             return Err(frontier_error(name, primary));
@@ -352,7 +415,30 @@ mod tests {
             secret: None,
             via: None,
             provider: None,
+            vision: None,
         }
+    }
+
+    #[test]
+    fn vision_is_guessed_from_the_model_unless_config_says() {
+        assert!(vision_guess(Some("anthropic"), "claude-sonnet-4-5"));
+        assert!(vision_guess(Some("openai"), "gpt-4o-mini"));
+        assert!(vision_guess(Some("openai"), "o4-mini"));
+        assert!(!vision_guess(Some("openai"), "gpt-3.5-turbo"));
+        assert!(vision_guess(Some("xai"), "grok-4"));
+        assert!(!vision_guess(Some("xai"), "grok-code-fast-1"));
+        assert!(vision_guess(None, "qwen2.5vl:7b"));
+        assert!(vision_guess(None, "llava:13b"));
+        assert!(vision_guess(None, "gemma3:12b"));
+        assert!(!vision_guess(None, "qwen2.5-coder:7b"));
+        assert!(!vision_guess(None, "llama3.1"));
+        let mut a = alias("http://127.0.0.1:11434/v1");
+        assert!(!a.sees_images());
+        a.vision = Some(true);
+        assert!(a.sees_images());
+        a.model = "llava".into();
+        a.vision = Some(false);
+        assert!(!a.sees_images());
     }
 
     #[test]
@@ -402,7 +488,7 @@ mod tests {
         let mut t = Tools::default();
         assert_eq!(
             t.toolset_patterns(&["web".into(), "ask".into()]).unwrap(),
-            ["exeat.web_fetch", "user.ask"]
+            ["exeat.web_fetch", "exeat.web_screenshot", "user.ask"]
         );
         t.toolsets.insert(
             "web".into(),

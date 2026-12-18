@@ -285,14 +285,21 @@ pub async fn require_device(
         .map(str::trim);
     let caller = given.and_then(|t| devices.check(t));
     match caller {
-        Some(c) if !c.admin && req.uri().path().starts_with("/v1/devices") => (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "only the Mac that runs the agent can manage paired devices",
-                "code": "not_admin",
-            })),
-        )
-            .into_response(),
+        Some(c)
+            if !c.admin
+                && ["/v1/devices", "/v1/renders"]
+                    .iter()
+                    .any(|p| req.uri().path().starts_with(p)) =>
+        {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "only the Mac that runs the agent can manage paired devices",
+                    "code": "not_admin",
+                })),
+            )
+                .into_response()
+        }
         Some(c) => {
             let id = c.id.clone();
             req.extensions_mut().insert(c);

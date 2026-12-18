@@ -16,6 +16,59 @@ added when it is tagged.
   GitHub and cloning a repository are for admin devices only (403 `{"code":"not_admin"}`
   otherwise). Paths are checked before they reach exeat, and secrets are redacted from errors.
 
+- A conversation's history (`GET /v1/conversations/{id}/messages`) keeps what waited for the
+  person after it is answered: the agent's questions and the answers, approvals with what was
+  decided, and the agent's mid-run notes, in order, so every paired app shows the same record.
+- Photos and files with a message, for Kip's attach button. `POST
+  /v1/conversations/{id}/attachments?name=…` keeps an upload (pictures known by their bytes, up
+  to 20 MB; other files up to 50 MB; private keys and password files refused with
+  `secret_file`), and `POST …/messages` sends it with `"attachments": ["att_…"]`, with or
+  without text. Each attachment is copied into the project folder the agent's tools work in,
+  at `.kip/uploads/<name>`, through `openat` with `O_NOFOLLOW` so a link in the project can't
+  redirect the write, with a `.gitignore` that keeps the folder out of git; text files are
+  copied with secrets redacted. The model gets a line per attachment and the text of small text
+  files. Pictures go to it as image input when the alias takes pictures (new `vision` key, else
+  guessed from the provider and model name); the newest four per request, up to 5 MB each. A
+  model that can't see is told so in words it can pass on, and a model that refuses a request
+  with pictures gets it once more without them. History messages list their attachments, and
+  `GET …/attachments/{att}` returns the bytes for the apps. Health lists `attachments`.
+
+- Videos and files from the agent. Uploads can be videos (MP4, QuickTime, WebM, known by their
+  bytes, up to 100 MB, `kind: "video"`). A new `user.send_file {path, caption?}` tool, offered
+  when a project folder is set (in the `notify` set), lets the agent send the person a file from
+  the project folder, such as a screenshot it took: the file is read with `openat` and
+  `O_NOFOLLOW` at every step so a link can't reach outside, goes through the upload limits and
+  key refusal, and is recorded as a `file` trace event, sent on `/v1/events` as `{"type":"file",
+  conv, run, tc, content, attachments}`, and listed in history as an assistant message with
+  `attachments`. The `web` set names `exeat.web_screenshot` for an exeat that offers it.
+- Previews of what the agent makes. Two tools, `user.show` and `preview.check`, come with the
+  `files` toolset whenever a project folder is set. `user.show` puts a file from the project in
+  front of the user as a card (a `preview` trace event and SSE event, and `previews` in
+  `GET /v1/conversations/{id}/messages`); `preview.check` has the Mac app open a page in a
+  hidden browser and report whether it loaded, what errors it showed, and a picture of it.
+  Paired devices read project files with `GET /v1/files/{path}` (read-only, Range supported).
+  Hidden files, files named like keys or credentials, symbolic links and `..` are refused, and
+  every path is opened one part at a time without following links. An admin device can make a
+  24-hour link to a page's folder (`POST /v1/shares`, `GET /v1/shares`,
+  `DELETE /v1/shares/{id}`), which other devices on the private network open at `/s/{token}/`
+  with no device token; pages there run in a sandboxed origin and text files holding secrets
+  are refused. The Mac app takes page checks with `GET /v1/renders/next` and answers them with
+  `POST /v1/renders/{id}` and `/v1/renders/{id}/image` (admin devices only).
+
+- Pairing links never point at `127.0.0.1` any more, which no phone can reach. With the
+  listener on loopback and no `PLANLOOP_PUBLIC_URL`, planloopd asks the Tailscale CLI which https
+  address `tailscale serve` answers for that port and links to it (never through Funnel). When
+  there's none, `POST /v1/devices/pairing` says why in `problem.code` (Tailscale missing, off,
+  HTTPS certificates off, or not serving this port) instead of handing out an unusable link, and
+  `POST /v1/devices/pairing/tailscale` lets the Mac app set up `tailscale serve` for the port.
+  `planloopd --pair` finds the address the same way.
+
+- Sites the person allows. `POST /v1/approvals/ap_…/approve` takes `{"always":true}`, which
+  exeat keeps as Always Allow for a site its policy doesn't list. `GET /v1/sites` and
+  `DELETE /v1/sites/{site}` show and remove those sites, so the apps can list them in Settings.
+- The agent's instructions now ask it to say in plain words when something can't be done (for
+  example "I couldn't open linkedin.com") and never mention the sandbox, proxy, policy, the
+  pieces it is built from, tool names or error codes.
 - Paired devices for the network listener. Each device has its own token, which it gets by
   trading a one-time pairing code (`POST /v1/pair`), so a pairing link or QR code never holds a
   long-lived secret and one device can be removed without re-pairing the others. `planloopd
@@ -57,6 +110,13 @@ added when it is tagged.
   empty list, a bad status, multi-line text, two items in progress, …) is refused with a tool
   error and changes nothing. It is offered only to runs that have other tools, and is in the new
   built-in tool set `plan`.
+- The apps can show a conversation's plan as a live checklist. Every write to the plan file,
+  and the end of a run, sends a `plan` event on `GET /v1/events`
+  (`{conv, run, plan: {title, steps: [{id, text, state: done|active|pending}], done, total}}`),
+  the checklist for the latest request with step tags such as `(read)` taken off, and
+  `GET /v1/conversations/{id}/messages` carries the same `plan`. A run started by Kip is told
+  that the person sees the checklist, so it no longer talks about "the plan" or its steps and
+  asks the person directly when a step needs them.
 
 ### Changed
 

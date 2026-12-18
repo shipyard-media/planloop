@@ -195,7 +195,7 @@ A server that is missing or broken is reported as a system message and never sto
 
 ### Tools and tool sets
 
-A run gets the tools of every `trust: host` MCP server, `exeat.run` when `exeat.projects` is set, and the usual agent tools when `exeat.tools` is set: `exeat.read`, `exeat.write`, `exeat.edit`, `exeat.glob`, `exeat.grep`, `exeat.exec` and `exeat.web_fetch`. planloopd starts `exeat mcp --project …` for those, so every call runs as one command in an exeat sandbox, under exeat's policy, approvals and audit log. Nothing runs on your Mac directly.
+A run gets the tools of every `trust: host` MCP server, `exeat.run` when `exeat.projects` is set, and the usual agent tools when `exeat.tools` is set: `exeat.read`, `exeat.write`, `exeat.edit`, `exeat.glob`, `exeat.grep`, `exeat.exec` and `exeat.web_fetch` (and `exeat.web_screenshot` with an exeat that has it). With a project folder set, `user.send_file` lets the agent send the person a file from it (a screenshot, a picture or video it made, a document); it shows in the conversation. planloopd starts `exeat mcp --project …` for those, so every call runs as one command in an exeat sandbox, under exeat's policy, approvals and audit log. Nothing runs on your Mac directly.
 
 A run that has any tools also gets two of planloop's own:
 
@@ -204,7 +204,7 @@ A run that has any tools also gets two of planloop's own:
 
 Both count as reads, so they never prove a `(change)` step. Turn either off with `approvals: { user.ask: deny }`.
 
-Tool sets pick which tools a run is offered, the way Hermes toolsets and OpenClaw tool groups do. The built-in sets are `files` (read, write, edit, glob, grep), `web` (web_fetch), `exec`, `delegate` (`exeat.run`), `memory` (`musterbook.*`), `ask` and `notify`. `tools.toolsets` adds sets or replaces one. A message names its sets with `planloop chat --toolsets files,web …` (or `"toolsets"` in the API body). Without that, a run gets `default_toolsets`, and with neither it gets every tool. Fewer tools help small models pick the right one. A denied tool stays off whatever set names it.
+Tool sets pick which tools a run is offered, the way Hermes toolsets and OpenClaw tool groups do. The built-in sets are `files` (read, write, edit, glob, grep), `web` (web_fetch, web_screenshot), `exec`, `delegate` (`exeat.run`), `memory` (`musterbook.*`), `ask` and `notify` (user.notify, user.send_file). `tools.toolsets` adds sets or replaces one. A message names its sets with `planloop chat --toolsets files,web …` (or `"toolsets"` in the API body). Without that, a run gets `default_toolsets`, and with neither it gets every tool. Fewer tools help small models pick the right one. A denied tool stays off whatever set names it.
 
 ### Sandboxed work through exeat
 
@@ -227,6 +227,9 @@ curl --unix-socket "$S" http://planloop/v1/tools                                
 curl --unix-socket "$S" http://planloop/v1/models                                        # aliases and exeat egress model lists
 curl --unix-socket "$S" http://planloop/v1/approvals                                     # waiting for you (planloop and exeat)
 curl --unix-socket "$S" -X POST http://planloop/v1/approvals/tc_…/approve                # or /deny; ap_… goes to exeat
+curl --unix-socket "$S" -X POST -d '{"always":true}' http://planloop/v1/approvals/ap_…/approve  # Always Allow a site
+curl --unix-socket "$S" http://planloop/v1/sites                                         # sites the person always allows
+curl --unix-socket "$S" -X DELETE http://planloop/v1/sites/example.com                   # stop allowing one
 curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
      -d '{"text":"Goldenwest"}' http://planloop/v1/approvals/tc_…/answer                # answer a user.ask question
 curl --unix-socket "$S" "http://planloop/v1/memory/search?q=surf"                        # Musterbook's memory.search
