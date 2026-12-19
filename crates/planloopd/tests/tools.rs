@@ -605,7 +605,10 @@ async fn real_musterbook_write_search_read() {
     let d = Daemon::start(&root).await;
     let c = d.client();
     let t = blocking(move || c.call("GET", "/v1/tools", None).unwrap()).await;
-    assert_eq!(t["servers"][0]["tools"].as_array().unwrap().len(), 7, "{t}");
+    assert!(
+        t["servers"][0]["tools"].as_array().unwrap().len() >= 7,
+        "{t}"
+    );
     assert_eq!(t["memory_server"], "musterbook");
 
     model.push(call(
@@ -674,6 +677,207 @@ async fn real_musterbook_write_search_read() {
     })
     .await;
     assert!(s["result"]["count"].as_u64().unwrap() >= 1, "{s}");
+    d.stop().await;
+}
+
+// ---------- skills: skills.write / skills.delete ----------
+
+/// The mock Musterbook, now also offering skills.write and skills.delete (each logs its call line).
+fn mock_mcp_with_skills(root: &Path) -> (PathBuf, PathBuf) {
+    let script = MOCK_MCP
+        .replace(
+            r#"{"name":"memory.append","inputSchema":{"type":"object"}}]"#,
+            r#"{"name":"memory.append","inputSchema":{"type":"object"}},{"name":"skills.write","inputSchema":{"type":"object"}},{"name":"skills.delete","inputSchema":{"type":"object"}}]"#,
+        )
+        .replace(
+            r#"        *'"name":"memory.search"'*)"#,
+            r#"        *'"name":"skills.write"'*) echo "skills.write $line" >> "$log"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"path\\":\\"skills/split-check/SKILL.md\\",\\"name\\":\\"split-check\\",\\"hash\\":\\"%s\\",\\"created\\":true}"}],"isError":false}}\n' "$id" "$(printf 'd%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64)" ;;
+        *'"name":"skills.delete"'*) echo "skills.delete" >> "$log"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"deleted\\":true}"}],"isError":false}}\n' "$id" ;;
+        *'"name":"memory.search"'*)"#,
+        );
+    assert!(script.contains("skills.delete"));
+    let path = root.join("mock-mcp-skills.sh");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (path, root.join("mcp-calls.log"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skill_writes_ask_carry_source_and_denied_ones_do_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    let (script, log) = mock_mcp_with_skills(&root);
+    write_config(&root, &model, &format!(
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n  approvals:\n    musterbook.skills.write: allow\n",
+        script.display(), log.display()
+    ));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let t = blocking(move || c.call("GET", "/v1/tools", None).unwrap()).await;
+    assert_eq!(
+        t["approvals"]["musterbook.skills.write"], "ask",
+        "config cannot loosen it"
+    );
+    assert_eq!(t["approvals"]["musterbook.skills.delete"], "ask");
+
+    // a skill saved as a note is turned back before anyone is asked
+    model.push(call(
+        "musterbook__memory__write",
+        json!({"path": "skills/split-check/SKILL.md", "body": "x"}),
+    ));
+    model.push(call(
+        "musterbook__skills__write",
+        json!({"name": "split-check", "description": "Split a check", "body": "Divide evenly."}),
+    ));
+    model.push(call(
+        "musterbook__skills__delete",
+        json!({"name": "split-check"}),
+    ));
+    model.push(Turn::Text("Saved the skill; delete declined."));
+    let person = approver(d.client(), vec![true, false]);
+    let c = d.client();
+    let r = blocking(move || {
+        c.chat(None, None, "remember this as a skill", |_| {})
+            .unwrap()
+    })
+    .await;
+    let asked = person.join().unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(asked[0]["tool"], "musterbook.skills.write");
+    assert_eq!(asked[0]["label"], "musterbook.skills.write: split-check");
+    assert_eq!(asked[1]["tool"], "musterbook.skills.delete");
+
+    let calls = mcp_log(&log);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("skills.write "), "{calls:?}");
+    assert!(
+        calls[0].contains(&format!("\"source\":\"{}\"", r.run)),
+        "source injected: {}",
+        calls[0]
+    );
+
+    let reqs = model.requests();
+    let tools_text = reqs[0]["tools"].to_string();
+    assert!(tools_text.contains("musterbook__skills__write"));
+    assert!(reqs[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("use musterbook__skills__write"));
+    let pointer = reqs[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(pointer.contains("musterbook__skills__write"), "{pointer}");
+
+    let evs = trace(&root, &r.conv);
+    assert!(
+        of_type(&evs, "memory.write").is_empty(),
+        "skills are not memory events"
+    );
+    let results = of_type(&evs, "tool.result");
+    assert_eq!(
+        results
+            .iter()
+            .map(|e| e["ok"].as_bool().unwrap())
+            .collect::<Vec<_>>(),
+        [false, true, false]
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skill_guidance_is_absent_when_the_server_has_no_skill_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    let (script, log) = mock_mcp(&root);
+    write_config(&root, &model, &format!(
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+        script.display(), log.display()
+    ));
+    let d = Daemon::start(&root).await;
+    model.push(Turn::Text("ok"));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "hi", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success");
+    let sys = model.requests()[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!sys.contains("skills__"), "{sys}");
+    d.stop().await;
+}
+
+/// The real new Musterbook: a skill saved through planloopd shows up in skills.list. Skips unless
+/// a binary with skills.write is found (MUSTERBOOK_BIN, or the sibling issue-45 worktree build).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_musterbook_saves_a_skill_that_skills_list_returns() {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let candidates = [
+        std::env::var_os("MUSTERBOOK_BIN").map(PathBuf::from),
+        Some(home.join("Code/musterbook-wt-issue45/target/release/musterbook")),
+    ];
+    let Some(bin) = candidates.into_iter().flatten().find(|p| p.exists()) else {
+        eprintln!("skipping: no musterbook binary (set MUSTERBOOK_BIN)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("planloop");
+    let alm = dir.path().join("musterbook");
+    std::fs::create_dir_all(&root).unwrap();
+    let ok = std::process::Command::new(&bin)
+        .arg("--root")
+        .arg(&alm)
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    let model = start_model().await;
+    write_config(&root, &model, &format!(
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"--root\", \"{}\", \"mcp\"], trust: host }}\n",
+        bin.display(), alm.display()
+    ));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let t = blocking(move || c.call("GET", "/v1/tools", None).unwrap()).await;
+    let names = t["servers"][0]["tools"].to_string();
+    if !names.contains("musterbook.skills.write") {
+        eprintln!("skipping: this musterbook has no skills.write");
+        d.stop().await;
+        return;
+    }
+    model.push(call(
+        "musterbook__skills__write",
+        json!({"name": "split-check", "description": "Split a restaurant check", "body": "Divide the total by the number of people."}),
+    ));
+    model.push(call("musterbook__skills__list", json!({})));
+    model.push(Turn::Text("Saved."));
+    let person = approver(d.client(), vec![true]);
+    let c = d.client();
+    let r = blocking(move || {
+        c.chat(None, None, "remember this as a skill", |_| {})
+            .unwrap()
+    })
+    .await;
+    person.join().unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let evs = trace(&root, &r.conv);
+    let results = of_type(&evs, "tool.result");
+    assert!(results.iter().all(|e| e["ok"] == true), "{results:?}");
+    let skill = alm.join("skills/split-check/SKILL.md");
+    let text = std::fs::read_to_string(&skill).unwrap_or_else(|e| panic!("{skill:?}: {e}"));
+    assert!(text.contains(&r.run), "source is the run: {text}");
+    let listed = results[1]["summary"].as_str().unwrap();
+    assert!(listed.contains("split-check"), "{listed}");
     d.stop().await;
 }
 

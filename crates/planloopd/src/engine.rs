@@ -3547,7 +3547,9 @@ impl Engine {
             _ => json!({}),
         };
         let (server, short) = tool.split_once('.').unwrap_or((&tool, ""));
-        if matches!(short, "memory.write" | "memory.append") && args.get("source").is_none() {
+        if matches!(short, "memory.write" | "memory.append" | "skills.write")
+            && args.get("source").is_none()
+        {
             args["source"] = json!(run); // Musterbook's provenance: this run
         }
         let _ = self.append(
@@ -3577,6 +3579,16 @@ impl Engine {
             let msg = format!("arguments are not valid JSON: {e}");
             finish(false, &msg, json!({}));
             return (format!("Error: {msg}"), false);
+        }
+        // A skill saved as a memory note is the bug this stops: the note lands under memory/ and
+        // the skills list stays empty. Say so before asking anyone to approve it.
+        if let Some(hint) = skill_path_hint(short, &args, toolbox, server) {
+            finish(
+                false,
+                "refused: that path is a skill, not a note",
+                json!({}),
+            );
+            return (hint, false);
         }
         let policy = cfg
             .map(|c| c.tools.policy(&tool))
@@ -4930,6 +4942,42 @@ fn workspace_note(tools: &Toolbox, voice: Voice) -> Option<String> {
     Some(voice.workspace_rule(&shell, install.as_deref())).filter(|n| !n.is_empty())
 }
 
+/// When memory tools are offered a note path under `skills/`, the error that sends the model to
+/// the skill tool instead. None unless that tool is offered (an old Musterbook has none).
+fn skill_path_hint(short: &str, args: &Value, tools: &Toolbox, server: &str) -> Option<String> {
+    if !matches!(short, "memory.write" | "memory.append") {
+        return None;
+    }
+    let path = args["path"].as_str()?.trim().trim_start_matches("./");
+    let path = path.trim_start_matches('/').to_ascii_lowercase();
+    if !(path == "skills" || path.starts_with("skills/")) {
+        return None;
+    }
+    let (dotted, func) = tools.function_ending("skills.write")?;
+    if dotted.split('.').next() != Some(server) {
+        return None;
+    }
+    Some(format!(
+        "Error: `{path}` is a skill's place, not a memory note's, so nothing was written. To save or update a skill, call {func} (name, description, body). Do not write skills as notes."
+    ))
+}
+
+/// Tells the model to keep skills out of memory notes and shell commands, but only when the
+/// skill-writing tool is offered: an older Musterbook has none, and promising it would send the
+/// model hunting for a tool that is not there.
+fn skill_notes(tools: &Toolbox) -> String {
+    let Some((_, write)) = tools.function_ending("skills.write") else {
+        return String::new();
+    };
+    let delete = tools
+        .function_ending("skills.delete")
+        .map(|(_, f)| format!(" and {f} to delete one"))
+        .unwrap_or_default();
+    format!(
+        "\n\nWhen the user asks you to remember, save, update or delete something as a skill, use {write} to save or update it{delete}. Never write a skill as a memory note and never look for a skills folder with shell commands. Saving a skill needs the user's approval, like a memory note."
+    )
+}
+
 fn tool_notes(tools: &Toolbox, voice: Voice) -> String {
     let mut p = String::new();
     let workspace = workspace_note(tools, voice);
@@ -4946,6 +4994,7 @@ fn tool_notes(tools: &Toolbox, voice: Voice) -> String {
         }
     }
     p.push_str(&server_notes(tools, voice, false));
+    p.push_str(&skill_notes(tools));
     p
 }
 
@@ -5131,6 +5180,7 @@ fn system_prompt(plan_rel: &str, tools: &Toolbox, voice: Voice) -> String {
         p.push_str("\n\n");
         p.push_str(PLAIN_WORDS);
         p.push_str(&server_notes(tools, voice, true));
+        p.push_str(&skill_notes(tools));
     }
     p
 }
@@ -5690,6 +5740,59 @@ mod voice_tests {
         let p = system_prompt("plans/x.md", &tb, Voice::Planloop);
         assert!(!p.contains("software__install"), "{p}");
         assert!(p.contains("only exeat.run (when offered) runs code"), "{p}");
+    }
+}
+
+#[cfg(test)]
+mod skill_note_tests {
+    use super::*;
+
+    #[test]
+    fn guidance_only_when_the_skill_tool_is_offered() {
+        let with = Toolbox::named(&[
+            ("musterbook__skills__write", "musterbook.skills.write"),
+            ("musterbook__skills__delete", "musterbook.skills.delete"),
+            ("musterbook__memory__write", "musterbook.memory.write"),
+        ]);
+        let p = system_prompt("plans/x.md", &with, Voice::Planloop);
+        assert!(p.contains("use musterbook__skills__write"), "{p}");
+        assert!(p.contains("musterbook__skills__delete"), "{p}");
+        assert!(tool_notes(&with, Voice::Planloop).contains("musterbook__skills__write"));
+        let old = Toolbox::named(&[("musterbook__memory__write", "musterbook.memory.write")]);
+        let p = system_prompt("plans/x.md", &old, Voice::Planloop);
+        assert!(!p.contains("skills"), "{p}");
+    }
+
+    #[test]
+    fn skill_paths_in_notes_get_a_pointer_only_when_the_tool_exists() {
+        let tb = Toolbox::named(&[("musterbook__skills__write", "musterbook.skills.write")]);
+        let args = json!({"path": "skills/split-check/SKILL.md"});
+        let hint = skill_path_hint("memory.write", &args, &tb, "musterbook").unwrap();
+        assert!(hint.contains("musterbook__skills__write"), "{hint}");
+        assert!(skill_path_hint(
+            "memory.append",
+            &json!({"path": "/Skills/x"}),
+            &tb,
+            "musterbook"
+        )
+        .is_some());
+        assert!(skill_path_hint(
+            "memory.write",
+            &json!({"path": "memory/surf.md"}),
+            &tb,
+            "musterbook"
+        )
+        .is_none());
+        assert!(skill_path_hint(
+            "memory.write",
+            &json!({"path": "skillset.md"}),
+            &tb,
+            "musterbook"
+        )
+        .is_none());
+        assert!(skill_path_hint("memory.read", &args, &tb, "musterbook").is_none());
+        let old = Toolbox::named(&[]);
+        assert!(skill_path_hint("memory.write", &args, &old, "musterbook").is_none());
     }
 }
 
