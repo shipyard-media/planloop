@@ -187,7 +187,11 @@ fn selection_valid(
     // If the user explicitly selected a config.yaml alias and later removed it from config.yaml,
     // fall back to config.yaml's default rather than silently rerouting off-machine to an egress
     // provider whose prefix happens to match the removed alias name.
-    if source == Some("config") {
+    // Only a choice an app recorded as auto-discovered is treated as discovered. A missing
+    // source means a file written before sources were recorded, when every saved choice was a
+    // config.yaml alias, so it counts as "config" too: once that alias is gone from
+    // config.yaml the choice falls back instead of being read as "<provider>/<model>".
+    if !matches!(source, Some("discovered") | Some("subscription")) {
         return false;
     }
     if crate::config::parse_subscription_alias(alias).is_some() {
@@ -429,6 +433,48 @@ mod tests {
         assert_eq!(alias_for(&paths, &cfg, "conv_A", Some("fast")), "fast");
         set_conv_alias(&paths, "conv_A", None).unwrap();
         assert_eq!(conv_alias(&paths, &cfg, "conv_A"), None);
+    }
+
+    #[test]
+    fn legacy_settings_without_source_fall_back_when_their_alias_is_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: d.path().to_path_buf(),
+            socket: d.path().join("s"),
+            cache_dir: d.path().join("c"),
+        };
+        // openai/local-only was a configured local alias and has since been removed.
+        let cfg: Config = serde_yaml_ng::from_str(
+            "models:\n  default: local/keep\n  aliases:\n    local/keep: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\n",
+        )
+        .unwrap();
+        let egress = vec!["openai".to_string()];
+        std::fs::create_dir_all(paths.conv_dir("conv_legacy")).unwrap();
+        std::fs::write(
+            settings_path(&paths),
+            b"{\"default_alias\": \"openai/local-only\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            conv_model_path(&paths, "conv_legacy"),
+            b"{\"alias\": \"openai/local-only\"}\n",
+        )
+        .unwrap();
+        assert_eq!(stored_default_source(&paths), None);
+        assert_eq!(stored_conv_source(&paths, "conv_legacy"), None);
+        assert_eq!(
+            effective_default_for_egress(&paths, &cfg, &egress),
+            "local/keep"
+        );
+        assert_eq!(effective_default(&paths, &cfg), "local/keep");
+        assert_eq!(
+            conv_alias_for_egress(&paths, &cfg, "conv_legacy", &egress),
+            None
+        );
+        assert_eq!(
+            alias_for_egress(&paths, &cfg, "conv_legacy", None, &egress),
+            "local/keep"
+        );
     }
 
     #[test]
