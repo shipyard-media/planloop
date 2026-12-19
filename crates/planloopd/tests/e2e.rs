@@ -29,6 +29,8 @@ use tokio::sync::oneshot;
 struct MockState {
     requests: Arc<Mutex<Vec<(bool, Value)>>>, // (had Authorization header, body)
     strict: Arc<AtomicBool>,
+    hold_started: Arc<tokio::sync::Notify>,
+    hold_release: Arc<tokio::sync::Notify>,
 }
 
 struct Mock {
@@ -45,6 +47,14 @@ impl Mock {
             .as_array()
             .unwrap()
             .clone()
+    }
+    async fn wait_hold(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.state.hold_started.notified())
+            .await
+            .expect("mock never reached HOLD");
+    }
+    fn release_hold(&self) {
+        self.state.hold_release.notify_one();
     }
 }
 
@@ -115,7 +125,61 @@ async fn completions(State(st): State<MockState>, headers: HeaderMap, body: Byte
     if last.contains("JSONMODE") {
         return axum::Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Plain JSON."},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2}})).into_response();
     }
-    if last.contains("SLOW") {
+    let user_text = last
+        .rsplit_once("</plan>")
+        .map_or(last.as_str(), |(_, tail)| tail);
+    if user_text.contains("HOLD") {
+        let started = st.hold_started.clone();
+        let release = st.hold_release.clone();
+        let s = stream::unfold(0u8, move |phase| {
+            let started = started.clone();
+            let release = release.clone();
+            async move {
+                match phase {
+                    0 => {
+                        started.notify_one();
+                        Some((
+                            Ok::<_, Infallible>(Bytes::from(format!(
+                                "data: {}\n\n",
+                                delta("Hold")
+                            ))),
+                            1,
+                        ))
+                    }
+                    1 => {
+                        release.notified().await;
+                        Some((
+                            Ok::<_, Infallible>(Bytes::from(format!(
+                                "data: {}\n\n",
+                                delta(" reply.")
+                            ))),
+                            2,
+                        ))
+                    }
+                    2 => Some((
+                        Ok::<_, Infallible>(Bytes::from(format!(
+                            "data: {}\n\n",
+                            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+                        ))),
+                        3,
+                    )),
+                    3 => Some((Ok::<_, Infallible>(Bytes::from("data: [DONE]\n\n")), 4)),
+                    _ => None,
+                }
+            }
+        });
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(s))
+            .unwrap();
+    }
+    if let Some((_, rest)) = user_text.rsplit_once("ECHO:") {
+        let tag = rest.split_whitespace().next().unwrap_or("");
+        let mut chunks = vec![delta(&format!("Echoed {tag}."))];
+        chunks.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+        return event_stream(sse(chunks));
+    }
+    if user_text.contains("SLOW") {
         let s = stream::unfold(0u32, |i| async move {
             if i >= 300 {
                 return None;
@@ -635,7 +699,7 @@ async fn frontier_and_unknown_aliases_are_refused_and_missing_config_explains_it
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cancel_mid_stream_and_busy_conversation_is_409() {
+async fn cancel_mid_stream_and_busy_conversation_queues_followup() {
     let (dir, _mock, d) = setup().await;
     let root = dir.path().to_path_buf();
     let c = d.client();
@@ -670,18 +734,22 @@ async fn cancel_mid_stream_and_busy_conversation_is_409() {
     });
     let run_id = blocking(move || watcher.join().unwrap()).await;
 
+    // Posting while a run is active now queues the message and returns 202.
     let c = d.client();
     let cv = conv.clone();
     let (status, body) = blocking(move || {
         c.request(
             "POST",
             &format!("/v1/conversations/{cv}/messages"),
-            Some(&json!({"content":"again"})),
+            Some(&json!({"content":"ECHO:aftercancel"})),
         )
         .unwrap()
     })
     .await;
-    assert_eq!(status, 409, "{body}");
+    assert_eq!(status, 202, "{body}");
+    let queued_run = body["run"].as_str().unwrap().to_string();
+    assert_eq!(body["queued"], true, "{body}");
+    assert_eq!(body["position"], 1, "{body}");
 
     let c = d.client();
     let rid = run_id.clone();
@@ -703,12 +771,654 @@ async fn cancel_mid_stream_and_busy_conversation_is_409() {
     .await;
     assert_eq!(status, 409, "second cancel");
 
+    // Once the active run exits as cancelled, the queued follow-up automatically runs.
+    let finished = wait_run(&d, &queued_run).await;
+    assert_eq!(finished["state"], "success", "{finished}");
+
     let evs = trace_events(&root, &conv);
-    assert_eq!(evs.last().unwrap()["status"], "cancelled");
-    assert!(std::fs::read_to_string(root.join(&r.plan))
-        .unwrap()
-        .contains("status: cancelled"));
+    let ends: Vec<(&str, &str)> = evs
+        .iter()
+        .filter(|e| e["type"] == "run.end")
+        .map(|e| (e["run"].as_str().unwrap(), e["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        ends,
+        vec![
+            (run_id.as_str(), "cancelled"),
+            (queued_run.as_str(), "success"),
+        ]
+    );
     assert_eq!(assert_all_traces_valid(&root), 1);
+    d.stop().await;
+}
+
+async fn wait_run(d: &Daemon, run: &str) -> Value {
+    let c = d.client();
+    let rid = run.to_string();
+    blocking(move || {
+        for _ in 0..400 {
+            let r = c.call("GET", &format!("/v1/runs/{rid}"), None).unwrap();
+            let st = r["state"].as_str().unwrap_or("");
+            if st != "running" && st != "queued" {
+                return r;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("run {rid} did not finish");
+    })
+    .await
+}
+
+fn upload_attachment(
+    socket: &Path,
+    conv: &str,
+    name: &str,
+    ctype: &str,
+    body: &[u8],
+) -> (u16, Value) {
+    use std::io::{Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    let head = format!(
+        "POST /v1/conversations/{conv}/attachments?name={name} HTTP/1.1\r\nHost: planloop\r\nConnection: close\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    let _ = s.write_all(body);
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&out[..split]).into_owned();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_slice(&out[split + 4..]).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_followup_runs_with_first_reply_in_context_and_is_visible_in_messages() {
+    let (dir, mock, d) = setup().await;
+    let root = dir.path().to_path_buf();
+    let c = d.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    // Subscribe to SSE before posting so we observe every run transition in order.
+    let c = d.client();
+    let cv = conv.clone();
+    let (sub_tx, sub_rx) = std::sync::mpsc::channel();
+    let sse_collector = std::thread::spawn(move || {
+        let events = c.events(&format!("conv={cv}")).unwrap();
+        sub_tx.send(()).unwrap();
+        let mut transitions = Vec::new();
+        for ev in events {
+            let ev = ev.unwrap();
+            if ev["type"] == "run" {
+                let id = ev["run"]["id"].as_str().unwrap().to_string();
+                let st = ev["run"]["state"].as_str().unwrap().to_string();
+                transitions.push((id, st.clone()));
+                if transitions.iter().filter(|(_, s)| s == "success").count() == 2 {
+                    break;
+                }
+            }
+        }
+        transitions
+    });
+    sub_rx.recv().unwrap();
+
+    // Start the first run and hold it mid-stream.
+    let c = d.client();
+    let cv = conv.clone();
+    let (st1, body1) = blocking(move || {
+        c.request(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "HOLD turn 1"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(st1, 202, "{body1}");
+    assert_eq!(body1["queued"], false, "{body1}");
+    let run1 = body1["run"].as_str().unwrap().to_string();
+    mock.wait_hold().await;
+
+    // Send a follow-up while run1 is active.
+    let c = d.client();
+    let cv = conv.clone();
+    let (st2, body2) = blocking(move || {
+        c.request(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "ECHO:second"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(st2, 202, "{body2}");
+    assert_eq!(body2["queued"], true, "{body2}");
+    assert_eq!(body2["position"], 1, "{body2}");
+    let run2 = body2["run"].as_str().unwrap().to_string();
+
+    // While waiting: GET /v1/runs/{run2} reports queued, GET .../messages lists it under queued
+    // without touching the linear trace, and GET /v1/conversations shows queued_count.
+    let c = d.client();
+    let r2 = run2.clone();
+    let run2_info = blocking(move || c.call("GET", &format!("/v1/runs/{r2}"), None).unwrap()).await;
+    assert_eq!(run2_info["state"], "queued", "{run2_info}");
+
+    let c = d.client();
+    let cv = conv.clone();
+    let history_while = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    assert_eq!(history_while["active_run"], json!(run1), "{history_while}");
+    let msgs_while = history_while["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs_while.len(),
+        1,
+        "only turn 1 is in trace so far: {history_while}"
+    );
+    let queued = history_while["queued"].as_array().unwrap();
+    assert_eq!(queued.len(), 1, "{history_while}");
+    assert_eq!(queued[0]["run"], json!(run2));
+    assert_eq!(queued[0]["role"], "user");
+    assert_eq!(queued[0]["content"], "ECHO:second");
+    assert!(queued[0]["ts"].is_string());
+
+    let conv_row = list(&d)
+        .into_iter()
+        .find(|v| v["id"] == json!(conv))
+        .unwrap();
+    assert_eq!(conv_row["active_run"], json!(run1));
+    assert_eq!(conv_row["queued_count"], 1);
+
+    // Release turn 1; turn 2 starts automatically and completes.
+    mock.release_hold();
+    let r1_done = wait_run(&d, &run1).await;
+    let r2_done = wait_run(&d, &run2).await;
+    assert_eq!(r1_done["state"], "success", "{r1_done}");
+    assert_eq!(r2_done["state"], "success", "{r2_done}");
+
+    // Turn 2 saw turn 1's reply in its model context.
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2);
+    let turn2_msgs = reqs[1].1["messages"].as_array().unwrap();
+    assert!(
+        turn2_msgs
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"] == "Hold reply."),
+        "turn 2 context missing turn 1 reply: {turn2_msgs:?}"
+    );
+
+    // After both finish, queued is gone and messages has all 4 rows in order.
+    let c = d.client();
+    let cv = conv.clone();
+    let history_after = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    assert!(history_after.get("queued").is_none(), "{history_after}");
+    assert!(history_after.get("active_run").is_none(), "{history_after}");
+    let msgs = history_after["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 4, "{history_after}");
+    assert_eq!(msgs[0]["content"], "HOLD turn 1");
+    assert_eq!(msgs[1]["content"], "Hold reply.");
+    assert_eq!(msgs[2]["content"], "ECHO:second");
+    assert_eq!(msgs[3]["content"], "Echoed second.");
+
+    // SSE observed run1 running -> run2 queued -> run1 success -> run2 running -> run2 success.
+    let transitions = blocking(move || sse_collector.join().unwrap()).await;
+    assert_eq!(
+        transitions,
+        vec![
+            (run1.clone(), "running".into()),
+            (run2.clone(), "queued".into()),
+            (run1.clone(), "success".into()),
+            (run2.clone(), "running".into()),
+            (run2.clone(), "success".into()),
+        ]
+    );
+    assert_eq!(assert_all_traces_valid(&root), 1);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multiple_queued_followups_execute_in_fifo_order() {
+    let (dir, mock, d) = setup().await;
+    let root = dir.path().to_path_buf();
+    let c = d.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    let c = d.client();
+    let cv = conv.clone();
+    let run1 = blocking(move || {
+        c.call(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "HOLD first"})),
+        )
+        .unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await;
+    mock.wait_hold().await;
+
+    let mut queued_runs = Vec::new();
+    for (i, tag) in ["alpha", "beta", "gamma"].iter().enumerate() {
+        let c = d.client();
+        let cv = conv.clone();
+        let content = format!("ECHO:{tag}");
+        let (status, body) = blocking(move || {
+            c.request(
+                "POST",
+                &format!("/v1/conversations/{cv}/messages"),
+                Some(&json!({"content": content})),
+            )
+            .unwrap()
+        })
+        .await;
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["queued"], true, "{body}");
+        assert_eq!(body["position"], i + 1, "{body}");
+        queued_runs.push(body["run"].as_str().unwrap().to_string());
+    }
+
+    let c = d.client();
+    let cv = conv.clone();
+    let history = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let q_ids: Vec<&str> = history["queued"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["run"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        q_ids,
+        queued_runs.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+
+    mock.release_hold();
+    let last_done = wait_run(&d, queued_runs.last().unwrap()).await;
+    assert_eq!(last_done["state"], "success", "{last_done}");
+
+    // Trace is strictly sequential: each run starts and finishes in FIFO order.
+    let evs = trace_events(&root, &conv);
+    let lifecycle: Vec<(&str, &str)> = evs
+        .iter()
+        .filter(|e| e["type"] == "run.start" || e["type"] == "run.end")
+        .map(|e| (e["type"].as_str().unwrap(), e["run"].as_str().unwrap()))
+        .collect();
+    let expected = vec![
+        ("run.start", run1.as_str()),
+        ("run.end", run1.as_str()),
+        ("run.start", queued_runs[0].as_str()),
+        ("run.end", queued_runs[0].as_str()),
+        ("run.start", queued_runs[1].as_str()),
+        ("run.end", queued_runs[1].as_str()),
+        ("run.start", queued_runs[2].as_str()),
+        ("run.end", queued_runs[2].as_str()),
+    ];
+    assert_eq!(lifecycle, expected);
+
+    let c = d.client();
+    let cv = conv.clone();
+    let history_after = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    assert!(history_after.get("queued").is_none(), "{history_after}");
+    let contents: Vec<&str> = history_after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        contents,
+        vec![
+            "HOLD first",
+            "Hold reply.",
+            "ECHO:alpha",
+            "Echoed alpha.",
+            "ECHO:beta",
+            "Echoed beta.",
+            "ECHO:gamma",
+            "Echoed gamma.",
+        ]
+    );
+    assert_eq!(assert_all_traces_valid(&root), 1);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_queued_run_skips_it_without_disturbing_active_run() {
+    let (dir, mock, d) = setup().await;
+    let root = dir.path().to_path_buf();
+    let c = d.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    let c = d.client();
+    let cv = conv.clone();
+    let (sub_tx, sub_rx) = std::sync::mpsc::channel();
+    let cancel_watcher = std::thread::spawn(move || {
+        let events = c.events(&format!("conv={cv}")).unwrap();
+        sub_tx.send(()).unwrap();
+        for ev in events {
+            let ev = ev.unwrap();
+            if ev["type"] == "run" && ev["run"]["state"] == "cancelled" {
+                return ev["run"]["id"].as_str().unwrap().to_string();
+            }
+        }
+        panic!("event stream closed before cancelled event");
+    });
+    sub_rx.recv().unwrap();
+
+    let c = d.client();
+    let cv = conv.clone();
+    let run1 = blocking(move || {
+        c.call(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "HOLD active"})),
+        )
+        .unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await;
+    mock.wait_hold().await;
+
+    let c = d.client();
+    let cv = conv.clone();
+    let run2 = blocking(move || {
+        c.call(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "ECHO:cancelme"})),
+        )
+        .unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await;
+
+    let c = d.client();
+    let cv = conv.clone();
+    let run3 = blocking(move || {
+        c.call(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "ECHO:keepme"})),
+        )
+        .unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await;
+
+    // Cancel the first queued run while run1 is still active.
+    let c = d.client();
+    let r2 = run2.clone();
+    let cancelled = blocking(move || {
+        c.call("POST", &format!("/v1/runs/{r2}/cancel"), None)
+            .unwrap()
+    })
+    .await;
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    assert!(cancelled["ended"].is_string(), "{cancelled}");
+
+    let sse_cancelled_id = blocking(move || cancel_watcher.join().unwrap()).await;
+    assert_eq!(sse_cancelled_id, run2);
+
+    // Cancelling it again returns 409.
+    let c = d.client();
+    let r2 = run2.clone();
+    let (again_st, _) = blocking(move || {
+        c.request("POST", &format!("/v1/runs/{r2}/cancel"), None)
+            .unwrap()
+    })
+    .await;
+    assert_eq!(again_st, 409);
+
+    // Active run is untouched and queued now only lists run3.
+    let c = d.client();
+    let cv = conv.clone();
+    let history = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    assert_eq!(history["active_run"], json!(run1));
+    let queued = history["queued"].as_array().unwrap();
+    assert_eq!(queued.len(), 1, "{history}");
+    assert_eq!(queued[0]["run"], json!(run3));
+
+    // Release active run; run1 and run3 finish, run2 never executes.
+    mock.release_hold();
+    let r1_done = wait_run(&d, &run1).await;
+    let r3_done = wait_run(&d, &run3).await;
+    assert_eq!(r1_done["state"], "success", "{r1_done}");
+    assert_eq!(r3_done["state"], "success", "{r3_done}");
+
+    assert_eq!(
+        mock.requests().len(),
+        2,
+        "cancelled queued run never called model"
+    );
+    let evs = trace_events(&root, &conv);
+    assert!(
+        !evs.iter().any(|e| e["run"] == json!(run2)),
+        "cancelled queued run never touched trace"
+    );
+    assert_eq!(assert_all_traces_valid(&root), 1);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_message_preserves_attachments_and_validates_upfront() {
+    let (dir, mock, d) = setup().await;
+    let root = dir.path().to_path_buf();
+    let c = d.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    let c = d.client();
+    let cv = conv.clone();
+    let run1 = blocking(move || {
+        c.call(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "HOLD first"})),
+        )
+        .unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await;
+    mock.wait_hold().await;
+
+    // Invalid requests fail immediately even while a run is active.
+    let c = d.client();
+    let cv = conv.clone();
+    let (empty_st, _) = blocking(move || {
+        c.request(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "   "})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(empty_st, 400);
+
+    // Upload an attachment and queue a message carrying it.
+    let sock = d.socket.clone();
+    let cv = conv.clone();
+    let (up_st, att) = blocking(move || {
+        upload_attachment(
+            &sock,
+            &cv,
+            "notes.txt",
+            "text/plain",
+            b"queued attachment payload",
+        )
+    })
+    .await;
+    assert_eq!(up_st, 201, "{att}");
+    let att_id = att["id"].as_str().unwrap().to_string();
+
+    let c = d.client();
+    let cv = conv.clone();
+    let aid = att_id.clone();
+    let (q_st, q_body) = blocking(move || {
+        c.request(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "ECHO:withatt", "attachments": [aid]})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(q_st, 202, "{q_body}");
+    assert_eq!(q_body["queued"], true, "{q_body}");
+    let run2 = q_body["run"].as_str().unwrap().to_string();
+
+    // Reusing the same attachment while the first message is still queued fails immediately with 409.
+    let c = d.client();
+    let cv = conv.clone();
+    let aid = att_id.clone();
+    let (dup_st, _) = blocking(move || {
+        c.request(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "dup", "attachments": [aid]})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(dup_st, 409);
+
+    // Attachment metadata is visible in GET .../messages while queued.
+    let c = d.client();
+    let cv = conv.clone();
+    let history_while = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let q_atts = history_while["queued"][0]["attachments"]
+        .as_array()
+        .unwrap();
+    assert_eq!(q_atts.len(), 1, "{history_while}");
+    assert_eq!(q_atts[0]["id"], json!(att_id));
+    assert_eq!(q_atts[0]["name"], "notes.txt");
+
+    // Release active run; run2 receives the attachment payload in its model request.
+    mock.release_hold();
+    let r1_done = wait_run(&d, &run1).await;
+    let r2_done = wait_run(&d, &run2).await;
+    assert_eq!(r1_done["state"], "success", "{r1_done}");
+    assert_eq!(r2_done["state"], "success", "{r2_done}");
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2);
+    let last_user_content = reqs[1].1["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        last_user_content.contains("queued attachment payload"),
+        "attachment content missing from model request: {last_user_content}"
+    );
+
+    // After run2 starts and finishes, the attachment appears on run2's trace message.
+    let c = d.client();
+    let cv = conv.clone();
+    let history_after = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    assert!(history_after.get("queued").is_none(), "{history_after}");
+    let run2_msg = history_after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["run"] == json!(run2) && m["role"] == "user")
+        .unwrap();
+    assert_eq!(run2_msg["attachments"][0]["id"], json!(att_id));
+    assert_eq!(assert_all_traces_valid(&root), 1);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_conversation_cancels_queued_messages() {
+    let (dir, mock, d) = setup().await;
+    let root = dir.path().to_path_buf();
+    let c = d.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    let c = d.client();
+    let cv = conv.clone();
+    blocking(move || {
+        c.call(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "HOLD deleting"})),
+        )
+        .unwrap()
+    })
+    .await;
+    mock.wait_hold().await;
+
+    let c = d.client();
+    let cv = conv.clone();
+    let queued = blocking(move || {
+        c.call(
+            "POST",
+            &format!("/v1/conversations/{cv}/messages"),
+            Some(&json!({"content": "ECHO:never"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(queued["queued"], true, "{queued}");
+    let queued_run = queued["run"].as_str().unwrap().to_string();
+
+    let c = d.client();
+    let cv = conv.clone();
+    let deleted = blocking(move || {
+        c.call("DELETE", &format!("/v1/conversations/{cv}"), None)
+            .unwrap()
+    })
+    .await;
+    assert_eq!(deleted["deleted"], true);
+
+    // Queued message never ran, and the conversation & run are gone.
+    assert_eq!(mock.requests().len(), 1);
+    assert!(!root.join("sessions").join(&conv).exists());
+    let c = d.client();
+    let (st, _) = blocking(move || {
+        c.request("GET", &format!("/v1/runs/{queued_run}"), None)
+            .unwrap()
+    })
+    .await;
+    assert_eq!(st, 404);
     d.stop().await;
 }
 
