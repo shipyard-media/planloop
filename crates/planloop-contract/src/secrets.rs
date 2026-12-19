@@ -180,41 +180,60 @@ pub fn find_secret(s: &str) -> Option<String> {
     None
 }
 
-fn pem_begin_re() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----").expect("valid regex")
-    })
+/// Label of a PEM private-key marker line, e.g. RSA PRIVATE KEY or OPENSSH PRIVATE KEY.
+fn pem_label(line: &str, kind: &str) -> Option<String> {
+    let t = line.trim();
+    let start = format!("-----{kind} ");
+    let rest = t.strip_prefix(start.as_str())?;
+    let label = rest.strip_suffix("-----")?.trim();
+    (!label.is_empty() && label.contains("PRIVATE KEY"))
+        .then(|| label.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-fn pem_end_re() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----").expect("valid regex")
-    })
-}
-
-/// Replace every PEM private-key block, from its BEGIN line through its END line (or to the
-/// end of the text when the block never ends), with the redaction marker. The line rules
-/// below only match the BEGIN line, which would leave the key body itself in place.
+/// Replace every PEM private-key block with the redaction marker. A block runs from its
+/// BEGIN line through the END line with the same label (an END line for a different key type
+/// inside the block does not end it), or to the end of the text when no matching END line
+/// follows. The line rules below only match the BEGIN line, which would leave the key body.
 fn redact_private_key_blocks(s: &str) -> String {
     if !s.contains("PRIVATE KEY") {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len());
+    let mut copied = 0;
     let mut pos = 0;
-    while let Some(b) = pem_begin_re().find_at(s, pos) {
-        out.push_str(&s[pos..b.start()]);
+    while pos < s.len() {
+        let Some(rel) = s[pos..].find("-----BEGIN ") else {
+            break;
+        };
+        let b = pos + rel;
+        let line_end = s[b..].find('\n').map_or(s.len(), |n| b + n);
+        let Some(label) = pem_label(&s[b..line_end], "BEGIN") else {
+            pos = b + "-----BEGIN ".len();
+            continue;
+        };
+        out.push_str(&s[copied..b]);
         out.push_str("[redacted]");
-        match pem_end_re().find_at(s, b.end()) {
-            Some(e) => pos = e.end(),
-            None => {
-                pos = s.len();
+        let mut scan = line_end;
+        let mut end_of_block = s.len();
+        while scan < s.len() {
+            let Some(er) = s[scan..].find("-----END ") else {
+                break;
+            };
+            let e = scan + er;
+            let e_line_end = s[e..].find('\n').map_or(s.len(), |n| e + n);
+            if pem_label(&s[e..e_line_end], "END").as_deref() == Some(label.as_str()) {
+                end_of_block = e_line_end;
                 break;
             }
+            scan = e + "-----END ".len();
+        }
+        copied = end_of_block;
+        pos = end_of_block;
+        if end_of_block == s.len() {
+            break;
         }
     }
-    out.push_str(&s[pos..]);
+    out.push_str(&s[copied..]);
     out
 }
 
@@ -241,7 +260,11 @@ pub fn redact_secrets(s: &str) -> String {
                 let mut range = m.range();
                 if r.kind == "bearer token" {
                     if let Some(sp) = blanked[range.clone()].rfind(char::is_whitespace) {
-                        range.start += sp + 1;
+                        let sep_len = blanked[range.start + sp..]
+                            .chars()
+                            .next()
+                            .map_or(1, char::len_utf8);
+                        range.start += sp + sep_len;
                     }
                 }
                 ranges.push(range);
@@ -369,5 +392,19 @@ mod private_key_block_tests {
         let open = format!("x\n{d}BEGIN OPENSSH PRIVATE KEY{d}\nAAAABBBB\nCCCC");
         assert_eq!(redact_secrets(&open), "x\n[redacted]");
         assert_eq!(redact_secrets("no keys here"), "no keys here");
+    }
+
+    #[test]
+    fn mismatched_end_label_keeps_redacting_and_bearer_nbsp_does_not_panic() {
+        let d = "-----";
+        let pem = format!("{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBBCCCCDDDD\n{d}END EC PRIVATE KEY{d}\nEEEEFFFFGGGGHHHH\n{d}END RSA PRIVATE KEY{d}\n");
+        assert_eq!(redact_secrets(&pem), "[redacted]\n");
+        let two =
+            format!("{pem}mid\n{d}BEGIN EC PRIVATE KEY{d}\nQQQQ\n{d}END EC PRIVATE KEY{d}\nend");
+        assert_eq!(redact_secrets(&two), "[redacted]\nmid\n[redacted]\nend");
+        let r = redact_secrets("Bearer\u{a0}abcdefghijklmnopqrstuvwxyz0123 ");
+        assert!(!r.contains("abcdefghijklmnop"), "{r:?}");
+        let r = redact_secrets("Bearer\u{3000}abcdefghijklmnopqrstuvwxyz0123 ok");
+        assert!(!r.contains("abcdefghijklmnop"), "{r:?}");
     }
 }

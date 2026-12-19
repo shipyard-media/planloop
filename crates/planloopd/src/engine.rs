@@ -4296,6 +4296,16 @@ impl Engine {
                         if let Some((tail, truncated)) = client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
                             let delta = recon.log_snapshot(&tail, truncated, &mut sanitizer);
                             emit_delta(&delta);
+                            // The 8 KiB window moved past what was fed (or starts without
+                            // context): read a larger window so the missing range lines up.
+                            if truncated && recon.has_gap() {
+                                if let Some((big, big_trunc)) =
+                                    client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
+                                {
+                                    let delta = recon.log_snapshot(&big, big_trunc, &mut sanitizer);
+                                    emit_delta(&delta);
+                                }
+                            }
                         }
                     }
                     if let Some(at) = stop_sent {
@@ -4362,6 +4372,13 @@ impl Engine {
             Some((t, truncated)) => {
                 let delta = recon.log_snapshot(&t, truncated, &mut sanitizer);
                 emit_delta(&delta);
+                if truncated && recon.has_gap() {
+                    if let Some((big, big_trunc)) = client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
+                    {
+                        let delta = recon.log_snapshot(&big, big_trunc, &mut sanitizer);
+                        emit_delta(&delta);
+                    }
+                }
             }
             None if recon.is_empty() => {
                 if let Some(last) = session.as_ref().and_then(|s| s.last_line.clone()) {
@@ -4377,7 +4394,13 @@ impl Engine {
         let final_output = sanitizer.emitted().to_string();
 
         let exit_code = session.as_ref().and_then(|s| s.exit_code);
-        if exit_code == Some(0) {
+        if exit_code == Some(0) && recon.has_gap() {
+            // Part of the log could not be lined up with what was delivered, so the reply may
+            // be missing text. Never report that as a complete, successful reply.
+            Err(ModelError::Stream(format!(
+                "{agent_name} finished, but part of its output could not be recovered from exeat's log, so the reply may be incomplete"
+            )))
+        } else if exit_code == Some(0) {
             let reply = final_output.trim().to_string();
             let reply = if reply.is_empty() {
                 format!("{agent_name} completed with no output.")
@@ -5936,6 +5959,18 @@ impl StreamSanitizer {
     /// Byte offset up to which no PEM private-key block is still open: the start of the first
     /// BEGIN line whose END line (through its trailing dashes) has not fully arrived, or of a
     /// trailing partial BEGIN marker.
+    fn pem_label(line: &str, kind: &str) -> Option<String> {
+        let t = line.trim();
+        let rest = t.strip_prefix(&format!("-----{kind} "))?;
+        let label = rest.strip_suffix("-----")?.trim();
+        (!label.is_empty() && label.contains("PRIVATE KEY"))
+            .then(|| label.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+
+    /// Byte offset up to which no PEM private-key block is still open: the start of the first
+    /// BEGIN line whose matching END line (same label, through its newline) has not fully
+    /// arrived, or of a trailing partial BEGIN marker. An END line naming a different key type
+    /// does not close the block.
     fn pem_complete_prefix_end(s: &str) -> usize {
         let mut from = 0;
         while let Some(rel) = s[from..].find("-----BEGIN") {
@@ -5944,24 +5979,27 @@ impl StreamSanitizer {
             let Some(nl) = after.find('\n') else {
                 return b;
             };
-            if !(after[..nl].contains("PRIVATE KEY") && after[..nl].trim_end().ends_with("-----")) {
+            let Some(label) = Self::pem_label(&after[..nl], "BEGIN") else {
                 from = b + "-----BEGIN".len();
                 continue;
-            }
-            match after.find("-----END") {
-                Some(e) => {
-                    let end_line = &after[e..];
-                    // The END line counts as complete only once its newline arrived, since
-                    // until then more dashes could still be coming.
-                    if let Some(n) = end_line.find('\n') {
-                        let line = &end_line[..n];
-                        if line.contains("PRIVATE KEY") && line.trim_end().ends_with("-----") {
-                            from = b + e + n + 1;
-                            continue;
-                        }
-                    }
-                    return b;
+            };
+            let mut scan = nl + 1;
+            let mut closed = None;
+            while let Some(er) = after[scan..].find("-----END") {
+                let e = scan + er;
+                let end_line = &after[e..];
+                // Complete only once the newline arrived; more could still be coming.
+                let Some(n) = end_line.find('\n') else {
+                    break;
+                };
+                if Self::pem_label(&end_line[..n], "END").as_deref() == Some(label.as_str()) {
+                    closed = Some(e + n + 1);
+                    break;
                 }
+                scan = e + "-----END".len();
+            }
+            match closed {
+                Some(c) => from = b + c,
                 None => return b,
             }
         }
@@ -6019,11 +6057,19 @@ pub(crate) struct RawStreamReconciler {
     sse_raw: String,
     sse_fed: String,
     fed: String,
+    /// A truncated snapshot could not be lined up with what was fed, so log text between the
+    /// two may be missing. Cleared once a snapshot holding the whole log lines up.
+    gap: bool,
 }
 
 impl RawStreamReconciler {
     pub fn is_empty(&self) -> bool {
         self.fed.is_empty()
+    }
+
+    /// Whether some log text may be missing because a truncated snapshot could not be aligned.
+    pub fn has_gap(&self) -> bool {
+        self.gap
     }
 
     fn strip_prefix_of(raw: &str) -> String {
@@ -6082,7 +6128,7 @@ impl RawStreamReconciler {
         }
     }
 
-    /// A log_tail snapshot (already ANSI-stripped). [truncated] means it is only the tail.
+    /// A log_tail snapshot (already ANSI-stripped). `truncated` means it is only the tail.
     pub fn log_snapshot(
         &mut self,
         tail: &str,
@@ -6094,19 +6140,41 @@ impl RawStreamReconciler {
         }
         let mut out = String::new();
         if let Some(rest) = tail.strip_prefix(self.fed.as_str()) {
-            let rest = rest.to_string();
-            out = self.feed(&rest, sanitizer);
-        } else if self.fed.starts_with(tail) || !truncated && self.fed.contains(tail) {
-            // Older or already covered snapshot.
+            if truncated && self.fed.is_empty() {
+                // The tail starts somewhere inside the log, possibly inside a private-key
+                // body whose BEGIN line was cut off. Without earlier context it is withheld.
+                self.gap = true;
+            } else {
+                let rest = rest.to_string();
+                out = self.feed(&rest, sanitizer);
+                if !truncated {
+                    self.gap = false;
+                }
+            }
+        } else if self.fed.starts_with(tail) || self.fed.ends_with(tail) || self.fed.contains(tail)
+        {
+            // Older, stale, or already covered snapshot (including a lagging tail slice).
+            if !truncated {
+                self.gap = false;
+            }
         } else if truncated {
             // Tail-capped snapshot: the longest prefix of the tail that is a suffix of fed.
+            // A stale slice that sits inside already-fed text was ignored above.
             let mut k = tail.len();
-            while k > 0 && !(tail.is_char_boundary(k) && self.fed.ends_with(&tail[..k])) {
+            while k > 0
+                && !(tail.is_char_boundary(k)
+                    && self.fed.ends_with(&tail[..k])
+                    && self.fed.ends_with(&tail[..k]))
+            {
                 k -= 1;
             }
             if k > 0 {
                 let rest = tail[k..].to_string();
                 out = self.feed(&rest, sanitizer);
+                self.gap = false;
+            } else {
+                // The log window moved past everything fed: text in between is missing.
+                self.gap = true;
             }
         }
         // Otherwise the snapshot does not line up with the streamed text: ignore it.
@@ -6390,5 +6458,102 @@ mod raw_stream_reconciler_tests {
             ("l", "SHOULD_NOT_OVERRIDE_STREAMED_REPLY", false),
         ]);
         assert_eq!(out, "Hello from x ");
+    }
+}
+
+#[cfg(test)]
+mod bosun_review_6421431054_tests {
+    use super::{RawStreamReconciler, StreamSanitizer};
+
+    fn drive(steps: &[(&str, &str, bool)]) -> (String, bool) {
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for (k, t, tr) in steps {
+            let d = if *k == "s" {
+                r.sse_chunk(t, &mut s)
+            } else {
+                r.log_snapshot(t, *tr, &mut s)
+            };
+            out.push_str(&d);
+        }
+        out.push_str(&s.finish());
+        (out, r.has_gap())
+    }
+
+    #[test]
+    fn truncated_first_snapshot_starting_inside_a_key_body_is_withheld() {
+        let d = "-----";
+        let tail = format!("EEEEFFFFGGGGHHHH\n{d}END RSA PRIVATE KEY{d}\nafter the key\n");
+        let (out, gap) = drive(&[("l", &tail, true)]);
+        assert!(!out.contains("EEEEFFFF"), "{out:?}");
+        assert_eq!(out, "");
+        assert!(gap, "withheld text must be reported as a gap");
+        // A larger window holding the whole log recovers it, redacted.
+        let full = format!("intro\n{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBBCCCCDDDD\n{tail}");
+        let (out, gap) = drive(&[("l", &tail, true), ("l", &full, false)]);
+        assert!(
+            !out.contains("EEEEFFFF") && !out.contains("AAAABBBB"),
+            "{out:?}"
+        );
+        assert_eq!(out, "intro\n[redacted]\nafter the key\n");
+        assert!(!gap);
+    }
+
+    #[test]
+    fn mismatched_end_line_does_not_release_key_body_live() {
+        let d = "-----";
+        let chunks = [
+            format!("{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBBCCCCDDDD\n"),
+            format!("{d}END EC PRIVATE KEY{d}\nEEEEFFFFGGGGHHHH\n"),
+            format!("{d}END RSA PRIVATE KEY{d}\nafter "),
+        ];
+        let mut s = StreamSanitizer::default();
+        let mut live = String::new();
+        for c in &chunks {
+            let delta = s.push(c);
+            assert!(
+                !delta.contains("EEEEFFFF") && !delta.contains("AAAABBBB"),
+                "{delta:?}"
+            );
+            live.push_str(&delta);
+        }
+        live.push_str(&s.finish());
+        assert_eq!(live, "[redacted]\nafter ");
+    }
+
+    #[test]
+    fn bearer_with_multibyte_whitespace_does_not_panic_in_stream() {
+        let mut s = StreamSanitizer::default();
+        let mut out = s.push("Bearer\u{a0}abcdefghijklmnopqrstuvwxyz0123 ");
+        out.push_str(&s.finish());
+        assert!(!out.contains("abcdefghijklmnop"), "{out:?}");
+    }
+
+    #[test]
+    fn lagging_truncated_snapshot_does_not_duplicate() {
+        let (out, _) = drive(&[
+            ("s", "A b c b ", false),
+            ("l", "b c ", true),
+            ("l", "A b c b ", false),
+        ]);
+        assert_eq!(out, "A b c b ");
+    }
+
+    #[test]
+    fn truncated_snapshot_past_the_fed_text_is_a_gap_until_recovered() {
+        let big = format!("{}\n", "Z".repeat(8191));
+        let (out, gap) = drive(&[("s", "first chunk ", false), ("l", &big, true)]);
+        assert_eq!(out, "first chunk ");
+        assert!(gap, "unalignable truncated snapshot must be flagged");
+        // Recovery from a larger window holding the whole log.
+        let full = format!("first chunk middle {big}");
+        let (out, gap) = drive(&[
+            ("s", "first chunk ", false),
+            ("l", &big, true),
+            ("l", &full, false),
+        ]);
+        assert_eq!(out, full);
+        assert!(!gap);
     }
 }
