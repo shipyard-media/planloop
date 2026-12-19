@@ -350,6 +350,19 @@ impl Toolbox {
                 }
             }
         }
+        // Showing a cart needs the browser, which comes with exeat's tools.
+        if tb.names.values().any(|d| d == "exeat.browser_open")
+            && tb.sessions.contains_key("exeat")
+            && cfg.tools.policy(crate::shop::USER_SHOW_CART) != Policy::Deny
+        {
+            tb.specs.push(crate::shop::show_cart_spec());
+            tb.names.insert(
+                function_name(crate::shop::USER_SHOW_CART),
+                crate::shop::USER_SHOW_CART.into(),
+            );
+            tb.read_only
+                .insert(crate::shop::USER_SHOW_CART.into(), true);
+        }
         // The plain loop offers the model a checklist of its own. The enforced plan loop
         // (tools.plan_steps) has its own plan tools and does not get this one.
         if has_tools && !cfg.tools.plan_steps() && cfg.tools.policy(PLAN_UPDATE) != Policy::Deny {
@@ -557,7 +570,7 @@ impl Toolbox {
 }
 
 fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
-    let mut p = String::from("When the user asks how Kip works or how to do something in it (switching models, pairing a phone, previews and sharing, photos and files, dictation, allowing websites, renaming or deleting conversations, which version they have), look it up with kip__guide first and answer from it in a sentence or two. Never send them hunting through menus you haven't looked up.");
+    let mut p = String::from("When the user asks how Kip works or how to do something in it (switching models, pairing a phone, previews and sharing, photos and files, dictation, shopping and checking out, allowing websites, renaming or deleting conversations, which version they have), look it up with kip__guide first and answer from it in a sentence or two. Never send them hunting through menus you haven't looked up.");
     if !models.is_empty() {
         let list: Vec<String> = models
             .iter()
@@ -584,7 +597,7 @@ fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
 fn kip_guide_spec() -> Value {
     json!({"type": "function", "function": {
         "name": function_name(KIP_GUIDE),
-        "description": "Look something up in Kip's user guide: how to switch models, pair an iPhone or iPad, open previews and share links, send photos and files, dictate, allow websites, see or change the daily usage limit, rename, delete or reorder conversations, and find the version. Use it whenever the user asks how Kip works.",
+        "description": "Look something up in Kip's user guide: how to switch models, pair an iPhone or iPad, open previews and share links, send photos and files, dictate, shop and check out, allow websites, see or change the daily usage limit, rename, delete or reorder conversations, and find the version. Use it whenever the user asks how Kip works.",
         "parameters": {"type": "object", "properties": {
             "topic": {"type": "string", "description": "A word or two for what they asked about, such as \"models\" or \"pairing\". Leave it out for the whole guide."}
         }}

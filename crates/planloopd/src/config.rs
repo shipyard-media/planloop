@@ -115,7 +115,22 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
                 "preview.check",
             ][..],
         ),
-        ("web", &["exeat.web_fetch", "exeat.web_screenshot"][..]),
+        (
+            "web",
+            &[
+                "exeat.web_fetch",
+                "exeat.web_screenshot",
+                "exeat.browser_open",
+                "exeat.browser_read",
+                "exeat.browser_click",
+                "exeat.browser_type",
+                "exeat.browser_select",
+                "exeat.browser_scroll",
+                "exeat.browser_back",
+                "exeat.browser_screenshot",
+                "user.show_cart",
+            ][..],
+        ),
         ("exec", &["exeat.exec", "exeat.install"][..]),
         ("delegate", &["exeat.run"][..]),
         ("memory", &["musterbook.*"][..]),
@@ -518,7 +533,20 @@ mod tests {
         let mut t = Tools::default();
         assert_eq!(
             t.toolset_patterns(&["web".into(), "ask".into()]).unwrap(),
-            ["exeat.web_fetch", "exeat.web_screenshot", "user.ask"]
+            [
+                "exeat.web_fetch",
+                "exeat.web_screenshot",
+                "exeat.browser_open",
+                "exeat.browser_read",
+                "exeat.browser_click",
+                "exeat.browser_type",
+                "exeat.browser_select",
+                "exeat.browser_scroll",
+                "exeat.browser_back",
+                "exeat.browser_screenshot",
+                "user.show_cart",
+                "user.ask"
+            ]
         );
         t.toolsets.insert(
             "web".into(),

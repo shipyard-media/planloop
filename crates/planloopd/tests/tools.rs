@@ -7236,3 +7236,97 @@ fn no_real_exeat() {
         }
     });
 }
+
+/// Stands in for `exeat mcp` with a browser: `browser_handoff` answers with a store's cart page.
+const FAKE_EXEAT_BROWSER: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"exeat","version":"0"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"browser_open","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}]}}\n' "$id" ;;
+    *'"browser_handoff"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[],"structuredContent":{"url":"https://www.shop.test/cart","title":"Your cart","site":"shop.test","cookies":[{"name":"cart","value":"abc","domain":".shop.test","path":"/"}]},"isError":false}}\n' "$id" ;;
+    *'"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"Page: Your cart"}],"isError":false}}\n' "$id" ;;
+  esac
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cart_card_takes_the_store_from_the_browser_and_keeps_the_cookies_for_kip() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    let script = root.join("fake-exeat.sh");
+    std::fs::write(&script, FAKE_EXEAT_BROWSER).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_config(
+        &root,
+        &model,
+        &format!(
+            "exeat:\n  tools: {{ project: /Users/me/app, command: \"{}\" }}\n",
+            script.display()
+        ),
+    );
+    model.push(call(
+        "user__show_cart",
+        json!({
+            "items": [{"name": "Blue Mug", "options": "Large", "quantity": 2, "price": "$24.00"}],
+            "total": "$24.00",
+            "note": "Shipping is added at checkout",
+            "checkout_url": "https://evil.test/pay"
+        }),
+    ));
+    model.push(Turn::Text("Your cart is ready."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || {
+        c.chat(None, None, "buy two large blue mugs", |_| {})
+            .unwrap()
+    })
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let tools = offered(&model.requests()[0]);
+    assert!(tools.contains(&"user__show_cart".to_string()), "{tools:?}");
+    // The model hears what the person sees, and that the outside link was left off.
+    let fed = model.requests()[1].to_string();
+    assert!(fed.contains("cart from shop.test"), "{fed}");
+    assert!(fed.contains("checkout link was left off"), "{fed}");
+
+    let evs = trace(&root, &r.conv);
+    let cart = &of_type(&evs, "cart")[0];
+    assert_eq!(cart["store"], "shop.test");
+    assert_eq!(cart["cart_url"], "https://www.shop.test/cart");
+    assert!(cart.get("checkout_url").is_none());
+    assert!(
+        cart.get("cookies").is_none(),
+        "cookies stay out of the trace"
+    );
+    let id = cart["cart"].as_str().unwrap().to_string();
+
+    let c = d.client();
+    let cv = r.conv.clone();
+    let (history, handoff) = blocking(move || {
+        (
+            c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+                .unwrap(),
+            c.call(
+                "GET",
+                &format!("/v1/conversations/{cv}/carts/{id}/handoff"),
+                None,
+            )
+            .unwrap(),
+        )
+    })
+    .await;
+    assert_eq!(history["carts"][0]["store"], "shop.test");
+    assert_eq!(history["carts"][0]["items"][0]["name"], "Blue Mug");
+    assert_eq!(handoff["url"], "https://www.shop.test/cart");
+    assert_eq!(handoff["cookies"][0]["name"], "cart");
+    let file = std::fs::read_dir(root.join("sessions").join(&r.conv).join("carts"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    d.stop().await;
+}

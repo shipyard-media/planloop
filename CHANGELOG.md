@@ -10,6 +10,8 @@ added when it is tagged.
 
 ### Added
 
+- Shopping, step one: with exeat's browser tools (`browser_open`, `browser_click` and the rest, in the `web` tool set as `browser__*` in the product voice), the model can search a store and fill its cart, then show it with `user.show_cart`. The card's store and cart address come from the browser's page (`browser_handoff`), never from the model, and a checkout link must be https on the same site. The store's cookies are kept beside the trace (`sessions/<conv>/carts/<id>.json`, mode 0600) and served to paired devices at `GET /v1/conversations/{conv}/carts/{id}/handoff`, so Kip can open the same cart for the person to sign in and pay. Nothing is bought by the agent. `cart` trace events, and `carts` in a conversation's history.
+
 - Daily usage limit for the apps. `GET /v1/usage` shows today's model tokens against the
   daily limit, when it resets, and an estimated cost for Anthropic models;
   `PUT /v1/usage/limit` changes the limit and `POST /v1/usage/raise` adds tokens for today,

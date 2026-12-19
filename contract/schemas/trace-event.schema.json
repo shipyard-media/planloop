@@ -525,6 +525,93 @@
       "if": {
         "properties": {
           "type": {
+            "const": "cart"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "tc",
+          "cart",
+          "store",
+          "cart_url",
+          "items",
+          "total"
+        ],
+        "properties": {
+          "tc": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/tcId"
+          },
+          "cart": {
+            "type": "string",
+            "pattern": "^cart_[0-9A-Za-z]{4,32}$",
+            "description": "PROPOSED: the cart's id; GET /v1/conversations/{conv}/carts/{id}/handoff gives its page and the store's cookies, kept beside the trace, never in it."
+          },
+          "store": {
+            "type": "string",
+            "description": "PROPOSED: the store's site, from the browser's page, not from the model."
+          },
+          "cart_url": {
+            "type": "string"
+          },
+          "page_title": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "quantity",
+                "price"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "options": {
+                  "type": "string"
+                },
+                "quantity": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "price": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "total": {
+            "type": "string"
+          },
+          "total_label": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "checkout_url": {
+            "type": "string",
+            "description": "PROPOSED: an https link on the store's own site that opens this cart; left out otherwise."
+          },
+          "can_open": {
+            "type": "boolean"
+          }
+        },
+        "description": "PROPOSED: a cart the model filled in its browser and showed the person with user.show_cart. Nothing was bought."
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
             "const": "approval.resolved"
           }
         },

@@ -232,6 +232,7 @@ pub fn public_function(dotted: &str) -> Option<String> {
         ("exeat", "exec") => "shell__exec".to_string(),
         ("exeat", "web_fetch") => "web__fetch".to_string(),
         ("exeat", "install") => "software__install".to_string(),
+        ("exeat", t) if t.starts_with("browser_") => format!("browser__{}", &t["browser_".len()..]),
         ("exeat", t) => format!("files__{t}"),
         ("musterbook", t) if t.starts_with("memory__") => t.to_string(),
         ("musterbook", t) => format!("memory__{t}"),
