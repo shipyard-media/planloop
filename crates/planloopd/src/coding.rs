@@ -438,32 +438,157 @@ fn cap_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
     joined
 }
 
-fn parse_exec_result(res: &Value) -> (i32, String) {
-    let is_error = res["isError"].as_bool() == Some(true);
-    if let Some(j) = mcp::result_json(res) {
-        let code = j["exit_code"]
-            .as_i64()
-            .map(|c| c as i32)
-            .unwrap_or(if is_error { 1 } else { 0 });
-        let mut parts = Vec::new();
-        if let Some(s) = j["stdout"].as_str().filter(|s| !s.is_empty()) {
-            parts.push(s.to_string());
-        }
-        if let Some(s) = j["stderr"].as_str().filter(|s| !s.is_empty()) {
-            parts.push(s.to_string());
-        }
-        if parts.is_empty() {
-            if let Some(s) = j["output"].as_str() {
-                parts.push(s.to_string());
-            } else {
-                parts.push(mcp::result_text(res));
-            }
-        }
-        return (code, parts.join("\n"));
+/// One exeat.exec result, decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExecOutcome {
+    /// Exact exit status of the command. None when exeat reported a timeout or no exit code.
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: String,
+    timed_out: bool,
+    truncated: bool,
+}
+
+impl ExecOutcome {
+    fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
     }
+}
+
+/// Decode standard base64, ignoring ASCII whitespace. None on invalid input.
+fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a' + 26) as u32,
+            b'0'..=b'9' => (c - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        })
+    }
+    let chars: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(chars.len() * 3 / 4);
+    for chunk in chars.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let mut acc = 0u32;
+        let mut n = 0;
+        for &c in chunk {
+            if c == b'=' {
+                break;
+            }
+            acc = (acc << 6) | val(c)?;
+            n += 1;
+        }
+        let pad = chunk.len() - n;
+        if chunk[n..].iter().any(|&c| c != b'=') || (pad > 0 && chunk.len() != 4) {
+            return None;
+        }
+        acc <<= 6 * (4 - n);
+        let bytes = acc.to_be_bytes();
+        let take = match n {
+            4 => 3,
+            3 => 2,
+            2 => 1,
+            _ => return None,
+        };
+        out.extend_from_slice(&bytes[1..1 + take]);
+    }
+    Some(out)
+}
+
+/// Parse the header line real exeat mcp puts first: exit code N, no exit code, or
+/// timed out after N seconds. Returns (code, timed_out, rest after the header line).
+fn parse_exeat_header(text: &str) -> Option<(Option<i32>, bool, &str)> {
+    let (line, rest) = match text.split_once('\n') {
+        Some((l, r)) => (l, r),
+        None => (text, ""),
+    };
+    if let Some(n) = line.strip_prefix("exit code ") {
+        let code: i32 = n.trim().parse().ok()?;
+        return Some((Some(code), false, rest));
+    }
+    if line == "no exit code" {
+        return Some((None, false, rest));
+    }
+    if line.starts_with("timed out after ") {
+        return Some((None, true, rest));
+    }
+    None
+}
+
+/// Decode an unframed real exeat mcp text result. stdout and stderr cannot be separated
+/// unambiguously here, so the body is returned as stdout. Framed calls do not use this.
+fn parse_exeat_text(res: &Value) -> Option<ExecOutcome> {
     let text = mcp::result_text(res);
-    let code = if is_error { 1 } else { 0 };
-    (code, text)
+    let (code, timed_out, rest) = parse_exeat_header(&text)?;
+    let mut body = rest;
+    let mut truncated = false;
+    if let Some(b) = body.strip_suffix("\n[output was cut]") {
+        body = b;
+        truncated = true;
+    } else if let Some(b) = body.strip_suffix("[output was cut]") {
+        body = b;
+        truncated = true;
+    }
+    Some(ExecOutcome {
+        code,
+        stdout: body.as_bytes().to_vec(),
+        stderr: String::new(),
+        timed_out,
+        truncated,
+    })
+}
+
+/// Structured result, when a server sends structuredContent (or JSON text) with streams.
+fn parse_structured(res: &Value) -> Option<ExecOutcome> {
+    let is_error = res["isError"].as_bool() == Some(true);
+    let j = mcp::result_json(res)?;
+    if j.get("stdout").is_none() && j.get("stderr").is_none() && j.get("exit_code").is_none() {
+        return None;
+    }
+    let code = j["exit_code"]
+        .as_i64()
+        .map(|c| c as i32)
+        .or(if is_error { None } else { Some(0) });
+    Some(ExecOutcome {
+        code,
+        stdout: j["stdout"].as_str().unwrap_or("").as_bytes().to_vec(),
+        stderr: j["stderr"].as_str().unwrap_or("").to_string(),
+        timed_out: j["timed_out"].as_bool() == Some(true),
+        truncated: j["truncated"].as_bool() == Some(true),
+    })
+}
+
+/// Exit code plus stdout and stderr joined, for verification commands (unframed).
+fn parse_exec_result(res: &Value) -> (i32, String) {
+    if let Some(o) = parse_structured(res) {
+        let code = o.code.unwrap_or(1);
+        let mut parts = Vec::new();
+        let stdout = o.stdout_text();
+        if !stdout.is_empty() {
+            parts.push(stdout);
+        }
+        if !o.stderr.is_empty() {
+            parts.push(o.stderr.clone());
+        }
+        if !parts.is_empty() {
+            return (code, parts.join("\n"));
+        }
+        if let Some(out) =
+            mcp::result_json(res).and_then(|j| j["output"].as_str().map(str::to_string))
+        {
+            return (code, out);
+        }
+        return (code, mcp::result_text(res));
+    }
+    if let Some(o) = parse_exeat_text(res) {
+        return (o.code.unwrap_or(1), o.stdout_text());
+    }
+    let is_error = res["isError"].as_bool() == Some(true);
+    (if is_error { 1 } else { 0 }, mcp::result_text(res))
 }
 
 fn shell_quote(s: &str) -> String {
@@ -497,24 +622,95 @@ fn build_safe_git_command(args: &[&str]) -> String {
     parts.join(" ")
 }
 
-/// Exit code plus stdout and stderr kept apart.
-fn parse_exec_streams(res: &Value) -> (i32, String, String) {
-    let is_error = res["isError"].as_bool() == Some(true);
-    if let Some(j) = mcp::result_json(res) {
-        if j.get("stdout").is_some() || j.get("stderr").is_some() {
-            let code = j["exit_code"]
-                .as_i64()
-                .map(|c| c as i32)
-                .unwrap_or(if is_error { 1 } else { 0 });
-            return (
-                code,
-                j["stdout"].as_str().unwrap_or("").to_string(),
-                j["stderr"].as_str().unwrap_or("").to_string(),
-            );
+/// Wrap a sandboxed command so its result survives real exeat mcp text framing losslessly.
+/// The wrapper runs the command in a subshell, then prints a per-call random marker with the
+/// exact exit status and base64 of stdout and of stderr. Base64 output never contains the
+/// marker, so file contents or paths holding the stderr separator, an exit-code line, NUL
+/// bytes, or no trailing newline come back byte for byte, and exit 3 is kept exactly.
+fn frame_exec_command(cmd: &str, marker: &str) -> String {
+    let m = shell_quote(marker);
+    format!(
+        "__pl_o=$(mktemp) && __pl_e=$(mktemp) || exit 125; ( {cmd}\n) >\"$__pl_o\" 2>\"$__pl_e\"; __pl_c=$?; printf '%s code=%s\\n' {m} \"$__pl_c\"; printf '%s stdout\\n' {m}; base64 < \"$__pl_o\" | tr -d '\\n'; printf '\\n%s stderr\\n' {m}; base64 < \"$__pl_e\" | tr -d '\\n'; printf '\\n%s end\\n' {m}; rm -f \"$__pl_o\" \"$__pl_e\""
+    )
+}
+
+fn new_frame_marker() -> String {
+    format!("PLX_{}_{}_", new_id("plx"), new_id("plx"))
+}
+
+/// Decode a framed result. Falls back to structuredContent when the marker is absent and
+/// structured streams are present.
+fn parse_framed(res: &Value, marker: &str) -> Result<ExecOutcome, String> {
+    let text = mcp::result_text(res);
+    let code_tag = format!("{marker} code=");
+    let Some(pos) = text.find(&code_tag) else {
+        if let Some(o) = parse_structured(res) {
+            return Ok(o);
+        }
+        let head: String = text.chars().take(200).collect();
+        return Err(format!("exeat exec result was not framed: {}", head.trim()));
+    };
+    if let Some((_, timed_out, _)) = parse_exeat_header(&text) {
+        if timed_out {
+            return Err("exeat exec timed out".into());
         }
     }
-    let (code, text) = parse_exec_result(res);
-    (code, text, String::new())
+    let after = &text[pos + code_tag.len()..];
+    let (code_str, after) = after
+        .split_once('\n')
+        .ok_or_else(|| "exeat exec frame missing exit status".to_string())?;
+    let code: i32 = code_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("exeat exec frame has bad exit status {code_str:?}"))?;
+    let out_tag = format!("{marker} stdout\n");
+    let err_tag = format!("\n{marker} stderr\n");
+    let end_tag = format!("\n{marker} end");
+    let after = after
+        .strip_prefix(&out_tag)
+        .ok_or_else(|| "exeat exec frame missing stdout section".to_string())?;
+    let (out_b64, after) = after
+        .split_once(&err_tag)
+        .ok_or_else(|| "exeat exec frame missing stderr section (output cut?)".to_string())?;
+    let (err_b64, tail) = after
+        .split_once(&end_tag)
+        .ok_or_else(|| "exeat exec frame missing end marker (output cut?)".to_string())?;
+    if tail.contains("[output was cut]") {
+        return Err("exeat exec output was cut".into());
+    }
+    let stdout =
+        b64_decode(out_b64).ok_or_else(|| "exeat exec stdout was not valid base64".to_string())?;
+    let stderr =
+        b64_decode(err_b64).ok_or_else(|| "exeat exec stderr was not valid base64".to_string())?;
+    Ok(ExecOutcome {
+        code: Some(code),
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        timed_out: false,
+        truncated: false,
+    })
+}
+
+/// Run a sandboxed command through the lossless frame and decode it.
+async fn exec_framed(
+    toolbox: &mut Toolbox,
+    cmd: &str,
+    timeout_secs: u64,
+    cancel: &CancellationToken,
+) -> Result<ExecOutcome, String> {
+    let marker = new_frame_marker();
+    let wrapped = frame_exec_command(cmd, &marker);
+    let call_res = tokio::select! {
+        _ = cancel.cancelled() => return Err("cancelled".into()),
+        r = tokio::time::timeout(
+            Duration::from_secs(timeout_secs + 5),
+            toolbox.call_direct("exeat.exec", json!({"command": wrapped, "timeout_secs": timeout_secs})),
+        ) => r,
+    };
+    let val = call_res
+        .map_err(|_| "exeat exec timed out".to_string())?
+        .map_err(|e| format!("exeat exec failed: {e}"))?;
+    parse_framed(&val, &marker)
 }
 
 /// Run git and return only its stdout, so warnings on stderr never mix into the output.
@@ -527,21 +723,19 @@ async fn run_git_stdout(
         return Err("exeat tools session is unavailable; refusing to run git on host".into());
     }
     let cmd = build_safe_git_command(args);
-    let call_res = tokio::select! {
-        _ = cancel.cancelled() => return Err("cancelled".into()),
-        r = tokio::time::timeout(
-            Duration::from_secs(30),
-            toolbox.call_direct("exeat.exec", json!({"command": cmd, "timeout_secs": 30})),
-        ) => r,
-    };
-    let val = call_res
-        .map_err(|_| "exeat git command timed out".to_string())?
+    let out = exec_framed(toolbox, &cmd, 30, cancel)
+        .await
         .map_err(|e| format!("exeat git command failed: {e}"))?;
-    let (code, stdout, stderr) = parse_exec_streams(&val);
-    if code == 0 {
-        Ok(stdout)
-    } else {
-        Err(format!("git exited with status {code}: {}", stderr.trim()))
+    if out.timed_out {
+        return Err("exeat git command timed out".into());
+    }
+    match out.code {
+        Some(0) => Ok(out.stdout_text()),
+        Some(code) => Err(format!(
+            "git exited with status {code}: {}",
+            out.stderr.trim()
+        )),
+        None => Err(format!("git reported no exit code: {}", out.stderr.trim())),
     }
 }
 
@@ -577,21 +771,19 @@ async fn run_git_cmd(
         return Err("exeat tools session is unavailable; refusing to run git on host".into());
     }
     let cmd = build_safe_git_command(args);
-    let call_res = tokio::select! {
-        _ = cancel.cancelled() => return Err("cancelled".into()),
-        r = tokio::time::timeout(
-            Duration::from_secs(30),
-            toolbox.call_direct("exeat.exec", json!({"command": cmd, "timeout_secs": 30})),
-        ) => r,
-    };
-    let val = call_res
-        .map_err(|_| "exeat git command timed out".to_string())?
+    let out = exec_framed(toolbox, &cmd, 30, cancel)
+        .await
         .map_err(|e| format!("exeat git command failed: {e}"))?;
-    let (code, text) = parse_exec_result(&val);
-    if code == 0 {
-        Ok(text)
-    } else {
-        Err(format!("git exited with status {code}: {}", text.trim()))
+    if out.timed_out {
+        return Err("exeat git command timed out".into());
+    }
+    match out.code {
+        Some(0) => Ok(out.stdout_text()),
+        Some(code) => Err(format!(
+            "git exited with status {code}: {}",
+            out.stderr.trim()
+        )),
+        None => Err(format!("git reported no exit code: {}", out.stderr.trim())),
     }
 }
 
@@ -687,17 +879,11 @@ async fn read_untracked_via_exeat(
     let cmd = format!(
         "p={quoted}; cur=''; set -f; IFS=/; for seg in $p; do if [ -z \"$cur\" ]; then cur=\"$seg\"; else cur=\"$cur/$seg\"; fi; if [ -L \"$cur\" ]; then printf 'symlink '; readlink -- \"$cur\" 2>/dev/null || printf '\\n'; exit 3; fi; done; set +f; if [ ! -e \"$p\" ]; then printf 'missing\\n'; exit 3; fi; if [ -d \"$p\" ]; then printf 'directory\\n'; exit 3; fi; if [ -p \"$p\" ]; then printf 'fifo\\n'; exit 3; fi; if [ -S \"$p\" ]; then printf 'socket\\n'; exit 3; fi; if [ ! -f \"$p\" ]; then printf 'other\\n'; exit 3; fi; head -c {read_limit} \"./$p\""
     );
-    let call_res = tokio::select! {
-        _ = cancel.cancelled() => return Err("cancelled".into()),
-        r = tokio::time::timeout(
-            Duration::from_secs(15),
-            toolbox.call_direct("exeat.exec", json!({"command": cmd, "timeout_secs": 15})),
-        ) => r,
-    };
-    let val = call_res
-        .map_err(|_| format!("exeat read timed out for untracked file {rel_path}"))?
+    let outcome = exec_framed(toolbox, &cmd, 15, cancel)
+        .await
         .map_err(|e| format!("exeat read failed for untracked file {rel_path}: {e}"))?;
-    let (code, stdout, _stderr) = parse_exec_streams(&val);
+    let code = outcome.code.unwrap_or(-1);
+    let stdout = outcome.stdout_text();
     if code == 3 {
         let line = stdout.trim_end_matches('\n');
         let note = if let Some(target) = line.strip_prefix("symlink ") {
@@ -724,7 +910,7 @@ async fn read_untracked_via_exeat(
             "failed to read untracked file {rel_path} via exeat (exit {code})"
         ));
     }
-    let mut bytes = stdout.into_bytes();
+    let mut bytes = outcome.stdout;
     let truncated = bytes.len() > UNTRACKED_FILE_MAX_BYTES;
     if truncated {
         bytes.truncate(UNTRACKED_FILE_MAX_BYTES);
@@ -746,17 +932,12 @@ async fn list_special_untracked(
     }
     let cmd =
         "find . -path ./.git -prune -o \\( -type p -o -type s -o -type b -o -type c \\) -print0";
-    let call_res = tokio::select! {
-        _ = cancel.cancelled() => return Err("cancelled".into()),
-        r = tokio::time::timeout(
-            Duration::from_secs(30),
-            toolbox.call_direct("exeat.exec", json!({"command": cmd, "timeout_secs": 30})),
-        ) => r,
-    };
-    let val = call_res
-        .map_err(|_| "exeat scan for special files timed out".to_string())?
+    let outcome = exec_framed(toolbox, cmd, 30, cancel)
+        .await
         .map_err(|e| format!("exeat scan for special files failed: {e}"))?;
-    let (code, stdout, stderr) = parse_exec_streams(&val);
+    let code = outcome.code.unwrap_or(-1);
+    let stdout = outcome.stdout_text();
+    let stderr = outcome.stderr;
     if code != 0 {
         return Err(format!("find exited with status {code}: {}", stderr.trim()));
     }
@@ -777,17 +958,15 @@ async fn list_special_untracked(
     let ignore_cmd = format!(
         "printf '%s\\0' {stdin} | git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotePath=false check-ignore -z --stdin"
     );
-    let call_res = tokio::select! {
-        _ = cancel.cancelled() => return Err("cancelled".into()),
-        r = tokio::time::timeout(
-            Duration::from_secs(30),
-            toolbox.call_direct("exeat.exec", json!({"command": ignore_cmd, "timeout_secs": 30})),
-        ) => r,
-    };
+    let call_res = exec_framed(toolbox, &ignore_cmd, 30, cancel).await;
+    if call_res.as_ref().err().map(String::as_str) == Some("cancelled") {
+        return Err("cancelled".into());
+    }
     // check-ignore exits 0 when any path is ignored and 1 when none is; either way stdout
     // lists the ignored paths. Other failures leave the list unfiltered.
-    if let Ok(Ok(val)) = call_res {
-        let (code, out, _) = parse_exec_streams(&val);
+    if let Ok(outcome) = call_res {
+        let code = outcome.code.unwrap_or(-1);
+        let out = outcome.stdout_text();
         if code == 0 || code == 1 {
             let ignored: BTreeSet<String> = out
                 .split('\0')
@@ -2714,6 +2893,107 @@ mod coding_security_tests {
         assert!(rev_cmd.contains("core.fsmonitor=false"), "{rev_cmd}");
         assert!(rev_cmd.contains("core.hooksPath=/dev/null"), "{rev_cmd}");
         assert!(!rev_cmd.contains("--no-ext-diff"), "{rev_cmd}");
+    }
+
+    fn real_exeat_text(code: Option<i32>, stdout: &str, stderr: &str) -> Value {
+        // Byte-for-byte replica of exeat mcp exec formatting (exeat 920306b).
+        let mut text = String::new();
+        match code {
+            Some(c) => text.push_str(&format!("exit code {c}\n")),
+            None => text.push_str("no exit code\n"),
+        }
+        if !stdout.is_empty() {
+            text.push_str(stdout);
+            if !stdout.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+        if !stderr.trim().is_empty() {
+            text.push_str("[stderr]\n");
+            text.push_str(stderr);
+        }
+        json!({
+            "content": [{"type": "text", "text": text}],
+            "isError": code != Some(0)
+        })
+    }
+
+    #[test]
+    fn unframed_real_exeat_text_recovers_exact_exit_code() {
+        assert_eq!(
+            parse_exec_result(&real_exeat_text(Some(0), "abc123\n", "")),
+            (0, "abc123\n".to_string())
+        );
+        assert_eq!(parse_exec_result(&real_exeat_text(Some(3), "x\n", "")).0, 3);
+        assert_eq!(
+            parse_exec_result(&real_exeat_text(Some(101), "", "boom\n")).0,
+            101
+        );
+        assert_eq!(parse_exec_result(&real_exeat_text(None, "", "")).0, 1);
+        let timeout = json!({
+            "content": [{"type": "text", "text": "timed out after 30 seconds\n"}],
+            "isError": true
+        });
+        assert_eq!(parse_exec_result(&timeout).0, 1);
+        // structuredContent still supported.
+        let structured = json!({
+            "content": [{"type": "text", "text": "ignored"}],
+            "structuredContent": {"exit_code": 2, "stdout": "o\n", "stderr": "e\n"},
+            "isError": true
+        });
+        assert_eq!(parse_exec_result(&structured), (2, "o\n\ne\n".to_string()));
+    }
+
+    #[test]
+    fn framed_exec_round_trips_real_exeat_text_losslessly() {
+        let marker = "PLX_test_marker_";
+        let cases: Vec<(&str, i32)> = vec![
+            ("printf 'a\\0b\\0'; exit 0", 0),
+            ("printf 'no newline'", 0),
+            (
+                "printf 'exit code 0\\n[stderr]\\nliteral\\n'; printf 'warn\\n' >&2; exit 3",
+                3,
+            ),
+            ("printf 'caf\\303\\251.rs\\0'", 0),
+            ("exit 1", 1),
+            ("printf '\\377\\376'", 0),
+        ];
+        for (cmd, want) in cases {
+            let wrapped = frame_exec_command(cmd, marker);
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&wrapped)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "wrapper exits 0: {cmd}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            let res = json!({
+                "content": [{"type": "text", "text": text}],
+                "isError": false
+            });
+            let decoded = parse_framed(&res, marker).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            let direct = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .output()
+                .unwrap();
+            assert_eq!(decoded.code, Some(want), "{cmd}");
+            assert_eq!(decoded.stdout, direct.stdout, "{cmd}");
+            assert_eq!(decoded.stderr.as_bytes(), direct.stderr.as_slice(), "{cmd}");
+        }
+        // A different marker, or an unframed denial, is rejected rather than misread.
+        let res = real_exeat_text(Some(0), "plain\n", "");
+        assert!(parse_framed(&res, marker).is_err());
+    }
+
+    #[test]
+    fn base64_decoder_handles_padding_and_whitespace() {
+        assert_eq!(b64_decode("").unwrap(), b"");
+        assert_eq!(b64_decode("YQ==").unwrap(), b"a");
+        assert_eq!(b64_decode("YWI=").unwrap(), b"ab");
+        assert_eq!(b64_decode("YWJj\nZABh\n").unwrap(), b"abcd\0a");
+        assert!(b64_decode("Y===").is_none());
+        assert!(b64_decode("!!!!").is_none());
     }
 
     #[test]

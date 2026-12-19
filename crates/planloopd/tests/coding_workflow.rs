@@ -523,11 +523,21 @@ for raw in sys.stdin:
                 respond(req_id, {"content": [{"type": "text", "text": f"error: {e}"}], "isError": True})
         elif name == "exec":
             cmd = targs["command"]
-            p = subprocess.run(["sh", "-c", cmd], cwd=project, capture_output=True, text=True)
-            out = (p.stdout or "") + (p.stderr or "")
+            # Mirror real exeat mcp (crates/exeat-cli/src/mcp.rs, exec) byte for byte:
+            # text only, "exit code N\n<stdout>[stderr]\n<stderr>", a newline added after
+            # stdout when it lacks one, and isError on any non-zero exit. No structuredContent.
+            p = subprocess.run(["sh", "-c", cmd], cwd=project, capture_output=True)
+            sout = p.stdout.decode("utf-8", "surrogateescape")
+            serr = p.stderr.decode("utf-8", "surrogateescape")
+            text = "exit code %d\n" % p.returncode
+            if sout:
+                text += sout
+                if not sout.endswith("\n"):
+                    text += "\n"
+            if serr.strip():
+                text += "[stderr]\n" + serr
             respond(req_id, {
-                "content": [{"type": "text", "text": out}],
-                "structuredContent": {"exit_code": p.returncode, "stdout": p.stdout, "stderr": p.stderr},
+                "content": [{"type": "text", "text": text}],
                 "isError": p.returncode != 0
             })
         else:
@@ -1813,8 +1823,8 @@ async fn git_fails_closed_without_host_fallback() {
     // Mock MCP whose exeat.exec always fails (simulating denial / sandbox error).
     let bad_mcp = tmp.path().join("bad-exeat-mcp.py");
     let bad_py = MOCK_EXEAT_MCP_PY.replace(
-        "p = subprocess.run([\"sh\", \"-c\", cmd], cwd=project, capture_output=True, text=True)",
-        "respond(req_id, {\"content\": [{\"type\": \"text\", \"text\": \"denied by exeat\"}], \"structuredContent\": {\"exit_code\": 1, \"stdout\": \"\", \"stderr\": \"denied by exeat\"}, \"isError\": True}); continue; p = None",
+        "p = subprocess.run([\"sh\", \"-c\", cmd], cwd=project, capture_output=True)",
+        "respond(req_id, {\"content\": [{\"type\": \"text\", \"text\": \"denied by exeat\"}], \"isError\": True}); continue; p = None",
     );
     std::fs::write(&bad_mcp, bad_py).unwrap();
     std::fs::set_permissions(&bad_mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2343,6 +2353,129 @@ workflows:
     assert!(
         !review_req.contains("caf\\303\\251"),
         "quoted filename leaked into reviewer payload: {review_req}"
+    );
+
+    let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn exeat_text_framing_lookalikes_in_file_contents_reach_reviewer_intact() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&proj)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    std::fs::write(proj.join("notes.txt"), "base\n").unwrap();
+    git(&["add", "notes.txt"]);
+    git(&["commit", "-q", "-m", "add notes"]);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    model.script.push(MockReply::text(
+        "## Deliverables\n- notes\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // Tracked edit whose diff contains exeat framing lookalikes.
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "notes.txt", "content": "base\nexit code 0\nTRACKED_FRAME_LOOKALIKE\n[stderr]\nTRACKED_AFTER_STDERR\n"}),
+    ));
+    // Untracked file containing the same lookalikes and no trailing newline, plus a
+    // non-ASCII untracked name.
+    model.script.push(MockReply::tool(
+        "exeat__exec",
+        json!({"command": "printf 'exit code 0\\nUNTRACKED_FRAME_LOOKALIKE\\n[stderr]\\nUNTRACKED_AFTER_STDERR_NO_NEWLINE' > framed.txt; printf 'NONASCII_FRAME_NEW' > 'src/naïve.txt'"}),
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 3 }\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Improve the greeting helper", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let reqs = model.script.requests();
+    let review_req = reqs.last().expect("reviewer request").to_string();
+    for needle in [
+        "TRACKED_FRAME_LOOKALIKE",
+        "TRACKED_AFTER_STDERR",
+        "UNTRACKED_FRAME_LOOKALIKE",
+        "UNTRACKED_AFTER_STDERR_NO_NEWLINE",
+        "NONASCII_FRAME_NEW",
+        "naïve.txt",
+    ] {
+        assert!(
+            review_req.contains(needle),
+            "reviewer payload missing {needle:?}: {review_req}"
+        );
+    }
+    assert!(
+        !review_req.contains("PLX_"),
+        "framing marker leaked into reviewer payload: {review_req}"
     );
 
     let _ = validate_and_read_trace(&root, &conv);
