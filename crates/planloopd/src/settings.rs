@@ -1,4 +1,4 @@
-//! Model choices people make in the apps, kept apart from `config.yaml` (which a person edits by
+//! Preferences set in the apps, kept apart from `config.yaml` (which a person edits by
 //! hand, with comments planloopd would lose if it rewrote it):
 //!
 //! - `$PLANLOOP_HOME/settings.json`: `{"default_alias": "…"}`, the app-wide default model. It
@@ -9,7 +9,9 @@
 //! - `settings.json` also keeps `{"default_agent": "…"}`, the coding agent `exeat.run` uses
 //!   when a request names none. It wins over `exeat.default_agent` in `config.yaml`.
 //!
-//! All are set through the API (`PUT /v1/models/default`, `PUT /v1/conversations/{id}/model`),
+//! - The optional owner display name lives alongside these choices in `settings.json`.
+//!
+//! Model choices are set through the API (`PUT /v1/models/default`, `PUT /v1/conversations/{id}/model`),
 //! so a paired iPhone or iPad changes them as easily as the Mac. A message that names its own
 //! `alias` still wins over both, for that message only.
 
@@ -39,7 +41,11 @@ fn read_json(path: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+// Serialize read-modify-write operations so simultaneous edits preserve unrelated fields.
+static SETTINGS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn write_field(path: &Path, key: &str, value: Option<&str>) -> Result<(), String> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut v = read_json(path);
     match value {
         Some(a) => v[key] = json!(a),
@@ -59,6 +65,7 @@ fn write_selection(
     alias: Option<&str>,
     source: Option<&str>,
 ) -> Result<(), String> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut v = read_json(path);
     match alias {
         Some(a) => {
@@ -93,6 +100,16 @@ pub fn stored_default_source(paths: &Paths) -> Option<String> {
     read_json(&settings_path(paths))["default_source"]
         .as_str()
         .map(str::to_string)
+}
+
+pub fn stored_display_name(paths: &Paths) -> Option<String> {
+    read_json(&settings_path(paths))["display_name"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+pub fn set_display_name(paths: &Paths, name: Option<&str>) -> Result<(), String> {
+    write_field(&settings_path(paths), "display_name", name)
 }
 
 /// A conversation's own model, as stored.
@@ -452,6 +469,27 @@ pub fn provider_label(a: &Alias) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_name_round_trips_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        set_display_name(&paths, Some("Todd")).unwrap();
+        set_default(&paths, Some("local/model")).unwrap();
+        assert_eq!(stored_display_name(&paths).as_deref(), Some("Todd"));
+        set_display_name(&paths, None).unwrap();
+        assert_eq!(stored_display_name(&paths), None);
+        assert_eq!(stored_default(&paths).as_deref(), Some("local/model"));
+    }
+
+    #[test]
+    fn settings_without_display_name_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::write(settings_path(&paths), r#"{"default_alias":"local/model"}"#).unwrap();
+        assert_eq!(stored_display_name(&paths), None);
+        assert_eq!(stored_default(&paths).as_deref(), Some("local/model"));
+    }
 
     fn alias(provider: Option<&str>, model: &str) -> Alias {
         Alias {

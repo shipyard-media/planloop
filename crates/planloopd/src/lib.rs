@@ -19,6 +19,7 @@ pub mod model;
 pub use planloop_contract::paths;
 pub mod plan;
 pub mod preview;
+mod profile;
 pub mod remote;
 pub mod schedule;
 pub mod server;

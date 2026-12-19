@@ -260,6 +260,8 @@ pub struct RunInfo {
 
 pub struct Engine {
     pub paths: Paths,
+    pub(crate) devices: Arc<crate::devices::Devices>,
+    pub(crate) profile_updates: Mutex<()>,
     pub(crate) index: Mutex<Index>,
     bus: broadcast::Sender<BusEvent>,
     pub(crate) runs: Mutex<HashMap<String, RunInfo>>,
@@ -350,6 +352,8 @@ impl Engine {
         let previews = crate::preview::Previews::new(paths.home.join("previews"));
         let schedule = crate::schedule::Schedule::open(paths.home.join("schedule.json"));
         Ok(Arc::new(Self {
+            devices: Arc::new(crate::devices::Devices::new(&paths)),
+            profile_updates: Mutex::new(()),
             previews,
             schedule,
             zones: Mutex::new(HashMap::new()),
