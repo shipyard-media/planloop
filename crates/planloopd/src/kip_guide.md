@@ -2,6 +2,8 @@
 
 This is how Kip works, for answering the user's questions about the app. Answer from it in your own words, briefly, and only the part they asked about. If something isn't covered here, say you're not sure rather than guessing.
 
+The name in the bottom-left corner comes from Settings › General › Your Name.
+
 ## Models
 
 - Each conversation shows the model it uses, such as "Claude Haiku 4.5": under its title on iPhone and iPad, and in the toolbar at the top of the window on the Mac. Tap or click the name to pick another model for this conversation. The new model answers from the next message on, and the rest of the conversation stays as it was.

@@ -19,7 +19,7 @@ use futures_util::stream;
 use planloop_client::Client;
 use planloop_contract::{validate_front_matter, validate_trace_replay, FrontMatterKind};
 use planloopd::paths::Paths;
-use planloopd::{serve, ServeOptions};
+use planloopd::{serve, serve_with, RemoteListener, ServeOptions};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
@@ -166,11 +166,14 @@ impl Daemon {
         Daemon::start_with(Paths::under(root)).await
     }
     async fn start_with(paths: Paths) -> Daemon {
+        Self::start_with_remote(paths, None).await
+    }
+    async fn start_with_remote(paths: Paths, remote: Option<RemoteListener>) -> Daemon {
         no_real_exeat();
         let (tx, rx) = oneshot::channel::<()>();
         let sock = paths.socket.clone();
         let opts = ServeOptions { paths, home: None };
-        let handle = tokio::spawn(serve(opts, async move {
+        let handle = tokio::spawn(serve_with(opts, remote, async move {
             let _ = rx.await;
         }));
         // Wait up to 60 s for the socket (a loaded CI runner can stall file I/O for many
@@ -253,6 +256,123 @@ async fn setup() -> (tempfile::TempDir, Mock, Daemon) {
 }
 
 // ---------- tests ----------
+
+async fn network_daemon(root: &Path) -> (Daemon, String) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let remote = RemoteListener {
+        listener,
+        public_url: Some(base.clone()),
+        tailscale: planloopd::tailscale::Tailscale {
+            cli: Some(root.join("no-tailscale")),
+        },
+    };
+    (
+        Daemon::start_with_remote(Paths::under(root), Some(remote)).await,
+        base,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_device_updates_shared_profile_and_name_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, base) = network_daemon(dir.path()).await;
+    let socket = daemon.client();
+    let local = socket.call("GET", "/v1/profile", None).unwrap();
+    assert_eq!(local["device"], json!({"id":null,"name":null,"admin":true}));
+
+    let pairing = socket.call("POST", "/v1/devices/pairing", None).unwrap();
+    let http = reqwest::Client::new();
+    let paired = http
+        .post(format!("{base}/v1/pair"))
+        .json(&json!({"code":pairing["code"],"name":"Phone"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paired.status(), 201);
+    let paired: Value = paired.json().await.unwrap();
+    let token = paired["token"].as_str().unwrap();
+    let url = format!("{base}/v1/profile");
+    for request in [
+        http.get(&url),
+        http.put(&url).json(&json!({"display_name":"Unpaired"})),
+    ] {
+        assert_eq!(request.send().await.unwrap().status(), 401);
+    }
+
+    let get = |url: &str| http.get(url).bearer_auth(token);
+    let put = |url: &str, name: Value| {
+        http.put(url)
+            .bearer_auth(token)
+            .json(&json!({"display_name":name}))
+    };
+    let mut expected = json!({
+        "user":{"id":"usr_owner","display_name":null,"avatar":{"initials":null,"image_url":null}},
+        "device":{"id":paired["device"]["id"],"name":"Phone","admin":false},"switchable":false
+    });
+    let first = get(&url).send().await.unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.json::<Value>().await.unwrap(), expected);
+    let mut events = socket.events("").unwrap();
+    let update = put(&url, json!("  Todd  ")).send().await.unwrap();
+    expected["user"]["display_name"] = json!("Todd");
+    assert_eq!(update.status(), 200);
+    assert_eq!(update.json::<Value>().await.unwrap(), expected);
+    let event = tokio::time::timeout(
+        Duration::from_secs(5),
+        blocking(move || events.next().unwrap().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        event,
+        json!({"type":"profile","profile":{"user":expected["user"],"switchable":false}})
+    );
+    assert_eq!(
+        get(&url)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        expected
+    );
+
+    daemon.stop().await;
+    let (daemon, base) = network_daemon(dir.path()).await;
+    let url = format!("{base}/v1/profile");
+    assert_eq!(
+        get(&url)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        expected
+    );
+    let long = put(&url, json!("x".repeat(65))).send().await.unwrap();
+    assert_eq!(long.status(), 400);
+    assert_eq!(
+        long.json::<Value>().await.unwrap(),
+        json!({"error":"Choose a name up to 64 characters."})
+    );
+    let socket = daemon.client();
+    let stored = socket.call("GET", "/v1/profile", None).unwrap();
+    assert_eq!(stored["user"], expected["user"]);
+
+    let cleared = put(&url, Value::Null).send().await.unwrap();
+    assert_eq!(cleared.status(), 200);
+    expected["user"]["display_name"] = Value::Null;
+    assert_eq!(cleared.json::<Value>().await.unwrap(), expected);
+    let renamed = socket
+        .call("PUT", "/v1/profile", Some(&json!({"display_name":"Sam"})))
+        .unwrap();
+    assert_eq!(renamed["device"], local["device"]);
+    assert_eq!(renamed["user"]["display_name"], "Sam");
+    daemon.stop().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chat_roundtrip_writes_valid_trace_plan_summary_and_index() {
