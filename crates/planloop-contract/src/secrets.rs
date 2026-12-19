@@ -180,22 +180,190 @@ pub fn find_secret(s: &str) -> Option<String> {
     None
 }
 
-/// Label of a PEM private-key marker line, e.g. RSA PRIVATE KEY or OPENSSH PRIVATE KEY.
-fn pem_label(line: &str, kind: &str) -> Option<String> {
-    let marker = format!("-----{kind} ");
-    let start = line.find(marker.as_str())? + marker.len();
-    let rest = &line[start..];
-    // The marker itself ends at its closing dashes; text may follow it on the same line.
-    let close = rest.find("-----")?;
-    let label = rest[..close].trim();
-    (!label.is_empty() && label.contains("PRIVATE KEY"))
-        .then(|| label.split_whitespace().collect::<Vec<_>>().join(" "))
+/// A PEM private-key marker found in text: byte span `[start..end]`, whether it opens a
+/// block, and its normalized label (e.g. `RSA PRIVATE KEY`).
+struct PemMarker {
+    start: usize,
+    end: usize,
+    begin: bool,
+    label: String,
+}
+
+fn is_pem_label_char(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ' || b == b'-'
+}
+
+fn normalize_private_key_label(raw: &str) -> Option<String> {
+    if !raw.bytes().all(is_pem_label_char) {
+        return None;
+    }
+    let norm = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    norm.contains("PRIVATE KEY").then_some(norm)
+}
+
+/// Find the first PEM private-key marker (`-----BEGIN ...-----` or `-----END ...-----`)
+/// at or after `from`, scanning in linear time. A marker never spans a newline. Returns
+/// `(marker, true)` for a complete private-key marker, or `(marker, false)` when an
+/// incomplete `-----BEGIN ` / `-----END ` marker with valid label characters reaches EOF.
+fn next_pem_marker(s: &str, from: usize) -> Option<(PemMarker, bool)> {
+    let bytes = s.as_bytes();
+    let mut pos = from;
+    let mut cached_line_end = 0usize;
+    while let Some(rel) = s[pos..].find("-----") {
+        let mut dash_end = pos + rel + 5;
+        while dash_end < bytes.len() && bytes[dash_end] == b'-' {
+            dash_end += 1;
+        }
+        let start = dash_end - 5;
+        let after = &s[dash_end..];
+        let begin = if after.starts_with("BEGIN ") {
+            true
+        } else if after.starts_with("END ") {
+            false
+        } else {
+            pos = dash_end;
+            continue;
+        };
+        let head_len = if begin { 6 } else { 4 };
+        let body = dash_end + head_len;
+        if body > cached_line_end {
+            cached_line_end = s[body..].find(['\n', '\r']).map_or(s.len(), |i| body + i);
+        }
+        let line_end = cached_line_end;
+        if let Some(c) = s[body..line_end].find("-----") {
+            let raw_label = &s[body..body + c];
+            let end = body + c + 5;
+            if let Some(label) = normalize_private_key_label(raw_label) {
+                return Some((
+                    PemMarker {
+                        start,
+                        end,
+                        begin,
+                        label,
+                    },
+                    true,
+                ));
+            }
+            // Advance to `body` (not `end`) so the closing dashes can still open an
+            // immediately following `-----BEGIN ` or `-----END ` marker.
+            pos = body;
+        } else if line_end == s.len() && s[body..].bytes().all(is_pem_label_char) {
+            return Some((
+                PemMarker {
+                    start,
+                    end: s.len(),
+                    begin,
+                    label: s[body..].trim().to_string(),
+                },
+                false,
+            ));
+        } else {
+            pos = body;
+        }
+    }
+    None
+}
+
+/// Earliest byte offset at or after `floor` where a trailing partial `-----BEGIN ` or
+/// `-----END ` introducer begins, or `s.len()` when none is present.
+fn trailing_partial_pem_start(s: &str, floor: usize) -> usize {
+    let tail = &s[floor..];
+    let mut hold = s.len();
+    for marker in ["-----BEGIN ", "-----END "] {
+        let max_k = tail.len().min(marker.len() - 1);
+        for k in (1..=max_k).rev() {
+            if tail.ends_with(&marker[..k]) {
+                hold = hold.min(s.len() - k);
+                break;
+            }
+        }
+    }
+    hold
+}
+
+/// Byte offset up to which no PEM private-key block is still open and no trailing partial
+/// marker has begun. Used by streaming sanitizers to hold back incomplete private-key blocks
+/// without leaking their body.
+pub fn pem_complete_prefix_end(s: &str) -> usize {
+    let mut pos = 0;
+    while let Some((m, complete)) = next_pem_marker(s, pos) {
+        if !complete {
+            return m.start;
+        }
+        if !m.begin {
+            pos = m.end;
+            continue;
+        }
+        let mut scan = m.end;
+        let mut closed = None;
+        while let Some((e, e_complete)) = next_pem_marker(s, scan) {
+            if !e_complete {
+                break;
+            }
+            if !e.begin && e.label == m.label {
+                closed = Some(e.end);
+                break;
+            }
+            scan = e.end;
+        }
+        match closed {
+            Some(c) => pos = c,
+            None => return m.start,
+        }
+    }
+    trailing_partial_pem_start(s, pos)
+}
+
+/// Whether appending `rest` to `fed` encounters a PEM private-key END marker (complete,
+/// split across the `fed`/`rest` boundary, or incomplete at the end of `rest`) when no
+/// private-key block with a matching BEGIN is open.
+pub fn pem_append_has_orphan_end(fed: &str, rest: &str) -> bool {
+    let mut open: Option<String> = None;
+    let mut pos = 0;
+    let mut boundary_start = None;
+    while let Some((m, complete)) = next_pem_marker(fed, pos) {
+        if !complete {
+            boundary_start = Some(m.start);
+            break;
+        }
+        match &open {
+            None if m.begin => open = Some(m.label),
+            Some(l) if !m.begin && *l == m.label => open = None,
+            _ => {}
+        }
+        pos = m.end;
+    }
+    let tail_start = boundary_start.unwrap_or_else(|| trailing_partial_pem_start(fed, pos));
+
+    let stitched;
+    let scan_str: &str = if tail_start < fed.len() {
+        stitched = format!("{}{rest}", &fed[tail_start..]);
+        &stitched
+    } else {
+        rest
+    };
+
+    let mut pos = 0;
+    while let Some((m, complete)) = next_pem_marker(scan_str, pos) {
+        if !complete {
+            return !m.begin && open.is_none();
+        }
+        match &open {
+            None if m.begin => open = Some(m.label),
+            None => return true,
+            Some(l) if !m.begin && *l == m.label => open = None,
+            _ => {}
+        }
+        pos = m.end;
+    }
+    false
 }
 
 /// Replace every PEM private-key block with the redaction marker. A block runs from its
-/// BEGIN line through the END line with the same label (an END line for a different key type
-/// inside the block does not end it), or to the end of the text when no matching END line
-/// follows. The line rules below only match the BEGIN line, which would leave the key body.
+/// BEGIN marker through the END marker with the same label (an END marker for a different key
+/// type inside the block does not end it), or to the end of the text when no matching END
+/// follows. Markers are found by byte offset, so several markers on one line are all seen.
+/// The line rules below only match the BEGIN line, which would leave the key body.
 fn redact_private_key_blocks(s: &str) -> String {
     if !s.contains("PRIVATE KEY") {
         return s.to_string();
@@ -203,31 +371,27 @@ fn redact_private_key_blocks(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut copied = 0;
     let mut pos = 0;
-    while pos < s.len() {
-        let Some(rel) = s[pos..].find("-----BEGIN ") else {
+    while let Some((m, complete)) = next_pem_marker(s, pos) {
+        if !complete {
             break;
-        };
-        let b = pos + rel;
-        let line_end = s[b..].find('\n').map_or(s.len(), |n| b + n);
-        let Some(label) = pem_label(&s[b..line_end], "BEGIN") else {
-            pos = b + "-----BEGIN ".len();
+        }
+        if !m.begin {
+            pos = m.end;
             continue;
-        };
-        out.push_str(&s[copied..b]);
+        }
+        out.push_str(&s[copied..m.start]);
         out.push_str("[redacted]");
-        let mut scan = line_end;
+        let mut scan = m.end;
         let mut end_of_block = s.len();
-        while scan < s.len() {
-            let Some(er) = s[scan..].find("-----END ") else {
-                break;
-            };
-            let e = scan + er;
-            let e_line_end = s[e..].find('\n').map_or(s.len(), |n| e + n);
-            if pem_label(&s[e..e_line_end], "END").as_deref() == Some(label.as_str()) {
-                end_of_block = e_line_end;
+        while let Some((e, e_complete)) = next_pem_marker(s, scan) {
+            if !e_complete {
                 break;
             }
-            scan = e + "-----END ".len();
+            if !e.begin && e.label == m.label {
+                end_of_block = e.end;
+                break;
+            }
+            scan = e.end;
         }
         copied = end_of_block;
         pos = end_of_block;
@@ -420,5 +584,113 @@ mod private_key_block_tests {
         let r = redact_secrets(&pem2);
         assert!(!r.contains("AAAABBBB"), "{r:?}");
         assert!(r.contains("after"), "{r:?}");
+    }
+
+    #[test]
+    fn multiple_pem_markers_on_same_line_are_all_redacted() {
+        let d = "-----";
+        // Blocker 3: second BEGIN on the same line as a matching END.
+        let both = format!(
+            "{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBBCCCCDDDD\n{d}END RSA PRIVATE KEY{d} [done] {d}BEGIN EC PRIVATE KEY{d}\nEEEEFFFFGGGGHHHH\n{d}END EC PRIVATE KEY{d}\nafter\n"
+        );
+        assert_eq!(
+            redact_secrets(&both),
+            "[redacted] [done] [redacted]\nafter\n"
+        );
+
+        // BEGIN and END on the same line.
+        let single_line = format!(
+            "before {d}BEGIN RSA PRIVATE KEY{d}AAAABBBBCCCCDDDD{d}END RSA PRIVATE KEY{d} after\n"
+        );
+        assert_eq!(redact_secrets(&single_line), "before [redacted] after\n");
+
+        // END immediately followed by BEGIN with zero whitespace.
+        let adjacent = format!(
+            "{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBB\n{d}END RSA PRIVATE KEY{d}{d}BEGIN EC PRIVATE KEY{d}\nEEEEFFFF\n{d}END EC PRIVATE KEY{d}\nafter\n"
+        );
+        assert_eq!(redact_secrets(&adjacent), "[redacted][redacted]\nafter\n");
+
+        // Unclosed second BEGIN on the same line as a matching END redacts to EOF.
+        let unclosed_second = format!(
+            "{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBB\n{d}END RSA PRIVATE KEY{d} [done] {d}BEGIN EC PRIVATE KEY{d}\nEEEEFFFF\n"
+        );
+        assert_eq!(
+            redact_secrets(&unclosed_second),
+            "[redacted] [done] [redacted]"
+        );
+    }
+
+    #[test]
+    fn unclosed_non_pem_banner_never_spans_newlines_or_stalls_stream() {
+        let d = "-----";
+        let prose_then_key = format!(
+            "note {d}BEGIN RSA PRIVATE KEY\nplain text\n{d}BEGIN EC PRIVATE KEY{d}\nEEEEFFFF\n{d}END EC PRIVATE KEY{d}\nafter\n"
+        );
+        let r = redact_secrets(&prose_then_key);
+        assert!(!r.contains("EEEEFFFF"), "{r:?}");
+        assert!(r.contains("plain text\n[redacted]\nafter\n"), "{r:?}");
+
+        let prose_only = format!("note {d}BEGIN example\nhello world\n");
+        assert_eq!(pem_complete_prefix_end(&prose_only), prose_only.len());
+
+        // Closing dashes of a complete END marker must not be mistaken for a trailing partial.
+        let exact = format!("{d}BEGIN RSA PRIVATE KEY{d}\nAAA\n{d}END RSA PRIVATE KEY{d}");
+        assert_eq!(pem_complete_prefix_end(&exact), exact.len());
+        let with_partial = format!("{exact} --");
+        assert_eq!(pem_complete_prefix_end(&with_partial), exact.len() + 1);
+    }
+
+    #[test]
+    fn pem_append_orphan_end_tracks_open_state_and_split_markers() {
+        let d = "-----";
+        // Blocker 1: no open block in fed.
+        let end_rsa = format!("AAAABBBB\n{d}END RSA PRIVATE KEY{d}\nafter\n");
+        assert!(pem_append_has_orphan_end("QUJD\n", &end_rsa));
+
+        // Blocker 2: earlier closed RSA block does not authorize an EC END.
+        let closed_rsa =
+            format!("{d}BEGIN RSA PRIVATE KEY{d}\n11112222\n{d}END RSA PRIVATE KEY{d}\nQUJDREVG\n");
+        let end_ec = format!("AAAABBBB\n{d}END EC PRIVATE KEY{d}\nafter\n");
+        assert!(pem_append_has_orphan_end(&closed_rsa, &end_ec));
+
+        // Open RSA block closed legitimately by matching END is safe.
+        let open_rsa = format!("{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBB\n");
+        assert!(!pem_append_has_orphan_end(&open_rsa, &end_rsa));
+
+        // Open RSA block closed, then a second orphaned EC END in rest is rejected.
+        let close_then_orphan =
+            format!("CCCC\n{d}END RSA PRIVATE KEY{d}\nDDDD\n{d}END EC PRIVATE KEY{d}\n");
+        assert!(pem_append_has_orphan_end(&open_rsa, &close_then_orphan));
+
+        // Split BEGIN across fed/rest boundary is safe.
+        let split_begin_fed = format!("intro\n{d}BEGIN RSA ");
+        let split_begin_rest = format!("PRIVATE KEY{d}\nAAAABBBB\n{d}END RSA PRIVATE KEY{d}\n");
+        assert!(!pem_append_has_orphan_end(
+            &split_begin_fed,
+            &split_begin_rest
+        ));
+
+        // Split orphaned END across fed/rest boundary is rejected.
+        let split_end_fed = format!("12345678\n{d}END RSA ");
+        let split_end_rest = format!("PRIVATE KEY{d}\nafter\n");
+        assert!(pem_append_has_orphan_end(&split_end_fed, &split_end_rest));
+
+        // Incomplete END at EOF of rest while no block is open is rejected conservatively.
+        let partial_end = format!("AAAABBBB\n{d}END RSA PRIV");
+        assert!(pem_append_has_orphan_end("QUJDREVG\n", &partial_end));
+    }
+
+    #[test]
+    fn pem_scanner_is_linear_on_repeated_markers_in_one_line() {
+        let d = "-----";
+        let line = format!("{d}BEGIN foo ").repeat(50_000);
+        let start = std::time::Instant::now();
+        assert_eq!(pem_complete_prefix_end(&line), line.len());
+        assert!(!pem_append_has_orphan_end(&line, "tail"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "PEM scan took {:?}",
+            start.elapsed()
+        );
     }
 }

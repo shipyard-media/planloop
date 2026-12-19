@@ -4380,7 +4380,7 @@ impl Engine {
                     }
                 }
             }
-            None if recon.is_empty() => {
+            None if recon.is_empty() && !recon.has_gap() => {
                 if let Some(last) = session.as_ref().and_then(|s| s.last_line.clone()) {
                     let delta =
                         recon.log_snapshot(&exeat::strip_ansi(&last), false, &mut sanitizer);
@@ -5859,7 +5859,7 @@ impl StreamSanitizer {
         self.raw.push_str(chunk);
         let ansi_end = Self::ansi_complete_prefix_end(&self.raw);
         let stripped = exeat::strip_ansi(&self.raw[..ansi_end]);
-        let pem_end = Self::pem_complete_prefix_end(&stripped);
+        let pem_end = planloop_contract::pem_complete_prefix_end(&stripped);
         let safe_end = Self::safe_secret_boundary(&stripped[..pem_end]);
         let redacted_safe = redact_secrets(&stripped[..safe_end]);
         self.advance(&redacted_safe)
@@ -5877,9 +5877,6 @@ impl StreamSanitizer {
             let delta = target[self.emitted.len()..].to_string();
             self.emitted.push_str(&delta);
             delta
-        } else if self.emitted.is_empty() && !target.is_empty() {
-            self.emitted = target.to_string();
-            target.to_string()
         } else {
             String::new()
         }
@@ -5954,65 +5951,6 @@ impl StreamSanitizer {
             boundary = 0;
         }
         boundary
-    }
-
-    /// Byte offset up to which no PEM private-key block is still open: the start of the first
-    /// BEGIN line whose END line (through its trailing dashes) has not fully arrived, or of a
-    /// trailing partial BEGIN marker.
-    fn pem_label(line: &str, kind: &str) -> Option<String> {
-        let marker = format!("-----{kind} ");
-        let start = line.find(marker.as_str())? + marker.len();
-        let rest = &line[start..];
-        // The marker itself ends at its closing dashes; text may follow it on the same line.
-        let close = rest.find("-----")?;
-        let label = rest[..close].trim();
-        (!label.is_empty() && label.contains("PRIVATE KEY"))
-            .then(|| label.split_whitespace().collect::<Vec<_>>().join(" "))
-    }
-
-    /// Byte offset up to which no PEM private-key block is still open: the start of the first
-    /// BEGIN line whose matching END line (same label, through its newline) has not fully
-    /// arrived, or of a trailing partial BEGIN marker. An END line naming a different key type
-    /// does not close the block.
-    fn pem_complete_prefix_end(s: &str) -> usize {
-        let mut from = 0;
-        while let Some(rel) = s[from..].find("-----BEGIN") {
-            let b = from + rel;
-            let after = &s[b..];
-            let Some(nl) = after.find('\n') else {
-                return b;
-            };
-            let Some(label) = Self::pem_label(&after[..nl], "BEGIN") else {
-                from = b + "-----BEGIN".len();
-                continue;
-            };
-            let mut scan = nl + 1;
-            let mut closed = None;
-            while let Some(er) = after[scan..].find("-----END") {
-                let e = scan + er;
-                let end_line = &after[e..];
-                // Complete only once the newline arrived; more could still be coming.
-                let Some(n) = end_line.find('\n') else {
-                    break;
-                };
-                if Self::pem_label(&end_line[..n], "END").as_deref() == Some(label.as_str()) {
-                    closed = Some(e + n + 1);
-                    break;
-                }
-                scan = e + "-----END".len();
-            }
-            match closed {
-                Some(c) => from = b + c,
-                None => return b,
-            }
-        }
-        let marker = "-----BEGIN";
-        for k in (1..marker.len()).rev() {
-            if s.ends_with(&marker[..k]) {
-                return s.len() - k;
-            }
-        }
-        s.len()
     }
 
     fn is_secret_introducer(word: &str) -> bool {
@@ -6106,18 +6044,20 @@ impl RawStreamReconciler {
             return String::new();
         }
         if let Some(rest) = sse.strip_prefix(self.fed.as_str()) {
-            // SSE has caught up with everything fed (possibly by the log): feed only the raw
-            // bytes beyond the fed prefix, so split escapes and secrets arrive as sent.
+            // SSE has caught up with everything fed (possibly by the log): feed only the
+            // stripped suffix beyond `fed` (never raw bytes, because the sanitizer may not
+            // line up raw escapes against already-stripped log text).
             let rest = rest.to_string();
-            self.sse_fed = sse.clone();
-            // SSE carried the stream contiguously from its start through fed, so anything the
-            // log could not line up has now been delivered.
-            self.gap = false;
+            let had_fed = !self.fed.is_empty();
+            self.sse_fed = sse;
             if rest.is_empty() {
                 return String::new();
             }
-            // Feed the stripped suffix, never raw bytes: the sanitizer may already hold an
-            // earlier chunk's incomplete escape, and raw bytes would not line up with it.
+            // Only clear an earlier log gap when SSE proved continuity with non-empty `fed`
+            // and actually advanced past it.
+            if had_fed {
+                self.gap = false;
+            }
             self.feed(&rest, sanitizer)
         } else if self.fed.starts_with(sse.as_str()) {
             // The log already delivered everything SSE has sent so far.
@@ -6125,7 +6065,8 @@ impl RawStreamReconciler {
             String::new()
         } else if let Some(rest) = sse.strip_prefix(self.sse_fed.as_str()) {
             // SSE and the fed text do not line up (SSE missed earlier output that the log
-            // filled in). Add only what SSE produced beyond what it had already contributed.
+            // filled in). Add only what SSE produced beyond what it had already contributed,
+            // without clearing any existing gap.
             let rest = rest.to_string();
             self.sse_fed = sse;
             if self.fed.ends_with(&rest) {
@@ -6148,52 +6089,53 @@ impl RawStreamReconciler {
             return String::new();
         }
         let mut out = String::new();
-        if let Some(rest) = tail.strip_prefix(self.fed.as_str()) {
-            if truncated && self.fed.is_empty() {
-                // The tail starts somewhere inside the log, possibly inside a private-key
-                // body whose BEGIN line was cut off. Without earlier context it is withheld.
-                self.gap = true;
-            } else {
-                let rest = rest.to_string();
-                out = self.feed(&rest, sanitizer);
-                if !truncated {
-                    self.gap = false;
-                }
-            }
-        } else if self.fed.starts_with(tail) || self.fed.ends_with(tail) || self.fed.contains(tail)
-        {
-            // Older, stale, or already covered snapshot (including a lagging tail slice).
-            if !truncated {
-                self.gap = false;
-            }
-        } else if truncated {
-            // Tail-capped snapshot: the longest prefix of the tail that is a suffix of fed.
-            // A stale slice that sits inside already-fed text was ignored above.
-            let k = Self::suffix_prefix_overlap(&self.fed, tail);
-            let rest = &tail[k..];
-            // A short overlap (a lone newline, say) is ambiguous: a window that starts
-            // somewhere unrelated can share a newline with the end of fed. And a window whose
-            // new part closes a private-key block that was never opened in what was fed is an
-            // orphaned key body. Either way, do not splice it in.
-            let orphan_key_end = rest.contains("-----END")
-                && rest.contains("PRIVATE KEY")
-                && !self.fed.contains("-----BEGIN");
-            if k >= MIN_TRUNCATED_OVERLAP && !orphan_key_end {
+        if !truncated {
+            // Full log from byte 0: if it extends (or equals) what we already fed, feed the
+            // remainder and clear any gap. Lagging prefixes or unrelated logs are ignored.
+            if let Some(rest) = tail.strip_prefix(self.fed.as_str()) {
                 let rest = rest.to_string();
                 out = self.feed(&rest, sanitizer);
                 self.gap = false;
+            }
+        } else if self.fed.is_empty() {
+            // First snapshot is already truncated: its start may sit inside a private-key
+            // body whose BEGIN marker was cut off. Withhold until we have full context.
+            self.gap = true;
+        } else if self.fed.contains(tail) {
+            // Already covered (including a lagging or identical truncated slice): ignore
+            // without clearing any existing gap.
+        } else {
+            // Truncated tail window: align its longest prefix that is a suffix of `fed`
+            // (including when `tail` starts with all of `fed`, i.e. overlap == fed.len()).
+            let k = if tail.starts_with(self.fed.as_str()) {
+                self.fed.len()
             } else {
-                // The log window moved past everything fed: text in between is missing.
+                Self::suffix_prefix_overlap(&self.fed, tail)
+            };
+            let rest = tail[k..].to_string();
+            if Self::truncated_append_is_safe(&self.fed, k, &rest) {
+                out = self.feed(&rest, sanitizer);
+                self.gap = false;
+            } else {
+                // Overlap is missing, too short/ambiguous, or introduces an orphaned PEM END.
                 self.gap = true;
             }
         }
-        // Otherwise the snapshot does not line up with the streamed text: ignore it.
         self.learn_sse_from_fed();
         out
     }
 
-    /// Length of the longest prefix of [tail] that is a suffix of [fed], in linear time
-    /// (KMP automaton over [fed]), always a char boundary.
+    /// Whether the new part [rest] of a truncated window may be appended to [fed] on an
+    /// overlap of [overlap] bytes. The overlap must be substantial, and [rest] must not close
+    /// a private-key block that is not open at the end of [fed] (an orphaned key body whose
+    /// BEGIN marker fell outside the window).
+    fn truncated_append_is_safe(fed: &str, overlap: usize, rest: &str) -> bool {
+        if rest.is_empty() {
+            return true;
+        }
+        overlap >= MIN_TRUNCATED_OVERLAP && !planloop_contract::pem_append_has_orphan_end(fed, rest)
+    }
+
     fn suffix_prefix_overlap(fed: &str, tail: &str) -> usize {
         let pat = tail.as_bytes();
         if pat.is_empty() || fed.is_empty() {
@@ -6698,5 +6640,200 @@ mod bosun_review_6421586643_tests {
             ("s", "second ", false),
         ]);
         assert!(!gap);
+    }
+}
+
+#[cfg(test)]
+mod bosun_review_6421722589_tests {
+    use super::{RawStreamReconciler, StreamSanitizer};
+
+    fn drive(steps: &[(&str, &str, bool)]) -> (String, bool) {
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for (k, t, tr) in steps {
+            let d = if *k == "s" {
+                r.sse_chunk(t, &mut s)
+            } else {
+                r.log_snapshot(t, *tr, &mut s)
+            };
+            out.push_str(&d);
+        }
+        out.push_str(&s.finish());
+        (out, r.has_gap())
+    }
+
+    #[test]
+    fn blocker1_truncated_starts_with_fed_rejects_short_overlap_and_orphan_key() {
+        let d = "-----";
+        // Exact repro: short SSE prefix, then truncated tail starting with `fed` and an orphaned key body.
+        let tail = format!("QUJD\nAAAABBBBCCCCDDDD\n{d}END RSA PRIVATE KEY{d}\nafter\n");
+        let (out, gap) = drive(&[("s", "QUJD\n", false), ("l", &tail, true)]);
+        assert!(!out.contains("AAAABBBB"), "orphaned key leaked: {out:?}");
+        assert_eq!(out, "QUJD\n");
+        assert!(gap, "gap must remain set");
+
+        // Even when `fed` is >= MIN_TRUNCATED_OVERLAP and `tail.starts_with(fed)`, an orphaned END is rejected.
+        let long_tail = format!("QUJDREVG\nAAAABBBBCCCCDDDD\n{d}END RSA PRIVATE KEY{d}\nafter\n");
+        let (out, gap) = drive(&[("s", "QUJDREVG\n", false), ("l", &long_tail, true)]);
+        assert!(!out.contains("AAAABBBB"), "orphaned key leaked: {out:?}");
+        assert_eq!(out, "QUJDREVG\n");
+        assert!(gap, "gap must remain set");
+
+        // Short `fed` with plain truncated tail is withheld until a full snapshot recovers it.
+        let (out, gap) = drive(&[("s", "QUJD\n", false), ("l", "QUJD\nmore\n", true)]);
+        assert_eq!(out, "QUJD\n");
+        assert!(gap);
+        let (out, gap) = drive(&[
+            ("s", "QUJD\n", false),
+            ("l", "QUJD\nmore\n", true),
+            ("l", "QUJD\nmore\n", false),
+        ]);
+        assert_eq!(out, "QUJD\nmore\n");
+        assert!(!gap);
+    }
+
+    #[test]
+    fn blocker2_closed_earlier_pem_block_still_rejects_orphaned_key_in_truncated_tail() {
+        let d = "-----";
+        let sse = format!(
+            "{d}BEGIN RSA PRIVATE KEY{d}\n1111222233334444\n{d}END RSA PRIVATE KEY{d}\nQUJDREVG\n"
+        );
+        let tail = format!("QUJDREVG\nAAAABBBBCCCCDDDD\n{d}END EC PRIVATE KEY{d}\nafter\n");
+        let (out, gap) = drive(&[("s", &sse, false), ("l", &tail, true)]);
+        assert!(!out.contains("AAAABBBB"), "orphaned EC key leaked: {out:?}");
+        assert!(!out.contains("11112222"), "first RSA key leaked: {out:?}");
+        assert_eq!(out, "[redacted]\nQUJDREVG\n");
+        assert!(gap, "gap must remain set");
+
+        // Open RSA block closed in truncated tail, followed by a second orphaned EC END, is also rejected.
+        let open_sse = format!("{d}BEGIN RSA PRIVATE KEY{d}\nQUJDREVG\n");
+        let close_then_orphan = format!(
+            "QUJDREVG\n11112222\n{d}END RSA PRIVATE KEY{d}\nAAAABBBB\n{d}END EC PRIVATE KEY{d}\nafter\n"
+        );
+        let (out, gap) = drive(&[("s", &open_sse, false), ("l", &close_then_orphan, true)]);
+        assert!(!out.contains("AAAABBBB"), "{out:?}");
+        assert!(gap);
+
+        // Legitimate continuation of an actually open RSA block succeeds and stays redacted.
+        let legitimate_tail = format!("QUJDREVG\n11112222\n{d}END RSA PRIVATE KEY{d}\nafter\n");
+        let (out, gap) = drive(&[("s", &open_sse, false), ("l", &legitimate_tail, true)]);
+        assert!(
+            !out.contains("QUJDREVG") && !out.contains("11112222"),
+            "{out:?}"
+        );
+        assert_eq!(out, "[redacted]\nafter\n");
+        assert!(!gap);
+    }
+
+    #[test]
+    fn blocker3_second_begin_on_same_line_as_matching_end_redacts_both_in_stream() {
+        let d = "-----";
+        let input = format!(
+            "{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBBCCCCDDDD\n{d}END RSA PRIVATE KEY{d} [done] {d}BEGIN EC PRIVATE KEY{d}\nEEEEFFFFGGGGHHHH\n{d}END EC PRIVATE KEY{d}\nafter\n"
+        );
+        // Single push + finish and multiple fixed chunk sizes (splitting inside markers and across boundaries).
+        for step in [input.len(), 1, 2, 3, 5, 7, 13, 31] {
+            let mut s = StreamSanitizer::default();
+            let mut out = String::new();
+            for chunk in input.as_bytes().chunks(step) {
+                let c = std::str::from_utf8(chunk).unwrap();
+                let delta = s.push(c);
+                assert!(
+                    !delta.contains("AAAABBBB") && !delta.contains("EEEEFFFF"),
+                    "live leak at step={step}: {delta:?}"
+                );
+                out.push_str(&delta);
+            }
+            out.push_str(&s.finish());
+            assert!(
+                !out.contains("AAAABBBB") && !out.contains("EEEEFFFF"),
+                "final leak at step={step}: {out:?}"
+            );
+            assert_eq!(
+                out, "[redacted] [done] [redacted]\nafter\n",
+                "mismatch at step={step}"
+            );
+        }
+
+        // BEGIN and END on the same line, streamed in 3-byte chunks.
+        let same_line = format!(
+            "before {d}BEGIN RSA PRIVATE KEY{d}AAAABBBBCCCCDDDD{d}END RSA PRIVATE KEY{d} after\n"
+        );
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for chunk in same_line.as_bytes().chunks(3) {
+            let delta = s.push(std::str::from_utf8(chunk).unwrap());
+            assert!(!delta.contains("AAAABBBB"), "live leak: {delta:?}");
+            out.push_str(&delta);
+        }
+        out.push_str(&s.finish());
+        assert_eq!(out, "before [redacted] after\n");
+
+        // END immediately followed by BEGIN (zero whitespace) and unclosed second block.
+        let adjacent = format!(
+            "{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBB\n{d}END RSA PRIVATE KEY{d}{d}BEGIN EC PRIVATE KEY{d}\nEEEEFFFF\n{d}END EC PRIVATE KEY{d}\nafter\n"
+        );
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for chunk in adjacent.as_bytes().chunks(4) {
+            let delta = s.push(std::str::from_utf8(chunk).unwrap());
+            assert!(
+                !delta.contains("AAAABBBB") && !delta.contains("EEEEFFFF"),
+                "live leak: {delta:?}"
+            );
+            out.push_str(&delta);
+        }
+        out.push_str(&s.finish());
+        assert_eq!(out, "[redacted][redacted]\nafter\n");
+
+        let unclosed_second = format!(
+            "{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBB\n{d}END RSA PRIVATE KEY{d} [done] {d}BEGIN EC PRIVATE KEY{d}\nEEEEFFFF\n"
+        );
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for chunk in unclosed_second.as_bytes().chunks(6) {
+            let delta = s.push(std::str::from_utf8(chunk).unwrap());
+            assert!(
+                !delta.contains("AAAABBBB") && !delta.contains("EEEEFFFF"),
+                "live leak: {delta:?}"
+            );
+            out.push_str(&delta);
+        }
+        out.push_str(&s.finish());
+        assert_eq!(out, "[redacted] [done] [redacted]");
+    }
+
+    #[test]
+    fn non_advancing_or_late_sse_does_not_clear_existing_gap() {
+        let small = format!("{}\n", "Z".repeat(8191));
+        // Log delivered "first ", then truncated gap occurred, then SSE merely catches up to "first ".
+        let (out, gap) = drive(&[
+            ("l", "first ", false),
+            ("l", &small, true),
+            ("s", "first ", false),
+        ]);
+        assert_eq!(out, "first ");
+        assert!(
+            gap,
+            "catching up without advancing past fed must not clear gap"
+        );
+
+        // Truncated first log withheld while fed is empty; a single late SSE chunk must not clear gap.
+        let (out, gap) = drive(&[("l", &small, true), ("s", "late tail\n", false)]);
+        assert_eq!(out, "late tail\n");
+        assert!(
+            gap,
+            "first SSE chunk after empty-fed gap must not clear gap alone"
+        );
+
+        // Divergent SSE chunk (missed earlier log prefix) must not clear gap.
+        let (out, gap) = drive(&[
+            ("l", "log-only prefix ", false),
+            ("l", &small, true),
+            ("s", "divergent sse ", false),
+        ]);
+        assert_eq!(out, "log-only prefix divergent sse ");
+        assert!(gap, "divergent SSE must not clear gap");
     }
 }

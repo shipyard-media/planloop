@@ -18,7 +18,6 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// exeat's cap for `tail_bytes`.
 /// A signed-in coding agent CLI discovered from exeat (`GET /v1/setup` and/or `GET /v1/addons`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionAgentInfo {
@@ -29,6 +28,7 @@ pub struct SubscriptionAgentInfo {
     pub description: String,
 }
 
+/// exeat's cap for `tail_bytes`.
 pub const MAX_LOG_TAIL: usize = 4 * 1024 * 1024;
 
 /// The socket path: `$EXEAT_SOCKET`, else `~/.exeat/exeat.sock`.
@@ -437,9 +437,6 @@ impl Client {
         Ok(rx)
     }
 
-    /// E1 discovery: the providers exeat's egress serves. `GET /v1/health` must list the
-    /// `egress.v1` capability and the provider under `egress.providers`; anything else
-    /// (older exeat, no egress, not running) is an empty list. /v1/models is never probed.
     /// Signed-in subscription coding agents (`claude`, `codex`, `grok`, `agy`) currently
     /// usable through exeat. Checks `GET /v1/setup` (active policy + auth status) and
     /// supplements/falls back with `GET /v1/addons` when available.
@@ -453,6 +450,9 @@ impl Client {
         parse_subscription_agents(setup.as_ref(), addons.as_ref())
     }
 
+    /// E1 discovery: the providers exeat's egress serves. `GET /v1/health` must list the
+    /// `egress.v1` capability and the provider under `egress.providers`; anything else
+    /// (older exeat, no egress, not running) is an empty list. /v1/models is never probed.
     pub async fn egress_providers(&self) -> Vec<String> {
         let Ok(r) = self.request("GET", "/v1/health", None).await else {
             return vec![];
@@ -599,7 +599,11 @@ pub fn parse_subscription_agents(
         } else if let Some(a) = a_row {
             let installed = a["installed"].as_bool() == Some(true);
             let signed_in = a["signed_in"].as_bool() == Some(true);
-            let auth_str = a["auth"].as_str().unwrap_or("subscription").trim();
+            let auth_str = a["auth"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("subscription");
             (installed && signed_in, auth_str.to_string())
         } else {
             (false, String::new())
