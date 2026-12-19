@@ -180,10 +180,51 @@ pub fn find_secret(s: &str) -> Option<String> {
     None
 }
 
+fn pem_begin_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----").expect("valid regex")
+    })
+}
+
+fn pem_end_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----").expect("valid regex")
+    })
+}
+
+/// Replace every PEM private-key block, from its BEGIN line through its END line (or to the
+/// end of the text when the block never ends), with the redaction marker. The line rules
+/// below only match the BEGIN line, which would leave the key body itself in place.
+fn redact_private_key_blocks(s: &str) -> String {
+    if !s.contains("PRIVATE KEY") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut pos = 0;
+    while let Some(b) = pem_begin_re().find_at(s, pos) {
+        out.push_str(&s[pos..b.start()]);
+        out.push_str("[redacted]");
+        match pem_end_re().find_at(s, b.end()) {
+            Some(e) => pos = e.end(),
+            None => {
+                pos = s.len();
+                break;
+            }
+        }
+    }
+    out.push_str(&s[pos..]);
+    out
+}
+
 /// Replace everything `find_secret` would flag with `[redacted]`, leaving op:// references,
 /// placeholders and the rest of the text alone. Used before anything a person or a model
-/// typed is written to a trace or sent to a model.
+/// typed is written to a trace or sent to a model. A PEM private-key block is replaced whole,
+/// body included.
 pub fn redact_secrets(s: &str) -> String {
+    let blocks = redact_private_key_blocks(s);
+    let s: &str = &blocks;
     if find_secret(s).is_none() {
         return s.to_string();
     }
@@ -313,5 +354,20 @@ mod tests {
         let r = redact_secrets(&k("postgres://app:", "hunter2hunter2@db.example.com/x"));
         assert!(find_secret(&r).is_none(), "{r}");
         assert_eq!(redact_secrets("nothing here"), "nothing here");
+    }
+}
+
+#[cfg(test)]
+mod private_key_block_tests {
+    use super::*;
+
+    #[test]
+    fn a_private_key_block_is_redacted_whole_body_included() {
+        let d = "-----";
+        let pem = format!("before\n{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBBCCCCDDDD\nEEEEFFFFGGGGHHHH\n{d}END RSA PRIVATE KEY{d}\nafter");
+        assert_eq!(redact_secrets(&pem), "before\n[redacted]\nafter");
+        let open = format!("x\n{d}BEGIN OPENSSH PRIVATE KEY{d}\nAAAABBBB\nCCCC");
+        assert_eq!(redact_secrets(&open), "x\n[redacted]");
+        assert_eq!(redact_secrets("no keys here"), "no keys here");
     }
 }

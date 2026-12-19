@@ -42,6 +42,7 @@ struct MockExeat {
     stop_delay_ms: Arc<Mutex<u64>>,
     stop_called: Arc<Mutex<Vec<String>>>,
     hold_until_cancel: Arc<Mutex<bool>>,
+    close_sse: broadcast::Sender<()>,
 }
 
 impl MockExeat {
@@ -57,6 +58,7 @@ impl MockExeat {
             stop_delay_ms: Arc::new(Mutex::new(0)),
             stop_called: Default::default(),
             hold_until_cancel: Arc::new(Mutex::new(false)),
+            close_sse: broadcast::channel(8).0,
         }
     }
 }
@@ -98,16 +100,21 @@ async fn addons() -> Response {
 
 async fn events_sse(State(st): State<MockExeat>) -> Response {
     let rx = st.events.subscribe();
-    let stream = stream::unfold(rx, |mut rx| async move {
+    let close = st.close_sse.subscribe();
+    let stream = stream::unfold((rx, close), |(mut rx, mut close)| async move {
         loop {
-            match rx.recv().await {
+            let got = tokio::select! {
+                g = rx.recv() => g,
+                _ = close.recv() => return None,
+            };
+            match got {
                 Ok(v) => {
                     let msg = format!(
                         "data: {v}
 
 "
                     );
-                    return Some((Ok::<Bytes, Infallible>(Bytes::from(msg)), rx));
+                    return Some((Ok::<Bytes, Infallible>(Bytes::from(msg)), (rx, close)));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return None,
@@ -136,6 +143,7 @@ async fn start_run(State(st): State<MockExeat>, axum::Json(body): axum::Json<Val
         log: String::new(),
     });
 
+    let prompt = body["prompt"].as_str().unwrap_or("").to_string();
     let st2 = st.clone();
     let sbx2 = sbx.clone();
     tokio::spawn(async move {
@@ -184,6 +192,49 @@ async fn start_run(State(st): State<MockExeat>, axum::Json(body): axum::Json<Val
                 s.exit_code = Some(130);
                 s.status = "exited".into();
             }
+            return;
+        }
+        let set_log = |st: &MockExeat, id: &str, text: &str, done: bool| {
+            let mut list = st.sessions.lock().unwrap();
+            if let Some(s) = list.iter_mut().find(|s| s.id == id) {
+                s.log = text.into();
+                if done {
+                    s.exit_code = Some(0);
+                    s.status = "exited".into();
+                }
+            }
+        };
+        if prompt.contains("pem-case") {
+            for chunk in [
+                "here is the key:\n-----BEGIN RSA PRIVATE",
+                " KEY-----\nAAAABBBBCCCCDDDD\nEEEE",
+                "FFFFGGGGHHHH\nIIIIJJJJKKKKLLLL\n-----",
+                "END RSA PRIV",
+                "ATE KEY--",
+                "---\nafter the key done",
+            ] {
+                let _ = st2
+                    .events
+                    .send(json!({"type": "output", "sandbox": sbx2, "delta": chunk}));
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            set_log(&st2, &sbx2, "", true);
+            return;
+        }
+        if prompt.contains("drop-sse-case") {
+            let _ = st2
+                .events
+                .send(json!({"type": "output", "sandbox": sbx2, "delta": "first chunk "}));
+            set_log(&st2, &sbx2, "first chunk ", false);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = st2.close_sse.send(());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            set_log(&st2, &sbx2, "first chunk second part ", false);
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            set_log(&st2, &sbx2, "first chunk second part third part", false);
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            set_log(&st2, &sbx2, "first chunk second part third part", true);
             return;
         }
         if exit_code == 0 {
@@ -369,6 +420,46 @@ impl Daemon {
             .unwrap()
             .unwrap();
     }
+}
+
+async fn run_turn(d_sock: PathBuf, conv: &str, content: &str) -> (String, Value) {
+    let sock = d_sock.clone();
+    let path = format!("/v1/conversations/{conv}/messages");
+    let content = content.to_string();
+    let run = tokio::task::spawn_blocking(move || {
+        Client::new(sock)
+            .call("POST", &path, Some(&json!({"content": content})))
+            .unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await
+    .unwrap();
+    let rp = format!("/v1/runs/{run}");
+    for _ in 0..400 {
+        let sock = d_sock.clone();
+        let rp2 = rp.clone();
+        let r =
+            tokio::task::spawn_blocking(move || Client::new(sock).call("GET", &rp2, None).unwrap())
+                .await
+                .unwrap();
+        let st = r["state"].as_str().unwrap_or("");
+        if st != "running" && st != "queued" {
+            return (run, r);
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    panic!("run {run} did not finish");
+}
+
+fn assistant_replies(trace: &str) -> Vec<String> {
+    trace
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["type"] == "message" && e["role"] == "assistant" && e["content"].is_string())
+        .map(|e| e["content"].as_str().unwrap().to_string())
+        .collect()
 }
 
 #[tokio::test]
@@ -752,6 +843,71 @@ models:
         !trace_final.contains("ap_beef0002"),
         "late approval during stopping must be ignored"
     );
+
+    *ex.hold_until_cancel.lock().unwrap() = false;
+    *ex.require_approval.lock().unwrap() = false;
+    *ex.next_exit_code.lock().unwrap() = 0;
+    // 6. SSE delivers chunk 1 and then closes; the rest of the reply is only in the log.
+    let (drop_run, drop_final) = run_turn(d.socket.clone(), &conv_id, "drop-sse-case").await;
+    assert_eq!(drop_final["state"], "success", "{drop_final}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let trace_drop = std::fs::read_to_string(&trace_path).unwrap();
+    let replies = assistant_replies(&trace_drop);
+    let drop_reply = replies.last().unwrap();
+    assert_eq!(
+        drop_reply, "first chunk second part third part",
+        "{drop_reply:?}"
+    );
+    {
+        let evs = sse_events.lock().unwrap();
+        let live: String = evs
+            .iter()
+            .filter(|e| {
+                e["run"] == drop_run.as_str() && e["type"] == "message" && e["delta"].is_string()
+            })
+            .filter_map(|e| e["delta"].as_str())
+            .collect();
+        assert_eq!(
+            live, "first chunk second part third part",
+            "live stream: {live:?}"
+        );
+    }
+
+    // 7. A multi-line PEM private key split across SSE chunks, including a chunk that ends
+    //    mid-"-----END", never leaks key body bytes live or in the saved reply.
+    let (pem_run, pem_final) = run_turn(d.socket.clone(), &conv_id, "pem-case").await;
+    assert_eq!(pem_final["state"], "success", "{pem_final}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let trace_pem = std::fs::read_to_string(&trace_path).unwrap();
+    let replies = assistant_replies(&trace_pem);
+    let pem_reply = replies.last().unwrap();
+    assert_eq!(
+        pem_reply, "here is the key:\n[redacted]\nafter the key done",
+        "{pem_reply:?}"
+    );
+    {
+        let evs = sse_events.lock().unwrap();
+        let live: String = evs
+            .iter()
+            .filter(|e| {
+                e["run"] == pem_run.as_str() && e["type"] == "message" && e["delta"].is_string()
+            })
+            .filter_map(|e| e["delta"].as_str())
+            .collect();
+        assert!(!live.is_empty(), "expected live deltas for the PEM run");
+        for frag in [
+            "AAAABBBB",
+            "EEEEFFFF",
+            "IIIIJJJJ",
+            "PRIVATE KEY",
+            "BEGIN RSA",
+            "END RSA",
+        ] {
+            assert!(!live.contains(frag), "live stream leaked {frag}: {live:?}");
+            assert!(!trace_pem.contains(frag), "saved trace leaked {frag}");
+        }
+        assert!(live.contains("[redacted]"), "{live:?}");
+    }
 
     sse_task.abort();
     d.stop().await;

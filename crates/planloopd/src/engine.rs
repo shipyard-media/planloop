@@ -3848,8 +3848,7 @@ impl Engine {
         let mut poll = tokio::time::interval(EXEAT_POLL);
         let mut missing = 0u32;
         let mut sanitizer = StreamSanitizer::default();
-        let mut saw_stream_event = false;
-        let mut poll_raw_len = 0usize;
+        let mut recon = RawStreamReconciler::default();
 
         let emit_delta = |delta: &str| {
             if delta.is_empty() {
@@ -3917,21 +3916,7 @@ impl Engine {
                         if !stopping {
                             let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
                             if let Some(raw) = extract_output_chunk(&ev, &sbx) {
-                                if !saw_stream_event && poll_raw_len > 0 {
-                                    // Reconcile if poll.tick() already pulled a prefix before the first SSE chunk.
-                                    if sanitizer.raw().starts_with(raw) {
-                                        saw_stream_event = true;
-                                        continue;
-                                    }
-                                    if let Some(suffix) = raw.strip_prefix(sanitizer.raw()) {
-                                        saw_stream_event = true;
-                                        let delta = sanitizer.push(suffix);
-                                        emit_delta(&delta);
-                                        continue;
-                                    }
-                                }
-                                saw_stream_event = true;
-                                let delta = sanitizer.push(raw);
+                                let delta = recon.sse_chunk(raw, &mut sanitizer);
                                 emit_delta(&delta);
                             }
                         }
@@ -3939,14 +3924,13 @@ impl Engine {
                     None => events_open = false,
                 },
                 _ = poll.tick() => {
-                    if !stopping && !saw_stream_event {
-                        if let Some((tail, _)) = client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
-                            if tail.len() > poll_raw_len && tail.starts_with(sanitizer.raw()) {
-                                let suffix = &tail[poll_raw_len..];
-                                poll_raw_len = tail.len();
-                                let delta = sanitizer.push(suffix);
-                                emit_delta(&delta);
-                            }
+                    // Poll the log on every tick: it is the only source before SSE delivers
+                    // anything, and it takes over again if the SSE stream closes or errors
+                    // mid-run. The reconciler drops whatever SSE already delivered.
+                    if !stopping {
+                        if let Some((tail, truncated)) = client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+                            let delta = recon.log_snapshot(&tail, truncated, &mut sanitizer);
+                            emit_delta(&delta);
                         }
                     }
                     if let Some(at) = stop_sent {
@@ -3986,7 +3970,7 @@ impl Engine {
             }
             if !stopping {
                 if let Some(raw) = extract_output_chunk(&ev, &sbx) {
-                    let delta = sanitizer.push(raw);
+                    let delta = recon.sse_chunk(raw, &mut sanitizer);
                     emit_delta(&delta);
                 }
             }
@@ -4006,20 +3990,22 @@ impl Engine {
             return Err(ModelError::Stream(msg));
         }
 
-        // Only fall back to log_tail / last_line if no SSE/poll output was streamed;
-        // otherwise persist the exact reconciled stream that was delivered live.
-        if sanitizer.is_empty() {
-            let fallback = match client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
-                Some((t, _)) => t,
-                None => session
-                    .as_ref()
-                    .and_then(|s| s.last_line.clone())
-                    .unwrap_or_default(),
-            };
-            if !fallback.is_empty() {
-                let delta = sanitizer.push(&fallback);
+        // Always reconcile the final log against what was already fed, so a tail that only
+        // reached the log (for example after the SSE stream dropped) is still delivered. A
+        // final log that does not line up with the streamed text is ignored.
+        match client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+            Some((t, truncated)) => {
+                let delta = recon.log_snapshot(&t, truncated, &mut sanitizer);
                 emit_delta(&delta);
             }
+            None if recon.is_empty() => {
+                if let Some(last) = session.as_ref().and_then(|s| s.last_line.clone()) {
+                    let delta =
+                        recon.log_snapshot(&exeat::strip_ansi(&last), false, &mut sanitizer);
+                    emit_delta(&delta);
+                }
+            }
+            None => {}
         }
         let tail_delta = sanitizer.finish();
         emit_delta(&tail_delta);
@@ -5443,14 +5429,6 @@ pub(crate) struct StreamSanitizer {
 }
 
 impl StreamSanitizer {
-    pub fn raw(&self) -> &str {
-        &self.raw
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.raw.is_empty()
-    }
-
     pub fn emitted(&self) -> &str {
         &self.emitted
     }
@@ -5464,7 +5442,8 @@ impl StreamSanitizer {
         self.raw.push_str(chunk);
         let ansi_end = Self::ansi_complete_prefix_end(&self.raw);
         let stripped = exeat::strip_ansi(&self.raw[..ansi_end]);
-        let safe_end = Self::safe_secret_boundary(&stripped);
+        let pem_end = Self::pem_complete_prefix_end(&stripped);
+        let safe_end = Self::safe_secret_boundary(&stripped[..pem_end]);
         let redacted_safe = redact_secrets(&stripped[..safe_end]);
         self.advance(&redacted_safe)
     }
@@ -5538,25 +5517,67 @@ impl StreamSanitizer {
     }
 
     fn safe_secret_boundary(stripped: &str) -> usize {
-        if let Some(begin) = stripped.rfind("-----BEGIN") {
-            if !stripped[begin..].contains("-----END") {
-                return begin;
-            }
-        }
         let Some(ws_idx) = stripped.rfind([' ', '\n', '\t']) else {
             return 0;
         };
-        let mut boundary = ws_idx + 1;
+        // Advance past the whole whitespace character: it may be multibyte (U+00A0, U+3000).
+        let ws_len = stripped[ws_idx..].chars().next().map_or(1, char::len_utf8);
+        let mut boundary = ws_idx + ws_len;
         let before_ws = stripped[..ws_idx].trim_end_matches([' ', '\t']);
         if let Some(word_start) = before_ws.rfind(|c: char| c.is_whitespace()) {
-            let word = &before_ws[word_start + 1..];
+            let sep_len = before_ws[word_start..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            let word = &before_ws[word_start + sep_len..];
             if Self::is_secret_introducer(word) {
-                boundary = word_start + 1;
+                boundary = word_start + sep_len;
             }
         } else if !before_ws.is_empty() && Self::is_secret_introducer(before_ws) {
             boundary = 0;
         }
         boundary
+    }
+
+    /// Byte offset up to which no PEM private-key block is still open: the start of the first
+    /// BEGIN line whose END line (through its trailing dashes) has not fully arrived, or of a
+    /// trailing partial BEGIN marker.
+    fn pem_complete_prefix_end(s: &str) -> usize {
+        let mut from = 0;
+        while let Some(rel) = s[from..].find("-----BEGIN") {
+            let b = from + rel;
+            let after = &s[b..];
+            let Some(nl) = after.find('\n') else {
+                return b;
+            };
+            if !(after[..nl].contains("PRIVATE KEY") && after[..nl].trim_end().ends_with("-----")) {
+                from = b + "-----BEGIN".len();
+                continue;
+            }
+            match after.find("-----END") {
+                Some(e) => {
+                    let end_line = &after[e..];
+                    // The END line counts as complete only once its newline arrived, since
+                    // until then more dashes could still be coming.
+                    if let Some(n) = end_line.find('\n') {
+                        let line = &end_line[..n];
+                        if line.contains("PRIVATE KEY") && line.trim_end().ends_with("-----") {
+                            from = b + e + n + 1;
+                            continue;
+                        }
+                    }
+                    return b;
+                }
+                None => return b,
+            }
+        }
+        let marker = "-----BEGIN";
+        for k in (1..marker.len()).rev() {
+            if s.ends_with(&marker[..k]) {
+                return s.len() - k;
+            }
+        }
+        s.len()
     }
 
     fn is_secret_introducer(word: &str) -> bool {
@@ -5588,6 +5609,127 @@ impl StreamSanitizer {
                 | "authorization"
                 | "-----begin"
         )
+    }
+}
+
+/// Reconciles the two sources of a subscription run's output, exeat's SSE output chunks and
+/// log_tail snapshots, into one raw stream for the [StreamSanitizer], so text delivered by
+/// both is fed exactly once and text only one of them saw is still fed.
+///
+/// Comparison happens in ANSI-stripped space, because log_tail is already stripped while SSE
+/// chunks may carry escapes. [fed](Self::fed) is the stripped text handed to the sanitizer so
+/// far, in order. [sse](Self::stripped_sse) is the stripped text of every SSE chunk received.
+/// [sse_fed](Self::sse_fed) is how much of that SSE text has already been accounted for.
+#[derive(Default)]
+pub(crate) struct RawStreamReconciler {
+    sse_raw: String,
+    sse_fed: String,
+    fed: String,
+}
+
+impl RawStreamReconciler {
+    pub fn is_empty(&self) -> bool {
+        self.fed.is_empty()
+    }
+
+    fn strip_prefix_of(raw: &str) -> String {
+        let end = StreamSanitizer::ansi_complete_prefix_end(raw);
+        exeat::strip_ansi(&raw[..end])
+    }
+
+    fn stripped_sse(&self) -> String {
+        Self::strip_prefix_of(&self.sse_raw)
+    }
+
+    fn feed(&mut self, part: &str, sanitizer: &mut StreamSanitizer) -> String {
+        if part.is_empty() {
+            return String::new();
+        }
+        self.fed.push_str(part);
+        sanitizer.push(part)
+    }
+
+    /// An incremental SSE output chunk (also used for chunks drained after the loop).
+    pub fn sse_chunk(&mut self, chunk: &str, sanitizer: &mut StreamSanitizer) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        self.sse_raw.push_str(chunk);
+        let sse = self.stripped_sse();
+        if sse.len() <= self.sse_fed.len() {
+            return String::new();
+        }
+        if let Some(rest) = sse.strip_prefix(self.fed.as_str()) {
+            // SSE has caught up with everything fed (possibly by the log): feed only the raw
+            // bytes beyond the fed prefix, so split escapes and secrets arrive as sent.
+            let rest = rest.to_string();
+            self.sse_fed = sse.clone();
+            if rest.is_empty() {
+                return String::new();
+            }
+            // Feed the stripped suffix, never raw bytes: the sanitizer may already hold an
+            // earlier chunk's incomplete escape, and raw bytes would not line up with it.
+            self.feed(&rest, sanitizer)
+        } else if self.fed.starts_with(sse.as_str()) {
+            // The log already delivered everything SSE has sent so far.
+            self.sse_fed = sse;
+            String::new()
+        } else if let Some(rest) = sse.strip_prefix(self.sse_fed.as_str()) {
+            // SSE and the fed text do not line up (SSE missed earlier output that the log
+            // filled in). Add only what SSE produced beyond what it had already contributed.
+            let rest = rest.to_string();
+            self.sse_fed = sse;
+            if self.fed.ends_with(&rest) {
+                return String::new();
+            }
+            self.feed(&rest, sanitizer)
+        } else {
+            String::new()
+        }
+    }
+
+    /// A log_tail snapshot (already ANSI-stripped). [truncated] means it is only the tail.
+    pub fn log_snapshot(
+        &mut self,
+        tail: &str,
+        truncated: bool,
+        sanitizer: &mut StreamSanitizer,
+    ) -> String {
+        if tail.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        if let Some(rest) = tail.strip_prefix(self.fed.as_str()) {
+            let rest = rest.to_string();
+            out = self.feed(&rest, sanitizer);
+        } else if self.fed.starts_with(tail) || !truncated && self.fed.contains(tail) {
+            // Older or already covered snapshot.
+        } else if truncated {
+            // Tail-capped snapshot: the longest prefix of the tail that is a suffix of fed.
+            let mut k = tail.len();
+            while k > 0 && !(tail.is_char_boundary(k) && self.fed.ends_with(&tail[..k])) {
+                k -= 1;
+            }
+            if k > 0 {
+                let rest = tail[k..].to_string();
+                out = self.feed(&rest, sanitizer);
+            }
+        }
+        // Otherwise the snapshot does not line up with the streamed text: ignore it.
+        self.learn_sse_from_fed();
+        out
+    }
+
+    /// After the log moved fed ahead, remember how much SSE text that covers.
+    fn learn_sse_from_fed(&mut self) {
+        let sse = self.stripped_sse();
+        if self.fed.starts_with(sse.as_str()) {
+            if sse.len() > self.sse_fed.len() {
+                self.sse_fed = sse;
+            }
+        } else if sse.starts_with(self.fed.as_str()) && self.fed.len() > self.sse_fed.len() {
+            self.sse_fed = self.fed.clone();
+        }
     }
 }
 
@@ -5687,5 +5829,172 @@ mod stream_sanitizer_tests {
         assert!(!all.contains("eyJaaaaaaaaaa"), "{all:?}");
         assert!(!all.contains("\x1b"), "{all:?}");
         assert_eq!(all, san.emitted());
+    }
+    #[test]
+    fn multibyte_whitespace_and_unicode_never_panic_or_split_chars() {
+        for chunks in [
+            vec!["hello\u{a0}world "],
+            vec!["hello\u{a0}", "world ", "caf\u{e9}\u{3000}x"],
+            vec!["Bearer\u{a0}", "abc\u{2003}def\u{2028}", "ghi\u{2029}j "],
+            vec!["\u{3000}", "\u{a0}", "\u{2009}end"],
+            vec![
+                "emoji \u{1f344}\u{a0}\u{1f30a} ok ",
+                "\u{65e5}\u{672c}\u{8a9e}\u{3000}text",
+            ],
+        ] {
+            let mut san = StreamSanitizer::default();
+            let mut out = String::new();
+            for c in &chunks {
+                out.push_str(&san.push(c));
+            }
+            out.push_str(&san.finish());
+            let all: String = chunks.concat();
+            assert_eq!(out, all, "plain unicode text streams through unchanged");
+        }
+    }
+
+    #[test]
+    fn pem_private_key_block_never_leaks_live_or_at_finish() {
+        let body = ["AAAABBBBCCCCDDDD", "EEEEFFFFGGGGHHHH", "IIIIJJJJKKKKLLLL"];
+        let chunks = [
+            "here is the key:\n-----BEGIN RSA PRIVATE",
+            " KEY-----\nAAAABBBBCCCCDDDD\nEEEE",
+            "FFFFGGGGHHHH\nIIIIJJJJKKKKLLLL\n-----",
+            "END RSA PRIV",
+            "ATE KEY--",
+            "---\nafter the key ",
+        ];
+        let mut san = StreamSanitizer::default();
+        let mut live = String::new();
+        for c in chunks {
+            let d = san.push(c);
+            for b in body {
+                assert!(!d.contains(b), "key body leaked live: {d:?}");
+            }
+            assert!(!d.contains("AAAABB") && !d.contains("IIIIJJ"), "{d:?}");
+            live.push_str(&d);
+        }
+        let end = san.finish();
+        live.push_str(&end);
+        for b in body {
+            assert!(!live.contains(b), "key body leaked: {live:?}");
+        }
+        assert_eq!(live, "here is the key:\n[redacted]\nafter the key ");
+
+        // Unclosed block: nothing of the body is released, even by finish().
+        let mut san = StreamSanitizer::default();
+        let mut live = String::new();
+        for c in [
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nZZZZYYYYXXXX",
+            "WWWW\nVVVV",
+        ] {
+            live.push_str(&san.push(c));
+        }
+        live.push_str(&san.finish());
+        assert!(
+            !live.contains("ZZZZ") && !live.contains("WWWW") && !live.contains("VVVV"),
+            "{live:?}"
+        );
+        assert_eq!(live, "[redacted]");
+    }
+}
+
+#[cfg(test)]
+mod raw_stream_reconciler_tests {
+    use super::{RawStreamReconciler, StreamSanitizer};
+
+    /// Runs (kind, text, truncated) steps; kind "s" is SSE, "l" is a log snapshot, "d" is a
+    /// post-loop drained SSE chunk. Returns the live output including finish().
+    fn run(steps: &[(&str, &str, bool)]) -> String {
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for (k, t, tr) in steps {
+            let d = match *k {
+                "l" => r.log_snapshot(t, *tr, &mut s),
+                _ => r.sse_chunk(t, &mut s),
+            };
+            out.push_str(&d);
+        }
+        out.push_str(&s.finish());
+        out
+    }
+
+    #[test]
+    fn poll_ahead_of_sse_then_drained_chunks_do_not_duplicate() {
+        let out = run(&[
+            ("l", "one two ", false),
+            ("s", "one ", false),
+            ("s", "two ", false),
+            ("d", "three ", false),
+            ("l", "one two three ", false),
+        ]);
+        assert_eq!(out, "one two three ");
+        let out = run(&[
+            ("l", "one two ", false),
+            ("s", "one ", false),
+            ("d", "two ", false),
+            ("d", "three ", false),
+            ("l", "one two three ", false),
+        ]);
+        assert_eq!(out, "one two three ");
+    }
+
+    #[test]
+    fn sse_then_log_and_log_then_sse_agree() {
+        assert_eq!(
+            run(&[
+                ("s", "one ", false),
+                ("l", "one two ", false),
+                ("s", "two ", false),
+                ("s", "three ", false),
+                ("l", "one two three ", false)
+            ]),
+            "one two three "
+        );
+        assert_eq!(
+            run(&[
+                ("l", "Hello from ", false),
+                ("s", "Hello \u{1b}[32mfrom ", false),
+                ("s", "there ", false)
+            ]),
+            "Hello from there "
+        );
+    }
+
+    #[test]
+    fn dropped_sse_is_completed_from_the_log_without_duplication() {
+        let out = run(&[
+            ("s", "first chunk ", false),
+            ("l", "first chunk second ", false),
+            ("l", "first chunk second third ", false),
+            ("l", "first chunk second third ", false),
+        ]);
+        assert_eq!(out, "first chunk second third ");
+        // Only the final snapshot carries the remainder.
+        let out = run(&[
+            ("s", "first chunk ", false),
+            ("l", "first chunk rest of reply", false),
+        ]);
+        assert_eq!(out, "first chunk rest of reply");
+    }
+
+    #[test]
+    fn tail_capped_snapshots_append_only_the_new_suffix() {
+        let out = run(&[
+            ("s", "aaaa bbbb ", false),
+            ("l", "aa bbbb cccc ", true),
+            ("l", "bbbb cccc dddd ", true),
+        ]);
+        assert_eq!(out, "aaaa bbbb cccc dddd ");
+    }
+
+    #[test]
+    fn unrelated_final_log_does_not_override_streamed_reply() {
+        let out = run(&[
+            ("s", "Hello from x ", false),
+            ("l", "SHOULD_NOT_OVERRIDE_STREAMED_REPLY", false),
+        ]);
+        assert_eq!(out, "Hello from x ");
     }
 }
