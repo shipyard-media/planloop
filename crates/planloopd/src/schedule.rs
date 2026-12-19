@@ -139,11 +139,23 @@ impl Item {
         let start = self.start_dt()?;
         // Set with `in_minutes`: until its exact start has passed, that is the next time
         // (when the start is one of its occurrences).
-        if let Some(t) = self
+        let instant = self
             .instant
             .as_deref()
-            .and_then(|t| t.parse::<Timestamp>().ok())
-        {
+            .and_then(|t| t.parse::<Timestamp>().ok());
+        if let Some(t) = instant {
+            // An hourly repeat set with `in_minutes` counts its hours from the exact start,
+            // so every `interval` hours after it, whichever side of a repeated hour it is.
+            if let Some(r) = self.repeat.as_ref().filter(|r| r.every == Every::Hour) {
+                if t > after {
+                    return Some(t.to_zoned(self.tz()));
+                }
+                let step = i64::from(r.interval.max(1)) * 3600;
+                let gone = after.as_second() - t.as_second();
+                let k = gone / step + 1;
+                let next = Timestamp::from_second(t.as_second() + k * step).ok()?;
+                return Some(next.to_zoned(self.tz()));
+            }
             if t > after && starts_on_an_occurrence(start, self.repeat.as_ref()) {
                 return Some(t.to_zoned(self.tz()));
             }
@@ -1403,5 +1415,61 @@ mod tests {
                 "2026-11-03T01:30:00-08:00",
             ]
         );
+    }
+
+    #[test]
+    fn hourly_repeats_every_few_hours_keep_their_spacing_across_the_fall_back() {
+        // in 120 minutes at 00:30 PDT is 01:30 PST (09:30 UTC), the second 1:30.
+        let now = at("2026-11-01T00:30");
+        for (interval, want) in [
+            (
+                2,
+                [
+                    "2026-11-01T01:30:00-08:00",
+                    "2026-11-01T03:30:00-08:00",
+                    "2026-11-01T05:30:00-08:00",
+                    "2026-11-01T07:30:00-08:00",
+                ],
+            ),
+            (
+                3,
+                [
+                    "2026-11-01T01:30:00-08:00",
+                    "2026-11-01T04:30:00-08:00",
+                    "2026-11-01T07:30:00-08:00",
+                    "2026-11-01T10:30:00-08:00",
+                ],
+            ),
+            (
+                1,
+                [
+                    "2026-11-01T01:30:00-08:00",
+                    "2026-11-01T02:30:00-08:00",
+                    "2026-11-01T03:30:00-08:00",
+                    "2026-11-01T04:30:00-08:00",
+                ],
+            ),
+        ] {
+            let r = parse_request(
+                &json!({"kind": "reminder", "text": "x", "in_minutes": 120,
+                        "repeat": {"every": "hour", "interval": interval}}),
+                &now,
+            )
+            .unwrap();
+            let start = r.start.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+            let instant = rfc3339(&r.instant.unwrap().to_zoned(la()));
+            let mut i = stored(&start, r.repeat.clone(), &instant, Some(&instant));
+            i.next = i.next_after(now.timestamp()).map(|z| rfc3339(&z));
+            let up: Vec<String> = i.upcoming(4).iter().map(rfc3339).collect();
+            assert_eq!(up, want, "interval {interval}");
+            // After the first firing, the next one is a full `interval` hours later.
+            let first: Timestamp = "2026-11-01T09:30:00Z".parse().unwrap();
+            let next = i.next_after(first).unwrap();
+            assert_eq!(rfc3339(&next), want[1], "interval {interval}");
+            assert_eq!(
+                next.timestamp().as_second() - first.as_second(),
+                i64::from(interval) * 3600
+            );
+        }
     }
 }
