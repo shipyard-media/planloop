@@ -122,6 +122,7 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ("ask", &["user.ask"][..]),
         ("notify", &["user.notify", "user.send_file"][..]),
         ("plan", &["plan.update"][..]),
+        ("schedule", &["schedule.*"][..]),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
@@ -177,7 +178,7 @@ pub struct Tools {
     #[serde(default)]
     pub plan_steps: Option<bool>,
     /// Named sets of tools (`server.tool` or `server.*`), added to or replacing the built-in
-    /// sets (files, web, exec, delegate, memory, ask, notify).
+    /// sets (files, web, exec, delegate, memory, ask, notify, plan, schedule).
     #[serde(default)]
     pub toolsets: BTreeMap<String, Vec<String>>,
     /// The sets a run gets when it names none. Empty: every tool.

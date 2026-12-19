@@ -1,0 +1,1475 @@
+//! The clock: reminders and scheduled tasks.
+//!
+//! The agent sets them with `schedule.add` (one time or repeating, in the person's time
+//! zone), lists them with `schedule.list` and cancels them with `schedule.cancel`; the apps
+//! list and cancel them with `GET /v1/schedule` and `DELETE /v1/schedule/{id}`. They are kept
+//! in `<home>/schedule.json` and fired by planloopd itself, so they go off whether or not an
+//! app is open:
+//!
+//! - a **reminder** is written into its conversation (a `reminder` event in a short run of its
+//!   own, no model call) and sent to the apps as a `reminder` event;
+//! - a **task** posts its saved request into its conversation as a new message, in the voice
+//!   of the app that set it, and the agent works on it like any other request.
+//!
+//! The apps also get every upcoming time (`upcoming`), so a phone can put a notification on
+//! its own clock and ring even while it can't reach the Mac. When the Mac was asleep or off at
+//! the time, a reminder goes off as soon as planloopd is back (marked late); a task more than
+//! an hour late is skipped with a note, and a repeating one carries on from its next time.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use jiff::civil::{DateTime, Weekday};
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan, Zoned};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::util::{atomic_write, new_id, now_ts};
+
+pub const SCHEDULE_ADD: &str = "schedule.add";
+pub const SCHEDULE_LIST: &str = "schedule.list";
+pub const SCHEDULE_CANCEL: &str = "schedule.cancel";
+
+/// At most this many reminders and tasks wait at once.
+pub const MAX_ACTIVE: usize = 200;
+/// How many upcoming times the apps get for a repeating one (a phone schedules that many).
+pub const UPCOMING: usize = 8;
+/// A reminder's words, and a task's request.
+pub const MAX_REMINDER: usize = 500;
+pub const MAX_TASK: usize = 4000;
+/// How far out one may be set: about ten years.
+const MAX_MINUTES: i64 = 10 * 366 * 24 * 60;
+/// A task later than this (the Mac was asleep) is skipped instead of run.
+pub const TASK_GRACE_SECS: i64 = 60 * 60;
+/// A task whose conversation is busy waits this long between tries, and gives up after
+/// `TASK_GRACE_SECS`.
+pub const BUSY_RETRY_SECS: i64 = 60;
+/// Finished and cancelled ones stay listed this long, so a card can say what became of them.
+const KEEP_FINISHED_SECS: i64 = 7 * 24 * 60 * 60;
+/// Guards the occurrence scans.
+const SCAN_LIMIT: usize = 20_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Reminder,
+    Task,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Every {
+    Hour,
+    Day,
+    Weekday,
+    Week,
+    Month,
+    Year,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repeat {
+    pub every: Every,
+    #[serde(default = "one")]
+    pub interval: u32,
+    /// For `week`: the days, `mon`…`sun`. Empty: the start's own day.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<String>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    pub id: String,
+    pub conv: String,
+    pub kind: Kind,
+    pub text: String,
+    /// IANA name, such as `America/Los_Angeles`.
+    pub time_zone: String,
+    /// The first time, on the wall clock of `time_zone` (`2026-12-18T13:40:00`).
+    pub start: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<Repeat>,
+    /// When it goes off next (RFC 3339 with offset). None once finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    /// `active`, `done` or `cancelled`.
+    pub state: String,
+    pub created: String,
+    /// When it last changed state (done, cancelled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
+    /// The app that set it (`kip`): a task runs in that app's voice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub fired: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fired: Option<String>,
+    /// A task whose conversation was busy: not before this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_until: Option<String>,
+    /// Set with `in_minutes`: the exact instant it starts (RFC 3339). Its wall-clock `start`
+    /// alone can't tell the two 1:30 AMs apart when daylight saving ends, so the first
+    /// occurrence is this instant, not the earlier of the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instant: Option<String>,
+}
+
+impl Item {
+    pub fn is_active(&self) -> bool {
+        self.state == "active"
+    }
+
+    fn tz(&self) -> TimeZone {
+        zone(&self.time_zone).unwrap_or_else(TimeZone::system)
+    }
+
+    fn start_dt(&self) -> Option<DateTime> {
+        self.start.parse::<DateTime>().ok()
+    }
+
+    /// The first time strictly after `after`, or None when there is none (a one-time one that
+    /// has passed).
+    pub fn next_after(&self, after: Timestamp) -> Option<Zoned> {
+        let start = self.start_dt()?;
+        // Set with `in_minutes`: until its exact start has passed, that is the next time
+        // (when the start is one of its occurrences).
+        let instant = self
+            .instant
+            .as_deref()
+            .and_then(|t| t.parse::<Timestamp>().ok());
+        if let Some(t) = instant {
+            // An hourly repeat set with `in_minutes` counts its hours from the exact start,
+            // so every `interval` hours after it, whichever side of a repeated hour it is.
+            if let Some(r) = self.repeat.as_ref().filter(|r| r.every == Every::Hour) {
+                if t > after {
+                    return Some(t.to_zoned(self.tz()));
+                }
+                let step = i64::from(r.interval.max(1)) * 3600;
+                let gone = after.as_second() - t.as_second();
+                let k = gone / step + 1;
+                let next = Timestamp::from_second(t.as_second() + k * step).ok()?;
+                return Some(next.to_zoned(self.tz()));
+            }
+            if t > after && starts_on_an_occurrence(start, self.repeat.as_ref()) {
+                return Some(t.to_zoned(self.tz()));
+            }
+        }
+        next_after(start, &self.tz(), self.repeat.as_ref(), after)
+    }
+
+    /// Its next few times from `now` on: the next one, and for a repeating one the ones after.
+    pub fn upcoming(&self, n: usize) -> Vec<Zoned> {
+        let mut out = Vec::new();
+        let Some(first) = self
+            .next
+            .as_deref()
+            .and_then(|t| t.parse::<Timestamp>().ok())
+        else {
+            return out;
+        };
+        let tz = self.tz();
+        out.push(first.to_zoned(tz.clone()));
+        if self.repeat.is_some() {
+            let mut t = first;
+            while out.len() < n {
+                match self.next_after(t) {
+                    Some(z) => {
+                        t = z.timestamp();
+                        out.push(z);
+                    }
+                    None => break,
+                }
+            }
+        }
+        out
+    }
+
+    /// What the apps get: the item, with its times in plain words and as timestamps.
+    pub fn view(&self) -> Value {
+        let now = Zoned::now().with_time_zone(self.tz());
+        let upcoming: Vec<String> = self.upcoming(UPCOMING).iter().map(rfc3339).collect();
+        let next = self
+            .next
+            .as_deref()
+            .and_then(|t| t.parse::<Timestamp>().ok())
+            .map(|t| t.to_zoned(self.tz()));
+        let mut v = json!({
+            "id": self.id,
+            "conv": self.conv,
+            "kind": self.kind,
+            "text": self.text,
+            "state": self.state,
+            "time_zone": self.time_zone,
+            "created": self.created,
+            "upcoming": upcoming,
+        });
+        if let Some(n) = &next {
+            v["next"] = json!(rfc3339(n));
+            v["when"] = json!(capitalized(&when_words(n, &now)));
+        }
+        if let Some(r) = &self.repeat {
+            if let Some(start) = self.start_dt() {
+                v["repeat"] = json!(r);
+                v["repeats"] = json!(capitalized(&repeat_words(r, start)));
+            }
+        }
+        if let Some(e) = &self.ended {
+            v["ended"] = json!(e);
+        }
+        if let Some(l) = &self.last_fired {
+            v["last_fired"] = json!(l);
+        }
+        v
+    }
+
+    /// One line for the agent: kind, words, when, and its id.
+    pub fn line(&self) -> String {
+        let now = Zoned::now().with_time_zone(self.tz());
+        let when = match (&self.repeat, self.start_dt()) {
+            (Some(r), Some(start)) => {
+                let next = self
+                    .next
+                    .as_deref()
+                    .and_then(|t| t.parse::<Timestamp>().ok())
+                    .map(|t| when_words(&t.to_zoned(self.tz()), &now))
+                    .unwrap_or_default();
+                format!("{}; next {next}", repeat_words(r, start))
+            }
+            _ => self
+                .next
+                .as_deref()
+                .and_then(|t| t.parse::<Timestamp>().ok())
+                .map(|t| when_words(&t.to_zoned(self.tz()), &now))
+                .unwrap_or_else(|| "finished".into()),
+        };
+        let kind = match self.kind {
+            Kind::Reminder => "reminder",
+            Kind::Task => "task",
+        };
+        format!("- {kind} \"{}\": {when} (id {})", self.text, self.id)
+    }
+}
+
+pub fn zone(name: &str) -> Option<TimeZone> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return None;
+    }
+    TimeZone::get(name).ok()
+}
+
+/// The Mac's own time zone, by IANA name when it has one.
+pub fn system_zone_name() -> String {
+    TimeZone::system()
+        .iana_name()
+        .map(str::to_string)
+        .unwrap_or_else(|| "UTC".into())
+}
+
+fn rfc3339(z: &Zoned) -> String {
+    z.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+fn weekday_of(s: &str) -> Option<Weekday> {
+    match s.trim().to_ascii_lowercase().get(..3)? {
+        "mon" => Some(Weekday::Monday),
+        "tue" => Some(Weekday::Tuesday),
+        "wed" => Some(Weekday::Wednesday),
+        "thu" => Some(Weekday::Thursday),
+        "fri" => Some(Weekday::Friday),
+        "sat" => Some(Weekday::Saturday),
+        "sun" => Some(Weekday::Sunday),
+        _ => None,
+    }
+}
+
+fn weekday_name(d: Weekday) -> &'static str {
+    match d {
+        Weekday::Monday => "Monday",
+        Weekday::Tuesday => "Tuesday",
+        Weekday::Wednesday => "Wednesday",
+        Weekday::Thursday => "Thursday",
+        Weekday::Friday => "Friday",
+        Weekday::Saturday => "Saturday",
+        Weekday::Sunday => "Sunday",
+    }
+}
+
+fn clock(z: &Zoned) -> String {
+    z.strftime("%-I:%M %p").to_string()
+}
+
+fn clock_dt(d: DateTime) -> String {
+    d.strftime("%-I:%M %p").to_string()
+}
+
+fn ordinal(n: i8) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (1, 11) | (2, 12) | (3, 13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// "today at 1:40 PM", "tomorrow at 9:00 AM", "Monday at 9:00 AM", "December 30 at 9:00 AM".
+pub fn when_words(z: &Zoned, now: &Zoned) -> String {
+    let days = (z.date() - now.date()).get_days();
+    let at = clock(z);
+    match days {
+        0 => format!("today at {at}"),
+        1 => format!("tomorrow at {at}"),
+        2..=6 => format!("{} at {at}", weekday_name(z.weekday())),
+        _ if z.year() == now.year() => format!("{} at {at}", z.strftime("%B %-d")),
+        _ => format!("{} at {at}", z.strftime("%B %-d, %Y")),
+    }
+}
+
+/// "every day at 9:00 AM", "every weekday at 8:30 AM", "every Monday and Thursday at 6:00 PM",
+/// "every 2 hours", "every month on the 5th at 9:00 AM".
+pub fn repeat_words(r: &Repeat, start: DateTime) -> String {
+    let n = r.interval.max(1);
+    let at = clock_dt(start);
+    let every = |one: &str, many: &str| {
+        if n == 1 {
+            format!("every {one}")
+        } else {
+            format!("every {n} {many}")
+        }
+    };
+    match r.every {
+        Every::Hour => every("hour", "hours"),
+        Every::Day => format!("{} at {at}", every("day", "days")),
+        Every::Weekday => format!("every weekday at {at}"),
+        Every::Week => {
+            let days = week_days(r, start);
+            let names: Vec<&str> = days.iter().map(|d| weekday_name(*d)).collect();
+            let list = match names.len() {
+                0 | 1 => names.first().copied().unwrap_or("").to_string(),
+                _ => format!(
+                    "{} and {}",
+                    names[..names.len() - 1].join(", "),
+                    names[names.len() - 1]
+                ),
+            };
+            if n == 1 {
+                format!("every {list} at {at}")
+            } else {
+                format!("every {n} weeks on {list} at {at}")
+            }
+        }
+        Every::Month => format!(
+            "{} on the {} at {at}",
+            every("month", "months"),
+            ordinal(start.day())
+        ),
+        Every::Year => format!(
+            "{} on {} at {at}",
+            every("year", "years"),
+            start.strftime("%B %-d")
+        ),
+    }
+}
+
+fn week_days(r: &Repeat, start: DateTime) -> Vec<Weekday> {
+    let mut days: Vec<Weekday> = r.days.iter().filter_map(|d| weekday_of(d)).collect();
+    if days.is_empty() {
+        days.push(start.weekday());
+    }
+    days.sort_by_key(|d| d.to_monday_one_offset());
+    days.dedup();
+    days
+}
+
+/// The wall-clock time `dt` in `tz`. A time that doesn't exist (a spring-forward gap) moves
+/// later; a time that happens twice is the first.
+fn at_zone(dt: DateTime, tz: &TimeZone) -> Option<Zoned> {
+    dt.to_zoned(tz.clone()).ok()
+}
+
+/// The first occurrence strictly after `after`.
+pub fn next_after(
+    start: DateTime,
+    tz: &TimeZone,
+    repeat: Option<&Repeat>,
+    after: Timestamp,
+) -> Option<Zoned> {
+    let first = at_zone(start, tz)?;
+    let Some(r) = repeat else {
+        return (first.timestamp() > after).then_some(first);
+    };
+    let n = i64::from(r.interval.max(1));
+    match r.every {
+        Every::Hour => {
+            if first.timestamp() > after {
+                return Some(first);
+            }
+            let step = n * 3600;
+            let gone = after.as_second() - first.timestamp().as_second();
+            let k = gone / step + 1;
+            let t = Timestamp::from_second(first.timestamp().as_second() + k * step).ok()?;
+            Some(t.to_zoned(tz.clone()))
+        }
+        Every::Day | Every::Month | Every::Year => {
+            // Estimate how many periods have gone by, then step from a little before. The
+            // estimate must never land past the answer, so months and years are counted on
+            // the calendar: dividing elapsed days by 28 runs ahead of real months.
+            let after_date = after.to_zoned(tz.clone()).date();
+            let first_k = match r.every {
+                Every::Month => {
+                    let months = (i64::from(after_date.year()) - i64::from(start.year())) * 12
+                        + i64::from(after_date.month())
+                        - i64::from(start.month());
+                    months.max(0) / n - 1
+                }
+                Every::Year => {
+                    let years = i64::from(after_date.year()) - i64::from(start.year());
+                    years.max(0) / n - 1
+                }
+                _ => {
+                    let gone_days = (after.as_second() - first.timestamp().as_second()) / 86_400;
+                    gone_days / n - 2
+                }
+            }
+            .max(0);
+            for k in (first_k..).take(SCAN_LIMIT) {
+                let dt = match r.every {
+                    Every::Day => start.checked_add((k * n).days()).ok()?,
+                    Every::Month => start.checked_add((k * n).months()).ok()?,
+                    _ => start.checked_add((k * n).years()).ok()?,
+                };
+                let z = at_zone(dt, tz)?;
+                if z.timestamp() > after {
+                    return Some(z);
+                }
+            }
+            None
+        }
+        Every::Weekday | Every::Week => {
+            let days = match r.every {
+                Every::Weekday => vec![
+                    Weekday::Monday,
+                    Weekday::Tuesday,
+                    Weekday::Wednesday,
+                    Weekday::Thursday,
+                    Weekday::Friday,
+                ],
+                _ => week_days(r, start),
+            };
+            let interval = if r.every == Every::Week { n } else { 1 };
+            // The Monday of the start's week: weeks are counted from it.
+            let week0 = start
+                .date()
+                .checked_sub(i64::from(start.weekday().to_monday_zero_offset()).days())
+                .ok()?;
+            // Begin at the later of the start and a little before `after`.
+            let after_day = after.to_zoned(tz.clone()).date();
+            let mut d = if after_day > start.date() {
+                after_day.checked_sub(1.day()).ok()?
+            } else {
+                start.date()
+            };
+            for _ in 0..SCAN_LIMIT {
+                let weeks = (d - week0).get_days() / 7;
+                if days.contains(&d.weekday()) && i64::from(weeks) % interval == 0 {
+                    let dt = d.to_datetime(start.time());
+                    if dt >= start {
+                        let z = at_zone(dt, tz)?;
+                        if z.timestamp() > after {
+                            return Some(z);
+                        }
+                    }
+                }
+                d = d.checked_add(1.day()).ok()?;
+            }
+            None
+        }
+    }
+}
+
+/// Whether `start` itself is one of the repeat's occurrences. Weekly repeats can start on a
+/// day that isn't one of their days; the others always start on their first occurrence.
+fn starts_on_an_occurrence(start: DateTime, repeat: Option<&Repeat>) -> bool {
+    let Some(r) = repeat else {
+        return true;
+    };
+    match r.every {
+        Every::Weekday => !matches!(start.weekday(), Weekday::Saturday | Weekday::Sunday),
+        Every::Week => week_days(r, start).contains(&start.weekday()),
+        _ => true,
+    }
+}
+
+/// What `schedule.add` was asked for, checked. `now` is the person's own time.
+pub struct Request {
+    pub kind: Kind,
+    pub text: String,
+    pub start: DateTime,
+    pub repeat: Option<Repeat>,
+    /// With `in_minutes`: the exact instant of `start`, which a repeated wall-clock hour
+    /// (the end of daylight saving) can't name on its own.
+    pub instant: Option<Timestamp>,
+}
+
+/// Reads `schedule.add`'s arguments. Errors are written for the model.
+pub fn parse_request(args: &Value, now: &Zoned) -> Result<Request, String> {
+    let kind = match args["kind"].as_str().map(str::trim) {
+        Some("reminder") => Kind::Reminder,
+        Some("task") => Kind::Task,
+        _ => return Err("`kind` must be \"reminder\" or \"task\".".into()),
+    };
+    let text = args["text"]
+        .as_str()
+        .map(|t| t.trim().to_string())
+        .unwrap_or_default();
+    if text.is_empty() {
+        return Err("`text` is empty: say what to remind them of, or what to do.".into());
+    }
+    let max = match kind {
+        Kind::Reminder => MAX_REMINDER,
+        Kind::Task => MAX_TASK,
+    };
+    if text.chars().count() > max {
+        return Err(format!("`text` is too long (at most {max} characters)."));
+    }
+    let repeat = match &args["repeat"] {
+        Value::Null => None,
+        v => {
+            let r: Repeat = serde_json::from_value(v.clone()).map_err(|_| {
+                "`repeat` must be {\"every\": \"hour\"|\"day\"|\"weekday\"|\"week\"|\"month\"|\"year\", \"interval\"?: number, \"days\"?: [\"mon\", …]}.".to_string()
+            })?;
+            if r.interval == 0 || r.interval > 1000 {
+                return Err("`repeat.interval` must be between 1 and 1000.".into());
+            }
+            for d in &r.days {
+                if weekday_of(d).is_none() {
+                    return Err(format!(
+                        "`repeat.days` has \"{d}\"; use mon, tue, wed, thu, fri, sat or sun."
+                    ));
+                }
+            }
+            if !r.days.is_empty() && r.every != Every::Week {
+                return Err("`repeat.days` goes with \"every\": \"week\".".into());
+            }
+            Some(r)
+        }
+    };
+    let in_minutes = match &args["in_minutes"] {
+        Value::Null => None,
+        v => Some(
+            v.as_f64()
+                .filter(|m| *m > 0.0 && *m <= MAX_MINUTES as f64)
+                .ok_or("`in_minutes` must be a number of minutes greater than 0.")?,
+        ),
+    };
+    let at = args["at"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let mut instant = None;
+    let start = match (in_minutes, at) {
+        (Some(_), Some(_)) => return Err("Give `in_minutes` or `at`, not both.".into()),
+        (None, None) => return Err("Say when: `in_minutes` or `at`.".into()),
+        (Some(m), None) => {
+            let secs = (m * 60.0).round() as i64;
+            let t = Timestamp::from_second(now.timestamp().as_second() + secs)
+                .map_err(|_| "That is too far away.")?;
+            // To the second, so "in 10 minutes" is ten minutes from now. Keep the instant:
+            // the wall clock repeats an hour when daylight saving ends.
+            instant = Some(t);
+            t.to_zoned(now.time_zone().clone()).datetime()
+        }
+        (None, Some(s)) => parse_at(s, now)?,
+    };
+    // A one-time one must still be ahead; a repeating one starts from its next time.
+    let tz = now.time_zone().clone();
+    if repeat.is_none() {
+        let t = match instant {
+            Some(t) => t,
+            None => at_zone(start, &tz)
+                .ok_or("That time doesn't exist in this time zone.")?
+                .timestamp(),
+        };
+        if t <= now.timestamp() {
+            return Err(format!(
+                "That time has already passed: it is {} now. Pick a time ahead.",
+                when_words(now, now)
+            ));
+        }
+        let max = Timestamp::from_second(now.timestamp().as_second() + MAX_MINUTES * 60)
+            .unwrap_or(Timestamp::MAX);
+        if t > max {
+            return Err("That is too far away.".into());
+        }
+    }
+    Ok(Request {
+        kind,
+        text,
+        start,
+        repeat,
+        instant,
+    })
+}
+
+/// `2026-12-18T13:40`, `2026-12-18 13:40`, with or without seconds; or a bare `13:40`, which
+/// is the next time the clock shows it (today, or tomorrow when it has passed).
+fn parse_at(s: &str, now: &Zoned) -> Result<DateTime, String> {
+    let s = s.replace(' ', "T");
+    if let Ok(dt) = s.parse::<DateTime>() {
+        return Ok(dt);
+    }
+    // An offset or `Z` on the end: take the instant, then the person's wall clock.
+    if let Ok(t) = s.parse::<Timestamp>() {
+        return Ok(t.to_zoned(now.time_zone().clone()).datetime());
+    }
+    if let Ok(t) = s.parse::<jiff::civil::Time>() {
+        let today = now.date().to_datetime(t);
+        let tz = now.time_zone();
+        let ahead = at_zone(today, tz).is_some_and(|z| z.timestamp() > now.timestamp());
+        return if ahead {
+            Ok(today)
+        } else {
+            today
+                .checked_add(1.day())
+                .map_err(|_| "That time is out of range.".to_string())
+        };
+    }
+    Err(format!(
+        "`at` must be a local date and time like 2026-12-18T09:00 (or a time like 09:00); got \"{s}\"."
+    ))
+}
+
+/// The reminders and tasks, kept in `schedule.json`.
+pub struct Schedule {
+    path: PathBuf,
+    items: Mutex<Vec<Item>>,
+    /// Woken when something is added or cancelled, so the clock looks again.
+    pub wake: tokio::sync::Notify,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Schedule {
+    pub fn open(path: PathBuf) -> Self {
+        let items = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Vec<Item>>(&bytes) {
+                Ok(items) => items,
+                Err(e) => {
+                    eprintln!(
+                        "planloopd: {} is unreadable ({e}); keeping a copy and starting empty",
+                        path.display()
+                    );
+                    let _ = std::fs::copy(&path, path.with_extension("json.bad"));
+                    Vec::new()
+                }
+            },
+            Err(_) => Vec::new(),
+        };
+        Self {
+            path,
+            items: Mutex::new(items),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn save(&self, items: &mut Vec<Item>) {
+        // Finished ones go after a week.
+        let now = Timestamp::now().as_second();
+        items.retain(|i| {
+            i.is_active()
+                || i.ended
+                    .as_deref()
+                    .and_then(|e| e.parse::<Timestamp>().ok())
+                    .is_none_or(|e| now - e.as_second() < KEEP_FINISHED_SECS)
+        });
+        match serde_json::to_vec_pretty(items) {
+            Ok(bytes) => {
+                if let Err(e) = atomic_write(&self.path, &bytes) {
+                    eprintln!("planloopd: {}: {e}", self.path.display());
+                }
+            }
+            Err(e) => eprintln!("planloopd: schedule: {e}"),
+        }
+    }
+
+    /// Sets one up. `tz` is the person's time zone (an IANA name).
+    pub fn add(
+        &self,
+        conv: &str,
+        req: Request,
+        tz: &str,
+        client: Option<&str>,
+    ) -> Result<Item, String> {
+        zone(tz).ok_or_else(|| format!("unknown time zone {tz}"))?;
+        let mut item = Item {
+            id: new_id("sch_"),
+            conv: conv.to_string(),
+            kind: req.kind,
+            text: req.text,
+            time_zone: tz.to_string(),
+            start: req.start.strftime("%Y-%m-%dT%H:%M:%S").to_string(),
+            repeat: req.repeat,
+            next: None,
+            state: "active".into(),
+            created: now_ts(),
+            ended: None,
+            client: client.map(str::to_string),
+            fired: 0,
+            last_fired: None,
+            hold_until: None,
+            instant: req
+                .instant
+                .map(|t| rfc3339(&t.to_zoned(zone(tz).unwrap_or_else(TimeZone::system)))),
+        };
+        let next = item
+            .next_after(Timestamp::now())
+            .ok_or("That time has already passed.")?;
+        item.next = Some(rfc3339(&next));
+        let mut items = lock(&self.items);
+        if items.iter().filter(|i| i.is_active()).count() >= MAX_ACTIVE {
+            return Err(format!(
+                "There are already {MAX_ACTIVE} reminders and tasks waiting. Cancel some first."
+            ));
+        }
+        items.push(item.clone());
+        self.save(&mut items);
+        drop(items);
+        self.wake.notify_one();
+        Ok(item)
+    }
+
+    pub fn get(&self, id: &str) -> Option<Item> {
+        lock(&self.items).iter().find(|i| i.id == id).cloned()
+    }
+
+    /// Cancels one that is still waiting. None: no such one, or it had already finished.
+    pub fn cancel(&self, id: &str) -> Option<Item> {
+        let mut items = lock(&self.items);
+        let i = items.iter_mut().find(|i| i.id == id && i.is_active())?;
+        i.state = "cancelled".into();
+        i.next = None;
+        i.ended = Some(now_ts());
+        let out = i.clone();
+        self.save(&mut items);
+        drop(items);
+        self.wake.notify_one();
+        Some(out)
+    }
+
+    /// Cancels every one in a conversation that is going away.
+    pub fn cancel_conv(&self, conv: &str) -> Vec<Item> {
+        let mut items = lock(&self.items);
+        let mut out = Vec::new();
+        for i in items.iter_mut().filter(|i| i.conv == conv && i.is_active()) {
+            i.state = "cancelled".into();
+            i.next = None;
+            i.ended = Some(now_ts());
+            out.push(i.clone());
+        }
+        if !out.is_empty() {
+            self.save(&mut items);
+        }
+        out
+    }
+
+    /// Waiting ones (and, with `finished`, those that ended this week), soonest first.
+    pub fn list(&self, conv: Option<&str>, finished: bool) -> Vec<Item> {
+        let mut out: Vec<Item> = lock(&self.items)
+            .iter()
+            .filter(|i| conv.is_none_or(|c| i.conv == c))
+            .filter(|i| finished || i.is_active())
+            .cloned()
+            .collect();
+        out.sort_by_key(|i| {
+            (
+                !i.is_active(),
+                i.next
+                    .as_deref()
+                    .and_then(|t| t.parse::<Timestamp>().ok())
+                    .unwrap_or(Timestamp::MAX),
+            )
+        });
+        out
+    }
+
+    /// The soonest time anything is due (or may be tried again).
+    pub fn next_due(&self) -> Option<Timestamp> {
+        lock(&self.items)
+            .iter()
+            .filter(|i| i.is_active())
+            .filter_map(|i| {
+                let next = i.next.as_deref()?.parse::<Timestamp>().ok()?;
+                let hold = i
+                    .hold_until
+                    .as_deref()
+                    .and_then(|h| h.parse::<Timestamp>().ok());
+                Some(hold.map_or(next, |h| h.max(next)))
+            })
+            .min()
+    }
+
+    /// The ones due at `now`, not held back.
+    pub fn due(&self, now: Timestamp) -> Vec<Item> {
+        lock(&self.items)
+            .iter()
+            .filter(|i| i.is_active())
+            .filter(|i| {
+                i.next
+                    .as_deref()
+                    .and_then(|t| t.parse::<Timestamp>().ok())
+                    .is_some_and(|t| t <= now)
+            })
+            .filter(|i| {
+                i.hold_until
+                    .as_deref()
+                    .and_then(|h| h.parse::<Timestamp>().ok())
+                    .is_none_or(|h| h <= now)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// It went off (or was skipped): on to its next time after `now`, or finished.
+    pub fn advance(&self, id: &str, now: Timestamp, fired: bool) -> Option<Item> {
+        let mut items = lock(&self.items);
+        let i = items.iter_mut().find(|i| i.id == id && i.is_active())?;
+        if fired {
+            i.fired += 1;
+            i.last_fired = Some(now_ts());
+        }
+        i.hold_until = None;
+        match i.next_after(now) {
+            Some(n) if i.repeat.is_some() => i.next = Some(rfc3339(&n)),
+            _ => {
+                i.next = None;
+                i.state = "done".into();
+                i.ended = Some(now_ts());
+            }
+        }
+        let out = i.clone();
+        self.save(&mut items);
+        Some(out)
+    }
+
+    /// A task's conversation is busy: try again a little later.
+    pub fn hold(&self, id: &str, until: Timestamp) {
+        let mut items = lock(&self.items);
+        if let Some(i) = items.iter_mut().find(|i| i.id == id && i.is_active()) {
+            i.hold_until = Some(until.to_string());
+            self.save(&mut items);
+        }
+    }
+}
+
+/// How late an item is at `now`, in seconds (0 when on time).
+pub fn lateness(item: &Item, now: Timestamp) -> i64 {
+    item.next
+        .as_deref()
+        .and_then(|t| t.parse::<Timestamp>().ok())
+        .map_or(0, |t| (now.as_second() - t.as_second()).max(0))
+}
+
+/// The tools the agent gets.
+pub fn add_spec() -> Value {
+    json!({"type": "function", "function": {
+        "name": crate::tools::function_name(SCHEDULE_ADD),
+        "description": "Set a reminder or schedule a task for later, once or repeating. A reminder goes off at the time with its words, as a notification on the user's iPhone and Mac and a message in this conversation. A task runs later as a new request in this conversation: write `text` as the request you will get then, with everything needed to do it (\"Check the weather in Huntington Beach and tell me if I need a jacket\"). Times are the user's own local time. Use it whenever the user asks to be reminded, or to have something done later or on a schedule. The result says when it will go off; tell the user that in one short sentence.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["reminder", "task"], "description": "reminder: just remind them. task: do something then."},
+                "text": {"type": "string", "description": "For a reminder, what to remind them of, short (\"Take the laundry out\"). For a task, the request to carry out then."},
+                "in_minutes": {"type": "number", "description": "How many minutes from now. Use this for \"in 10 minutes\" or \"in 2 hours\" (120)."},
+                "at": {"type": "string", "description": "Or a local date and time, like 2026-12-19T09:00, or just a time like 17:30 for the next time the clock shows it. For a repeating one, the first time (the time of day it repeats at)."},
+                "repeat": {
+                    "type": "object",
+                    "description": "Leave out for a one-time one.",
+                    "properties": {
+                        "every": {"type": "string", "enum": ["hour", "day", "weekday", "week", "month", "year"]},
+                        "interval": {"type": "integer", "minimum": 1, "description": "Every this many (2 with week: every other week). Default 1."},
+                        "days": {"type": "array", "items": {"type": "string", "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]}, "description": "With week: which days."}
+                    },
+                    "required": ["every"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["kind", "text"],
+            "additionalProperties": false
+        }
+    }})
+}
+
+pub fn list_spec() -> Value {
+    json!({"type": "function", "function": {
+        "name": crate::tools::function_name(SCHEDULE_LIST),
+        "description": "List the user's reminders and scheduled tasks that haven't gone off yet, in every conversation, with when each goes off next.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+    }})
+}
+
+pub fn cancel_spec() -> Value {
+    json!({"type": "function", "function": {
+        "name": crate::tools::function_name(SCHEDULE_CANCEL),
+        "description": "Cancel a reminder or scheduled task, by the id schedule__list or schedule__add gave. Use it when the user asks to cancel, stop or delete one. To change one, cancel it and set it again.",
+        "parameters": {
+            "type": "object",
+            "properties": {"id": {"type": "string", "description": "Its id, such as sch_01J…"}},
+            "required": ["id"],
+            "additionalProperties": false
+        }
+    }})
+}
+
+/// What the agent is told about reminders, once, beside the tools.
+pub const NOTES: &str = "You can set reminders and schedule tasks for later with schedule__add, list them with schedule__list and cancel them with schedule__cancel. Never tell the user you can't remind them or do things later. Reminders and tasks go off from the user's Mac even when the app is closed. The user sees each one as a card in the conversation with a Cancel button, so you don't need to repeat its details.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn la() -> TimeZone {
+        TimeZone::get("America/Los_Angeles").unwrap()
+    }
+
+    fn at(s: &str) -> Zoned {
+        s.parse::<DateTime>().unwrap().to_zoned(la()).unwrap()
+    }
+
+    fn dt(s: &str) -> DateTime {
+        s.parse().unwrap()
+    }
+
+    fn rep(every: Every, interval: u32, days: &[&str]) -> Repeat {
+        Repeat {
+            every,
+            interval,
+            days: days.iter().map(|d| d.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn in_ten_minutes_is_ten_minutes_from_now() {
+        let now = at("2026-12-18T13:30:15");
+        let r = parse_request(
+            &json!({"kind": "reminder", "text": "Call Mom", "in_minutes": 10}),
+            &now,
+        )
+        .unwrap();
+        assert_eq!(r.start, dt("2026-12-18T13:40:15"));
+        assert_eq!(r.kind, Kind::Reminder);
+        assert!(r.repeat.is_none());
+    }
+
+    #[test]
+    fn a_bare_time_is_the_next_time_the_clock_shows_it() {
+        let now = at("2026-12-18T13:30");
+        let later = parse_request(
+            &json!({"kind": "reminder", "text": "x", "at": "17:30"}),
+            &now,
+        )
+        .unwrap();
+        assert_eq!(later.start, dt("2026-12-18T17:30"));
+        let morning = parse_request(
+            &json!({"kind": "reminder", "text": "x", "at": "09:00"}),
+            &now,
+        )
+        .unwrap();
+        assert_eq!(morning.start, dt("2026-12-19T09:00"));
+    }
+
+    #[test]
+    fn a_past_one_time_is_refused_and_says_the_time_now() {
+        let now = at("2026-12-18T13:30");
+        let e = parse_request(
+            &json!({"kind": "reminder", "text": "x", "at": "2026-12-18T09:00"}),
+            &now,
+        )
+        .err()
+        .unwrap();
+        assert!(e.contains("already passed") && e.contains("1:30 PM"), "{e}");
+    }
+
+    #[test]
+    fn bad_arguments_get_plain_errors() {
+        let now = at("2026-12-18T13:30");
+        let p = |v: Value| parse_request(&v, &now).err().unwrap();
+        assert!(p(json!({"kind": "alarm", "text": "x", "in_minutes": 1})).contains("kind"));
+        assert!(p(json!({"kind": "task", "text": " ", "in_minutes": 1})).contains("empty"));
+        assert!(p(json!({"kind": "task", "text": "x"})).contains("Say when"));
+        assert!(
+            p(json!({"kind": "task", "text": "x", "in_minutes": 1, "at": "10:00"}))
+                .contains("not both")
+        );
+        assert!(
+            p(json!({"kind": "task", "text": "x", "in_minutes": -3})).contains("greater than 0")
+        );
+        assert!(p(json!({"kind": "task", "text": "x", "at": "tomorrow"})).contains("local date"));
+        assert!(p(
+            json!({"kind": "task", "text": "x", "at": "09:00", "repeat": {"every": "fortnight"}})
+        )
+        .contains("repeat"));
+        assert!(p(json!({"kind": "task", "text": "x", "at": "09:00", "repeat": {"every": "day", "days": ["mon"]}})).contains("days"));
+    }
+
+    #[test]
+    fn daily_keeps_the_wall_clock_across_daylight_saving() {
+        // March 8, 2026 is the spring-forward day in Los Angeles.
+        let r = rep(Every::Day, 1, &[]);
+        let n = next_after(
+            dt("2026-03-07T09:00"),
+            &la(),
+            Some(&r),
+            at("2026-03-07T10:00").timestamp(),
+        )
+        .unwrap();
+        assert_eq!(n.datetime(), dt("2026-03-08T09:00"));
+        assert_eq!(n.offset().seconds(), -7 * 3600);
+        let n2 = next_after(dt("2026-03-07T09:00"), &la(), Some(&r), n.timestamp()).unwrap();
+        assert_eq!(n2.datetime(), dt("2026-03-09T09:00"));
+    }
+
+    #[test]
+    fn weekdays_skip_the_weekend() {
+        let r = rep(Every::Weekday, 1, &[]);
+        // Friday Dec 18, 2026, after 9: next is Monday the 21st.
+        let n = next_after(
+            dt("2026-12-18T09:00"),
+            &la(),
+            Some(&r),
+            at("2026-12-18T09:30").timestamp(),
+        )
+        .unwrap();
+        assert_eq!(n.datetime(), dt("2026-12-21T09:00"));
+    }
+
+    #[test]
+    fn weekly_on_chosen_days_and_every_other_week() {
+        let r = rep(Every::Week, 1, &["tue", "thu"]);
+        // Start Friday the 18th: first is Tuesday the 22nd, then Thursday the 24th.
+        let s = dt("2026-12-18T18:00");
+        let a = next_after(s, &la(), Some(&r), at("2026-12-18T12:00").timestamp()).unwrap();
+        assert_eq!(a.datetime(), dt("2026-12-22T18:00"));
+        let b = next_after(s, &la(), Some(&r), a.timestamp()).unwrap();
+        assert_eq!(b.datetime(), dt("2026-12-24T18:00"));
+
+        let other = rep(Every::Week, 2, &[]);
+        let a = next_after(s, &la(), Some(&other), at("2026-12-18T19:00").timestamp()).unwrap();
+        assert_eq!(a.datetime(), dt("2027-01-01T18:00"));
+    }
+
+    #[test]
+    fn hourly_and_monthly() {
+        let h = rep(Every::Hour, 2, &[]);
+        let n = next_after(
+            dt("2026-12-18T08:00"),
+            &la(),
+            Some(&h),
+            at("2026-12-18T13:30").timestamp(),
+        )
+        .unwrap();
+        assert_eq!(n.datetime(), dt("2026-12-18T14:00"));
+        let m = rep(Every::Month, 1, &[]);
+        let n = next_after(
+            dt("2026-01-31T09:00"),
+            &la(),
+            Some(&m),
+            at("2026-02-01T00:00").timestamp(),
+        )
+        .unwrap();
+        assert_eq!(
+            n.datetime(),
+            dt("2026-02-28T09:00"),
+            "clamped to the month's last day"
+        );
+        let n = next_after(dt("2026-01-31T09:00"), &la(), Some(&m), n.timestamp()).unwrap();
+        assert_eq!(
+            n.datetime(),
+            dt("2026-03-31T09:00"),
+            "counted from the start, so no drift"
+        );
+    }
+
+    #[test]
+    fn words_for_people() {
+        let now = at("2026-12-18T13:30");
+        assert_eq!(
+            when_words(&at("2026-12-18T13:40"), &now),
+            "today at 1:40 PM"
+        );
+        assert_eq!(
+            when_words(&at("2026-12-19T09:00"), &now),
+            "tomorrow at 9:00 AM"
+        );
+        assert_eq!(
+            when_words(&at("2026-12-22T09:00"), &now),
+            "Tuesday at 9:00 AM"
+        );
+        assert_eq!(
+            when_words(&at("2026-12-30T09:00"), &now),
+            "December 30 at 9:00 AM"
+        );
+        assert_eq!(
+            when_words(&at("2027-01-05T09:00"), &now),
+            "January 5, 2027 at 9:00 AM"
+        );
+        let s = dt("2026-12-18T09:00");
+        assert_eq!(
+            repeat_words(&rep(Every::Day, 1, &[]), s),
+            "every day at 9:00 AM"
+        );
+        assert_eq!(
+            repeat_words(&rep(Every::Weekday, 1, &[]), s),
+            "every weekday at 9:00 AM"
+        );
+        assert_eq!(
+            repeat_words(&rep(Every::Week, 1, &["thu", "mon"]), s),
+            "every Monday and Thursday at 9:00 AM"
+        );
+        assert_eq!(
+            repeat_words(&rep(Every::Week, 2, &[]), s),
+            "every 2 weeks on Friday at 9:00 AM"
+        );
+        assert_eq!(repeat_words(&rep(Every::Hour, 3, &[]), s), "every 3 hours");
+        assert_eq!(
+            repeat_words(&rep(Every::Month, 1, &[]), s),
+            "every month on the 18th at 9:00 AM"
+        );
+        assert_eq!(
+            repeat_words(&rep(Every::Year, 1, &[]), s),
+            "every year on December 18 at 9:00 AM"
+        );
+    }
+
+    #[test]
+    fn the_store_adds_fires_and_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Schedule::open(dir.path().join("schedule.json"));
+        let now = Zoned::now().with_time_zone(la());
+        let once = parse_request(
+            &json!({"kind": "reminder", "text": "Tea", "in_minutes": 10}),
+            &now,
+        )
+        .unwrap();
+        let a = s
+            .add("conv_AAAA1111", once, "America/Los_Angeles", Some("kip"))
+            .unwrap();
+        let daily = parse_request(
+            &json!({"kind": "task", "text": "Check the mail", "at": "08:00", "repeat": {"every": "day"}}),
+            &now,
+        )
+        .unwrap();
+        let b = s
+            .add("conv_AAAA1111", daily, "America/Los_Angeles", None)
+            .unwrap();
+        assert!(s.next_due().is_some());
+        assert!(s.due(Timestamp::now()).is_empty());
+
+        // An hour on, the reminder is due; firing it finishes it.
+        let later = Timestamp::from_second(Timestamp::now().as_second() + 3600).unwrap();
+        let due = s.due(later);
+        assert!(due.iter().any(|i| i.id == a.id));
+        let done = s.advance(&a.id, later, true).unwrap();
+        assert_eq!(done.state, "done");
+        assert_eq!(done.fired, 1);
+
+        // The daily one moves on and has eight upcoming times a day apart.
+        let v = s.get(&b.id).unwrap().view();
+        assert_eq!(v["upcoming"].as_array().unwrap().len(), UPCOMING);
+        assert!(v["repeats"]
+            .as_str()
+            .unwrap()
+            .starts_with("Every day at 8:00 AM"));
+
+        // Reopened from disk, the same.
+        let again = Schedule::open(dir.path().join("schedule.json"));
+        assert_eq!(again.list(None, true).len(), 2);
+        assert_eq!(again.list(None, false).len(), 1);
+        assert_eq!(again.cancel(&b.id).unwrap().state, "cancelled");
+        assert!(again.cancel(&b.id).is_none(), "already cancelled");
+        assert!(again.list(None, false).is_empty());
+        assert!(again.next_due().is_none());
+    }
+
+    #[test]
+    fn a_busy_task_is_held_and_deleting_a_conversation_cancels_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Schedule::open(dir.path().join("schedule.json"));
+        let now = Zoned::now().with_time_zone(la());
+        let r =
+            parse_request(&json!({"kind": "task", "text": "x", "in_minutes": 1}), &now).unwrap();
+        let a = s
+            .add("conv_BBBB2222", r, "America/Los_Angeles", None)
+            .unwrap();
+        let later = Timestamp::from_second(Timestamp::now().as_second() + 120).unwrap();
+        assert_eq!(s.due(later).len(), 1);
+        s.hold(
+            &a.id,
+            Timestamp::from_second(later.as_second() + 60).unwrap(),
+        );
+        assert!(s.due(later).is_empty());
+        assert_eq!(s.cancel_conv("conv_BBBB2222").len(), 1);
+        assert!(s.list(Some("conv_BBBB2222"), false).is_empty());
+    }
+
+    #[test]
+    fn monthly_repeats_keep_their_month_years_later() {
+        let s = dt("2020-01-01T09:00");
+        let m = rep(Every::Month, 1, &[]);
+        let next = |after: &str| {
+            next_after(s, &la(), Some(&m), at(after).timestamp())
+                .unwrap()
+                .datetime()
+        };
+        assert_eq!(next("2022-01-15T00:00"), dt("2022-02-01T09:00"));
+        assert_eq!(next("2023-01-15T00:00"), dt("2023-02-01T09:00"));
+        assert_eq!(next("2024-01-15T00:00"), dt("2024-02-01T09:00"));
+        assert_eq!(next("2025-01-15T00:00"), dt("2025-02-01T09:00"));
+        assert_eq!(next("2026-01-15T00:00"), dt("2026-02-01T09:00"));
+        // Just before and just after an occurrence, years on.
+        assert_eq!(next("2026-02-01T08:59"), dt("2026-02-01T09:00"));
+        assert_eq!(next("2026-02-01T09:00"), dt("2026-03-01T09:00"));
+        // Before the start: the start itself.
+        assert_eq!(next("2019-06-01T00:00"), dt("2020-01-01T09:00"));
+
+        // Every 3 months from January: January, April, July, October.
+        let q = rep(Every::Month, 3, &[]);
+        let n = next_after(s, &la(), Some(&q), at("2026-01-15T00:00").timestamp()).unwrap();
+        assert_eq!(n.datetime(), dt("2026-04-01T09:00"));
+        let n = next_after(s, &la(), Some(&q), at("2025-10-01T09:00").timestamp()).unwrap();
+        assert_eq!(n.datetime(), dt("2026-01-01T09:00"));
+
+        // Month ends stay counted from the start, years later: Jan 31 gives Feb 29 in 2024.
+        let end = dt("2020-01-31T09:00");
+        let n = next_after(end, &la(), Some(&m), at("2024-02-01T00:00").timestamp()).unwrap();
+        assert_eq!(n.datetime(), dt("2024-02-29T09:00"));
+        let n = next_after(end, &la(), Some(&m), n.timestamp()).unwrap();
+        assert_eq!(n.datetime(), dt("2024-03-31T09:00"));
+        let n = next_after(end, &la(), Some(&m), at("2026-02-01T00:00").timestamp()).unwrap();
+        assert_eq!(n.datetime(), dt("2026-02-28T09:00"));
+
+        // Yearly, decades on.
+        let y = rep(Every::Year, 1, &[]);
+        let n = next_after(s, &la(), Some(&y), at("2041-06-01T00:00").timestamp()).unwrap();
+        assert_eq!(n.datetime(), dt("2042-01-01T09:00"));
+    }
+
+    fn stored(start: &str, repeat: Option<Repeat>, next: &str, instant: Option<&str>) -> Item {
+        Item {
+            id: "sch_TEST0001".into(),
+            conv: "conv_TEST0001".into(),
+            kind: Kind::Reminder,
+            text: "x".into(),
+            time_zone: "America/Los_Angeles".into(),
+            start: start.into(),
+            repeat,
+            next: Some(next.into()),
+            state: "active".into(),
+            created: "2020-01-01T00:00:00Z".into(),
+            ended: None,
+            client: None,
+            fired: 0,
+            last_fired: None,
+            hold_until: None,
+            instant: instant.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn upcoming_monthly_times_keep_their_month_years_later() {
+        let i = stored(
+            "2020-01-01T09:00",
+            Some(rep(Every::Month, 1, &[])),
+            "2024-02-01T09:00:00-08:00",
+            None,
+        );
+        let got: Vec<DateTime> = i.upcoming(4).iter().map(|z| z.datetime()).collect();
+        assert_eq!(
+            got,
+            [
+                dt("2024-02-01T09:00"),
+                dt("2024-03-01T09:00"),
+                dt("2024-04-01T09:00"),
+                dt("2024-05-01T09:00"),
+            ]
+        );
+        let i = stored(
+            "2020-01-01T09:00",
+            Some(rep(Every::Month, 1, &[])),
+            "2026-02-01T09:00:00-08:00",
+            None,
+        );
+        let got: Vec<DateTime> = i.upcoming(3).iter().map(|z| z.datetime()).collect();
+        assert_eq!(
+            got,
+            [
+                dt("2026-02-01T09:00"),
+                dt("2026-03-01T09:00"),
+                dt("2026-04-01T09:00"),
+            ]
+        );
+    }
+
+    #[test]
+    fn in_minutes_keeps_its_instant_across_the_fall_back() {
+        // November 1, 2026: at 2:00 AM PDT the clock goes back to 1:00 AM PST.
+        let now = at("2026-11-01T00:30");
+        assert_eq!(now.offset().seconds(), -7 * 3600);
+        let r = parse_request(
+            &json!({"kind": "reminder", "text": "x", "in_minutes": 120}),
+            &now,
+        )
+        .unwrap();
+        assert_eq!(r.start, dt("2026-11-01T01:30"));
+        let want: Timestamp = "2026-11-01T09:30:00Z".parse().unwrap();
+        assert_eq!(r.instant, Some(want), "01:30 PST, not 01:30 PDT");
+
+        // The daemon adds it with its own clock, so check the stored item itself, as `add`
+        // builds it, at the time it was asked for.
+        let start = r.start.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+        let instant = rfc3339(&r.instant.unwrap().to_zoned(la()));
+        let mut a = stored(&start, None, &instant, Some(&instant));
+        a.next = a.next_after(now.timestamp()).map(|z| rfc3339(&z));
+        assert_eq!(
+            a.next.as_deref().map(|t| t.parse::<Timestamp>().unwrap()),
+            Some(want)
+        );
+        let up = a.upcoming(UPCOMING);
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].timestamp(), want);
+        assert_eq!(up[0].offset().seconds(), -8 * 3600);
+        assert_eq!(a.view()["upcoming"][0], "2026-11-01T01:30:00-08:00");
+
+        // Saved and reopened from disk, still the later 1:30.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedule.json");
+        std::fs::write(&path, serde_json::to_vec(&vec![&a]).unwrap()).unwrap();
+        let s = Schedule::open(path);
+        let b = s.get(&a.id).unwrap();
+        assert_eq!(b.instant, a.instant);
+        assert_eq!(b.upcoming(1)[0].timestamp(), want);
+
+        // Not due at 01:30 PDT (08:30 UTC); due at 01:30 PST (09:30 UTC).
+        let pdt: Timestamp = "2026-11-01T08:30:00Z".parse().unwrap();
+        assert!(s.due(pdt).is_empty(), "an hour early");
+        assert_eq!(s.due(want).len(), 1);
+    }
+
+    #[test]
+    fn in_seconds_inside_the_repeated_hour_is_not_refused() {
+        // 01:10 PST, the second time the clock shows 1:10. Ninety seconds on is 01:11:30 PST.
+        let now: Zoned = "2026-11-01T01:10:00-08:00[America/Los_Angeles]"
+            .parse()
+            .unwrap();
+        let r = parse_request(
+            &json!({"kind": "reminder", "text": "x", "in_minutes": 1.5}),
+            &now,
+        )
+        .unwrap();
+        let want: Timestamp = "2026-11-01T09:11:30Z".parse().unwrap();
+        assert_eq!(r.instant, Some(want));
+        let mut i = stored(
+            &r.start.strftime("%Y-%m-%dT%H:%M:%S").to_string(),
+            None,
+            &rfc3339(&want.to_zoned(la())),
+            Some(&rfc3339(&want.to_zoned(la()))),
+        );
+        i.repeat = r.repeat;
+        assert_eq!(i.next_after(now.timestamp()).unwrap().timestamp(), want);
+        assert!(i.next_after(want).is_none());
+    }
+
+    #[test]
+    fn a_repeating_one_set_in_minutes_starts_at_its_instant_then_follows_the_wall_clock() {
+        let now = at("2026-11-01T00:30");
+        let r = parse_request(
+            &json!({"kind": "task", "text": "x", "in_minutes": 120, "repeat": {"every": "day"}}),
+            &now,
+        )
+        .unwrap();
+        let start = r.start.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+        let instant = rfc3339(&r.instant.unwrap().to_zoned(la()));
+        let i = stored(&start, r.repeat.clone(), &instant, Some(&instant));
+        let first: Timestamp = "2026-11-01T09:30:00Z".parse().unwrap();
+        assert_eq!(i.next_after(now.timestamp()).unwrap().timestamp(), first);
+        let up: Vec<String> = i.upcoming(3).iter().map(rfc3339).collect();
+        assert_eq!(
+            up,
+            [
+                "2026-11-01T01:30:00-08:00",
+                "2026-11-02T01:30:00-08:00",
+                "2026-11-03T01:30:00-08:00",
+            ]
+        );
+    }
+
+    #[test]
+    fn hourly_repeats_every_few_hours_keep_their_spacing_across_the_fall_back() {
+        // in 120 minutes at 00:30 PDT is 01:30 PST (09:30 UTC), the second 1:30.
+        let now = at("2026-11-01T00:30");
+        for (interval, want) in [
+            (
+                2,
+                [
+                    "2026-11-01T01:30:00-08:00",
+                    "2026-11-01T03:30:00-08:00",
+                    "2026-11-01T05:30:00-08:00",
+                    "2026-11-01T07:30:00-08:00",
+                ],
+            ),
+            (
+                3,
+                [
+                    "2026-11-01T01:30:00-08:00",
+                    "2026-11-01T04:30:00-08:00",
+                    "2026-11-01T07:30:00-08:00",
+                    "2026-11-01T10:30:00-08:00",
+                ],
+            ),
+            (
+                1,
+                [
+                    "2026-11-01T01:30:00-08:00",
+                    "2026-11-01T02:30:00-08:00",
+                    "2026-11-01T03:30:00-08:00",
+                    "2026-11-01T04:30:00-08:00",
+                ],
+            ),
+        ] {
+            let r = parse_request(
+                &json!({"kind": "reminder", "text": "x", "in_minutes": 120,
+                        "repeat": {"every": "hour", "interval": interval}}),
+                &now,
+            )
+            .unwrap();
+            let start = r.start.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+            let instant = rfc3339(&r.instant.unwrap().to_zoned(la()));
+            let mut i = stored(&start, r.repeat.clone(), &instant, Some(&instant));
+            i.next = i.next_after(now.timestamp()).map(|z| rfc3339(&z));
+            let up: Vec<String> = i.upcoming(4).iter().map(rfc3339).collect();
+            assert_eq!(up, want, "interval {interval}");
+            // After the first firing, the next one is a full `interval` hours later.
+            let first: Timestamp = "2026-11-01T09:30:00Z".parse().unwrap();
+            let next = i.next_after(first).unwrap();
+            assert_eq!(rfc3339(&next), want[1], "interval {interval}");
+            assert_eq!(
+                next.timestamp().as_second() - first.as_second(),
+                i64::from(interval) * 3600
+            );
+        }
+    }
+}
