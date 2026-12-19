@@ -39,6 +39,9 @@ struct MockExeat {
     approved_ids: Arc<Mutex<Vec<String>>>,
     next_exit_code: Arc<Mutex<i64>>,
     require_approval: Arc<Mutex<bool>>,
+    stop_delay_ms: Arc<Mutex<u64>>,
+    stop_called: Arc<Mutex<Vec<String>>>,
+    hold_until_cancel: Arc<Mutex<bool>>,
 }
 
 impl MockExeat {
@@ -51,6 +54,9 @@ impl MockExeat {
             approved_ids: Default::default(),
             next_exit_code: Arc::new(Mutex::new(0)),
             require_approval: Arc::new(Mutex::new(true)),
+            stop_delay_ms: Arc::new(Mutex::new(0)),
+            stop_called: Default::default(),
+            hold_until_cancel: Arc::new(Mutex::new(false)),
         }
     }
 }
@@ -157,21 +163,69 @@ async fn start_run(State(st): State<MockExeat>, axum::Json(body): axum::Json<Val
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         }
-        if exit_code == 0 {
+        if *st2.hold_until_cancel.lock().unwrap() {
             let _ = st2.events.send(json!({
-                "type": "output",
-                "sandbox": sbx2,
-                "delta": "\u{1b}[32mHello from \u{1b}[0m"
+                "type": "approval",
+                "approval": {
+                    "id": "ap_beef0001",
+                    "sandbox": sbx2,
+                    "label": "deploy to prod",
+                    "state": "pending"
+                }
             }));
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let _ = st2.events.send(json!({
-                "type": "output",
-                "sandbox": sbx2,
-                "delta": format!("{agent} subscription!")
-            }));
+            for _ in 0..200 {
+                if st2.stop_called.lock().unwrap().iter().any(|id| id == &sbx2) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             let mut list = st2.sessions.lock().unwrap();
             if let Some(s) = list.iter_mut().find(|s| s.id == sbx2) {
-                s.log = format!("Hello from {agent} subscription!");
+                s.exit_code = Some(130);
+                s.status = "exited".into();
+            }
+            return;
+        }
+        if exit_code == 0 {
+            // Foreign-sandbox and missing-sandbox output events must be ignored!
+            let _ = st2.events.send(json!({
+                "type": "output",
+                "sandbox": "sbx_foreign99",
+                "delta": "FOREIGN_SANDBOX_LEAK "
+            }));
+            let _ = st2.events.send(json!({
+                "type": "output",
+                "delta": "UNSCOPED_EVENT_LEAK "
+            }));
+            // Split ANSI escape + split Anthropic secret across chunks!
+            let _ = st2.events.send(json!({
+                "type": "output",
+                "sandbox": sbx2,
+                "delta": "Hello \u{1b}["
+            }));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = st2.events.send(json!({
+                "type": "output",
+                "sandbox": sbx2,
+                "delta": "32mfrom \u{1b}[0m"
+            }));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = st2.events.send(json!({
+                "type": "output",
+                "sandbox": sbx2,
+                "delta": "token=sk-ant-api03-"
+            }));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = st2.events.send(json!({
+                "type": "output",
+                "sandbox": sbx2,
+                "delta": format!("1234567890abcdef1234567890abcdef {agent} subscription!")
+            }));
+            // Keep running briefly so SSE subscriber observes live deltas BEFORE exit.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let mut list = st2.sessions.lock().unwrap();
+            if let Some(s) = list.iter_mut().find(|s| s.id == sbx2) {
+                s.log = "SHOULD_NOT_OVERRIDE_STREAMED_REPLY".into();
                 s.exit_code = Some(0);
                 s.status = "exited".into();
             }
@@ -229,6 +283,25 @@ async fn session_log(State(st): State<MockExeat>, AxPath(id): AxPath<String>) ->
     (StatusCode::OK, text).into_response()
 }
 
+async fn stop_session(State(st): State<MockExeat>, AxPath(id): AxPath<String>) -> Response {
+    let delay = *st.stop_delay_ms.lock().unwrap();
+    if delay > 0 {
+        // Send a late pending approval while stopping to verify planloopd ignores it.
+        let _ = st.events.send(json!({
+            "type": "approval",
+            "approval": {
+                "id": "ap_beef0002",
+                "sandbox": id,
+                "label": "late approval while stopping",
+                "state": "pending"
+            }
+        }));
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    st.stop_called.lock().unwrap().push(id);
+    axum::Json(json!({"ok": true})).into_response()
+}
+
 async fn approve_exeat(State(st): State<MockExeat>, AxPath(id): AxPath<String>) -> Response {
     st.approved_ids.lock().unwrap().push(id.clone());
     let _ = st.events.send(json!({
@@ -251,6 +324,7 @@ async fn start_mock_exeat(sock: &Path) -> MockExeat {
         .route("/v1/runs", post(start_run))
         .route("/v1/sessions", get(list_sessions))
         .route("/v1/sessions/{id}/log", get(session_log))
+        .route("/v1/sessions/{id}/stop", post(stop_session))
         .route("/v1/approvals/{id}/approve", post(approve_exeat))
         .with_state(st.clone());
     let l = tokio::net::UnixListener::bind(sock).unwrap();
@@ -387,6 +461,32 @@ models:
     .await
     .unwrap();
 
+    // Subscribe to planloopd's live GET /v1/events SSE stream BEFORE starting the turn!
+    let sse_events: Arc<Mutex<Vec<Value>>> = Default::default();
+    let sse_events_bg = sse_events.clone();
+    let sse_sock = d.socket.clone();
+    let sse_task = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut stream = tokio::net::UnixStream::connect(&sse_sock).await.unwrap();
+        stream
+            .write_all(
+                b"GET /v1/events HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            if let Some(rest) = line.strip_prefix("data: ") {
+                if let Ok(v) = serde_json::from_str::<Value>(rest.trim()) {
+                    sse_events_bg.lock().unwrap().push(v);
+                }
+            }
+            line.clear();
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
     let c = d.client();
     let msg_path = format!("/v1/conversations/{conv_id}/messages");
     let run_id = tokio::task::spawn_blocking(move || {
@@ -452,7 +552,26 @@ models:
         .iter()
         .find(|e| e["type"] == "message" && e["role"] == "assistant")
         .expect("assistant message in trace");
-    assert_eq!(reply["content"], "Hello from claude subscription!");
+    let reply_text = reply["content"].as_str().unwrap();
+    assert!(reply_text.starts_with("Hello from "), "{reply_text:?}");
+    assert!(reply_text.contains("[redacted]"), "{reply_text:?}");
+    assert!(
+        reply_text.ends_with("claude subscription!"),
+        "{reply_text:?}"
+    );
+    assert!(!reply_text.contains("sk-ant"), "{reply_text:?}");
+    assert!(
+        !reply_text.contains("FOREIGN_SANDBOX_LEAK"),
+        "{reply_text:?}"
+    );
+    assert!(
+        !reply_text.contains("UNSCOPED_EVENT_LEAK"),
+        "{reply_text:?}"
+    );
+    assert!(
+        !reply_text.contains("SHOULD_NOT_OVERRIDE_STREAMED_REPLY"),
+        "{reply_text:?}"
+    );
 
     // 4. Per-conversation override to agent/codex + error handling (non-zero exit + unanswered approval cleanup).
     let c = d.client();
@@ -520,5 +639,120 @@ models:
         .iter()
         .any(|e| e["type"] == "approval.resolved" && e["approval"] == "ap_cafe1234"));
 
+    // Verify live SSE deltas arrived BEFORE the run finished, with zero secret or foreign-sandbox leaks.
+    {
+        let evs = sse_events.lock().unwrap();
+        let run1_deltas: Vec<&str> = evs
+            .iter()
+            .filter(|e| e["run"] == run_id && e["type"] == "message" && e["delta"].is_string())
+            .filter_map(|e| e["delta"].as_str())
+            .collect();
+        assert!(!run1_deltas.is_empty(), "expected live SSE deltas: {evs:?}");
+        let combined = run1_deltas.join("");
+        assert!(
+            !combined.contains("sk-ant"),
+            "live SSE leaked secret: {combined:?}"
+        );
+        assert!(
+            !combined.contains("\u{1b}"),
+            "live SSE leaked ANSI: {combined:?}"
+        );
+        assert!(!combined.contains("FOREIGN_SANDBOX_LEAK"), "{combined:?}");
+        assert!(!combined.contains("UNSCOPED_EVENT_LEAK"), "{combined:?}");
+        // At least one delta must have been emitted BEFORE the final assistant message event.
+        let first_delta_pos = evs
+            .iter()
+            .position(|e| e["run"] == run_id && e["type"] == "message" && e["delta"].is_string())
+            .unwrap();
+        let final_msg_pos = evs
+            .iter()
+            .position(|e| e["run"] == run_id && e["type"] == "message" && e["content"].is_string())
+            .unwrap();
+        assert!(
+            first_delta_pos < final_msg_pos,
+            "delta must arrive before completion"
+        );
+    }
+
+    // 5. Cancellation: even when exeat's /stop takes 600ms, open approval is revoked IMMEDIATELY
+    //    and late pending approvals sent during stopping are ignored.
+    *ex.hold_until_cancel.lock().unwrap() = true;
+    *ex.stop_delay_ms.lock().unwrap() = 600;
+    *ex.require_approval.lock().unwrap() = false;
+    let c = d.client();
+    let msg_path = format!("/v1/conversations/{conv_id}/messages");
+    let run3_id = tokio::task::spawn_blocking(move || {
+        c.call("POST", &msg_path, Some(&json!({"content": "Long task"})))
+            .unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await
+    .unwrap();
+
+    // Wait for ap_beef0001 to be requested in trace.
+    for _ in 0..50 {
+        let t = std::fs::read_to_string(&trace_path).unwrap();
+        if t.contains("ap_beef0001") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let cancel_started = std::time::Instant::now();
+    let c = d.client();
+    let cancel_path = format!("/v1/runs/{run3_id}/cancel");
+    tokio::task::spawn_blocking(move || c.call("POST", &cancel_path, Some(&json!({}))).unwrap())
+        .await
+        .unwrap();
+
+    // Open approval ap_beef0001 must be resolved IMMEDIATELY (< 350ms, well before the 600ms /stop delay!).
+    let mut resolved_fast = false;
+    for _ in 0..35 {
+        let t = std::fs::read_to_string(&trace_path).unwrap();
+        let has_resolved = t.lines().any(|l| {
+            serde_json::from_str::<Value>(l)
+                .is_ok_and(|e| e["type"] == "approval.resolved" && e["approval"] == "ap_beef0001")
+        });
+        if has_resolved {
+            resolved_fast = cancel_started.elapsed() < Duration::from_millis(400);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        resolved_fast,
+        "approval must be revoked immediately on cancel without waiting for /stop"
+    );
+
+    let run3_path = format!("/v1/runs/{run3_id}");
+    let mut final_run3 = Value::Null;
+    for _ in 0..100 {
+        let sock = d.socket.clone();
+        let rp = run3_path.clone();
+        let r =
+            tokio::task::spawn_blocking(move || Client::new(sock).call("GET", &rp, None).unwrap())
+                .await
+                .unwrap();
+        let st = r["state"].as_str().unwrap_or("");
+        if st != "running" && st != "queued" {
+            final_run3 = r;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(final_run3["state"], "cancelled", "{final_run3}");
+    let trace_final = std::fs::read_to_string(&trace_path).unwrap();
+    assert!(
+        validate_trace_replay(&trace_final).is_empty(),
+        "trace replay conforms after cancel"
+    );
+    assert!(
+        !trace_final.contains("ap_beef0002"),
+        "late approval during stopping must be ignored"
+    );
+
+    sse_task.abort();
     d.stop().await;
 }

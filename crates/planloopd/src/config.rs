@@ -471,18 +471,20 @@ impl Config {
         subscription_agents: &[String],
     ) -> Result<Vec<Resolved>, String> {
         let name = requested.unwrap_or(&self.models.default);
-        if let Some(agent) = parse_subscription_alias(name) {
-            if !subscription_agents.iter().any(|a| a == agent) {
-                return Err(subscription_agent_error(agent));
+        if !self.models.aliases.contains_key(name) {
+            if let Some(agent) = parse_subscription_alias(name) {
+                if !subscription_agents.iter().any(|a| a == agent) {
+                    return Err(subscription_agent_error(agent));
+                }
+                return Ok(vec![Resolved {
+                    alias: name.to_string(),
+                    base_url: String::new(),
+                    model: agent.to_string(),
+                    egress: None,
+                    vision: false,
+                    subscription_agent: Some(agent.to_string()),
+                }]);
             }
-            return Ok(vec![Resolved {
-                alias: name.to_string(),
-                base_url: String::new(),
-                model: agent.to_string(),
-                egress: None,
-                vision: false,
-                subscription_agent: Some(agent.to_string()),
-            }]);
         }
         let synth: Option<Alias>;
         let primary: &Alias = if let Some(a) = self.models.aliases.get(name) {
@@ -490,6 +492,9 @@ impl Config {
         } else if let Some((provider, model)) = parse_discovered_alias(name)
             .filter(|(p, _)| egress.iter().any(|e| e == p) || is_known_egress_provider(p))
         {
+            if !crate::model::is_usable_chat_model(provider, model) {
+                return Err(format!("model `{name}` is not a usable chat model"));
+            }
             synth = Some(Alias::discovered(provider, model));
             synth.as_ref().unwrap()
         } else {
@@ -575,6 +580,17 @@ mod tests {
         assert_eq!(resolved[0].subscription_agent.as_deref(), Some("claude"));
         assert!(resolved[0].egress.is_none());
 
+        // Explicit config.yaml alias named agent/claude takes precedence over subscription agent.
+        let cfg_override: Config = serde_yaml_ng::from_str(
+            "models:\n  default: local/q\n  aliases:\n    local/q: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\n    agent/claude: { base_url: \"http://127.0.0.1:11434/v1\", model: local-override }\n",
+        )
+        .unwrap();
+        let ov = cfg_override
+            .resolve_with_agents(Some("agent/claude"), &[], &subs)
+            .unwrap();
+        assert_eq!(ov[0].model, "local-override");
+        assert!(ov[0].subscription_agent.is_none());
+
         let err = cfg
             .resolve_with_agents(Some("agent/codex"), &[], &subs)
             .unwrap_err();
@@ -620,6 +636,15 @@ mod tests {
         assert_eq!(d[0].model, "grok-4");
         assert_eq!(d[0].egress.as_deref(), Some("xai"));
         assert!(d[0].vision);
+
+        // Non-chat discovered models are rejected at resolution time.
+        let non_chat = cfg
+            .resolve(
+                Some("openai/text-embedding-3-large"),
+                &["openai".to_string()],
+            )
+            .unwrap_err();
+        assert!(non_chat.contains("not a usable chat model"), "{non_chat}");
 
         // Auto-discovered model for an inactive provider returns a clear frontier error.
         let err = cfg.resolve(Some("openai/gpt-5.2"), &egress).unwrap_err();

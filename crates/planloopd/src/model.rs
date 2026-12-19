@@ -830,9 +830,30 @@ pub fn curated_provider_models(provider: &str, upstream_ids: Option<&[String]>) 
     out
 }
 
+/// Structured error for `GET /v1/egress/{provider}/v1/models`: distinguishes explicit
+/// policy denials (`403 egress_denied`, where we must NOT synthesize `available: true`
+/// fallback models) from transient/upstream errors (such as `502` or `404`).
+#[derive(Debug, Clone)]
+pub enum EgressModelsError {
+    Denied(String),
+    Other(String),
+}
+
+impl EgressModelsError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Denied(m) | Self::Other(m) => m,
+        }
+    }
+    pub fn is_denied(&self) -> bool {
+        matches!(self, Self::Denied(_))
+    }
+}
+
 /// `GET /v1/egress/{provider}/v1/models` through exeat: the provider's model list, as is.
-pub async fn egress_models(provider: &str) -> Result<Value, String> {
-    let client = crate::exeat::Client::from_env().ok_or("no HOME and no EXEAT_SOCKET")?;
+pub async fn egress_models(provider: &str) -> Result<Value, EgressModelsError> {
+    let client = crate::exeat::Client::from_env()
+        .ok_or_else(|| EgressModelsError::Other("no HOME and no EXEAT_SOCKET".into()))?;
     let mut s = client
         .stream(
             "GET",
@@ -840,14 +861,20 @@ pub async fn egress_models(provider: &str) -> Result<Value, String> {
             &egress_headers(provider),
             &json!({}),
         )
-        .await?;
+        .await
+        .map_err(EgressModelsError::Other)?;
     let status = s.status;
     let retry = s.retry_after.take();
     let text = s.text().await;
     if !(200..300).contains(&status) {
-        return Err(egress_error(status, &text, retry).to_string());
+        let err = egress_error(status, &text, retry);
+        if matches!(err, ModelError::EgressDenied { .. }) || status == 403 {
+            return Err(EgressModelsError::Denied(err.to_string()));
+        }
+        return Err(EgressModelsError::Other(err.to_string()));
     }
-    serde_json::from_str(&text).map_err(|e| format!("bad model list: {e}"))
+    serde_json::from_str(&text)
+        .map_err(|e| EgressModelsError::Other(format!("bad model list: {e}")))
 }
 
 #[cfg(test)]

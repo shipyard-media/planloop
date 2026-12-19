@@ -683,7 +683,7 @@ impl Engine {
     async fn fetch_egress_model_lists(
         &self,
         egress: &[String],
-    ) -> Vec<(String, Result<Vec<String>, String>)> {
+    ) -> Vec<(String, Result<Vec<String>, model::EgressModelsError>)> {
         let futs = egress.iter().map(|p| async move {
             let res = model::egress_models(p).await.map(|list| {
                 list["data"]
@@ -703,8 +703,8 @@ impl Engine {
     pub async fn models(&self) -> Result<Value, ApiError> {
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let (egress, sub_agents) =
-            tokio::join!(self.egress_providers(&cfg), self.subscription_agents(),);
-        let default = settings::effective_default(&self.paths, &cfg);
+            tokio::join!(self.egress_providers(&cfg), self.subscription_agents());
+        let default = settings::effective_default_for_egress(&self.paths, &cfg, &egress);
         let mut aliases = Vec::new();
         let mut configured_pairs: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
@@ -748,8 +748,15 @@ impl Engine {
                     providers.insert(p.clone(), json!({"models": ids}));
                     Some(ids.as_slice())
                 }
+                Err(e) if e.is_denied() => {
+                    providers.insert(
+                        p.clone(),
+                        json!({"error": redact_secrets(e.message()), "denied": true}),
+                    );
+                    continue;
+                }
                 Err(e) => {
-                    providers.insert(p.clone(), json!({"error": redact_secrets(e)}));
+                    providers.insert(p.clone(), json!({"error": redact_secrets(e.message())}));
                     None
                 }
             };
@@ -780,6 +787,9 @@ impl Engine {
         let mut subscription_agents_json = Vec::new();
         for sa in &sub_agents {
             let id = format!("agent/{}", sa.id);
+            if seen_aliases.contains(&id) {
+                continue;
+            }
             aliases.push(json!({
                 "alias": id,
                 "model": sa.id,
@@ -861,7 +871,15 @@ impl Engine {
         let egress = self.egress_providers(cfg).await;
         let mut seen_pairs: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
-        let mut seen_aliases: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Record every configured alias BEFORE filtering out unavailable ones so discovered
+        // entries can never shadow an unavailable configured alias with the same key.
+        let mut seen_aliases: std::collections::HashSet<String> =
+            cfg.models.aliases.keys().cloned().collect();
+        for a in cfg.models.aliases.values() {
+            if let Some(p) = a.egress_provider() {
+                seen_pairs.insert((p.to_string(), a.model.clone()));
+            }
+        }
         let mut out: Vec<crate::tools::ModelChoice> = cfg
             .models
             .aliases
@@ -870,21 +888,19 @@ impl Engine {
                 Some(p) => egress.iter().any(|e| e == p),
                 None => a.is_local(),
             })
-            .map(|(name, a)| {
-                if let Some(p) = a.egress_provider() {
-                    seen_pairs.insert((p.to_string(), a.model.clone()));
-                }
-                seen_aliases.insert(name.clone());
-                crate::tools::ModelChoice {
-                    alias: name.clone(),
-                    name: settings::display_name(a),
-                    provider: settings::provider_label(a),
-                }
+            .map(|(name, a)| crate::tools::ModelChoice {
+                alias: name.clone(),
+                name: settings::display_name(a),
+                provider: settings::provider_label(a),
             })
             .collect();
         let fetched = self.fetch_egress_model_lists(&egress).await;
         for (p, res) in fetched {
-            let upstream = res.ok();
+            let upstream = match res {
+                Ok(ids) => Some(ids),
+                Err(e) if e.is_denied() => continue,
+                Err(_) => None,
+            };
             for model_id in model::curated_provider_models(&p, upstream.as_deref()) {
                 let id = format!("{p}/{model_id}");
                 if seen_aliases.contains(&id) || seen_pairs.contains(&(p.clone(), model_id.clone()))
@@ -901,8 +917,13 @@ impl Engine {
             }
         }
         for sa in self.subscription_agents().await {
+            let id = format!("agent/{}", sa.id);
+            if seen_aliases.contains(&id) {
+                continue;
+            }
+            seen_aliases.insert(id.clone());
             out.push(crate::tools::ModelChoice {
-                alias: format!("agent/{}", sa.id),
+                alias: id,
                 name: sa.name,
                 provider: sa.provider_name,
             });
@@ -912,7 +933,8 @@ impl Engine {
 
     /// The model choices a person may make in an app: a known config alias or an
     /// auto-discovered `{provider}/{model}` from an active exeat egress provider.
-    async fn choosable(&self, alias: &str) -> Result<(), ApiError> {
+    /// Returns the selection's source (`"config"` or `"discovered"`).
+    async fn choosable(&self, alias: &str) -> Result<&'static str, ApiError> {
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let egress = self.egress_providers(&cfg).await;
         if let Some(a) = cfg.models.aliases.get(alias) {
@@ -923,20 +945,27 @@ impl Engine {
             if !usable {
                 return Err(ApiError::new(409, config::frontier_error(alias, a)));
             }
-            return Ok(());
+            return Ok("config");
         }
         if let Some(agent) = config::parse_subscription_alias(alias) {
             let subs = self.subscription_agents().await;
             if subs.iter().any(|a| a.id == agent) {
-                return Ok(());
+                return Ok("subscription");
             }
             return Err(ApiError::new(409, config::subscription_agent_error(agent)));
         }
         if let Some((provider, model_id)) = config::parse_discovered_alias(alias) {
-            if egress.iter().any(|e| e == provider) {
-                return Ok(());
-            }
-            if config::is_known_egress_provider(provider) {
+            let active = egress.iter().any(|e| e == provider);
+            if active || config::is_known_egress_provider(provider) {
+                if !model::is_usable_chat_model(provider, model_id) {
+                    return Err(ApiError::new(
+                        400,
+                        format!("model `{alias}` is not a usable chat model"),
+                    ));
+                }
+                if active {
+                    return Ok("discovered");
+                }
                 let synth = config::Alias::discovered(provider, model_id);
                 return Err(ApiError::new(409, config::frontier_error(alias, &synth)));
             }
@@ -991,12 +1020,15 @@ impl Engine {
     }
 
     pub async fn set_default_model(&self, alias: Option<&str>) -> Result<Value, ApiError> {
-        if let Some(a) = alias {
-            self.choosable(a).await?;
-        }
-        settings::set_default(&self.paths, alias).map_err(|e| ApiError::new(500, e))?;
+        let source = match alias {
+            Some(a) => Some(self.choosable(a).await?),
+            None => None,
+        };
+        settings::set_default_with_source(&self.paths, alias, source)
+            .map_err(|e| ApiError::new(500, e))?;
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
-        let default = settings::effective_default(&self.paths, &cfg);
+        let egress = self.egress_providers(&cfg).await;
+        let default = settings::effective_default_for_egress(&self.paths, &cfg, &egress);
         self.emit(
             "",
             "",
@@ -1016,10 +1048,12 @@ impl Engine {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
         }
-        if let Some(a) = alias {
-            self.choosable(a).await?;
-        }
-        settings::set_conv_alias(&self.paths, conv, alias).map_err(|e| ApiError::new(500, e))?;
+        let source = match alias {
+            Some(a) => Some(self.choosable(a).await?),
+            None => None,
+        };
+        settings::set_conv_alias_with_source(&self.paths, conv, alias, source)
+            .map_err(|e| ApiError::new(500, e))?;
         self.emit(
             conv,
             "",
@@ -1634,18 +1668,21 @@ impl Engine {
                 .toolset_patterns(sets)
                 .map_err(|e| ApiError::new(400, e))?;
         }
-        let alias = settings::alias_for(&self.paths, &cfg, conv, alias);
-        let chain = if config::parse_subscription_alias(&alias).is_some() {
+        let egress = self.egress_providers(&cfg).await;
+        // The message's own alias, else the conversation's model, else the app-wide default.
+        let alias = settings::alias_for_egress(&self.paths, &cfg, conv, alias, &egress);
+        let chain = if !cfg.models.aliases.contains_key(&alias)
+            && config::parse_subscription_alias(&alias).is_some()
+        {
             let subs: Vec<String> = self
                 .subscription_agents()
                 .await
                 .into_iter()
                 .map(|a| a.id)
                 .collect();
-            cfg.resolve_with_agents(Some(&alias), &[], &subs)
+            cfg.resolve_with_agents(Some(&alias), &egress, &subs)
                 .map_err(|e| ApiError::new(409, e))?
         } else {
-            let egress = self.egress_providers(&cfg).await;
             cfg.resolve(Some(&alias), &egress)
                 .map_err(|e| ApiError::new(400, e))?
         };
@@ -3727,8 +3764,9 @@ impl Engine {
     }
 
     /// Run a main chat conversation turn through a signed-in subscription coding agent CLI
-    /// inside exeat (`POST /v1/runs`), streaming output deltas as standard `assistant` delta
-    /// events and bridging exeat tool/approval events verbatim.
+    /// inside exeat (`POST /v1/runs`), streaming chunk-boundary-safe ANSI-stripped and
+    /// secret-redacted output deltas as standard `assistant` delta events and bridging exeat
+    /// tool/approval events verbatim.
     #[allow(clippy::too_many_arguments)]
     async fn run_subscription_agent_turn(
         &self,
@@ -3761,11 +3799,14 @@ impl Engine {
         };
 
         // Subscribe to exeat's event stream BEFORE starting the run so no approval or output
-        // event is missed.
-        let mut events = client
-            .events()
-            .await
-            .map_err(|e| ModelError::Connect(redact_secrets(&e)))?;
+        // event is missed, and abort immediately if cancelled while connecting.
+        let mut events = tokio::select! {
+            res = client.events() => res.map_err(|e| ModelError::Connect(redact_secrets(&e)))?,
+            _ = cancel.cancelled() => return Err(ModelError::Cancelled),
+        };
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
 
         let body = json!({
             "project": project,
@@ -3806,8 +3847,9 @@ impl Engine {
         let mut events_open = true;
         let mut poll = tokio::time::interval(EXEAT_POLL);
         let mut missing = 0u32;
-        let mut emitted = String::new();
+        let mut sanitizer = StreamSanitizer::default();
         let mut saw_stream_event = false;
+        let mut poll_raw_len = 0usize;
 
         let emit_delta = |delta: &str| {
             if delta.is_empty() {
@@ -3826,51 +3868,84 @@ impl Engine {
             );
         };
 
+        fn extract_output_chunk<'a>(ev: &'a Value, sbx: &str) -> Option<&'a str> {
+            let kind = ev["type"].as_str().unwrap_or("");
+            // Strict exact sandbox match: ignore foreign or unscoped events on shared /v1/events.
+            if ev["sandbox"].as_str() != Some(sbx) {
+                return None;
+            }
+            if !matches!(kind, "output" | "log" | "delta") {
+                return None;
+            }
+            ev["delta"]
+                .as_str()
+                .or_else(|| ev["text"].as_str())
+                .or_else(|| ev["chunk"].as_str())
+        }
+
         let session = loop {
+            let stopping = cancelled_by_user || timed_out.is_some();
             tokio::select! {
-                _ = cancel.cancelled(), if !cancelled_by_user && timed_out.is_none() => {
-                    let _ = client.stop(&sbx).await;
-                    stop_sent = Some(std::time::Instant::now());
+                _ = cancel.cancelled(), if !stopping => {
                     cancelled_by_user = true;
-                }
-                _ = tokio::time::sleep_until(deadline), if !cancelled_by_user && timed_out.is_none() => {
+                    // Revoke any pending approvals IMMEDIATELY — do not wait for exeat /stop.
+                    self.end_open_approvals(
+                        conv,
+                        run,
+                        std::mem::take(&mut open),
+                        "planloopd: the run was cancelled before this was answered",
+                    );
                     let _ = client.stop(&sbx).await;
                     stop_sent = Some(std::time::Instant::now());
+                }
+                _ = tokio::time::sleep_until(deadline), if !stopping => {
                     timed_out = Some(format!(
                         "{agent_name} stopped after {} minutes (exeat.max_minutes)",
                         max.as_secs() / 60
                     ));
+                    self.end_open_approvals(
+                        conv,
+                        run,
+                        std::mem::take(&mut open),
+                        "planloopd: the exeat run timed out before this was answered",
+                    );
+                    let _ = client.stop(&sbx).await;
+                    stop_sent = Some(std::time::Instant::now());
                 }
                 ev = events.recv(), if events_open => match ev {
                     Some(ev) => {
-                        let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
-                        let kind = ev["type"].as_str().unwrap_or("");
-                        let sbx_match = ev["sandbox"].as_str().is_none_or(|s| s == sbx);
-                        if sbx_match && matches!(kind, "output" | "log" | "delta") {
-                            if let Some(raw) = ev["delta"]
-                                .as_str()
-                                .or_else(|| ev["text"].as_str())
-                                .or_else(|| ev["chunk"].as_str())
-                            {
-                                let clean = redact_secrets(&exeat::strip_ansi(raw));
-                                if !clean.is_empty() {
-                                    saw_stream_event = true;
-                                    emit_delta(&clean);
-                                    emitted.push_str(&clean);
+                        if !stopping {
+                            let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
+                            if let Some(raw) = extract_output_chunk(&ev, &sbx) {
+                                if !saw_stream_event && poll_raw_len > 0 {
+                                    // Reconcile if poll.tick() already pulled a prefix before the first SSE chunk.
+                                    if sanitizer.raw().starts_with(raw) {
+                                        saw_stream_event = true;
+                                        continue;
+                                    }
+                                    if let Some(suffix) = raw.strip_prefix(sanitizer.raw()) {
+                                        saw_stream_event = true;
+                                        let delta = sanitizer.push(suffix);
+                                        emit_delta(&delta);
+                                        continue;
+                                    }
                                 }
+                                saw_stream_event = true;
+                                let delta = sanitizer.push(raw);
+                                emit_delta(&delta);
                             }
                         }
                     }
                     None => events_open = false,
                 },
                 _ = poll.tick() => {
-                    if !saw_stream_event {
+                    if !stopping && !saw_stream_event {
                         if let Some((tail, _)) = client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
-                            let clean = redact_secrets(&exeat::strip_ansi(&tail));
-                            if clean.len() > emitted.len() && clean.starts_with(&emitted) {
-                                let suffix = &clean[emitted.len()..];
-                                emit_delta(suffix);
-                                emitted.push_str(suffix);
+                            if tail.len() > poll_raw_len && tail.starts_with(sanitizer.raw()) {
+                                let suffix = &tail[poll_raw_len..];
+                                poll_raw_len = tail.len();
+                                let delta = sanitizer.push(suffix);
+                                emit_delta(&delta);
                             }
                         }
                     }
@@ -3899,8 +3974,22 @@ impl Engine {
             }
         };
 
+        let stopping = cancelled_by_user || timed_out.is_some();
+        // Drain queued events: never accept new pending approvals after exit/cancel,
+        // only resolve already-open approvals (if not stopping) and drain queued output deltas.
         while let Ok(ev) = events.try_recv() {
-            let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
+            if !stopping && ev["type"] == "approval" {
+                let state = ev["approval"]["state"].as_str().unwrap_or("");
+                if matches!(state, "approved" | "denied" | "expired") {
+                    let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
+                }
+            }
+            if !stopping {
+                if let Some(raw) = extract_output_chunk(&ev, &sbx) {
+                    let delta = sanitizer.push(raw);
+                    emit_delta(&delta);
+                }
+            }
         }
         self.end_open_approvals(
             conv,
@@ -3917,21 +4006,24 @@ impl Engine {
             return Err(ModelError::Stream(msg));
         }
 
-        let final_output = match client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
-            Some((t, _)) => redact_secrets(&exeat::strip_ansi(&t)),
-            None if !emitted.is_empty() => emitted.clone(),
-            None => redact_secrets(&exeat::strip_ansi(
-                &session
+        // Only fall back to log_tail / last_line if no SSE/poll output was streamed;
+        // otherwise persist the exact reconciled stream that was delivered live.
+        if sanitizer.is_empty() {
+            let fallback = match client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+                Some((t, _)) => t,
+                None => session
                     .as_ref()
                     .and_then(|s| s.last_line.clone())
                     .unwrap_or_default(),
-            )),
-        };
-        if final_output.len() > emitted.len() && final_output.starts_with(&emitted) {
-            emit_delta(&final_output[emitted.len()..]);
-        } else if emitted.is_empty() && !final_output.is_empty() {
-            emit_delta(&final_output);
+            };
+            if !fallback.is_empty() {
+                let delta = sanitizer.push(&fallback);
+                emit_delta(&delta);
+            }
         }
+        let tail_delta = sanitizer.finish();
+        emit_delta(&tail_delta);
+        let final_output = sanitizer.emitted().to_string();
 
         let exit_code = session.as_ref().and_then(|s| s.exit_code);
         if exit_code == Some(0) {
@@ -3950,7 +4042,9 @@ impl Engine {
                 .unwrap_or("")
                 .trim();
             let why = match exit_code {
-                Some(c) if !last.is_empty() => format!("{agent_name} exited with code {c}: {last}"),
+                Some(c) if !last.is_empty() => {
+                    format!("{agent_name} exited with code {c}: {last}")
+                }
                 Some(c) => format!("{agent_name} exited with code {c}"),
                 None => format!("{agent_name} ended; exeat reported no exit code"),
             };
@@ -5337,6 +5431,166 @@ mod work_tests {
     }
 }
 
+/// Stateful chunk-boundary-safe ANSI stripper and secret redactor for live streaming deltas.
+/// Holds back trailing incomplete ANSI escape sequences, unclosed private-key blocks, and
+/// trailing incomplete tokens (or secret-introducer words like Bearer / api_key:) until
+/// a safe boundary or finish(), ensuring neither corrupted escapes nor split secrets ever
+/// leak live while keeping normal prose streaming immediately.
+#[derive(Default)]
+pub(crate) struct StreamSanitizer {
+    raw: String,
+    emitted: String,
+}
+
+impl StreamSanitizer {
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    pub fn emitted(&self) -> &str {
+        &self.emitted
+    }
+
+    /// Append a raw chunk and return any newly confirmed safe (ANSI-stripped, secret-redacted)
+    /// delta to emit live.
+    pub fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        self.raw.push_str(chunk);
+        let ansi_end = Self::ansi_complete_prefix_end(&self.raw);
+        let stripped = exeat::strip_ansi(&self.raw[..ansi_end]);
+        let safe_end = Self::safe_secret_boundary(&stripped);
+        let redacted_safe = redact_secrets(&stripped[..safe_end]);
+        self.advance(&redacted_safe)
+    }
+
+    /// Flush all remaining buffered bytes at EOF and return the final delta.
+    pub fn finish(&mut self) -> String {
+        let stripped = exeat::strip_ansi(&self.raw);
+        let redacted = redact_secrets(&stripped);
+        self.advance(&redacted)
+    }
+
+    fn advance(&mut self, target: &str) -> String {
+        if target.len() > self.emitted.len() && target.starts_with(&self.emitted) {
+            let delta = target[self.emitted.len()..].to_string();
+            self.emitted.push_str(&delta);
+            delta
+        } else if self.emitted.is_empty() && !target.is_empty() {
+            self.emitted = target.to_string();
+            target.to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    fn ansi_complete_prefix_end(s: &str) -> usize {
+        let bytes = s.as_bytes();
+        let mut limit = bytes.len();
+        if bytes.ends_with(b"\r") {
+            limit -= 1;
+        }
+        let prefix = &s[..limit];
+        if let Some(esc_pos) = prefix.rfind('\x1b') {
+            if !Self::ansi_escape_is_complete(&prefix[esc_pos..]) {
+                return esc_pos;
+            }
+        }
+        if let Some(csi_pos) = prefix.rfind('\u{9b}') {
+            let after = &prefix[csi_pos + '\u{9b}'.len_utf8()..];
+            if !after.chars().any(|c| ('@'..='~').contains(&c)) {
+                return csi_pos;
+            }
+        }
+        limit
+    }
+
+    fn ansi_escape_is_complete(esc: &str) -> bool {
+        let mut chars = esc.chars();
+        if chars.next() != Some('\x1b') {
+            return true;
+        }
+        match chars.next() {
+            None => false,
+            Some('[') => chars.any(|c| ('@'..='~').contains(&c)),
+            Some(']') => {
+                let rest = chars.as_str();
+                rest.contains('\x07') || rest.contains("\x1b\\")
+            }
+            Some(c) if (' '..='/').contains(&c) => {
+                for d in chars {
+                    if ('0'..='~').contains(&d) {
+                        return true;
+                    }
+                    if !(' '..='/').contains(&d) {
+                        return true;
+                    }
+                }
+                false
+            }
+            Some(_) => true,
+        }
+    }
+
+    fn safe_secret_boundary(stripped: &str) -> usize {
+        if let Some(begin) = stripped.rfind("-----BEGIN") {
+            if !stripped[begin..].contains("-----END") {
+                return begin;
+            }
+        }
+        let Some(ws_idx) = stripped.rfind([' ', '\n', '\t']) else {
+            return 0;
+        };
+        let mut boundary = ws_idx + 1;
+        let before_ws = stripped[..ws_idx].trim_end_matches([' ', '\t']);
+        if let Some(word_start) = before_ws.rfind(|c: char| c.is_whitespace()) {
+            let word = &before_ws[word_start + 1..];
+            if Self::is_secret_introducer(word) {
+                boundary = word_start + 1;
+            }
+        } else if !before_ws.is_empty() && Self::is_secret_introducer(before_ws) {
+            boundary = 0;
+        }
+        boundary
+    }
+
+    fn is_secret_introducer(word: &str) -> bool {
+        let lower = word.to_ascii_lowercase();
+        let trimmed = lower.trim_matches(|c: char| matches!(c, '"' | '\'' | ':' | '='));
+        if lower.ends_with(':') || lower.ends_with('=') {
+            return true;
+        }
+        matches!(
+            trimmed,
+            "bearer"
+                | "api_key"
+                | "api-key"
+                | "apikey"
+                | "secret"
+                | "secret_key"
+                | "secret-key"
+                | "token"
+                | "password"
+                | "passwd"
+                | "private_key"
+                | "private-key"
+                | "client_secret"
+                | "client-secret"
+                | "auth_token"
+                | "auth-token"
+                | "access_key"
+                | "access-key"
+                | "authorization"
+                | "-----begin"
+        )
+    }
+}
+
 #[cfg(test)]
 mod resend_tests {
     use super::*;
@@ -5396,5 +5650,42 @@ mod resend_tests {
             user(3, "run_b", "plan my surf"),
         ];
         assert_eq!(transcript(&other_stop).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod stream_sanitizer_tests {
+    use super::StreamSanitizer;
+
+    #[test]
+    fn splits_ansi_and_secrets_across_chunks_without_leaking() {
+        let mut san = StreamSanitizer::default();
+        // Split ANSI sequence across two chunks
+        let d1 = san.push("Hi \x1b[");
+        assert_eq!(d1, "Hi ");
+        let d2 = san.push("32mworld\x1b[0m ");
+        assert_eq!(d2, "world ");
+
+        // Split Anthropic key across two chunks: must NOT leak prefix live
+        let d3 = san.push("Key: sk-ant-api03-");
+        assert!(!d3.contains("sk-ant"), "secret prefix leaked: {d3:?}");
+        let d4 = san.push("1234567890abcdef1234567890abcdef done\n");
+        assert!(!d4.contains("sk-ant"), "secret leaked: {d4:?}");
+        assert!(d4.contains("[redacted]") && d4.contains("done\n"), "{d4:?}");
+
+        // Split Bearer + JWT across chunks
+        let d5 = san.push("Bearer ");
+        assert!(!d5.contains("Bearer"), "bearer introducer leaked: {d5:?}");
+        let synthetic_tok = format!(
+            "{} ok",
+            ["eyJaaaaaaaaaa", "eyJbbbbbbbbbb", "ccccccccccccc"].join(".")
+        );
+        let d6 = san.push(&synthetic_tok);
+        let d7 = san.finish();
+        let all = format!("{d1}{d2}{d3}{d4}{d5}{d6}{d7}");
+        assert!(!all.contains("sk-ant"), "{all:?}");
+        assert!(!all.contains("eyJaaaaaaaaaa"), "{all:?}");
+        assert!(!all.contains("\x1b"), "{all:?}");
+        assert_eq!(all, san.emitted());
     }
 }

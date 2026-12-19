@@ -4,7 +4,12 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static ENV_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+fn env_lock() -> &'static tokio::sync::Mutex<()> {
+    ENV_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -104,6 +109,9 @@ async fn models(
             axum::Json(json!({"error":{"type":"egress_upstream","code":"upstream_502"}})),
         )
             .into_response();
+    }
+    if provider == "openrouter" {
+        return denied("client_not_allowed");
     }
     let mut data = vec![
         json!({"id": format!("{provider}-model-a")}),
@@ -213,6 +221,7 @@ impl Daemon {
 
 #[tokio::test]
 async fn auto_discovered_api_models_e2e() {
+    let _guard = env_lock().lock().await;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let exeat_sock = root.join("exeat.sock");
@@ -224,6 +233,7 @@ async fn auto_discovered_api_models_e2e() {
             "xai".into(),
             "gemini".into(),
             "groq".into(),
+            "openrouter".into(),
         ],
     )
     .await;
@@ -298,17 +308,48 @@ models:
     .unwrap();
     assert_eq!(set_def["default"], "xai/xai-model-a");
 
+    // 403 egress_denied (openrouter) must NOT synthesize available:true fallback models.
+    assert!(
+        aliases.iter().all(|a| a["provider"] != "openrouter"),
+        "403-denied provider must not emit fallback models: {aliases:?}"
+    );
+    assert_eq!(m["egress"]["models"]["openrouter"]["denied"], true);
+
+    // Non-chat models are rejected with 400 on default, per-conv, and message selection.
+    for non_chat in [
+        "openai/text-embedding-3-large",
+        "openai/whisper-1",
+        "openai/dall-e-3",
+    ] {
+        let c = d.client();
+        let nc = non_chat.to_string();
+        let (st, _) = tokio::task::spawn_blocking(move || {
+            c.request("PUT", "/v1/models/default", Some(&json!({"alias": nc})))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            st, 400,
+            "non-chat model {non_chat} must be rejected with 400"
+        );
+    }
+
+    // Inactive known provider (temporarily remove groq from active egress) returns 409.
+    ex.providers.lock().unwrap().retain(|p| p != "groq");
     let c = d.client();
-    let bad_def = tokio::task::spawn_blocking(move || {
-        c.call(
+    let (st, _) = tokio::task::spawn_blocking(move || {
+        c.request(
             "PUT",
             "/v1/models/default",
-            Some(&json!({"alias": "openrouter/anthropic/claude-sonnet-4.5"})),
+            Some(&json!({"alias": "groq/groq-model-a"})),
         )
+        .unwrap()
     })
     .await
     .unwrap();
-    assert!(bad_def.is_err(), "inactive provider must be rejected");
+    assert_eq!(st, 409, "inactive known egress provider must return 409");
+    ex.providers.lock().unwrap().push("groq".into());
 
     let c = d.client();
     let m2 = tokio::task::spawn_blocking(move || c.call("GET", "/v1/models", None).unwrap())
@@ -438,6 +479,86 @@ models:
         assert_eq!(last.0, "anthropic");
         assert_eq!(last.3["model"], "anthropic-model-a");
     }
+
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn removed_config_alias_falls_back_and_unavailable_config_alias_not_shadowed() {
+    let _guard = env_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let exeat_sock = root.join("exeat.sock");
+    let _ex = start_exeat(&exeat_sock, vec!["openai".into(), "xai".into()]).await;
+    // SAFETY: integration test binary uses one test socket per test; tests run serially via cargo or unique sock.
+    unsafe {
+        std::env::set_var("EXEAT_SOCKET", &exeat_sock);
+    }
+
+    // Start with a local alias named "openai/local-only" (sharing the active "openai" prefix!)
+    // and an unavailable configured alias colliding with "xai/xai-model-a".
+    let cfg_v1 = r#"schema: 1
+models:
+  default: local/keep
+  aliases:
+    local/keep: { base_url: "http://127.0.0.1:11434/v1", model: qwen3 }
+    openai/local-only: { base_url: "http://127.0.0.1:11434/v1", model: qwen3 }
+    xai/xai-model-a: { via: exeat, provider: anthropic, model: blocked }
+"#;
+    std::fs::write(root.join("config.yaml"), cfg_v1).unwrap();
+    let d = Daemon::start(&root).await;
+
+    // 1. Select the local config alias "openai/local-only" as default and on a conversation.
+    let c = d.client();
+    tokio::task::spawn_blocking(move || {
+        c.call(
+            "PUT",
+            "/v1/models/default",
+            Some(&json!({"alias": "openai/local-only"})),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    // Unavailable configured alias "xai/xai-model-a" must NOT be shadowed by a discovered entry.
+    let c = d.client();
+    let m1 = tokio::task::spawn_blocking(move || c.call("GET", "/v1/models", None).unwrap())
+        .await
+        .unwrap();
+    let matching: Vec<&Value> = m1["aliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["alias"] == "xai/xai-model-a")
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0]["source"], "config");
+    assert_eq!(matching[0]["available"], false);
+
+    // 2. Now remove "openai/local-only" from config.yaml.
+    let cfg_v2 = r#"schema: 1
+models:
+  default: local/keep
+  aliases:
+    local/keep: { base_url: "http://127.0.0.1:11434/v1", model: qwen3 }
+"#;
+    std::fs::write(root.join("config.yaml"), cfg_v2).unwrap();
+
+    // GET /v1/models must fall back to "local/keep", NOT reroute "openai/local-only" to OpenAI!
+    let c = d.client();
+    let m2 = tokio::task::spawn_blocking(move || c.call("GET", "/v1/models", None).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(m2["default"], "local/keep");
+    assert!(
+        m2["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["alias"] != "openai/local-only"),
+        "removed local alias must not be synthesized as an egress model"
+    );
 
     d.stop().await;
 }
