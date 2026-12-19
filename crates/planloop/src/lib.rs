@@ -302,6 +302,21 @@ impl Client {
         alias: Option<&str>,
         toolsets: Option<&[String]>,
         content: &str,
+        on_token: impl FnMut(&str),
+        on_event: impl FnMut(&Value),
+    ) -> Result<ChatResult, String> {
+        self.chat_with_options(conv, alias, toolsets, None, content, on_token, on_event)
+    }
+
+    /// Like `chat_with_toolsets`, with an optional `workflow` override (`"auto"`, `"code"`, or `"chat"`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn chat_with_options(
+        &self,
+        conv: Option<&str>,
+        alias: Option<&str>,
+        toolsets: Option<&[String]>,
+        workflow: Option<&str>,
+        content: &str,
         mut on_token: impl FnMut(&str),
         mut on_event: impl FnMut(&Value),
     ) -> Result<ChatResult, String> {
@@ -316,6 +331,9 @@ impl Client {
         }
         if let Some(t) = toolsets {
             body["toolsets"] = json!(t);
+        }
+        if let Some(w) = workflow {
+            body["workflow"] = json!(w);
         }
         let started = self.call(
             "POST",
@@ -339,7 +357,14 @@ impl Client {
                         content_out = c.to_string(); // final, redacted copy as written to the trace
                     }
                 }
-                Some("tool") | Some("approval") | Some("notify") => on_event(&ev),
+                Some("tool")
+                | Some("approval")
+                | Some("notify")
+                | Some("workflow.start")
+                | Some("workflow.stage")
+                | Some("workflow.verify")
+                | Some("workflow.review")
+                | Some("workflow.end") => on_event(&ev),
                 Some("run") => {
                     let state = ev["run"]["state"].as_str().unwrap_or("").to_string();
                     if state != "running" {

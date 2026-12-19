@@ -22,6 +22,8 @@ pub struct Outcome {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub estimated: bool,
+    /// Exact USD cost reported by the upstream provider (e.g. OpenRouter `usage.cost`), if any.
+    pub cost_usd: Option<f64>,
     pub ms: u64,
     pub finish_reason: Option<String>,
     /// Native OpenAI-style tool calls, in order. Empty when the model just answered.
@@ -171,6 +173,7 @@ pub async fn stream_chat(
         input_tokens: 0,
         output_tokens: 0,
         estimated: true,
+        cost_usd: None,
         ms: 0,
         finish_reason: None,
         tool_calls: Vec::new(),
@@ -312,6 +315,13 @@ fn apply_chunk(
             out.input_tokens = i;
             out.output_tokens = o;
             out.estimated = false;
+        }
+        if let Some(cost) = u
+            .get("cost")
+            .and_then(Value::as_f64)
+            .filter(|c| c.is_finite() && *c >= 0.0)
+        {
+            out.cost_usd = Some(cost);
         }
     }
     Ok(())
@@ -583,6 +593,7 @@ async fn stream_egress(
         input_tokens: 0,
         output_tokens: 0,
         estimated: true,
+        cost_usd: None,
         ms: 0,
         finish_reason: None,
         tool_calls: Vec::new(),
@@ -987,6 +998,7 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
             estimated: true,
+            cost_usd: None,
             ms: 0,
             finish_reason: None,
             tool_calls: vec![],
@@ -1025,6 +1037,48 @@ mod tests {
             "upstream errors pass through"
         );
     }
+
+    #[test]
+    fn openrouter_usage_cost_populates_outcome_cost_usd() {
+        let mut out = Outcome {
+            content: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated: true,
+            cost_usd: None,
+            ms: 0,
+            finish_reason: None,
+            tool_calls: vec![],
+        };
+        let text_chunk = json!({
+            "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": null}]
+        });
+        apply_chunk(&text_chunk, &mut out, &mut |_| {}, false).unwrap();
+        assert_eq!(out.cost_usd, None);
+
+        let usage_chunk = json!({
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 350,
+                "total_tokens": 1550,
+                "cost": 0.00425
+            }
+        });
+        apply_chunk(&usage_chunk, &mut out, &mut |_| {}, false).unwrap();
+        assert_eq!(out.input_tokens, 1200);
+        assert_eq!(out.output_tokens, 350);
+        assert!(!out.estimated);
+        assert_eq!(out.cost_usd, Some(0.00425));
+
+        // Negative cost is ignored and does not overwrite valid cost.
+        let bad_chunk = json!({
+            "choices": [],
+            "usage": {"cost": -1.5}
+        });
+        apply_chunk(&bad_chunk, &mut out, &mut |_| {}, false).unwrap();
+        assert_eq!(out.cost_usd, Some(0.00425));
+    }
 }
 
 #[cfg(test)]
@@ -1037,6 +1091,7 @@ mod hardening_tests {
             input_tokens: 0,
             output_tokens: 0,
             estimated: true,
+            cost_usd: None,
             ms: 0,
             finish_reason: None,
             tool_calls: vec![],

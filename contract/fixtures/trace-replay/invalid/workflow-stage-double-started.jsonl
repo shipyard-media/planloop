@@ -1,0 +1,7 @@
+{"v":1,"ts":"2026-12-18T10:00:00Z","conv":"conv_01WF20","run":"run_wf20","seq":1,"type":"run.start","alias":"local/coder","plan":"plans/2026-12-18-x.md"}
+{"v":1,"ts":"2026-12-18T10:00:01Z","conv":"conv_01WF20","run":"run_wf20","seq":2,"type":"workflow.start","roles":{"planner":"local/coder","coder":"local/coder","reviewer":"local/coder","rereviewer":"local/coder"},"cross_family":false,"base":"abc1234","verify":[]}
+{"v":1,"ts":"2026-12-18T10:00:02Z","conv":"conv_01WF20","run":"run_wf20","seq":3,"type":"workflow.stage","stage":"code","state":"started"}
+{"v":1,"ts":"2026-12-18T10:00:03Z","conv":"conv_01WF20","run":"run_wf20","seq":4,"type":"workflow.stage","stage":"code","state":"started"}
+{"v":1,"ts":"2026-12-18T10:00:04Z","conv":"conv_01WF20","run":"run_wf20","seq":5,"type":"workflow.stage","stage":"code","state":"finished","ok":true}
+{"v":1,"ts":"2026-12-18T10:00:05Z","conv":"conv_01WF20","run":"run_wf20","seq":6,"type":"workflow.end","status":"approved","revisions":0,"verify_fixes":0}
+{"v":1,"ts":"2026-12-18T10:00:06Z","conv":"conv_01WF20","run":"run_wf20","seq":7,"type":"run.end","status":"success"}

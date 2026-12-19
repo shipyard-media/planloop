@@ -489,6 +489,23 @@ impl Family {
     pub fn is_different_from(&self, other: &Self) -> bool {
         !matches!(self, Self::Unknown) && !matches!(other, Self::Unknown) && self != other
     }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::Xai => "xai",
+            Self::Google => "google",
+            Self::DeepSeek => "deepseek",
+            Self::MiniMax => "minimax",
+            Self::ZAi => "z-ai",
+            Self::Qwen => "qwen",
+            Self::Meta => "meta",
+            Self::Mistral => "mistral",
+            Self::Custom(s) => s.as_str(),
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 fn family_from_vendor_slug(vendor: &str) -> Family {
@@ -618,6 +635,19 @@ pub struct SelectedRoles {
     pub rereviewer: String,
     /// Ordered remaining coder candidates for quota-overflow fallback.
     pub coder_fallbacks: Vec<String>,
+    /// Ordered remaining reviewer candidates for fallback on repeated invalid verdicts.
+    pub reviewer_fallbacks: Vec<String>,
+    /// True when reviewer family is known and distinct from coder family.
+    pub cross_family_satisfied: bool,
+}
+
+/// Reviewer and rereviewer choices resolved for a specific coder alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewerSelection {
+    pub reviewer: String,
+    pub rereviewer: String,
+    /// Ordered remaining reviewer candidates for fallback on repeated invalid verdicts.
+    pub reviewer_fallbacks: Vec<String>,
     /// True when reviewer family is known and distinct from coder family.
     pub cross_family_satisfied: bool,
 }
@@ -737,7 +767,18 @@ fn resolved_model_for<'a>(cfg: &'a Config, alias: &'a str) -> Option<&'a str> {
     }
 }
 
-fn family_for_alias(cfg: &Config, alias: &str) -> Family {
+/// Check whether a candidate model or agent alias is currently available.
+pub fn is_candidate_available(
+    cfg: &Config,
+    alias: &str,
+    available_egress: &[String],
+    available_agents: &[String],
+) -> bool {
+    let avail = Availability::new(available_egress, available_agents);
+    avail.is_available(cfg, alias)
+}
+
+pub fn family_for_alias(cfg: &Config, alias: &str) -> Family {
     let f = model_family(alias, resolved_model_for(cfg, alias));
     if !matches!(f, Family::Unknown) {
         return f;
@@ -897,9 +938,45 @@ pub fn select_roles(
         .cloned()
         .ok_or(RoleSelectError::NoAvailableCandidate { role: "coder" })?;
     let coder_fallbacks = coder_chain.into_iter().skip(1).collect();
-    let coder_family = family_for_alias(cfg, &coder);
 
-    // 3. Reviewer (respecting cross_family)
+    let rev = select_reviewer_with_availability(cfg, &coder, &planner, &avail, &frontier)?;
+
+    Ok(SelectedRoles {
+        planner,
+        coder,
+        reviewer: rev.reviewer,
+        rereviewer: rev.rereviewer,
+        coder_fallbacks,
+        reviewer_fallbacks: rev.reviewer_fallbacks,
+        cross_family_satisfied: rev.cross_family_satisfied,
+    })
+}
+
+/// Re-evaluate reviewer and rereviewer selection against the coder that actually ran
+/// (for example after quota overflow switches the coder to a fallback from another family).
+pub fn select_reviewer_for_coder(
+    cfg: &Config,
+    coder: &str,
+    planner: &str,
+    available_egress: &[String],
+    available_agents: &[String],
+) -> Result<ReviewerSelection, RoleSelectError> {
+    let avail = Availability::new(available_egress, available_agents);
+    let frontier = frontier_candidates(cfg, &avail);
+    select_reviewer_with_availability(cfg, coder, planner, &avail, &frontier)
+}
+
+fn select_reviewer_with_availability(
+    cfg: &Config,
+    coder: &str,
+    planner: &str,
+    avail: &Availability,
+    frontier: &[String],
+) -> Result<ReviewerSelection, RoleSelectError> {
+    let wf = &cfg.workflows.coding;
+    let coder_family = family_for_alias(cfg, coder);
+
+    // Reviewer (respecting cross_family)
     let reviewer_pool: Vec<String> = if !wf.roles.reviewer.is_empty() {
         let pool: Vec<String> = wf
             .roles
@@ -913,45 +990,51 @@ pub fn select_roles(
         }
         pool
     } else if !frontier.is_empty() {
-        frontier.clone()
+        frontier.to_vec()
     } else if avail.is_available(cfg, &cfg.models.default) {
         vec![cfg.models.default.clone()]
     } else {
-        vec![planner.clone()]
+        vec![planner.to_string()]
     };
 
-    let (reviewer, cross_family_satisfied) = match wf.cross_family {
+    let (ordered_reviewers, cross_family_satisfied) = match wf.cross_family {
         CrossFamily::Off => {
-            let chosen = reviewer_pool[0].clone();
-            let diff = family_for_alias(cfg, &chosen).is_different_from(&coder_family);
-            (chosen, diff)
+            let diff = family_for_alias(cfg, &reviewer_pool[0]).is_different_from(&coder_family);
+            (reviewer_pool, diff)
         }
         CrossFamily::Prefer => {
-            if let Some(diff_cand) = reviewer_pool
-                .iter()
-                .find(|c| family_for_alias(cfg, c).is_different_from(&coder_family))
-            {
-                (diff_cand.clone(), true)
-            } else {
-                (reviewer_pool[0].clone(), false)
+            let mut diff_cands = Vec::new();
+            let mut same_cands = Vec::new();
+            for c in reviewer_pool {
+                if family_for_alias(cfg, &c).is_different_from(&coder_family) {
+                    diff_cands.push(c);
+                } else {
+                    same_cands.push(c);
+                }
             }
+            let satisfied = !diff_cands.is_empty();
+            diff_cands.extend(same_cands);
+            (diff_cands, satisfied)
         }
         CrossFamily::Require => {
-            if let Some(diff_cand) = reviewer_pool
-                .iter()
-                .find(|c| family_for_alias(cfg, c).is_different_from(&coder_family))
-            {
-                (diff_cand.clone(), true)
-            } else {
+            let diff_cands: Vec<String> = reviewer_pool
+                .into_iter()
+                .filter(|c| family_for_alias(cfg, c).is_different_from(&coder_family))
+                .collect();
+            if diff_cands.is_empty() {
                 return Err(RoleSelectError::CrossFamilyUnavailable {
-                    coder,
+                    coder: coder.to_string(),
                     coder_family,
                 });
             }
+            (diff_cands, true)
         }
     };
 
-    // 4. Rereviewer
+    let reviewer = ordered_reviewers[0].clone();
+    let reviewer_fallbacks = ordered_reviewers.into_iter().skip(1).collect();
+
+    // Rereviewer
     let rereviewer = if !wf.roles.rereviewer.is_empty() {
         let pool: Vec<String> = wf
             .roles
@@ -975,7 +1058,7 @@ pub fn select_roles(
                 .find(|c| family_for_alias(cfg, c).is_different_from(&coder_family))
                 .cloned()
                 .ok_or_else(|| RoleSelectError::CrossFamilyUnavailable {
-                    coder: coder.clone(),
+                    coder: coder.to_string(),
                     coder_family: coder_family.clone(),
                 })?,
         }
@@ -989,7 +1072,7 @@ pub fn select_roles(
                 push_unique(&mut candidates, &mut seen, name.clone());
             }
         }
-        for c in &frontier {
+        for c in frontier {
             push_unique(&mut candidates, &mut seen, c.clone());
         }
         for c in &avail.discovered_egress {
@@ -1006,12 +1089,10 @@ pub fn select_roles(
             .unwrap_or_else(|| reviewer.clone())
     };
 
-    Ok(SelectedRoles {
-        planner,
-        coder,
+    Ok(ReviewerSelection {
         reviewer,
         rereviewer,
-        coder_fallbacks,
+        reviewer_fallbacks,
         cross_family_satisfied,
     })
 }
@@ -1403,80 +1484,70 @@ fn extract_fenced_blocks(text: &str) -> Vec<&str> {
     blocks
 }
 
-fn find_first_json_object(text: &str) -> Result<Option<Value>, String> {
-    let mut first_err: Option<String> = None;
+fn scan_json_objects_for_verdict(
+    text: &str,
+    first_schema_err: &mut Option<Vec<String>>,
+    first_json_err: &mut Option<String>,
+) -> Option<ReviewVerdict> {
     for (idx, ch) in text.char_indices() {
         if ch != '{' {
             continue;
         }
         let mut stream = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
         match stream.next() {
-            Some(Ok(v)) if v.is_object() => return Ok(Some(v)),
-            Some(Err(e)) if first_err.is_none() => {
-                first_err = Some(e.to_string());
+            Some(Ok(val)) if val.is_object() => {
+                let errs = planloop_contract::validate_review_verdict(&val);
+                if errs.is_empty() {
+                    if let Ok(verdict) = serde_json::from_value::<ReviewVerdict>(val) {
+                        return Some(verdict);
+                    }
+                } else if first_schema_err.is_none() {
+                    *first_schema_err = Some(errs);
+                }
+            }
+            Some(Err(e)) if first_json_err.is_none() => {
+                *first_json_err = Some(e.to_string());
             }
             _ => {}
         }
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(None),
-    }
+    None
 }
 
-/// Extract the first fenced or bare JSON object from reviewer output, validate it against
+/// Extract a fenced or bare JSON object from reviewer output that validates against
 /// `review-verdict.schema.json`, and deserialize it into `ReviewVerdict`.
+///
+/// Keeps scanning subsequent fenced blocks and bare JSON objects when an earlier JSON
+/// snippet in prose fails schema validation.
 pub fn parse_verdict(text: &str) -> Result<ReviewVerdict, VerdictParseError> {
-    let mut last_json_err: Option<String> = None;
-    let mut found: Option<Value> = None;
+    let mut first_schema_err: Option<Vec<String>> = None;
+    let mut first_json_err: Option<String> = None;
 
     for block in extract_fenced_blocks(text) {
         let trimmed = block.trim();
         if trimmed.is_empty() {
             continue;
         }
-        match find_first_json_object(trimmed) {
-            Ok(Some(val)) => {
-                found = Some(val);
-                break;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                if last_json_err.is_none() {
-                    last_json_err = Some(e);
-                }
-            }
+        if let Some(verdict) =
+            scan_json_objects_for_verdict(trimmed, &mut first_schema_err, &mut first_json_err)
+        {
+            return Ok(verdict);
         }
     }
 
-    if found.is_none() {
-        match find_first_json_object(text) {
-            Ok(Some(val)) => found = Some(val),
-            Ok(None) => {}
-            Err(e) => {
-                if last_json_err.is_none() {
-                    last_json_err = Some(e);
-                }
-            }
-        }
+    if let Some(verdict) =
+        scan_json_objects_for_verdict(text, &mut first_schema_err, &mut first_json_err)
+    {
+        return Ok(verdict);
     }
 
-    let val = match found {
-        Some(v) => v,
-        None => {
-            return match last_json_err {
-                Some(e) => Err(VerdictParseError::InvalidJson(e)),
-                None => Err(VerdictParseError::NoJsonFound),
-            };
-        }
-    };
-
-    let errs = planloop_contract::validate_review_verdict(&val);
-    if !errs.is_empty() {
-        return Err(VerdictParseError::SchemaViolation(errs));
+    if let Some(errs) = first_schema_err {
+        Err(VerdictParseError::SchemaViolation(errs))
+    } else if let Some(e) = first_json_err {
+        Err(VerdictParseError::InvalidJson(e))
+    } else {
+        Err(VerdictParseError::NoJsonFound)
     }
-
-    serde_json::from_value(val).map_err(|e| VerdictParseError::InvalidJson(e.to_string()))
 }
 
 fn normalize_rel_path(path: &str) -> &str {
@@ -1543,12 +1614,27 @@ pub fn is_structural(
     false
 }
 
+fn is_npm_placeholder_test(script: &str) -> bool {
+    let lower = script.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains("no test specified")
+        || lower == "exit 1"
+        || lower.ends_with("&& exit 1")
+        || lower.ends_with("; exit 1")
+}
+
 /// Auto-detect default build/test verification commands for a project directory.
 pub fn detect_verify_commands(project_dir: &Path) -> Vec<String> {
     if project_dir.join("Cargo.toml").is_file() {
+        if project_dir.join("Cargo.lock").is_file() {
+            return vec![
+                "cargo build --locked".to_string(),
+                "cargo test --workspace --locked".to_string(),
+            ];
+        }
         return vec![
-            "cargo build --locked".to_string(),
-            "cargo test --workspace --locked".to_string(),
+            "cargo build".to_string(),
+            "cargo test --workspace".to_string(),
         ];
     }
     if project_dir.join("Package.swift").is_file() {
@@ -1562,7 +1648,7 @@ pub fn detect_verify_commands(project_dir: &Path) -> Vec<String> {
                     let has_test = scripts
                         .get("test")
                         .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty());
+                        .is_some_and(|s| !is_npm_placeholder_test(s));
                     if has_test {
                         let has_build = scripts
                             .get("build")
@@ -1648,13 +1734,13 @@ pub fn package_diff(
     }
 
     // Prioritize deliverable files first, preserving relative order within each bucket.
-    let mut ordered: Vec<&(String, String)> = Vec::with_capacity(file_diffs.len());
+    let mut ordered: Vec<(&(String, String), bool)> = Vec::with_capacity(file_diffs.len());
     for item in file_diffs {
         if deliverables
             .iter()
             .any(|d| file_matches_deliverable(&item.0, d))
         {
-            ordered.push(item);
+            ordered.push((item, true));
         }
     }
     for item in file_diffs {
@@ -1662,16 +1748,16 @@ pub fn package_diff(
             .iter()
             .any(|d| file_matches_deliverable(&item.0, d))
         {
-            ordered.push(item);
+            ordered.push((item, false));
         }
     }
 
     let marker_reserve_cap = (max_bytes / 4).min(2048);
 
-    for (i, (path, diff)) in ordered.iter().enumerate() {
+    for (i, ((path, diff), is_deliverable)) in ordered.iter().enumerate() {
         let remaining_markers_len: usize = ordered[i + 1..]
             .iter()
-            .map(|(p, _)| format!("\n### {p} [truncated]\n").len())
+            .map(|((p, _), _)| format!("\n### {p} [truncated]\n").len())
             .sum();
         let reserve = remaining_markers_len.min(marker_reserve_cap);
 
@@ -1679,13 +1765,170 @@ pub fn package_diff(
         if out.len() + full_section.len() + reserve <= max_bytes {
             out.push_str(&full_section);
         } else {
-            let marker = format!("\n### {path} [truncated]\n");
-            if out.len() + marker.len() <= max_bytes {
-                out.push_str(&marker);
-            } else {
-                break;
+            // For oversized deliverables (or a single-file diff), include a UTF-8-safe head
+            // slice up to the remaining budget instead of dropping the whole file.
+            let mut wrote_head = false;
+            if *is_deliverable || ordered.len() == 1 {
+                let header = format!("\n### {path}\n");
+                let trailer = "\n[truncated]\n";
+                let budget = max_bytes.saturating_sub(out.len() + reserve);
+                if budget > header.len() + trailer.len() {
+                    let avail = budget - header.len() - trailer.len();
+                    let cut = floor_char_boundary(diff, avail);
+                    if cut > 0 {
+                        out.push_str(&header);
+                        out.push_str(&diff[..cut]);
+                        out.push_str(trailer);
+                        wrote_head = true;
+                    }
+                }
+            }
+            if !wrote_head {
+                let marker = format!("\n### {path} [truncated]\n");
+                if out.len() + marker.len() <= max_bytes {
+                    out.push_str(&marker);
+                } else {
+                    break;
+                }
             }
         }
+    }
+
+    out
+}
+
+/// Structured sections parsed from a planner Markdown reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedPlan {
+    pub deliverables: Vec<String>,
+    pub required_tests: Vec<String>,
+    pub verify_commands: Vec<String>,
+    pub steps: Vec<String>,
+}
+
+fn strip_list_marker(line: &str) -> Option<&str> {
+    let t = line.trim();
+    if let Some(r) = t
+        .strip_prefix("- [ ] ")
+        .or_else(|| t.strip_prefix("- [x] "))
+        .or_else(|| t.strip_prefix("- [X] "))
+        .or_else(|| t.strip_prefix("- "))
+        .or_else(|| t.strip_prefix("* "))
+    {
+        return Some(r.trim());
+    }
+    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && digits <= 2 {
+        if let Some(r) = t[digits..]
+            .strip_prefix(". ")
+            .or_else(|| t[digits..].strip_prefix(") "))
+        {
+            return Some(r.trim());
+        }
+    }
+    None
+}
+
+fn clean_plan_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('`') {
+        if let Some(end) = rest.find('`') {
+            return rest[..end].trim().to_string();
+        }
+    }
+    // Strip trailing description after " — " / " - " / ": " for path items.
+    let head = trimmed
+        .split(" — ")
+        .next()
+        .unwrap_or(trimmed)
+        .split(" - ")
+        .next()
+        .unwrap_or(trimmed)
+        .split(": ")
+        .next()
+        .unwrap_or(trimmed);
+    head.trim().trim_matches('`').to_string()
+}
+
+/// Parse `## Deliverables`, `## Required tests`, `## Verify`, and `## Steps` sections from
+/// the planner's Markdown plan.
+pub fn parse_plan_sections(markdown: &str) -> ParsedPlan {
+    #[derive(Clone, Copy)]
+    enum Section {
+        None,
+        Deliverables,
+        RequiredTests,
+        Verify,
+        Steps,
+    }
+    let mut section = Section::None;
+    let mut out = ParsedPlan::default();
+    let mut in_code_fence = false;
+
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if !in_code_fence && trimmed.starts_with('#') {
+            let heading = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+            section = if heading.starts_with("deliverable") {
+                Section::Deliverables
+            } else if heading.starts_with("required test") || heading == "tests" {
+                Section::RequiredTests
+            } else if heading.starts_with("verify") || heading.starts_with("verification") {
+                Section::Verify
+            } else if heading.starts_with("step") || heading.starts_with("implementation step") {
+                Section::Steps
+            } else {
+                Section::None
+            };
+            continue;
+        }
+        match section {
+            Section::None => {}
+            Section::Deliverables => {
+                if let Some(item) = strip_list_marker(raw_line) {
+                    let path = clean_plan_token(item);
+                    if !path.is_empty() && !path.eq_ignore_ascii_case("none") {
+                        out.deliverables.push(path);
+                    }
+                }
+            }
+            Section::RequiredTests => {
+                if let Some(item) = strip_list_marker(raw_line) {
+                    let path = clean_plan_token(item);
+                    if !path.is_empty() && !path.eq_ignore_ascii_case("none") {
+                        out.required_tests.push(path);
+                    }
+                }
+            }
+            Section::Verify => {
+                if in_code_fence {
+                    if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                        out.verify_commands.push(trimmed.to_string());
+                    }
+                } else if let Some(item) = strip_list_marker(raw_line) {
+                    let cmd = item.trim().trim_matches('`').trim();
+                    if !cmd.is_empty() && !cmd.eq_ignore_ascii_case("none") {
+                        out.verify_commands.push(cmd.to_string());
+                    }
+                }
+            }
+            Section::Steps => {
+                if let Some(item) = strip_list_marker(raw_line) {
+                    let s = item.trim().trim_matches('*').trim();
+                    if s.len() >= 3 && !s.ends_with(':') {
+                        out.steps.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if out.steps.is_empty() {
+        out.steps = crate::steps::parse_steps(markdown);
     }
 
     out
@@ -1694,11 +1937,17 @@ pub fn package_diff(
 /// System prompt for the planner stage of the coding workflow.
 pub fn planner_prompt() -> &'static str {
     "You are the planner in a structured coding workflow. Do not edit code directly.\n\
-Produce a concise, concrete Markdown implementation plan with:\n\
-1. Goal and non-goals.\n\
-2. Deliverables: exact relative file paths to create or modify.\n\
-3. Ordered implementation steps (checkboxes).\n\
-4. Verification expectations: commands and tests that must pass.\n\
+Produce a concise, concrete Markdown implementation plan using these exact headings:\n\
+## Goal\n\
+Short goal and non-goals.\n\
+## Deliverables\n\
+- Exact relative file paths to create or modify.\n\
+## Required tests\n\
+- Exact relative test file paths that must be created or modified.\n\
+## Verify\n\
+- Shell commands to verify the build and tests.\n\
+## Steps\n\
+- [ ] Ordered implementation steps.\n\
 Keep the plan tightly scoped to the user's request and existing repository conventions."
 }
 
@@ -2503,12 +2752,139 @@ Let me know once fixed.
             vec!["swift build", "swift test"]
         );
 
-        // Cargo.toml.
+        // Cargo.toml without Cargo.lock omits --locked.
         let rs = TempDir::new().unwrap();
         fs::write(rs.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
         assert_eq!(
             detect_verify_commands(rs.path()),
+            vec!["cargo build", "cargo test --workspace"]
+        );
+        // Cargo.toml with Cargo.lock passes --locked.
+        fs::write(rs.path().join("Cargo.lock"), "# lockfile\n").unwrap();
+        assert_eq!(
+            detect_verify_commands(rs.path()),
             vec!["cargo build --locked", "cargo test --workspace --locked"]
+        );
+    }
+
+    #[test]
+    fn detect_verify_commands_skips_npm_placeholder_test_script() {
+        let js = TempDir::new().unwrap();
+        fs::write(
+            js.path().join("package.json"),
+            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+        )
+        .unwrap();
+        assert!(detect_verify_commands(js.path()).is_empty());
+
+        fs::write(
+            js.path().join("package.json"),
+            r#"{"scripts":{"test":"exit 1"}}"#,
+        )
+        .unwrap();
+        assert!(detect_verify_commands(js.path()).is_empty());
+    }
+
+    #[test]
+    fn select_reviewer_for_coder_rechecks_cross_family_on_coder_overflow() {
+        let mut cfg = base_cfg();
+        cfg.workflows.coding.cross_family = CrossFamily::Require;
+        let egress = vec!["anthropic".to_string(), "openai".to_string()];
+        let agents = vec!["claude".to_string(), "codex".to_string()];
+
+        // Initial selection: agent/claude (Anthropic) -> reviewer frontier/gpt (OpenAI).
+        let roles = select_roles(&cfg, &egress, &agents).unwrap();
+        assert_eq!(roles.coder, "agent/claude");
+        assert_eq!(roles.reviewer, "frontier/gpt");
+
+        // Coder overflows to agent/codex (OpenAI) -> reviewer must switch to frontier/claude (Anthropic)!
+        let rev = select_reviewer_for_coder(&cfg, "agent/codex", &roles.planner, &egress, &agents)
+            .unwrap();
+        assert_eq!(rev.reviewer, "frontier/claude");
+        assert!(rev.cross_family_satisfied);
+
+        // If only OpenAI reviewer is available and coder overflows to OpenAI, require errors out.
+        let openai_only = vec!["openai".to_string()];
+        let err =
+            select_reviewer_for_coder(&cfg, "agent/codex", &roles.planner, &openai_only, &agents)
+                .unwrap_err();
+        assert_eq!(
+            err,
+            RoleSelectError::CrossFamilyUnavailable {
+                coder: "agent/codex".to_string(),
+                coder_family: Family::OpenAi,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_verdict_keeps_scanning_after_earlier_non_verdict_json() {
+        let prose = r#"
+I noticed an example config snippet {"a": 1} in the diff, and also:
+```json
+{"other": true}
+```
+Here is the real verdict:
+{"verdict": "approve", "summary": "All checks pass after reviewing the diff."}
+"#;
+        let v = parse_verdict(prose).unwrap();
+        assert_eq!(v.verdict, Verdict::Approve);
+        assert_eq!(v.summary, "All checks pass after reviewing the diff.");
+    }
+
+    #[test]
+    fn package_diff_preserves_utf8_head_slice_for_oversized_single_deliverable() {
+        let diff = format!("+fn head_marker() {{}}\n+{}\n", "é".repeat(200));
+        let diffs = vec![("src/lib.rs".to_string(), diff)];
+        let deliverables = vec!["src/lib.rs".to_string()];
+
+        let packaged = package_diff(
+            "Deliver src/lib.rs",
+            "ok",
+            "1 file changed",
+            &diffs,
+            &deliverables,
+            220,
+        );
+        assert!(packaged.len() <= 220, "len={}", packaged.len());
+        assert!(packaged.contains("### src/lib.rs\n+fn head_marker() {}"));
+        assert!(packaged.ends_with("\n[truncated]\n"));
+        assert!(!packaged.contains("### src/lib.rs [truncated]"));
+    }
+
+    #[test]
+    fn parse_plan_sections_extracts_all_headings() {
+        let md = r#"
+## Goal
+Fix parser panic.
+
+## Deliverables
+- `src/parser.rs` — guard empty input
+- `tests/parser_test.rs`
+
+## Required tests
+- `tests/parser_test.rs`
+
+## Verify
+- `cargo test --workspace`
+
+## Steps
+- [ ] Add empty guard in src/parser.rs
+- [ ] Add regression test in tests/parser_test.rs
+"#;
+        let parsed = parse_plan_sections(md);
+        assert_eq!(
+            parsed.deliverables,
+            vec!["src/parser.rs", "tests/parser_test.rs"]
+        );
+        assert_eq!(parsed.required_tests, vec!["tests/parser_test.rs"]);
+        assert_eq!(parsed.verify_commands, vec!["cargo test --workspace"]);
+        assert_eq!(
+            parsed.steps,
+            vec![
+                "Add empty guard in src/parser.rs",
+                "Add regression test in tests/parser_test.rs"
+            ]
         );
     }
 

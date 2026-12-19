@@ -71,6 +71,11 @@ fn dollars(input: u64, output: u64, (pi, po): (f64, f64)) -> f64 {
     (input as f64 * pi + output as f64 * po) / 1_000_000.0
 }
 
+/// Estimate USD cost for a model call from token counts when the model's price is known.
+pub fn estimate_cost_usd(model: &str, input_tokens: u64, output_tokens: u64) -> Option<f64> {
+    price(model).map(|p| round_cents(dollars(input_tokens, output_tokens, p)))
+}
+
 /// The name a person knows a model by, from the aliases that use it.
 fn model_name(cfg: Option<&Config>, model: &str) -> String {
     cfg.and_then(|c| c.models.aliases.values().find(|a| a.model == model))
