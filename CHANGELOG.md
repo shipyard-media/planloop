@@ -8,6 +8,12 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Changed
+
+- Claude Code is the coding agent `exeat.run` uses when a request names none and nobody picked a
+  default, instead of Grok Build. A default picked in an app or set with `exeat.default_agent`
+  still wins, and when Claude Code isn't set up the first agent that is still runs instead.
+
 ### Added
 
 - Any paired device or the local socket can read the owner profile with `GET /v1/profile` and set or clear its shared display name with `PUT /v1/profile`. The `profile` event delivers name changes to connected clients.

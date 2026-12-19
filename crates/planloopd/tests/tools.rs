@@ -1497,8 +1497,8 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     assert_eq!(res["ok"], false, "{res}");
     assert_eq!(res["exit_code"], 1);
 
-    // 7. no agent named: Grok Build runs; when it isn't signed in, the first agent that is
-    // runs instead, and the result says so.
+    // 7. no agent named: Claude Code runs by default; when it isn't signed in, the first
+    // agent that is runs instead, and the result says so.
     *ex.mode.lock().unwrap() = "quick";
     model.state.script.lock().unwrap().clear(); // the turns step 6 didn't use
     write_config(
@@ -1515,20 +1515,23 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     let r = blocking(move || c.chat(None, None, "fix the tests", |_| {}).unwrap()).await;
     assert_eq!(r.state, "success", "{:?}", r.error);
     // An exeat with no setup report gets the default agent as is.
-    assert_eq!(ex.runs.lock().unwrap().last().unwrap()["agent"], "grok");
+    assert_eq!(ex.runs.lock().unwrap().last().unwrap()["agent"], "claude");
     let evs = trace(&root, &r.conv);
     let res = of_type(&evs, "tool.result")[0];
-    assert_eq!(res["agent"], "grok");
+    assert_eq!(res["agent"], "claude");
     assert!(res.get("agent_note").is_none(), "{res}");
     assert!(
-        res["summary"].as_str().unwrap().starts_with("Grok Build: "),
+        res["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("Claude Code: "),
         "{res}"
     );
 
     *ex.setup.lock().unwrap() = Some(json!({"ready": true, "agents": [
-        {"name":"claude","available":true,"auth":"subscription"},
+        {"name":"claude","available":true,"auth":"none"},
         {"name":"codex","available":true,"auth":"none"},
-        {"name":"grok","available":true,"auth":"none"},
+        {"name":"grok","available":true,"auth":"subscription"},
         {"name":"ollama","available":true,"auth":"not-needed"}
     ]}));
     model.push(call(
@@ -1539,13 +1542,13 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "fix the tests", |_| {}).unwrap()).await;
     assert_eq!(r.state, "success", "{:?}", r.error);
-    assert_eq!(ex.runs.lock().unwrap().last().unwrap()["agent"], "claude");
+    assert_eq!(ex.runs.lock().unwrap().last().unwrap()["agent"], "grok");
     let evs = trace(&root, &r.conv);
     let res = of_type(&evs, "tool.result")[0];
-    assert_eq!(res["agent"], "claude");
+    assert_eq!(res["agent"], "grok");
     assert_eq!(
         res["agent_note"],
-        "Grok Build isn't signed in, so Claude Code ran this instead."
+        "Claude Code isn't signed in, so Grok Build ran this instead."
     );
     let fed = model.requests().last().unwrap()["messages"]
         .as_array()
@@ -1556,9 +1559,44 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
         .unwrap()
         .to_string();
     assert!(
-        fed.starts_with("Claude Code ran this")
-            && fed.contains("Grok Build isn't signed in, so Claude Code ran this instead."),
+        fed.starts_with("Grok Build ran this")
+            && fed.contains("Claude Code isn't signed in, so Grok Build ran this instead."),
         "{fed}"
+    );
+
+    // A default the user picked still wins over Claude Code.
+    write_config(
+        &root,
+        &model,
+        &format!(
+            "exeat:\n  projects: [\"{}\"]\n  default_agent: codex\n",
+            project.display()
+        ),
+    );
+    *ex.setup.lock().unwrap() = Some(json!({"ready": true, "agents": [
+        {"name":"claude","available":true,"auth":"subscription"},
+        {"name":"codex","available":true,"auth":"api-key"},
+        {"name":"grok","available":true,"auth":"subscription"}
+    ]}));
+    model.push(call(
+        "exeat__run",
+        json!({"task": "Fix the failing tests", "project": project}),
+    ));
+    model.push(Turn::Text("Done."));
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "fix the tests", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(ex.runs.lock().unwrap().last().unwrap()["agent"], "codex");
+    let evs = trace(&root, &r.conv);
+    let res = of_type(&evs, "tool.result")[0];
+    assert_eq!(res["agent"], "codex");
+    assert!(res.get("agent_note").is_none(), "{res}");
+
+    // Back to no picked default: Claude Code is the default again.
+    write_config(
+        &root,
+        &model,
+        &format!("exeat:\n  projects: [\"{}\"]\n", project.display()),
     );
 
     // Nothing signed in: no run starts, and the reason reaches the model.
@@ -1583,7 +1621,7 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
         res["summary"]
             .as_str()
             .unwrap()
-            .contains("Grok Build isn't set up on this Mac, and no other coding agent is ready"),
+            .contains("Claude Code isn't signed in, and no other coding agent is ready"),
         "{res}"
     );
     d.stop().await;

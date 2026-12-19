@@ -58,7 +58,7 @@ models:
 # Sandboxed work through exeat (socket ~/.exeat/exeat.sock or $EXEAT_SOCKET). No projects, no exeat.run tool.
 # exeat:
 #   projects: ["/Users/you/code/app"]
-#   default_agent: grok   # exeat.run's coding agent when the request names none (Grok Build)
+#   default_agent: claude # exeat.run's coding agent when the request names none (Claude Code)
 #   tools: { project: "/Users/you/code/app" }   # exeat.read/write/edit/glob/grep/exec/web_fetch, run by `exeat mcp`
 "#;
 
