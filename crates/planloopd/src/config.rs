@@ -336,7 +336,20 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ),
         (
             "web",
-            &["web.search", "exeat.web_fetch", "exeat.web_screenshot"][..],
+            &[
+                "web.search",
+                "exeat.web_fetch",
+                "exeat.web_screenshot",
+                "exeat.browser_open",
+                "exeat.browser_read",
+                "exeat.browser_click",
+                "exeat.browser_type",
+                "exeat.browser_select",
+                "exeat.browser_scroll",
+                "exeat.browser_back",
+                "exeat.browser_screenshot",
+                "user.show_cart",
+            ][..],
         ),
         ("exec", &["exeat.exec", "exeat.install"][..]),
         ("delegate", &["exeat.run"][..]),
@@ -1072,6 +1085,15 @@ mod tests {
                 "web.search",
                 "exeat.web_fetch",
                 "exeat.web_screenshot",
+                "exeat.browser_open",
+                "exeat.browser_read",
+                "exeat.browser_click",
+                "exeat.browser_type",
+                "exeat.browser_select",
+                "exeat.browser_scroll",
+                "exeat.browser_back",
+                "exeat.browser_screenshot",
+                "user.show_cart",
                 "user.ask"
             ]
         );

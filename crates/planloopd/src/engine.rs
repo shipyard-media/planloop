@@ -3203,6 +3203,10 @@ impl Engine {
         if !previews.is_empty() {
             out["previews"] = json!(previews);
         }
+        let carts = crate::shop::history(&trace);
+        if !carts.is_empty() {
+            out["carts"] = json!(carts);
+        }
         if let Some(a) = settings::stored_conv_alias(&self.paths, conv) {
             out["alias"] = json!(a);
         }
@@ -6985,7 +6989,8 @@ impl Engine {
                     toolbox.specs.clone(),
                 )
             };
-            let mut system = system + &crate::preview::prompt_note(&tools);
+            let mut system =
+                system + &crate::preview::prompt_note(&tools) + &crate::shop::prompt_note(&tools);
             if let Some(summary) = compaction_summary.map(str::trim).filter(|s| !s.is_empty()) {
                 system.push_str("\n\n");
                 system.push_str(summary);
@@ -8292,6 +8297,11 @@ impl Engine {
             finish(ok, &summary, json!({}));
             return (text, ok);
         }
+        if tool == crate::shop::USER_SHOW_CART {
+            let (ok, text) = self.show_cart(conv, run, tc, &args, toolbox).await;
+            finish(ok, if ok { "shown" } else { "not shown" }, json!({}));
+            return (text, ok);
+        }
         if tool == KIP_GUIDE {
             let topic = args["topic"]
                 .as_str()
@@ -8646,6 +8656,82 @@ impl Engine {
     /// time, or the run being cancelled, leaves it unanswered.
     /// `user.send_file`: keeps a copy of a file from the project folder with the
     /// conversation and shows it to the person, as a message of its own from the agent.
+    /// `user.show_cart`: the card for a cart the model filled in its browser. The store's site
+    /// and the cart's address come from the browser (`browser_handoff`), never from the model.
+    async fn show_cart(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        args: &Value,
+        toolbox: &mut Toolbox,
+    ) -> (bool, String) {
+        let Some(session) = toolbox.session("exeat") else {
+            return (
+                false,
+                "Error: your browser isn't running here, so there is no cart to show.".into(),
+            );
+        };
+        let reply = match session.call(crate::shop::BROWSER_HANDOFF, json!({})).await {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    false,
+                    format!(
+                        "Error: the cart page could not be read: {}",
+                        crate::voice::plain(&e)
+                    ),
+                )
+            }
+        };
+        if reply["isError"] == true {
+            return (
+                false,
+                format!(
+                    "Error: the cart page could not be read: {}",
+                    crate::voice::plain(&mcp::result_text(&reply))
+                ),
+            );
+        }
+        let Some(handoff) = mcp::result_json(&reply).and_then(|v| crate::shop::Handoff::parse(&v))
+        else {
+            return (
+                false,
+                "Error: your browser isn't on a store's page. Open the store's cart page in your browser, then show the cart.".into(),
+            );
+        };
+        let (mut fields, notes) = match crate::shop::card(args, &handoff) {
+            Ok(c) => c,
+            Err(why) => return (false, format!("Error: {why}")),
+        };
+        let id = crate::shop::cart_id(tc);
+        if let Err(e) = crate::shop::save_handoff(self, conv, &id, &handoff) {
+            eprintln!("planloopd: could not keep the cart for {conv}: {e}");
+            fields["can_open"] = json!(false);
+        }
+        fields["tc"] = json!(tc);
+        fields["cart"] = json!(id);
+        let _ = self.append(conv, run, "cart", fields.clone());
+        let mut ev = json!({"type": "cart", "conv": conv, "run": run});
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            ev[k] = v.clone();
+        }
+        self.emit(conv, run, ev);
+        let count = fields["items"].as_array().map_or(0, Vec::len);
+        let mut text = format!(
+            "The user now sees a card with the cart from {}: {count} {}, {} {}. They check out themselves from the card, where they sign in and pay. Tell them in a sentence or two what is in it and that checking out is theirs; don't repeat the whole list.",
+            handoff.site,
+            if count == 1 { "item" } else { "items" },
+            fields["total_label"].as_str().unwrap_or("Subtotal").to_lowercase(),
+            fields["total"].as_str().unwrap_or(""),
+        );
+        for n in notes {
+            text.push(' ');
+            text.push_str(&n);
+        }
+        (true, text)
+    }
+
     async fn send_file(
         &self,
         conv: &str,
@@ -9912,9 +9998,10 @@ impl Engine {
         if short == "exec" && args.get("timeout_secs").is_none() {
             args["timeout_secs"] = json!(EXEAT_EXEC_DEFAULT_SECS);
         }
-        // Only commands, installs, fetches and screenshots reach the network, run `git push` or
+        // Only commands, installs, fetches, screenshots and the browser reach the network, run `git push` or
         // ask to install; file tools never wait.
-        let may_wait = matches!(short, "exec" | "install" | "web_fetch" | "web_screenshot");
+        let may_wait = matches!(short, "exec" | "install" | "web_fetch" | "web_screenshot")
+            || short.starts_with("browser_");
         // An install names no time of its own: exeat gives it up to ten minutes once allowed.
         let own_time = if short == "install" {
             mcp::INSTALL_TIMEOUT

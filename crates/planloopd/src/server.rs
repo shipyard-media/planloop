@@ -1352,6 +1352,7 @@ pub async fn serve_with(
             .merge(device_router(dev_state.clone()))
             .merge(connections_router())
             .merge(crate::preview::router(engine.clone()))
+            .merge(crate::shop::router(engine.clone()))
             .layer(axum::middleware::from_fn_with_state(
                 devices.clone(),
                 crate::remote::require_device,
@@ -1398,6 +1399,7 @@ pub async fn serve_with(
         .merge(device_router(dev_state.clone()))
         .merge(connections_router())
         .merge(crate::preview::router(engine.clone()))
+        .merge(crate::shop::router(engine.clone()))
         .merge(crate::preview::share_router(engine))
         .merge(pair_router(dev_state));
     let result = axum::serve(listener, socket_app)
