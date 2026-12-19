@@ -20,7 +20,8 @@ pub use frontmatter::{
 };
 pub use replay::{validate_trace_replay, Violation};
 pub use schemas::{
-    validate_config_yaml, validate_front_matter, validate_trace_event, FrontMatterKind,
+    validate_config_yaml, validate_front_matter, validate_review_verdict, validate_trace_event,
+    FrontMatterKind,
 };
 pub use secrets::{
     find_secret, pem_append_has_orphan_end, pem_complete_prefix_end, redact_secrets,

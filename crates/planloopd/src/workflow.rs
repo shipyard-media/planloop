@@ -1,0 +1,2549 @@
+//! Built-in coding workflow: pure, deterministic routing, role selection, state transitions,
+//! verdict parsing, structural checks, verification command detection, diff packaging, and
+//! stage prompt builders.
+//!
+//! No daemon state, network calls, or subprocesses live here; the runner in `engine` drives
+//! I/O using the decisions and transitions computed by this module.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{self, CodingWorkflow, Config, CrossFamily, EscalatePolicy, WorkflowEnabled};
+
+/// Default ordered OpenRouter coding models used when subscription coding agents are absent
+/// or exhausted.
+pub const DEFAULT_OPENROUTER_CODERS: &[&str] = &[
+    "deepseek/deepseek-v4-pro-0813",
+    "minimax/minimax-m4",
+    "z-ai/glm-5.3",
+];
+
+/// Default maximum byte budget for a packaged review diff.
+pub const DEFAULT_DIFF_MAX_BYTES: usize = 200_000;
+
+/// Changed-line threshold above which a revision is treated as structural.
+pub const STRUCTURAL_LINE_THRESHOLD: usize = 300;
+
+/// Frontier provider preference order for planning and reviewing.
+const FRONTIER_PROVIDERS: &[&str] = &["anthropic", "openai", "xai", "gemini"];
+
+/// Preferred subscription coding agent order.
+const DEFAULT_AGENT_CODERS: &[&str] = &["agent/claude", "agent/codex", "agent/agy"];
+
+/// Lifecycle stages of the built-in coding workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Plan,
+    Code,
+    Verify,
+    Review,
+    Revise,
+    ReReview,
+}
+
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Code => "code",
+            Self::Verify => "verify",
+            Self::Review => "review",
+            Self::Revise => "revise",
+            Self::ReReview => "re_review",
+        }
+    }
+}
+
+impl fmt::Display for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Top-level routing decision for an incoming user message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Code,
+    Chat,
+}
+
+/// Per-message caller override for workflow selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowOverride {
+    #[default]
+    Auto,
+    Code,
+    Chat,
+}
+
+/// Error returned when a caller explicitly requests the coding workflow but prerequisites
+/// are missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowDecisionError {
+    NoGitProject,
+    ToolsetsDisallowCoding,
+}
+
+impl fmt::Display for WorkflowDecisionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoGitProject => {
+                write!(
+                    f,
+                    "coding workflow requires a configured git project folder"
+                )
+            }
+            Self::ToolsetsDisallowCoding => {
+                write!(
+                    f,
+                    "coding workflow is unavailable because active toolsets disallow coding tools"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for WorkflowDecisionError {}
+
+/// Decide whether a user message enters the built-in coding workflow or normal chat.
+pub fn decide(
+    cfg: &Config,
+    content: &str,
+    workflow_override: WorkflowOverride,
+    has_git_project: bool,
+    toolsets_allow_coding: bool,
+) -> Result<Decision, WorkflowDecisionError> {
+    match workflow_override {
+        WorkflowOverride::Chat => Ok(Decision::Chat),
+        WorkflowOverride::Code => {
+            if !has_git_project {
+                return Err(WorkflowDecisionError::NoGitProject);
+            }
+            if !toolsets_allow_coding {
+                return Err(WorkflowDecisionError::ToolsetsDisallowCoding);
+            }
+            Ok(Decision::Code)
+        }
+        WorkflowOverride::Auto => match cfg.workflows.coding.enabled {
+            WorkflowEnabled::Never => Ok(Decision::Chat),
+            WorkflowEnabled::Always => {
+                if has_git_project && toolsets_allow_coding {
+                    Ok(Decision::Code)
+                } else {
+                    Ok(Decision::Chat)
+                }
+            }
+            WorkflowEnabled::Auto => {
+                if has_git_project && toolsets_allow_coding && looks_like_coding(content) {
+                    Ok(Decision::Code)
+                } else {
+                    Ok(Decision::Chat)
+                }
+            }
+        },
+    }
+}
+
+const QUESTION_ONLY_PREFIXES: &[&str] = &[
+    "what is",
+    "what's",
+    "whats",
+    "what are",
+    "what does",
+    "what do",
+    "what did",
+    "why is",
+    "why are",
+    "why does",
+    "why do",
+    "why did",
+    "why would",
+    "how does",
+    "how do",
+    "how is",
+    "how are",
+    "how did",
+    "explain",
+    "describe",
+    "summarize",
+    "summarise",
+    "tell me about",
+    "walk me through",
+    "can you explain",
+    "could you explain",
+    "please explain",
+    "help me understand",
+    "where is",
+    "where are",
+    "which file",
+    "show me how",
+];
+
+const CODE_VERBS: &[&str] = &[
+    "implement",
+    "add",
+    "fix",
+    "refactor",
+    "build",
+    "create",
+    "write",
+    "update",
+    "modify",
+    "edit",
+    "change",
+    "remove",
+    "delete",
+    "rename",
+    "extract",
+    "inline",
+    "migrate",
+    "port",
+    "upgrade",
+    "optimize",
+    "optimise",
+    "debug",
+    "patch",
+    "wire",
+    "integrate",
+    "scaffold",
+    "generate",
+    "convert",
+    "replace",
+    "rewrite",
+    "split",
+    "merge",
+    "move",
+    "clean",
+    "cleanup",
+    "lint",
+    "format",
+    "bump",
+    "pin",
+    "expose",
+    "support",
+    "handle",
+    "validate",
+    "parse",
+    "serialize",
+    "deserialize",
+    "test",
+    "benchmark",
+    "profile",
+    "ship",
+    "enable",
+    "disable",
+    "introduce",
+];
+
+const CODE_NOUNS: &[&str] = &[
+    "code",
+    "codebase",
+    "function",
+    "fn",
+    "func",
+    "method",
+    "struct",
+    "enum",
+    "trait",
+    "class",
+    "interface",
+    "module",
+    "mod",
+    "crate",
+    "package",
+    "library",
+    "lib",
+    "binary",
+    "bin",
+    "cli",
+    "api",
+    "endpoint",
+    "route",
+    "handler",
+    "middleware",
+    "schema",
+    "migration",
+    "query",
+    "sql",
+    "test",
+    "tests",
+    "unit",
+    "fixture",
+    "fixtures",
+    "spec",
+    "bug",
+    "issue",
+    "error",
+    "panic",
+    "crash",
+    "warning",
+    "warnings",
+    "clippy",
+    "compiler",
+    "build",
+    "ci",
+    "workflow",
+    "config",
+    "parser",
+    "lexer",
+    "runtime",
+    "daemon",
+    "server",
+    "client",
+    "socket",
+    "http",
+    "sse",
+    "json",
+    "yaml",
+    "toml",
+    "regex",
+    "type",
+    "types",
+    "field",
+    "property",
+    "parameter",
+    "arg",
+    "args",
+    "flag",
+    "option",
+    "command",
+    "subcommand",
+    "script",
+    "hook",
+    "plugin",
+    "component",
+    "view",
+    "widget",
+    "page",
+    "template",
+    "css",
+    "html",
+    "dom",
+    "state",
+    "store",
+    "cache",
+    "index",
+    "db",
+    "database",
+    "table",
+    "column",
+    "model",
+    "controller",
+    "service",
+    "repo",
+    "repository",
+    "branch",
+    "commit",
+    "diff",
+    "pr",
+    "file",
+    "files",
+    "dir",
+    "directory",
+    "path",
+    "import",
+    "export",
+    "dependency",
+    "dependencies",
+    "cargo",
+    "npm",
+    "pytest",
+    "swift",
+    "rust",
+    "python",
+    "typescript",
+    "javascript",
+    "golang",
+    "git",
+    "docker",
+    "makefile",
+    "auth",
+    "token",
+    "session",
+    "trace",
+    "log",
+    "logging",
+    "metric",
+    "metrics",
+    "timeout",
+    "retry",
+    "queue",
+    "worker",
+    "async",
+    "thread",
+    "lock",
+    "mutex",
+    "channel",
+    "stream",
+    "buffer",
+    "loop",
+    "algorithm",
+    "sort",
+    "search",
+    "filter",
+    "validator",
+    "encoder",
+    "decoder",
+];
+
+const CODE_EXTENSIONS: &[&str] = &[
+    ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".swift", ".json", ".yaml", ".yml", ".toml",
+    ".sql", ".sh", ".c", ".h", ".cpp", ".hpp", ".java", ".kt", ".rb",
+];
+
+fn starts_with_phrase(lower: &str, phrase: &str) -> bool {
+    let Some(rest) = lower.strip_prefix(phrase) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
+}
+
+fn token_looks_like_code_ref(raw_token: &str) -> bool {
+    let t = raw_token.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | ';' | ':' | ')'));
+    if t.is_empty() {
+        return false;
+    }
+    if t.contains("::")
+        || t.contains('/') && !t.starts_with("http://") && !t.starts_with("https://")
+    {
+        return true;
+    }
+    CODE_EXTENSIONS
+        .iter()
+        .any(|ext| t.ends_with(ext) && t.len() > ext.len())
+}
+
+/// Heuristic classifier for whether a prompt asks to change code.
+///
+/// Requires both an imperative code verb and a code noun (or file/code reference), and rejects
+/// question-only forms such as `"what is ..."`, `"explain ..."`, or `"why does ..."`.
+pub fn looks_like_coding(content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if QUESTION_ONLY_PREFIXES
+        .iter()
+        .any(|p| starts_with_phrase(&lower, p))
+    {
+        return false;
+    }
+
+    let mut has_verb = false;
+    let mut has_noun = false;
+    let has_backticks = trimmed.contains('`');
+
+    for raw in lower.split_whitespace() {
+        if token_looks_like_code_ref(raw) {
+            has_noun = true;
+        }
+        for word in raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+            let word = word.trim_matches('-');
+            if word.is_empty() {
+                continue;
+            }
+            if CODE_VERBS.contains(&word) {
+                has_verb = true;
+            }
+            if CODE_NOUNS.contains(&word) {
+                has_noun = true;
+            }
+        }
+    }
+
+    has_verb && (has_noun || has_backticks)
+}
+
+/// Model vendor / training family used to enforce cross-family review independence.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Family {
+    Anthropic,
+    OpenAi,
+    Xai,
+    Google,
+    DeepSeek,
+    MiniMax,
+    ZAi,
+    Qwen,
+    Meta,
+    Mistral,
+    Custom(String),
+    Unknown,
+}
+
+impl Family {
+    /// True only when both families are known and distinct.
+    ///
+    /// Returns `false` if either side is `Family::Unknown`, since independence cannot be proven.
+    pub fn is_different_from(&self, other: &Self) -> bool {
+        !matches!(self, Self::Unknown) && !matches!(other, Self::Unknown) && self != other
+    }
+}
+
+fn family_from_vendor_slug(vendor: &str) -> Family {
+    match vendor {
+        "anthropic" => Family::Anthropic,
+        "openai" => Family::OpenAi,
+        "x-ai" | "xai" => Family::Xai,
+        "google" | "gemini" => Family::Google,
+        "deepseek" => Family::DeepSeek,
+        "minimax" => Family::MiniMax,
+        "z-ai" | "zai" | "zhipu" | "zhipuai" => Family::ZAi,
+        "qwen" => Family::Qwen,
+        "meta-llama" | "meta" => Family::Meta,
+        "mistralai" | "mistral" => Family::Mistral,
+        "" => Family::Unknown,
+        other => Family::Custom(other.to_string()),
+    }
+}
+
+fn matches_openai_o_series(name: &str) -> bool {
+    for prefix in ["o1", "o3", "o4"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if rest.is_empty()
+                || rest.starts_with('-')
+                || rest.starts_with('.')
+                || rest.starts_with('_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn family_from_model_id(model_id: &str) -> Family {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Family::Unknown;
+    }
+    if let Some((vendor, rest)) = lower.split_once('/') {
+        let by_vendor = family_from_vendor_slug(vendor);
+        if !matches!(by_vendor, Family::Unknown | Family::Custom(_)) {
+            return by_vendor;
+        }
+        let by_name = family_from_bare_model_name(rest);
+        if !matches!(by_name, Family::Unknown) {
+            return by_name;
+        }
+        return by_vendor;
+    }
+    family_from_bare_model_name(&lower)
+}
+
+fn has_model_token(name: &str, prefixes: &[&str]) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|seg| prefixes.iter().any(|p| seg.starts_with(p)))
+}
+
+fn family_from_bare_model_name(name: &str) -> Family {
+    if name.contains("claude") {
+        Family::Anthropic
+    } else if name.contains("gpt") || name.contains("codex") || matches_openai_o_series(name) {
+        Family::OpenAi
+    } else if name.contains("grok") {
+        Family::Xai
+    } else if name.contains("gemini") || name.contains("gemma") {
+        Family::Google
+    } else if name.contains("qwen") {
+        Family::Qwen
+    } else if has_model_token(name, &["llama", "codellama"]) {
+        Family::Meta
+    } else if name.contains("deepseek") {
+        Family::DeepSeek
+    } else if name.contains("mistral")
+        || name.contains("mixtral")
+        || name.contains("codestral")
+        || name.contains("devstral")
+    {
+        Family::Mistral
+    } else if has_model_token(name, &["glm", "chatglm"]) {
+        Family::ZAi
+    } else if name.contains("minimax") {
+        Family::MiniMax
+    } else {
+        Family::Unknown
+    }
+}
+
+/// Infer the model family from an alias and its optional resolved upstream model id.
+pub fn model_family(alias: &str, resolved_model: Option<&str>) -> Family {
+    let lower = alias.trim().to_ascii_lowercase();
+    if lower == "agent/claude" || lower.starts_with("anthropic/") {
+        return Family::Anthropic;
+    }
+    if lower == "agent/codex" || lower.starts_with("openai/") {
+        return Family::OpenAi;
+    }
+    if lower == "agent/grok" || lower.starts_with("xai/") {
+        return Family::Xai;
+    }
+    if lower == "agent/agy" || lower.starts_with("gemini/") || lower == "frontier/gemini" {
+        return Family::Google;
+    }
+    if let Some(rest) = lower.strip_prefix("openrouter/") {
+        if let Some((vendor, _)) = rest.split_once('/') {
+            return family_from_vendor_slug(vendor);
+        }
+    }
+    if let Some(model) = resolved_model {
+        let f = family_from_model_id(model);
+        if !matches!(f, Family::Unknown) {
+            return f;
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("groq/") {
+        return family_from_model_id(rest);
+    }
+    Family::Unknown
+}
+
+/// Concrete role assignments returned by `select_roles`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedRoles {
+    pub planner: String,
+    pub coder: String,
+    pub reviewer: String,
+    pub rereviewer: String,
+    /// Ordered remaining coder candidates for quota-overflow fallback.
+    pub coder_fallbacks: Vec<String>,
+    /// True when reviewer family is known and distinct from coder family.
+    pub cross_family_satisfied: bool,
+}
+
+/// Failure modes for `select_roles`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoleSelectError {
+    NoAvailableCandidate { role: &'static str },
+    CrossFamilyUnavailable { coder: String, coder_family: Family },
+}
+
+impl fmt::Display for RoleSelectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoAvailableCandidate { role } => {
+                write!(f, "no available model candidate for workflow role `{role}`")
+            }
+            Self::CrossFamilyUnavailable {
+                coder,
+                coder_family,
+            } => {
+                write!(
+                    f,
+                    "cross-family review is required, but no reviewer from a different family than coder `{coder}` ({coder_family:?}) is available"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for RoleSelectError {}
+
+struct Availability {
+    active_providers: BTreeSet<String>,
+    bare_providers: BTreeSet<String>,
+    discovered_egress: Vec<String>,
+    discovered_set: BTreeSet<String>,
+    agents: BTreeSet<String>,
+}
+
+impl Availability {
+    fn new(available_egress: &[String], available_agents: &[String]) -> Self {
+        let mut active_providers = BTreeSet::new();
+        let mut bare_providers = BTreeSet::new();
+        let mut discovered_egress = Vec::new();
+        let mut discovered_set = BTreeSet::new();
+
+        for entry in available_egress {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((provider, _)) = config::parse_discovered_alias(trimmed) {
+                active_providers.insert(provider.to_string());
+                if discovered_set.insert(trimmed.to_string()) {
+                    discovered_egress.push(trimmed.to_string());
+                }
+            } else if !trimmed.contains('/') {
+                active_providers.insert(trimmed.to_string());
+                bare_providers.insert(trimmed.to_string());
+            }
+        }
+
+        let mut agents = BTreeSet::new();
+        for a in available_agents {
+            let trimmed = a.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("agent/") {
+                agents.insert(trimmed.to_string());
+            } else {
+                agents.insert(format!("agent/{trimmed}"));
+            }
+        }
+
+        Self {
+            active_providers,
+            bare_providers,
+            discovered_egress,
+            discovered_set,
+            agents,
+        }
+    }
+
+    fn is_available(&self, cfg: &Config, alias: &str) -> bool {
+        if alias.starts_with("agent/") {
+            return self.agents.contains(alias);
+        }
+        if let Some(a) = cfg.models.aliases.get(alias) {
+            return match a.egress_provider() {
+                Some(p) => self.active_providers.contains(p),
+                None => a.is_local(),
+            };
+        }
+        if let Some((provider, model_id)) = config::parse_discovered_alias(alias) {
+            if self.discovered_set.contains(alias) {
+                return true;
+            }
+            if self.bare_providers.contains(provider)
+                && crate::model::is_usable_chat_model(provider, model_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn resolved_model_for<'a>(cfg: &'a Config, alias: &'a str) -> Option<&'a str> {
+    if let Some(a) = cfg.models.aliases.get(alias) {
+        Some(a.model.as_str())
+    } else if let Some((_, model_id)) = config::parse_discovered_alias(alias) {
+        Some(model_id)
+    } else {
+        None
+    }
+}
+
+fn family_for_alias(cfg: &Config, alias: &str) -> Family {
+    let f = model_family(alias, resolved_model_for(cfg, alias));
+    if !matches!(f, Family::Unknown) {
+        return f;
+    }
+    if let Some(provider) = cfg
+        .models
+        .aliases
+        .get(alias)
+        .and_then(|a| a.egress_provider())
+    {
+        return match provider {
+            "anthropic" => Family::Anthropic,
+            "openai" => Family::OpenAi,
+            "xai" => Family::Xai,
+            "gemini" => Family::Google,
+            _ => Family::Unknown,
+        };
+    }
+    Family::Unknown
+}
+
+fn frontier_candidates(cfg: &Config, avail: &Availability) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for provider in FRONTIER_PROVIDERS {
+        if !avail.active_providers.contains(*provider) {
+            continue;
+        }
+        // Prefer configured aliases first.
+        for (name, alias) in &cfg.models.aliases {
+            if alias.egress_provider() == Some(*provider) && seen.insert(name.clone()) {
+                out.push(name.clone());
+            }
+        }
+        // Then discovered egress models for this provider.
+        for disc in &avail.discovered_egress {
+            if let Some((p, _)) = config::parse_discovered_alias(disc) {
+                if p == *provider && seen.insert(disc.clone()) {
+                    out.push(disc.clone());
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn has_rereviewer_keyword(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for seg in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(seg, "haiku" | "mini" | "flash" | "fast" | "glm") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_fast_rereviewer_candidate(cfg: &Config, alias: &str) -> bool {
+    has_rereviewer_keyword(alias)
+        || resolved_model_for(cfg, alias).is_some_and(has_rereviewer_keyword)
+}
+
+fn push_unique(out: &mut Vec<String>, seen: &mut BTreeSet<String>, value: String) {
+    if seen.insert(value.clone()) {
+        out.push(value);
+    }
+}
+
+/// Select concrete model/agent aliases for every role in the coding workflow.
+///
+/// `available_egress` may contain discovered egress aliases (`"anthropic/claude-sonnet-4-5"`,
+/// `"openrouter/deepseek/deepseek-v4-pro-0813"`) and/or bare active provider slugs
+/// (`"anthropic"`, `"openai"`, `"openrouter"`). `available_agents` may contain bare agent
+/// names (`"claude"`, `"codex"`) or `"agent/<name>"` aliases.
+pub fn select_roles(
+    cfg: &Config,
+    available_egress: &[String],
+    available_agents: &[String],
+) -> Result<SelectedRoles, RoleSelectError> {
+    let avail = Availability::new(available_egress, available_agents);
+    let wf = &cfg.workflows.coding;
+    let frontier = frontier_candidates(cfg, &avail);
+
+    // 1. Planner
+    let planner = if !wf.roles.planner.is_empty() {
+        wf.roles
+            .planner
+            .iter()
+            .find(|c| avail.is_available(cfg, c))
+            .cloned()
+            .ok_or(RoleSelectError::NoAvailableCandidate { role: "planner" })?
+    } else if let Some(first) = frontier.first() {
+        first.clone()
+    } else if avail.is_available(cfg, &cfg.models.default) {
+        cfg.models.default.clone()
+    } else if let Some(fb) = cfg
+        .models
+        .fallback
+        .iter()
+        .find(|fb| avail.is_available(cfg, fb))
+    {
+        fb.clone()
+    } else {
+        return Err(RoleSelectError::NoAvailableCandidate { role: "planner" });
+    };
+
+    // 2. Coder + ordered fallback chain
+    let mut coder_chain = Vec::new();
+    let mut coder_seen = BTreeSet::new();
+    if !wf.roles.coder.is_empty() {
+        for cand in &wf.roles.coder {
+            if avail.is_available(cfg, cand) {
+                push_unique(&mut coder_chain, &mut coder_seen, cand.clone());
+            }
+        }
+    } else {
+        // Subscription coding agents first.
+        for agent in DEFAULT_AGENT_CODERS {
+            if avail.is_available(cfg, agent) {
+                push_unique(&mut coder_chain, &mut coder_seen, (*agent).to_string());
+            }
+        }
+        // OpenRouter coding models in canonical order.
+        for or_model in DEFAULT_OPENROUTER_CODERS {
+            if let Some((name, _)) = cfg.models.aliases.iter().find(|(_, a)| {
+                a.egress_provider() == Some("openrouter")
+                    && a.model == *or_model
+                    && avail.active_providers.contains("openrouter")
+            }) {
+                push_unique(&mut coder_chain, &mut coder_seen, name.clone());
+            } else {
+                let disc = format!("openrouter/{or_model}");
+                if avail.is_available(cfg, &disc) {
+                    push_unique(&mut coder_chain, &mut coder_seen, disc);
+                }
+            }
+        }
+        // First local alias (plus remaining local aliases as fallbacks).
+        for (name, alias) in &cfg.models.aliases {
+            if alias.is_local() {
+                push_unique(&mut coder_chain, &mut coder_seen, name.clone());
+            }
+        }
+        // Finally models.default if available.
+        if avail.is_available(cfg, &cfg.models.default) {
+            push_unique(
+                &mut coder_chain,
+                &mut coder_seen,
+                cfg.models.default.clone(),
+            );
+        }
+    }
+
+    let coder = coder_chain
+        .first()
+        .cloned()
+        .ok_or(RoleSelectError::NoAvailableCandidate { role: "coder" })?;
+    let coder_fallbacks = coder_chain.into_iter().skip(1).collect();
+    let coder_family = family_for_alias(cfg, &coder);
+
+    // 3. Reviewer (respecting cross_family)
+    let reviewer_pool: Vec<String> = if !wf.roles.reviewer.is_empty() {
+        let pool: Vec<String> = wf
+            .roles
+            .reviewer
+            .iter()
+            .filter(|c| avail.is_available(cfg, c))
+            .cloned()
+            .collect();
+        if pool.is_empty() {
+            return Err(RoleSelectError::NoAvailableCandidate { role: "reviewer" });
+        }
+        pool
+    } else if !frontier.is_empty() {
+        frontier.clone()
+    } else if avail.is_available(cfg, &cfg.models.default) {
+        vec![cfg.models.default.clone()]
+    } else {
+        vec![planner.clone()]
+    };
+
+    let (reviewer, cross_family_satisfied) = match wf.cross_family {
+        CrossFamily::Off => {
+            let chosen = reviewer_pool[0].clone();
+            let diff = family_for_alias(cfg, &chosen).is_different_from(&coder_family);
+            (chosen, diff)
+        }
+        CrossFamily::Prefer => {
+            if let Some(diff_cand) = reviewer_pool
+                .iter()
+                .find(|c| family_for_alias(cfg, c).is_different_from(&coder_family))
+            {
+                (diff_cand.clone(), true)
+            } else {
+                (reviewer_pool[0].clone(), false)
+            }
+        }
+        CrossFamily::Require => {
+            if let Some(diff_cand) = reviewer_pool
+                .iter()
+                .find(|c| family_for_alias(cfg, c).is_different_from(&coder_family))
+            {
+                (diff_cand.clone(), true)
+            } else {
+                return Err(RoleSelectError::CrossFamilyUnavailable {
+                    coder,
+                    coder_family,
+                });
+            }
+        }
+    };
+
+    // 4. Rereviewer
+    let rereviewer = if !wf.roles.rereviewer.is_empty() {
+        let pool: Vec<String> = wf
+            .roles
+            .rereviewer
+            .iter()
+            .filter(|c| avail.is_available(cfg, c))
+            .cloned()
+            .collect();
+        if pool.is_empty() {
+            return Err(RoleSelectError::NoAvailableCandidate { role: "rereviewer" });
+        }
+        match wf.cross_family {
+            CrossFamily::Off => pool[0].clone(),
+            CrossFamily::Prefer => pool
+                .iter()
+                .find(|c| family_for_alias(cfg, c).is_different_from(&coder_family))
+                .cloned()
+                .unwrap_or_else(|| pool[0].clone()),
+            CrossFamily::Require => pool
+                .iter()
+                .find(|c| family_for_alias(cfg, c).is_different_from(&coder_family))
+                .cloned()
+                .ok_or_else(|| RoleSelectError::CrossFamilyUnavailable {
+                    coder: coder.clone(),
+                    coder_family: coder_family.clone(),
+                })?,
+        }
+    } else {
+        // Scan all available non-agent candidates: configured aliases first, then frontier
+        // discovered, then remaining discovered egress.
+        let mut candidates = Vec::new();
+        let mut seen = BTreeSet::new();
+        for name in cfg.models.aliases.keys() {
+            if avail.is_available(cfg, name) {
+                push_unique(&mut candidates, &mut seen, name.clone());
+            }
+        }
+        for c in &frontier {
+            push_unique(&mut candidates, &mut seen, c.clone());
+        }
+        for c in &avail.discovered_egress {
+            push_unique(&mut candidates, &mut seen, c.clone());
+        }
+
+        candidates
+            .into_iter()
+            .find(|c| {
+                is_fast_rereviewer_candidate(cfg, c)
+                    && (wf.cross_family == CrossFamily::Off
+                        || family_for_alias(cfg, c).is_different_from(&coder_family))
+            })
+            .unwrap_or_else(|| reviewer.clone())
+    };
+
+    Ok(SelectedRoles {
+        planner,
+        coder,
+        reviewer,
+        rereviewer,
+        coder_fallbacks,
+        cross_family_satisfied,
+    })
+}
+
+/// Terminal workflow status, matching `workflow.end.status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowStatus {
+    Approved,
+    Escalated,
+    Stopped,
+    Failed,
+    Cancelled,
+}
+
+/// Why the state machine requested escalation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscalationReason {
+    MaxVerifyFixes,
+    VerifyNoProgress,
+    MaxRevisions,
+    ReviewNoProgress,
+    Structural,
+    QuotaExhausted,
+}
+
+/// Action chosen according to `EscalatePolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscalationAction {
+    EscalateModel { retry_stage: Stage },
+    AskUser,
+    Stop,
+}
+
+/// Pure state carried across workflow stage transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowState {
+    pub stage: Stage,
+    pub revisions: u32,
+    pub verify_fixes: u32,
+    pub max_revisions: u32,
+    pub max_verify_fixes: u32,
+    pub escalate: EscalatePolicy,
+    pub consecutive_verify_no_progress: u32,
+    pub model_escalated: bool,
+    pub prior_blocker_ids: Vec<String>,
+}
+
+impl WorkflowState {
+    pub fn new(cfg: &CodingWorkflow) -> Self {
+        Self {
+            stage: Stage::Plan,
+            revisions: 0,
+            verify_fixes: 0,
+            max_revisions: cfg.max_revisions(),
+            max_verify_fixes: cfg.max_verify_fixes(),
+            escalate: cfg.escalate,
+            consecutive_verify_no_progress: 0,
+            model_escalated: false,
+            prior_blocker_ids: Vec::new(),
+        }
+    }
+}
+
+/// Input event fed to `next_stage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageEvent {
+    PlanComplete,
+    PlanFailed {
+        reason: String,
+    },
+    CodeComplete,
+    CoderOverflow {
+        has_fallback: bool,
+    },
+    CodeFailed {
+        reason: String,
+    },
+    VerifyComplete {
+        ok: bool,
+        made_progress: bool,
+    },
+    VerifySkipped,
+    ReviewComplete {
+        approved: bool,
+        structural: bool,
+        blocker_ids: Vec<String>,
+        no_progress: bool,
+    },
+    ReviewFailed {
+        reason: String,
+    },
+    Cancelled,
+}
+
+/// Output transition returned by `next_stage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transition {
+    Next {
+        stage: Stage,
+        state: WorkflowState,
+    },
+    FallbackCoder {
+        stage: Stage,
+        state: WorkflowState,
+    },
+    Escalate {
+        reason: EscalationReason,
+        action: EscalationAction,
+        state: WorkflowState,
+    },
+    End {
+        status: WorkflowStatus,
+        reason: Option<String>,
+        state: WorkflowState,
+    },
+}
+
+fn escalate_transition(
+    mut state: WorkflowState,
+    reason: EscalationReason,
+    retry_stage: Stage,
+) -> Transition {
+    let action = match state.escalate {
+        EscalatePolicy::ModelThenAsk => {
+            if !state.model_escalated && reason != EscalationReason::QuotaExhausted {
+                state.model_escalated = true;
+                state.stage = retry_stage;
+                EscalationAction::EscalateModel { retry_stage }
+            } else {
+                EscalationAction::AskUser
+            }
+        }
+        EscalatePolicy::Ask => EscalationAction::AskUser,
+        EscalatePolicy::Stop => EscalationAction::Stop,
+    };
+    Transition::Escalate {
+        reason,
+        action,
+        state,
+    }
+}
+
+/// Pure state transition table for `plan -> code -> verify -> review -> revise -> re_review`.
+pub fn next_stage(state: &WorkflowState, event: StageEvent) -> Transition {
+    let mut next = state.clone();
+
+    if matches!(event, StageEvent::Cancelled) {
+        return Transition::End {
+            status: WorkflowStatus::Cancelled,
+            reason: None,
+            state: next,
+        };
+    }
+
+    match (state.stage, event) {
+        (Stage::Plan, StageEvent::PlanComplete) => {
+            next.stage = Stage::Code;
+            Transition::Next {
+                stage: Stage::Code,
+                state: next,
+            }
+        }
+        (Stage::Plan, StageEvent::PlanFailed { reason }) => Transition::End {
+            status: WorkflowStatus::Failed,
+            reason: Some(reason),
+            state: next,
+        },
+        (Stage::Code | Stage::Revise, StageEvent::CodeComplete) => {
+            next.stage = Stage::Verify;
+            Transition::Next {
+                stage: Stage::Verify,
+                state: next,
+            }
+        }
+        (Stage::Code | Stage::Revise, StageEvent::CoderOverflow { has_fallback: true }) => {
+            Transition::FallbackCoder {
+                stage: state.stage,
+                state: next,
+            }
+        }
+        (
+            Stage::Code | Stage::Revise,
+            StageEvent::CoderOverflow {
+                has_fallback: false,
+            },
+        ) => escalate_transition(next, EscalationReason::QuotaExhausted, state.stage),
+        (Stage::Code | Stage::Revise, StageEvent::CodeFailed { reason }) => Transition::End {
+            status: WorkflowStatus::Failed,
+            reason: Some(reason),
+            state: next,
+        },
+        (
+            Stage::Verify,
+            StageEvent::VerifyComplete { ok: true, .. } | StageEvent::VerifySkipped,
+        ) => {
+            next.consecutive_verify_no_progress = 0;
+            let review_stage = if next.revisions == 0 {
+                Stage::Review
+            } else {
+                Stage::ReReview
+            };
+            next.stage = review_stage;
+            Transition::Next {
+                stage: review_stage,
+                state: next,
+            }
+        }
+        (
+            Stage::Verify,
+            StageEvent::VerifyComplete {
+                ok: false,
+                made_progress,
+            },
+        ) => {
+            let fix_stage = if next.revisions == 0 {
+                Stage::Code
+            } else {
+                Stage::Revise
+            };
+            if made_progress {
+                next.consecutive_verify_no_progress = 0;
+            } else {
+                next.consecutive_verify_no_progress += 1;
+            }
+            if next.verify_fixes >= 1 && !made_progress {
+                return escalate_transition(next, EscalationReason::VerifyNoProgress, fix_stage);
+            }
+            if next.verify_fixes >= next.max_verify_fixes {
+                return escalate_transition(next, EscalationReason::MaxVerifyFixes, fix_stage);
+            }
+            next.verify_fixes += 1;
+            next.stage = fix_stage;
+            Transition::Next {
+                stage: fix_stage,
+                state: next,
+            }
+        }
+        (Stage::Review | Stage::ReReview, StageEvent::ReviewComplete { approved: true, .. }) => {
+            Transition::End {
+                status: WorkflowStatus::Approved,
+                reason: None,
+                state: next,
+            }
+        }
+        (
+            Stage::Review | Stage::ReReview,
+            StageEvent::ReviewComplete {
+                approved: false,
+                structural,
+                blocker_ids,
+                no_progress,
+            },
+        ) => {
+            if structural {
+                return escalate_transition(next, EscalationReason::Structural, Stage::Revise);
+            }
+            if no_progress {
+                return escalate_transition(
+                    next,
+                    EscalationReason::ReviewNoProgress,
+                    Stage::Revise,
+                );
+            }
+            if next.revisions >= next.max_revisions {
+                return escalate_transition(next, EscalationReason::MaxRevisions, Stage::Revise);
+            }
+            next.revisions += 1;
+            next.consecutive_verify_no_progress = 0;
+            next.prior_blocker_ids = blocker_ids;
+            next.stage = Stage::Revise;
+            Transition::Next {
+                stage: Stage::Revise,
+                state: next,
+            }
+        }
+        (Stage::Review | Stage::ReReview, StageEvent::ReviewFailed { reason }) => Transition::End {
+            status: WorkflowStatus::Failed,
+            reason: Some(reason),
+            state: next,
+        },
+        (stage, ev) => Transition::End {
+            status: WorkflowStatus::Failed,
+            reason: Some(format!("unexpected event {ev:?} in stage {stage}")),
+            state: next,
+        },
+    }
+}
+
+/// Review decision emitted by the reviewer or rereviewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Approve,
+    RequestChanges,
+}
+
+/// Category of a review blocker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockerKind {
+    Bug,
+    Test,
+    Spec,
+    Security,
+    Style,
+}
+
+/// One actionable blocker in a review verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocker {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    pub issue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+    pub kind: BlockerKind,
+    #[serde(default)]
+    pub structural: bool,
+}
+
+/// Re-reviewer verification of one prior blocker id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockerCheck {
+    pub id: String,
+    pub fixed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+/// Structured review verdict matching `urn:planloop:schema:1:review-verdict`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewVerdict {
+    pub verdict: Verdict,
+    pub summary: String,
+    #[serde(default)]
+    pub blockers: Vec<Blocker>,
+    #[serde(default)]
+    pub checks: Vec<BlockerCheck>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// Failure modes for `parse_verdict`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerdictParseError {
+    NoJsonFound,
+    InvalidJson(String),
+    SchemaViolation(Vec<String>),
+}
+
+impl fmt::Display for VerdictParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoJsonFound => write!(f, "no JSON object found in review output"),
+            Self::InvalidJson(e) => write!(f, "invalid JSON in review output: {e}"),
+            Self::SchemaViolation(errs) => {
+                write!(
+                    f,
+                    "review verdict failed schema validation: {}",
+                    errs.join("; ")
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for VerdictParseError {}
+
+/// Extract the first fenced code block body, if any.
+fn extract_fenced_blocks(text: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        let after_fence = &rest[start + 3..];
+        let Some(nl) = after_fence.find('\n') else {
+            break;
+        };
+        let body_start = &after_fence[nl + 1..];
+        let Some(end) = body_start.find("```") else {
+            break;
+        };
+        blocks.push(&body_start[..end]);
+        rest = &body_start[end + 3..];
+    }
+    blocks
+}
+
+fn find_first_json_object(text: &str) -> Result<Option<Value>, String> {
+    let mut first_err: Option<String> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch != '{' {
+            continue;
+        }
+        let mut stream = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
+        match stream.next() {
+            Some(Ok(v)) if v.is_object() => return Ok(Some(v)),
+            Some(Err(e)) if first_err.is_none() => {
+                first_err = Some(e.to_string());
+            }
+            _ => {}
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
+}
+
+/// Extract the first fenced or bare JSON object from reviewer output, validate it against
+/// `review-verdict.schema.json`, and deserialize it into `ReviewVerdict`.
+pub fn parse_verdict(text: &str) -> Result<ReviewVerdict, VerdictParseError> {
+    let mut last_json_err: Option<String> = None;
+    let mut found: Option<Value> = None;
+
+    for block in extract_fenced_blocks(text) {
+        let trimmed = block.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match find_first_json_object(trimmed) {
+            Ok(Some(val)) => {
+                found = Some(val);
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if last_json_err.is_none() {
+                    last_json_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if found.is_none() {
+        match find_first_json_object(text) {
+            Ok(Some(val)) => found = Some(val),
+            Ok(None) => {}
+            Err(e) => {
+                if last_json_err.is_none() {
+                    last_json_err = Some(e);
+                }
+            }
+        }
+    }
+
+    let val = match found {
+        Some(v) => v,
+        None => {
+            return match last_json_err {
+                Some(e) => Err(VerdictParseError::InvalidJson(e)),
+                None => Err(VerdictParseError::NoJsonFound),
+            };
+        }
+    };
+
+    let errs = planloop_contract::validate_review_verdict(&val);
+    if !errs.is_empty() {
+        return Err(VerdictParseError::SchemaViolation(errs));
+    }
+
+    serde_json::from_value(val).map_err(|e| VerdictParseError::InvalidJson(e.to_string()))
+}
+
+fn normalize_rel_path(path: &str) -> &str {
+    path.trim().trim_start_matches("./")
+}
+
+fn file_matches_deliverable(file: &str, deliverable: &str) -> bool {
+    let f = normalize_rel_path(file);
+    let raw_d = normalize_rel_path(deliverable);
+    if raw_d.is_empty() {
+        return false;
+    }
+    if f == raw_d {
+        return true;
+    }
+    if let Some(prefix) = raw_d.strip_suffix("/**") {
+        let prefix = prefix.trim_end_matches('/');
+        return f == prefix || f.starts_with(&format!("{prefix}/"));
+    }
+    if let Some(prefix) = raw_d.strip_suffix("/*") {
+        let prefix = prefix.trim_end_matches('/');
+        return f.starts_with(&format!("{prefix}/"));
+    }
+    let d_dir = raw_d.trim_end_matches('/');
+    f.starts_with(&format!("{d_dir}/"))
+}
+
+/// Detect whether a revision crossed structural boundaries requiring escalation.
+///
+/// Returns `true` when:
+/// - `changed_lines > 300`,
+/// - any blocker in `verdict` sets `structural == true`,
+/// - any blocker id repeats one from `prior_blocker_ids`, or
+/// - `plan_deliverables` is non-empty and any file in `diff_files` falls outside them.
+pub fn is_structural(
+    diff_files: &[String],
+    changed_lines: usize,
+    plan_deliverables: &[String],
+    verdict: &ReviewVerdict,
+    prior_blocker_ids: &[String],
+) -> bool {
+    if changed_lines > STRUCTURAL_LINE_THRESHOLD {
+        return true;
+    }
+    if verdict.blockers.iter().any(|b| b.structural) {
+        return true;
+    }
+    if verdict
+        .blockers
+        .iter()
+        .any(|b| prior_blocker_ids.iter().any(|prior| prior == &b.id))
+    {
+        return true;
+    }
+    if !plan_deliverables.is_empty()
+        && diff_files.iter().any(|file| {
+            !plan_deliverables
+                .iter()
+                .any(|d| file_matches_deliverable(file, d))
+        })
+    {
+        return true;
+    }
+    false
+}
+
+/// Auto-detect default build/test verification commands for a project directory.
+pub fn detect_verify_commands(project_dir: &Path) -> Vec<String> {
+    if project_dir.join("Cargo.toml").is_file() {
+        return vec![
+            "cargo build --locked".to_string(),
+            "cargo test --workspace --locked".to_string(),
+        ];
+    }
+    if project_dir.join("Package.swift").is_file() {
+        return vec!["swift build".to_string(), "swift test".to_string()];
+    }
+    let pkg_json = project_dir.join("package.json");
+    if pkg_json.is_file() {
+        if let Ok(text) = std::fs::read_to_string(&pkg_json) {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                if let Some(scripts) = val.get("scripts").and_then(Value::as_object) {
+                    let has_test = scripts
+                        .get("test")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if has_test {
+                        let has_build = scripts
+                            .get("build")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let mut cmds = Vec::new();
+                        if has_build {
+                            cmds.push("npm run build".to_string());
+                        }
+                        cmds.push("npm test".to_string());
+                        return cmds;
+                    }
+                }
+            }
+        }
+    }
+    if project_dir.join("go.mod").is_file() {
+        return vec!["go build ./... && go test ./...".to_string()];
+    }
+    if project_dir.join("pyproject.toml").is_file() {
+        return vec!["python -m pytest".to_string()];
+    }
+    for name in ["Makefile", "makefile"] {
+        let path = project_dir.join(name);
+        if path.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let has_test_target = text.lines().any(|line| {
+                    line.starts_with("test:")
+                        || line.strip_prefix("test").is_some_and(|rest| {
+                            rest.starts_with(' ') && rest.trim_start().starts_with(':')
+                        })
+                });
+                if has_test_target {
+                    return vec!["make test".to_string()];
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Package the plan, verification summary, diff stat, and per-file diffs into a single review
+/// prompt payload capped at `max_bytes`.
+///
+/// Files matching `deliverables` are prioritized ahead of other files. Any file whose diff does
+/// not fit in the remaining budget is listed with `[truncated]`.
+pub fn package_diff(
+    plan_body: &str,
+    verify_summary: &str,
+    diff_stat: &str,
+    file_diffs: &[(String, String)],
+    deliverables: &[String],
+    max_bytes: usize,
+) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    out.push_str("## Plan\n");
+    out.push_str(plan_body.trim_end());
+    out.push_str("\n\n## Verification\n");
+    out.push_str(verify_summary.trim_end());
+    out.push_str("\n\n## Diff Stat\n");
+    out.push_str(diff_stat.trim_end());
+    out.push_str("\n\n## Diffs\n");
+
+    if out.len() >= max_bytes {
+        let cut = floor_char_boundary(&out, max_bytes);
+        out.truncate(cut);
+        return out;
+    }
+
+    // Prioritize deliverable files first, preserving relative order within each bucket.
+    let mut ordered: Vec<&(String, String)> = Vec::with_capacity(file_diffs.len());
+    for item in file_diffs {
+        if deliverables
+            .iter()
+            .any(|d| file_matches_deliverable(&item.0, d))
+        {
+            ordered.push(item);
+        }
+    }
+    for item in file_diffs {
+        if !deliverables
+            .iter()
+            .any(|d| file_matches_deliverable(&item.0, d))
+        {
+            ordered.push(item);
+        }
+    }
+
+    let marker_reserve_cap = (max_bytes / 4).min(2048);
+
+    for (i, (path, diff)) in ordered.iter().enumerate() {
+        let remaining_markers_len: usize = ordered[i + 1..]
+            .iter()
+            .map(|(p, _)| format!("\n### {p} [truncated]\n").len())
+            .sum();
+        let reserve = remaining_markers_len.min(marker_reserve_cap);
+
+        let full_section = format!("\n### {path}\n{diff}\n");
+        if out.len() + full_section.len() + reserve <= max_bytes {
+            out.push_str(&full_section);
+        } else {
+            let marker = format!("\n### {path} [truncated]\n");
+            if out.len() + marker.len() <= max_bytes {
+                out.push_str(&marker);
+            } else {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+/// System prompt for the planner stage of the coding workflow.
+pub fn planner_prompt() -> &'static str {
+    "You are the planner in a structured coding workflow. Do not edit code directly.\n\
+Produce a concise, concrete Markdown implementation plan with:\n\
+1. Goal and non-goals.\n\
+2. Deliverables: exact relative file paths to create or modify.\n\
+3. Ordered implementation steps (checkboxes).\n\
+4. Verification expectations: commands and tests that must pass.\n\
+Keep the plan tightly scoped to the user's request and existing repository conventions."
+}
+
+/// System prompt for the independent reviewer stage of the coding workflow.
+pub fn reviewer_prompt() -> &'static str {
+    "You are an independent code reviewer in a structured coding workflow.\n\
+Review the diff against the plan, verification output, and repository standards.\n\
+Respond with ONLY a JSON object conforming to urn:planloop:schema:1:review-verdict:\n\
+{\n\
+  \"verdict\": \"approve\" | \"request_changes\",\n\
+  \"summary\": \"concise summary\",\n\
+  \"blockers\": [\n\
+    {\n\
+      \"id\": \"b1\",\n\
+      \"file\": \"path/to/file\",\n\
+      \"line\": 42,\n\
+      \"issue\": \"what is wrong\",\n\
+      \"fix\": \"how to fix it\",\n\
+      \"kind\": \"bug\" | \"test\" | \"spec\" | \"security\" | \"style\",\n\
+      \"structural\": false\n\
+    }\n\
+  ],\n\
+  \"notes\": [\"optional non-blocking observation\"]\n\
+}\n\
+When verdict is \"approve\", blockers MUST be empty. Set structural to true if fixing the issue requires an architectural or out-of-scope change."
+}
+
+/// System prompt for the fast re-reviewer stage after a revision.
+pub fn rereviewer_prompt() -> &'static str {
+    "You are the re-reviewer in a structured coding workflow.\n\
+Verify every prior blocker id against the updated diff and verification results.\n\
+Respond with ONLY a JSON object conforming to urn:planloop:schema:1:review-verdict:\n\
+{\n\
+  \"verdict\": \"approve\" | \"request_changes\",\n\
+  \"summary\": \"concise summary\",\n\
+  \"checks\": [\n\
+    { \"id\": \"b1\", \"fixed\": true, \"evidence\": \"where and how it was fixed\" }\n\
+  ],\n\
+  \"blockers\": [],\n\
+  \"notes\": []\n\
+}\n\
+Include a check entry for each prior blocker id. When verdict is \"approve\", blockers MUST be empty. If any blocker remains unfixed or a regression was introduced, return \"request_changes\" with blockers."
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn parse_cfg(yaml: &str) -> Config {
+        serde_yaml_ng::from_str(yaml).expect("valid test config YAML")
+    }
+
+    fn base_cfg() -> Config {
+        parse_cfg(
+            r#"
+models:
+  default: local/coder
+  aliases:
+    local/coder:     { base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b" }
+    frontier/claude: { via: exeat, provider: anthropic, model: "claude-sonnet-4-5" }
+    frontier/gpt:    { via: exeat, provider: openai, model: "gpt-5" }
+    frontier/grok:   { via: exeat, provider: xai, model: "grok-4" }
+    frontier/gemini: { via: exeat, provider: gemini, model: "gemini-2.5-pro" }
+"#,
+        )
+    }
+
+    #[test]
+    fn looks_like_coding_classifies_imperatives_and_rejects_questions() {
+        assert!(looks_like_coding(
+            "Fix the nil pointer panic in src/server.rs"
+        ));
+        assert!(looks_like_coding(
+            "Implement a retry loop for the HTTP client"
+        ));
+        assert!(looks_like_coding("Add unit tests for the config parser"));
+        assert!(looks_like_coding(
+            "Refactor `parse_verdict` to handle bare JSON"
+        ));
+        assert!(looks_like_coding(
+            "Update crates/planloopd/src/config.rs to support openrouter"
+        ));
+
+        // Question-only forms must be rejected.
+        assert!(!looks_like_coding("What is a trait in Rust?"));
+        assert!(!looks_like_coding(
+            "Explain how to refactor the config parser"
+        ));
+        assert!(!looks_like_coding(
+            "Why does clippy warn on src/workflow.rs?"
+        ));
+        assert!(!looks_like_coding("How does the replay validator work?"));
+        assert!(!looks_like_coding(
+            "Can you explain the bug in src/parser.rs?"
+        ));
+
+        // Non-coding imperatives must be rejected.
+        assert!(!looks_like_coding("Write a poem about autumn"));
+        assert!(!looks_like_coding("Add milk to my shopping list"));
+        assert!(!looks_like_coding("Hello there!"));
+        assert!(!looks_like_coding(""));
+    }
+
+    #[test]
+    fn decide_respects_overrides_config_and_prerequisites() {
+        let mut cfg = base_cfg();
+
+        // Auto mode with coding prompt + prerequisites -> Code.
+        assert_eq!(
+            decide(
+                &cfg,
+                "Fix the bug in src/parser.rs",
+                WorkflowOverride::Auto,
+                true,
+                true
+            ),
+            Ok(Decision::Code)
+        );
+        // Auto mode with question -> Chat.
+        assert_eq!(
+            decide(
+                &cfg,
+                "What is a mutex in Rust?",
+                WorkflowOverride::Auto,
+                true,
+                true
+            ),
+            Ok(Decision::Chat)
+        );
+        // Missing git project in auto -> Chat.
+        assert_eq!(
+            decide(
+                &cfg,
+                "Fix the bug in src/parser.rs",
+                WorkflowOverride::Auto,
+                false,
+                true
+            ),
+            Ok(Decision::Chat)
+        );
+        // Disallowed toolsets in auto -> Chat.
+        assert_eq!(
+            decide(
+                &cfg,
+                "Fix the bug in src/parser.rs",
+                WorkflowOverride::Auto,
+                true,
+                false
+            ),
+            Ok(Decision::Chat)
+        );
+
+        // Explicit Chat override always returns Chat.
+        cfg.workflows.coding.enabled = WorkflowEnabled::Always;
+        assert_eq!(
+            decide(
+                &cfg,
+                "Fix the bug in src/parser.rs",
+                WorkflowOverride::Chat,
+                true,
+                true
+            ),
+            Ok(Decision::Chat)
+        );
+        // Always mode routes even non-coding messages when prerequisites hold.
+        assert_eq!(
+            decide(&cfg, "hello", WorkflowOverride::Auto, true, true),
+            Ok(Decision::Code)
+        );
+
+        // Never mode disables auto routing, but explicit Code override checks prerequisites.
+        cfg.workflows.coding.enabled = WorkflowEnabled::Never;
+        assert_eq!(
+            decide(
+                &cfg,
+                "Fix the bug in src/parser.rs",
+                WorkflowOverride::Auto,
+                true,
+                true
+            ),
+            Ok(Decision::Chat)
+        );
+        assert_eq!(
+            decide(&cfg, "hello", WorkflowOverride::Code, true, true),
+            Ok(Decision::Code)
+        );
+        assert_eq!(
+            decide(&cfg, "hello", WorkflowOverride::Code, false, true),
+            Err(WorkflowDecisionError::NoGitProject)
+        );
+        assert_eq!(
+            decide(&cfg, "hello", WorkflowOverride::Code, true, false),
+            Err(WorkflowDecisionError::ToolsetsDisallowCoding)
+        );
+    }
+
+    #[test]
+    fn model_family_covers_all_providers_and_unknown_semantics() {
+        assert_eq!(
+            model_family("anthropic/claude-sonnet-4-5", None),
+            Family::Anthropic
+        );
+        assert_eq!(model_family("agent/claude", None), Family::Anthropic);
+        assert_eq!(
+            model_family("openrouter/anthropic/claude-opus-4-5", None),
+            Family::Anthropic
+        );
+
+        assert_eq!(model_family("openai/gpt-5", None), Family::OpenAi);
+        assert_eq!(model_family("agent/codex", None), Family::OpenAi);
+        assert_eq!(
+            model_family("openrouter/openai/o4-mini", None),
+            Family::OpenAi
+        );
+
+        assert_eq!(model_family("xai/grok-4", None), Family::Xai);
+        assert_eq!(model_family("agent/grok", None), Family::Xai);
+
+        assert_eq!(model_family("gemini/gemini-2.5-pro", None), Family::Google);
+        assert_eq!(model_family("agent/agy", None), Family::Google);
+        assert_eq!(
+            model_family("openrouter/google/gemini-2.5-flash", None),
+            Family::Google
+        );
+        assert_eq!(model_family("frontier/gemini", None), Family::Google);
+
+        assert_eq!(
+            model_family("openrouter/deepseek/deepseek-v4-pro-0813", None),
+            Family::DeepSeek
+        );
+        assert_eq!(
+            model_family("openrouter/minimax/minimax-m4", None),
+            Family::MiniMax
+        );
+        assert_eq!(model_family("openrouter/z-ai/glm-5.3", None), Family::ZAi);
+        assert_eq!(
+            model_family("openrouter/qwen/qwen3-coder", None),
+            Family::Qwen
+        );
+        assert_eq!(
+            model_family("openrouter/cohere/command-a", None),
+            Family::Custom("cohere".to_string())
+        );
+
+        // Local and configured aliases inspect resolved_model.
+        assert_eq!(
+            model_family("local/coder", Some("qwen2.5-coder:7b")),
+            Family::Qwen
+        );
+        assert_eq!(
+            model_family("local/llama", Some("llama3.3:70b")),
+            Family::Meta
+        );
+        assert_eq!(
+            model_family("local/gemma", Some("gemma3:12b")),
+            Family::Google
+        );
+        assert_eq!(model_family("local/glm", Some("glm-4.5")), Family::ZAi);
+        assert_eq!(
+            model_family("local/mistral", Some("mistral-small3.2")),
+            Family::Mistral
+        );
+        assert_eq!(
+            model_family("local/ds", Some("deepseek-r1")),
+            Family::DeepSeek
+        );
+        assert_eq!(
+            model_family("local/mm", Some("minimax-m4")),
+            Family::MiniMax
+        );
+        assert_eq!(model_family("frontier/o3", Some("o3-mini")), Family::OpenAi);
+        assert_eq!(
+            model_family("local/mystery", Some("ollama-custom")),
+            Family::Unknown
+        );
+        assert_eq!(model_family("local/mystery", None), Family::Unknown);
+
+        // Unknown is never proven different.
+        assert!(Family::Anthropic.is_different_from(&Family::Google));
+        assert!(!Family::Anthropic.is_different_from(&Family::Anthropic));
+        assert!(!Family::Unknown.is_different_from(&Family::Anthropic));
+        assert!(!Family::Anthropic.is_different_from(&Family::Unknown));
+        assert!(!Family::Unknown.is_different_from(&Family::Unknown));
+    }
+
+    #[test]
+    fn select_roles_smart_defaults_and_cross_family() {
+        let cfg = base_cfg();
+        let egress = vec![
+            "anthropic/claude-sonnet-4-5".to_string(),
+            "openai/gpt-5-mini".to_string(),
+            "gemini/gemini-2.5-pro".to_string(),
+            "openrouter/deepseek/deepseek-v4-pro-0813".to_string(),
+            "openrouter/minimax/minimax-m4".to_string(),
+        ];
+        let agents = vec!["claude".to_string(), "codex".to_string()];
+
+        let roles = select_roles(&cfg, &egress, &agents).unwrap();
+        // Planner prefers configured anthropic alias over discovered.
+        assert_eq!(roles.planner, "frontier/claude");
+        // Coder picks agent/claude first, with full fallback chain.
+        assert_eq!(roles.coder, "agent/claude");
+        assert_eq!(
+            roles.coder_fallbacks,
+            vec![
+                "agent/codex",
+                "openrouter/deepseek/deepseek-v4-pro-0813",
+                "openrouter/minimax/minimax-m4",
+                "local/coder",
+            ]
+        );
+        // Reviewer skips anthropic (same family as agent/claude) and picks configured openai.
+        assert_eq!(roles.reviewer, "frontier/gpt");
+        assert!(roles.cross_family_satisfied);
+        // Rereviewer picks fast cross-family candidate (openai/gpt-5-mini).
+        assert_eq!(roles.rereviewer, "openai/gpt-5-mini");
+    }
+
+    #[test]
+    fn select_roles_uses_gemini_as_independent_frontier_reviewer() {
+        let cfg = base_cfg();
+        let egress = vec![
+            "anthropic/claude-sonnet-4-5".to_string(),
+            "gemini/gemini-2.5-flash".to_string(),
+        ];
+        let agents = vec!["agent/claude".to_string()];
+
+        let roles = select_roles(&cfg, &egress, &agents).unwrap();
+        assert_eq!(roles.planner, "frontier/claude");
+        assert_eq!(roles.coder, "agent/claude");
+        assert_eq!(roles.reviewer, "frontier/gemini");
+        assert!(roles.cross_family_satisfied);
+        assert_eq!(roles.rereviewer, "gemini/gemini-2.5-flash");
+    }
+
+    #[test]
+    fn select_roles_cross_family_prefer_vs_require() {
+        let mut cfg = parse_cfg(
+            r#"
+models:
+  default: frontier/claude
+  aliases:
+    frontier/claude: { via: exeat, provider: anthropic, model: "claude-sonnet-4-5" }
+"#,
+        );
+        let egress = vec!["anthropic".to_string()];
+        let agents = vec!["claude".to_string()];
+
+        // Prefer allows same family when no other family exists.
+        cfg.workflows.coding.cross_family = CrossFamily::Prefer;
+        let roles = select_roles(&cfg, &egress, &agents).unwrap();
+        assert_eq!(roles.coder, "agent/claude");
+        assert_eq!(roles.reviewer, "frontier/claude");
+        assert!(!roles.cross_family_satisfied);
+        assert_eq!(roles.rereviewer, "frontier/claude");
+
+        // Require returns CrossFamilyUnavailable.
+        cfg.workflows.coding.cross_family = CrossFamily::Require;
+        let err = select_roles(&cfg, &egress, &agents).unwrap_err();
+        assert_eq!(
+            err,
+            RoleSelectError::CrossFamilyUnavailable {
+                coder: "agent/claude".to_string(),
+                coder_family: Family::Anthropic,
+            }
+        );
+    }
+
+    #[test]
+    fn select_roles_openrouter_coders_and_rereviewer_does_not_match_minimax_as_mini() {
+        let cfg = parse_cfg(
+            r#"
+models:
+  default: local/coder
+  aliases:
+    local/coder: { base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b" }
+"#,
+        );
+        // Only minimax and deepseek on openrouter, plus anthropic frontier.
+        let egress = vec![
+            "anthropic/claude-sonnet-4-5".to_string(),
+            "openrouter/minimax/minimax-m4".to_string(),
+            "openrouter/deepseek/deepseek-v4-pro-0813".to_string(),
+        ];
+
+        let roles = select_roles(&cfg, &egress, &[]).unwrap();
+        assert_eq!(roles.planner, "anthropic/claude-sonnet-4-5");
+        // Canonical DEFAULT_OPENROUTER_CODERS order puts deepseek before minimax.
+        assert_eq!(roles.coder, "openrouter/deepseek/deepseek-v4-pro-0813");
+        assert_eq!(
+            roles.coder_fallbacks,
+            vec!["openrouter/minimax/minimax-m4", "local/coder"]
+        );
+        assert_eq!(roles.reviewer, "anthropic/claude-sonnet-4-5");
+        assert!(roles.cross_family_satisfied);
+        // minimax-m4 must NOT match "mini" keyword, so rereviewer falls back to reviewer.
+        assert_eq!(roles.rereviewer, "anthropic/claude-sonnet-4-5");
+    }
+
+    #[test]
+    fn select_roles_respects_explicit_role_lists() {
+        let cfg = parse_cfg(
+            r#"
+models:
+  default: local/coder
+  aliases:
+    local/coder:     { base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b" }
+    frontier/claude: { via: exeat, provider: anthropic, model: "claude-sonnet-4-5" }
+    frontier/gpt:    { via: exeat, provider: openai, model: "gpt-5" }
+workflows:
+  coding:
+    roles:
+      planner: [frontier/gpt, frontier/claude]
+      coder: [agent/agy, local/coder]
+      reviewer: [frontier/claude]
+      rereviewer: [frontier/claude]
+"#,
+        );
+        let egress = vec!["anthropic".to_string()];
+        let roles = select_roles(&cfg, &egress, &[]).unwrap();
+        // frontier/gpt is inactive, so planner falls through to frontier/claude.
+        assert_eq!(roles.planner, "frontier/claude");
+        // agent/agy is absent, so coder falls through to local/coder.
+        assert_eq!(roles.coder, "local/coder");
+        assert!(roles.coder_fallbacks.is_empty());
+        assert_eq!(roles.reviewer, "frontier/claude");
+        assert!(roles.cross_family_satisfied);
+        assert_eq!(roles.rereviewer, "frontier/claude");
+    }
+
+    #[test]
+    fn next_stage_happy_path_with_revision_and_rereview() {
+        let cfg = CodingWorkflow::default();
+        let s0 = WorkflowState::new(&cfg);
+        assert_eq!(s0.stage, Stage::Plan);
+
+        let Transition::Next {
+            stage: Stage::Code,
+            state: s1,
+        } = next_stage(&s0, StageEvent::PlanComplete)
+        else {
+            panic!("expected Code");
+        };
+
+        let Transition::Next {
+            stage: Stage::Verify,
+            state: s2,
+        } = next_stage(&s1, StageEvent::CodeComplete)
+        else {
+            panic!("expected Verify");
+        };
+
+        let Transition::Next {
+            stage: Stage::Review,
+            state: s3,
+        } = next_stage(
+            &s2,
+            StageEvent::VerifyComplete {
+                ok: true,
+                made_progress: true,
+            },
+        )
+        else {
+            panic!("expected Review");
+        };
+
+        let Transition::Next {
+            stage: Stage::Revise,
+            state: s4,
+        } = next_stage(
+            &s3,
+            StageEvent::ReviewComplete {
+                approved: false,
+                structural: false,
+                blocker_ids: vec!["b1".into()],
+                no_progress: false,
+            },
+        )
+        else {
+            panic!("expected Revise");
+        };
+        assert_eq!(s4.revisions, 1);
+
+        let Transition::Next {
+            stage: Stage::Verify,
+            state: s5,
+        } = next_stage(&s4, StageEvent::CodeComplete)
+        else {
+            panic!("expected Verify");
+        };
+
+        let Transition::Next {
+            stage: Stage::ReReview,
+            state: s6,
+        } = next_stage(&s5, StageEvent::VerifySkipped)
+        else {
+            panic!("expected ReReview");
+        };
+
+        let Transition::End {
+            status: WorkflowStatus::Approved,
+            ..
+        } = next_stage(
+            &s6,
+            StageEvent::ReviewComplete {
+                approved: true,
+                structural: false,
+                blocker_ids: vec![],
+                no_progress: false,
+            },
+        )
+        else {
+            panic!("expected Approved");
+        };
+    }
+
+    #[test]
+    fn next_stage_honors_limits_no_progress_structural_and_overflow() {
+        let cfg = CodingWorkflow {
+            max_revisions: Some(1),
+            max_verify_fixes: Some(2),
+            escalate: EscalatePolicy::ModelThenAsk,
+            ..Default::default()
+        };
+        let mut s = WorkflowState::new(&cfg);
+        s.stage = Stage::Code;
+
+        // Quota overflow with fallback retries coding stage.
+        assert!(matches!(
+            next_stage(&s, StageEvent::CoderOverflow { has_fallback: true }),
+            Transition::FallbackCoder {
+                stage: Stage::Code,
+                ..
+            }
+        ));
+        // Quota overflow with no fallback asks user immediately.
+        assert!(matches!(
+            next_stage(
+                &s,
+                StageEvent::CoderOverflow {
+                    has_fallback: false
+                }
+            ),
+            Transition::Escalate {
+                reason: EscalationReason::QuotaExhausted,
+                action: EscalationAction::AskUser,
+                ..
+            }
+        ));
+
+        // Verify failure #1 -> fix attempt 1.
+        s.stage = Stage::Verify;
+        let Transition::Next {
+            stage: Stage::Code,
+            state: mut s,
+        } = next_stage(
+            &s,
+            StageEvent::VerifyComplete {
+                ok: false,
+                made_progress: true,
+            },
+        )
+        else {
+            panic!("expected Code fix");
+        };
+        assert_eq!(s.verify_fixes, 1);
+
+        // Verify failure #2 with no progress -> escalates model first (ModelThenAsk).
+        s.stage = Stage::Verify;
+        let Transition::Escalate {
+            reason: EscalationReason::VerifyNoProgress,
+            action:
+                EscalationAction::EscalateModel {
+                    retry_stage: Stage::Code,
+                },
+            state: mut s,
+        } = next_stage(
+            &s,
+            StageEvent::VerifyComplete {
+                ok: false,
+                made_progress: false,
+            },
+        )
+        else {
+            panic!("expected VerifyNoProgress model escalation");
+        };
+        assert!(s.model_escalated);
+
+        // Second escalation after model already escalated -> AskUser.
+        s.stage = Stage::Review;
+        assert!(matches!(
+            next_stage(
+                &s,
+                StageEvent::ReviewComplete {
+                    approved: false,
+                    structural: true,
+                    blocker_ids: vec!["b1".into()],
+                    no_progress: false,
+                }
+            ),
+            Transition::Escalate {
+                reason: EscalationReason::Structural,
+                action: EscalationAction::AskUser,
+                ..
+            }
+        ));
+
+        // Max revisions cap with Stop policy.
+        let mut stop_state = WorkflowState::new(&CodingWorkflow {
+            max_revisions: Some(1),
+            escalate: EscalatePolicy::Stop,
+            ..Default::default()
+        });
+        stop_state.stage = Stage::ReReview;
+        stop_state.revisions = 1;
+        assert!(matches!(
+            next_stage(
+                &stop_state,
+                StageEvent::ReviewComplete {
+                    approved: false,
+                    structural: false,
+                    blocker_ids: vec!["b2".into()],
+                    no_progress: false,
+                }
+            ),
+            Transition::Escalate {
+                reason: EscalationReason::MaxRevisions,
+                action: EscalationAction::Stop,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_verdict_extracts_fenced_and_bare_json_and_validates_schema() {
+        let fenced = r#"
+Here is my verdict:
+```json
+{
+  "verdict": "request_changes",
+  "summary": "Brace inside string {ok} should parse cleanly.",
+  "blockers": [
+    {
+      "id": "b1",
+      "file": "src/lib.rs",
+      "line": 12,
+      "issue": "Missing guard for } token.",
+      "kind": "bug",
+      "structural": false
+    }
+  ]
+}
+```
+Let me know once fixed.
+"#;
+        let v = parse_verdict(fenced).unwrap();
+        assert_eq!(v.verdict, Verdict::RequestChanges);
+        assert_eq!(v.blockers.len(), 1);
+        assert_eq!(v.blockers[0].id, "b1");
+        assert_eq!(v.blockers[0].kind, BlockerKind::Bug);
+
+        let bare = r#"Looks good! {"verdict":"approve","summary":"Ship it.","checks":[{"id":"b1","fixed":true}]}"#;
+        let v2 = parse_verdict(bare).unwrap();
+        assert_eq!(v2.verdict, Verdict::Approve);
+        assert_eq!(v2.checks.len(), 1);
+
+        // Schema violation: approve with blockers.
+        let bad = r#"{"verdict":"approve","summary":"Bad","blockers":[{"id":"b1","issue":"oops","kind":"bug"}]}"#;
+        assert!(matches!(
+            parse_verdict(bad),
+            Err(VerdictParseError::SchemaViolation(_))
+        ));
+
+        // No JSON at all.
+        assert_eq!(parse_verdict("LGTM!"), Err(VerdictParseError::NoJsonFound));
+    }
+
+    #[test]
+    fn is_structural_flags_all_four_triggers() {
+        let clean_verdict = ReviewVerdict {
+            verdict: Verdict::RequestChanges,
+            summary: "Small fix".into(),
+            blockers: vec![Blocker {
+                id: "b2".into(),
+                file: Some("src/a.rs".into()),
+                line: Some(10),
+                issue: "Fix typo".into(),
+                fix: None,
+                kind: BlockerKind::Bug,
+                structural: false,
+            }],
+            checks: vec![],
+            notes: vec![],
+        };
+        let deliverables = vec!["src/a.rs".to_string(), "tests/".to_string()];
+        let diff_files = vec!["src/a.rs".to_string(), "tests/a_test.rs".to_string()];
+
+        // Clean revision is not structural.
+        assert!(!is_structural(
+            &diff_files,
+            120,
+            &deliverables,
+            &clean_verdict,
+            &["b1".to_string()]
+        ));
+
+        // > 300 changed lines.
+        assert!(is_structural(
+            &diff_files,
+            301,
+            &deliverables,
+            &clean_verdict,
+            &[]
+        ));
+
+        // File outside deliverables.
+        let extra = vec!["src/a.rs".to_string(), "src/unexpected.rs".to_string()];
+        assert!(is_structural(
+            &extra,
+            20,
+            &deliverables,
+            &clean_verdict,
+            &[]
+        ));
+
+        // Repeated blocker id.
+        assert!(is_structural(
+            &diff_files,
+            20,
+            &deliverables,
+            &clean_verdict,
+            &["b2".to_string()]
+        ));
+
+        // Blocker explicitly marked structural.
+        let mut structural_verdict = clean_verdict;
+        structural_verdict.blockers[0].structural = true;
+        assert!(is_structural(
+            &diff_files,
+            20,
+            &deliverables,
+            &structural_verdict,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn detect_verify_commands_covers_all_ecosystems() {
+        let dir = TempDir::new().unwrap();
+        assert!(detect_verify_commands(dir.path()).is_empty());
+
+        // Makefile with test: target.
+        fs::write(
+            dir.path().join("Makefile"),
+            "all:\n\techo hi\ntest:\n\techo ok\n",
+        )
+        .unwrap();
+        assert_eq!(detect_verify_commands(dir.path()), vec!["make test"]);
+
+        // pyproject.toml.
+        let py = TempDir::new().unwrap();
+        fs::write(py.path().join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+        assert_eq!(detect_verify_commands(py.path()), vec!["python -m pytest"]);
+
+        // go.mod.
+        let go = TempDir::new().unwrap();
+        fs::write(go.path().join("go.mod"), "module example.com/x\n").unwrap();
+        assert_eq!(
+            detect_verify_commands(go.path()),
+            vec!["go build ./... && go test ./..."]
+        );
+
+        // package.json with scripts.test only vs scripts.test + scripts.build.
+        let js = TempDir::new().unwrap();
+        fs::write(
+            js.path().join("package.json"),
+            r#"{"scripts":{"test":"vitest"}}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_verify_commands(js.path()), vec!["npm test"]);
+        fs::write(
+            js.path().join("package.json"),
+            r#"{"scripts":{"build":"tsc","test":"vitest"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_verify_commands(js.path()),
+            vec!["npm run build", "npm test"]
+        );
+
+        // Package.swift.
+        let swift = TempDir::new().unwrap();
+        fs::write(
+            swift.path().join("Package.swift"),
+            "// swift-tools-version:6.0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_verify_commands(swift.path()),
+            vec!["swift build", "swift test"]
+        );
+
+        // Cargo.toml.
+        let rs = TempDir::new().unwrap();
+        fs::write(rs.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+        assert_eq!(
+            detect_verify_commands(rs.path()),
+            vec!["cargo build --locked", "cargo test --workspace --locked"]
+        );
+    }
+
+    #[test]
+    fn package_diff_prioritizes_deliverables_and_caps_bytes() {
+        let diffs = vec![
+            ("other/big.txt".to_string(), "x".repeat(400)),
+            ("src/main.rs".to_string(), "+fn main() {}\n".to_string()),
+            ("other/more.txt".to_string(), "y".repeat(400)),
+        ];
+        let deliverables = vec!["src/main.rs".to_string()];
+
+        let packaged = package_diff(
+            "Deliver src/main.rs",
+            "cargo test: ok",
+            "3 files changed",
+            &diffs,
+            &deliverables,
+            260,
+        );
+
+        assert!(packaged.len() <= 260, "len={}", packaged.len());
+        assert!(packaged.contains("### src/main.rs\n+fn main() {}"));
+        assert!(packaged.contains("### other/big.txt [truncated]"));
+        assert!(packaged.contains("### other/more.txt [truncated]"));
+        // Deliverable appears before non-deliverable.
+        let deliv_pos = packaged.find("### src/main.rs").unwrap();
+        let other_pos = packaged.find("### other/big.txt").unwrap();
+        assert!(deliv_pos < other_pos);
+    }
+
+    #[test]
+    fn prompt_builders_are_non_empty_and_reference_verdict_schema() {
+        assert!(planner_prompt().contains("Deliverables"));
+        assert!(reviewer_prompt().contains("urn:planloop:schema:1:review-verdict"));
+        assert!(rereviewer_prompt().contains("urn:planloop:schema:1:review-verdict"));
+    }
+}

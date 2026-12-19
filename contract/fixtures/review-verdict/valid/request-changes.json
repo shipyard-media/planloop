@@ -1,0 +1,24 @@
+{
+  "verdict": "request_changes",
+  "summary": "Found an unhandled panic and a missing unit test.",
+  "blockers": [
+    {
+      "id": "b1",
+      "file": "src/parser.rs",
+      "line": 42,
+      "issue": "Trailing comma on empty list panics with index out of bounds.",
+      "fix": "Check for empty slice before indexing.",
+      "kind": "bug",
+      "structural": false
+    },
+    {
+      "id": "b2",
+      "file": "src/parser.rs",
+      "issue": "No unit test covers the empty trailing comma case.",
+      "kind": "test"
+    }
+  ],
+  "notes": [
+    "Code style otherwise matches existing modules."
+  ]
+}

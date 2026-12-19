@@ -1,0 +1,8 @@
+schema: 1
+models:
+  default: openrouter/deepseek
+  aliases:
+    openrouter/deepseek: { via: exeat, provider: openrouter, model: "deepseek/deepseek-v4-pro-0813" }
+    groq/llama:          { via: exeat, provider: groq, model: "llama-3.3-70b-versatile" }
+    local/coder:         { base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b" }
+  fallback: [groq/llama, local/coder]

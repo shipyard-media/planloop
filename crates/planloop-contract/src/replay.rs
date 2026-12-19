@@ -24,6 +24,7 @@ struct RunState {
     ended: bool,
     open_tools: BTreeSet<String>,
     open_approvals: BTreeSet<String>,
+    open_stages: Vec<(String, usize)>,
 }
 
 /// Replay a whole `trace.jsonl` and check the cross-line rules.
@@ -32,11 +33,14 @@ struct RunState {
 /// Across lines (PROPOSED, see SPEC.md):
 /// - one conversation per file, `seq` is 1, 2, 3, … with no gaps;
 /// - timestamps never go backwards;
-/// - every run starts with `run.start`, and nothing follows its `run.end`;
+/// - every run starts with `run.start`, and nothing follows its `run.end` (including
+///   `workflow.end`);
 /// - `tc` ids are unique, each `tool.result` answers an open `tool.call`, and none is left
 ///   open at `run.end`;
 /// - each `approval.resolved` answers an earlier `approval.requested`, once, and no
-///   approval is left open at `run.end`.
+///   approval is left open at `run.end`;
+/// - `workflow.stage` `started` and `finished` pairs balance before `run.end` or end of
+///   trace (`skipped` does not require a pair).
 pub fn validate_trace_replay(jsonl: &str) -> Vec<Violation> {
     let mut out = Vec::new();
     let mut conv: Option<String> = None;
@@ -146,6 +150,29 @@ pub fn validate_trace_replay(jsonl: &str) -> Vec<Violation> {
                     ));
                 }
             }
+            "workflow.stage" => {
+                let stage = s("stage");
+                match s("state").as_str() {
+                    "started" => {
+                        state.open_stages.push((stage, line));
+                    }
+                    "finished" => {
+                        if let Some(pos) = state
+                            .open_stages
+                            .iter()
+                            .rposition(|(open_stage, _)| open_stage == &stage)
+                        {
+                            state.open_stages.remove(pos);
+                        } else {
+                            bad(format!(
+                                "workflow.stage finished for {stage} without an open started in {run}"
+                            ));
+                        }
+                    }
+                    "skipped" => {}
+                    _ => {}
+                }
+            }
             "run.end" => {
                 if !state.open_tools.is_empty() {
                     let ids: Vec<_> = state.open_tools.iter().cloned().collect();
@@ -161,9 +188,31 @@ pub fn validate_trace_replay(jsonl: &str) -> Vec<Violation> {
                         ids.join(", ")
                     ));
                 }
+                if !state.open_stages.is_empty() {
+                    let names: Vec<_> = state
+                        .open_stages
+                        .iter()
+                        .map(|(st, _)| st.as_str())
+                        .collect();
+                    bad(format!(
+                        "run.end with unclosed workflow stages: {}",
+                        names.join(", ")
+                    ));
+                    state.open_stages.clear();
+                }
                 state.ended = true;
             }
             _ => {}
+        }
+    }
+    for (run_id, state) in &runs {
+        if !state.ended && !state.open_stages.is_empty() {
+            for (stage, opened_line) in &state.open_stages {
+                out.push(Violation {
+                    line: *opened_line,
+                    message: format!("unclosed workflow stage {stage} in {run_id} at end of trace"),
+                });
+            }
         }
     }
     if !any {

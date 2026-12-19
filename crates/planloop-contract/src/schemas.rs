@@ -11,6 +11,7 @@ const TRACE_EVENT: &str = include_str!("../schemas/trace-event.schema.json");
 const PLAN: &str = include_str!("../schemas/plan.schema.json");
 const SESSION_SUMMARY: &str = include_str!("../schemas/session-summary.schema.json");
 const CONFIG: &str = include_str!("../schemas/config.schema.json");
+const REVIEW_VERDICT: &str = include_str!("../schemas/review-verdict.schema.json");
 
 /// Which Markdown front matter schema to check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,7 @@ struct Validators {
     plan: Validator,
     session_summary: Validator,
     config: Validator,
+    review_verdict: Validator,
 }
 
 fn load(src: &str) -> Value {
@@ -40,6 +42,7 @@ fn validators() -> &'static Validators {
             ("urn:planloop:schema:1:plan", PLAN),
             ("urn:planloop:schema:1:session-summary", SESSION_SUMMARY),
             ("urn:planloop:schema:1:config", CONFIG),
+            ("urn:planloop:schema:1:review-verdict", REVIEW_VERDICT),
         ] {
             reg = reg.add(uri, load(src)).expect("schema registers");
         }
@@ -55,6 +58,7 @@ fn validators() -> &'static Validators {
             plan: build(PLAN),
             session_summary: build(SESSION_SUMMARY),
             config: build(CONFIG),
+            review_verdict: build(REVIEW_VERDICT),
         }
     })
 }
@@ -124,6 +128,16 @@ pub fn validate_config_yaml(yaml: &str) -> Vec<String> {
     let mut out = errors(&validators().config, &value);
     if let Some(hit) = scan_value_for_secrets(&value) {
         out.push(format!("config looks like it holds a real key: {hit}"));
+    }
+    out
+}
+
+/// Validate a coding workflow review verdict JSON object against `review-verdict.schema.json`,
+/// then scan it for anything that looks like a real key. Empty result means valid.
+pub fn validate_review_verdict(verdict: &Value) -> Vec<String> {
+    let mut out = errors(&validators().review_verdict, verdict);
+    if let Some(hit) = scan_value_for_secrets(verdict) {
+        out.push(format!("review verdict looks like a real key: {hit}"));
     }
     out
 }

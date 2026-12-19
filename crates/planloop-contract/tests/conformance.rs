@@ -80,6 +80,16 @@ fn config() {
     run("config", validate_config_yaml);
 }
 
+#[test]
+fn review_verdicts() {
+    run("review-verdict", |t| {
+        match serde_json::from_str::<Value>(t) {
+            Ok(v) => validate_review_verdict(&v),
+            Err(e) => vec![e.to_string()],
+        }
+    });
+}
+
 /// Pin the specific reason for the invalid replays that matter most, so a fixture can't
 /// start failing for the wrong reason (for example a typo) and still look green.
 #[test]
@@ -101,6 +111,7 @@ fn invalid_replays_fail_for_the_intended_reason() {
         ("unresolved-tool-call-at-run-end", "unanswered tool calls"),
         ("not-json", "not valid JSON"),
         ("approval-open-at-run-end", "unresolved approvals"),
+        ("workflow-stage-unclosed", "unclosed workflow stage"),
     ];
     for (name, needle) in expect {
         let p = fixtures("trace-replay", "invalid")
@@ -152,4 +163,66 @@ fn config_errors_never_echo_a_key() {
     );
     assert!(!errs.is_empty());
     assert!(errs.iter().all(|e| !e.contains("AAAAAAAA")), "{errs:?}");
+}
+
+#[test]
+fn workflow_replay_invariants() {
+    // Skipped stage does not require a started/finished pair.
+    let skipped = concat!(
+        r#"{"v":1,"ts":"2026-12-18T10:00:00Z","conv":"conv_01WF03","run":"run_wf03","seq":1,"type":"run.start","alias":"local/coder","plan":"plans/2026-12-18-x.md"}"#,
+        "\n",
+        r#"{"v":1,"ts":"2026-12-18T10:00:01Z","conv":"conv_01WF03","run":"run_wf03","seq":2,"type":"workflow.stage","stage":"verify","state":"skipped"}"#,
+        "\n",
+        r#"{"v":1,"ts":"2026-12-18T10:00:02Z","conv":"conv_01WF03","run":"run_wf03","seq":3,"type":"workflow.end","status":"approved","revisions":0,"verify_fixes":0}"#,
+        "\n",
+        r#"{"v":1,"ts":"2026-12-18T10:00:03Z","conv":"conv_01WF03","run":"run_wf03","seq":4,"type":"run.end","status":"success"}"#,
+        "\n",
+    );
+    assert!(validate_trace_replay(skipped).is_empty());
+
+    // Unclosed stage at EOF (no run.end) is a replay error.
+    let unclosed_eof = concat!(
+        r#"{"v":1,"ts":"2026-12-18T10:00:00Z","conv":"conv_01WF04","run":"run_wf04","seq":1,"type":"run.start","alias":"local/coder","plan":"plans/2026-12-18-x.md"}"#,
+        "\n",
+        r#"{"v":1,"ts":"2026-12-18T10:00:01Z","conv":"conv_01WF04","run":"run_wf04","seq":2,"type":"workflow.stage","stage":"code","state":"started"}"#,
+        "\n",
+    );
+    let errs = validate_trace_replay(unclosed_eof);
+    assert!(
+        errs.iter()
+            .any(|v| v.message.contains("unclosed workflow stage")),
+        "{errs:?}"
+    );
+
+    // workflow.stage finished without started is a replay error.
+    let unmatched_finish = concat!(
+        r#"{"v":1,"ts":"2026-12-18T10:00:00Z","conv":"conv_01WF05","run":"run_wf05","seq":1,"type":"run.start","alias":"local/coder","plan":"plans/2026-12-18-x.md"}"#,
+        "\n",
+        r#"{"v":1,"ts":"2026-12-18T10:00:01Z","conv":"conv_01WF05","run":"run_wf05","seq":2,"type":"workflow.stage","stage":"plan","state":"finished","ok":true}"#,
+        "\n",
+        r#"{"v":1,"ts":"2026-12-18T10:00:02Z","conv":"conv_01WF05","run":"run_wf05","seq":3,"type":"run.end","status":"success"}"#,
+        "\n",
+    );
+    let errs = validate_trace_replay(unmatched_finish);
+    assert!(
+        errs.iter()
+            .any(|v| v.message.contains("without an open started")),
+        "{errs:?}"
+    );
+
+    // workflow.end after run.end is a replay error.
+    let after_run_end = concat!(
+        r#"{"v":1,"ts":"2026-12-18T10:00:00Z","conv":"conv_01WF06","run":"run_wf06","seq":1,"type":"run.start","alias":"local/coder","plan":"plans/2026-12-18-x.md"}"#,
+        "\n",
+        r#"{"v":1,"ts":"2026-12-18T10:00:01Z","conv":"conv_01WF06","run":"run_wf06","seq":2,"type":"run.end","status":"success"}"#,
+        "\n",
+        r#"{"v":1,"ts":"2026-12-18T10:00:02Z","conv":"conv_01WF06","run":"run_wf06","seq":3,"type":"workflow.end","status":"approved","revisions":0,"verify_fixes":0}"#,
+        "\n",
+    );
+    let errs = validate_trace_replay(after_run_end);
+    assert!(
+        errs.iter()
+            .any(|v| v.message.contains("workflow.end after run_wf06 ended")),
+        "{errs:?}"
+    );
 }
