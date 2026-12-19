@@ -328,17 +328,9 @@ pub fn egress_headers(provider: &str) -> Vec<(&'static str, String)> {
             h.push(("x-api-key", "exeat-egress-anthropic-placeholder".into()));
             h.push(("anthropic-version", "2023-06-01".into()));
         }
-        "openai" => h.push((
+        p if !p.is_empty() => h.push((
             "Authorization",
-            "Bearer exeat-egress-openai-placeholder".into(),
-        )),
-        "xai" => h.push((
-            "Authorization",
-            "Bearer exeat-egress-xai-placeholder".into(),
-        )),
-        "gemini" => h.push((
-            "Authorization",
-            "Bearer exeat-egress-gemini-placeholder".into(),
+            format!("Bearer exeat-egress-{p}-placeholder"),
         )),
         _ => {}
     }
@@ -674,9 +666,194 @@ async fn stream_egress(
     Ok(out)
 }
 
+/// Curated fallback models per known egress provider when the provider's `/v1/models`
+/// endpoint is unavailable or returns no usable chat models.
+pub fn fallback_provider_models(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "anthropic" => &["claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5"],
+        "openai" => &[
+            "gpt-5.2",
+            "gpt-5.1",
+            "gpt-5-mini",
+            "gpt-4.1",
+            "o3",
+            "o4-mini",
+        ],
+        "xai" => &["grok-4", "grok-4-fast", "grok-3", "grok-3-mini"],
+        "gemini" => &["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"],
+        "groq" => &[
+            "llama-3.3-70b-versatile",
+            "qwen/qwen3-32b",
+            "openai/gpt-oss-120b",
+        ],
+        "openrouter" => &[
+            "anthropic/claude-sonnet-4.5",
+            "openai/gpt-5.2",
+            "x-ai/grok-4",
+            "google/gemini-2.5-pro",
+            "qwen/qwen3-coder",
+        ],
+        _ => &[],
+    }
+}
+
+/// Whether an upstream model ID is a usable chat/agent model (as opposed to embeddings,
+/// audio/speech, image/video generation, moderation, or legacy completion models).
+pub fn is_usable_chat_model(_provider: &str, id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return false;
+    }
+    let m = trimmed.to_ascii_lowercase();
+    let skip_substrings = [
+        "embed",
+        "whisper",
+        "tts",
+        "transcribe",
+        "transcription",
+        "realtime",
+        "audio",
+        "speech",
+        "dall-e",
+        "imagen",
+        "veo-",
+        "grok-2-image",
+        "grok-imagine",
+        "-image",
+        "image-gen",
+        "moderation",
+        "safeguard",
+        "prompt-guard",
+        "llama-guard",
+        "babbage",
+        "davinci",
+        "curie",
+        "ada-",
+        "text-search",
+        "text-similarity",
+        "code-search",
+        "sora",
+        "lyria",
+        ":free",
+    ];
+    if skip_substrings.iter().any(|s| m.contains(s)) {
+        return false;
+    }
+    if m.starts_with("ft:") || m.starts_with("text-") || m == "ada" {
+        return false;
+    }
+    true
+}
+
+fn is_preferred_curated_model(provider: &str, id: &str) -> bool {
+    let m = id.to_ascii_lowercase();
+    match provider {
+        "anthropic" => m.starts_with("claude-"),
+        "openai" => {
+            m.starts_with("gpt-5")
+                || m.starts_with("gpt-4.1")
+                || m.starts_with("gpt-4o")
+                || m.starts_with("o3")
+                || m.starts_with("o4")
+                || m.starts_with("o1")
+        }
+        "xai" => m.starts_with("grok-4") || m.starts_with("grok-3") || m.starts_with("grok-code"),
+        "gemini" => {
+            m.starts_with("gemini-2.5") || m.starts_with("gemini-2.0") || m.starts_with("gemini-3")
+        }
+        "groq" => {
+            m.contains("llama-3.3")
+                || m.contains("qwen")
+                || m.contains("gpt-oss")
+                || m.contains("deepseek")
+                || m.contains("kimi")
+        }
+        "openrouter" => {
+            m.starts_with("anthropic/claude-")
+                || m.starts_with("openai/gpt-5")
+                || m.starts_with("openai/o3")
+                || m.starts_with("openai/o4")
+                || m.starts_with("x-ai/grok-4")
+                || m.starts_with("google/gemini-2.5")
+                || m.starts_with("qwen/qwen3")
+                || m.starts_with("deepseek/deepseek-")
+        }
+        _ => true,
+    }
+}
+
+/// Curate usable chat/agent models for an active egress provider.
+/// - When `upstream_ids` is `Some`, filters out non-chat models and deduplicates.
+///   Small catalogs (<= 25 usable models) are kept in full; large catalogs prioritize
+///   curated/flagship models and cap at 20 entries so UI pickers stay clean.
+/// - When `upstream_ids` is `None` or yields no usable models, falls back to
+///   `fallback_provider_models(provider)`.
+pub fn curated_provider_models(provider: &str, upstream_ids: Option<&[String]>) -> Vec<String> {
+    const SMALL_CATALOG_LIMIT: usize = 25;
+    const LARGE_CATALOG_CAP: usize = 20;
+
+    let mut usable: Vec<String> = Vec::new();
+    if let Some(ids) = upstream_ids {
+        for raw in ids {
+            let id = raw.trim();
+            if is_usable_chat_model(provider, id) && !usable.iter().any(|x| x == id) {
+                usable.push(id.to_string());
+            }
+        }
+    }
+    if usable.is_empty() {
+        return fallback_provider_models(provider)
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+    }
+    if usable.len() <= SMALL_CATALOG_LIMIT {
+        return usable;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for id in &usable {
+        if is_preferred_curated_model(provider, id) {
+            out.push(id.clone());
+            if out.len() >= LARGE_CATALOG_CAP {
+                return out;
+            }
+        }
+    }
+    for id in usable {
+        if !out.contains(&id) {
+            out.push(id);
+            if out.len() >= LARGE_CATALOG_CAP {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Structured error for `GET /v1/egress/{provider}/v1/models`: distinguishes explicit
+/// policy denials (`403 egress_denied`, where we must NOT synthesize `available: true`
+/// fallback models) from transient/upstream errors (such as `502` or `404`).
+#[derive(Debug, Clone)]
+pub enum EgressModelsError {
+    Denied(String),
+    Other(String),
+}
+
+impl EgressModelsError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Denied(m) | Self::Other(m) => m,
+        }
+    }
+    pub fn is_denied(&self) -> bool {
+        matches!(self, Self::Denied(_))
+    }
+}
+
 /// `GET /v1/egress/{provider}/v1/models` through exeat: the provider's model list, as is.
-pub async fn egress_models(provider: &str) -> Result<Value, String> {
-    let client = crate::exeat::Client::from_env().ok_or("no HOME and no EXEAT_SOCKET")?;
+pub async fn egress_models(provider: &str) -> Result<Value, EgressModelsError> {
+    let client = crate::exeat::Client::from_env()
+        .ok_or_else(|| EgressModelsError::Other("no HOME and no EXEAT_SOCKET".into()))?;
     let mut s = client
         .stream(
             "GET",
@@ -684,19 +861,78 @@ pub async fn egress_models(provider: &str) -> Result<Value, String> {
             &egress_headers(provider),
             &json!({}),
         )
-        .await?;
+        .await
+        .map_err(EgressModelsError::Other)?;
     let status = s.status;
     let retry = s.retry_after.take();
     let text = s.text().await;
     if !(200..300).contains(&status) {
-        return Err(egress_error(status, &text, retry).to_string());
+        let err = egress_error(status, &text, retry);
+        if matches!(err, ModelError::EgressDenied { .. }) || status == 403 {
+            return Err(EgressModelsError::Denied(err.to_string()));
+        }
+        return Err(EgressModelsError::Other(err.to_string()));
     }
-    serde_json::from_str(&text).map_err(|e| format!("bad model list: {e}"))
+    serde_json::from_str(&text)
+        .map_err(|e| EgressModelsError::Other(format!("bad model list: {e}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curated_models_filter_non_chat_and_fallback() {
+        assert!(is_usable_chat_model("openai", "gpt-5.2"));
+        assert!(!is_usable_chat_model("openai", "text-embedding-3-large"));
+        assert!(!is_usable_chat_model("openai", "whisper-1"));
+        assert!(!is_usable_chat_model("openai", "dall-e-3"));
+        assert!(!is_usable_chat_model("openai", "tts-1-hd"));
+        assert!(!is_usable_chat_model("openai", "omni-moderation-latest"));
+        assert!(!is_usable_chat_model("xai", "grok-2-image-1212"));
+
+        // Small catalog keeps all usable models and strips non-chat ones.
+        let small = vec![
+            "gpt-5.2".into(),
+            "text-embedding-3-small".into(),
+            "gpt-5.2".into(),
+            "o4-mini".into(),
+            "whisper-1".into(),
+        ];
+        assert_eq!(
+            curated_provider_models("openai", Some(&small)),
+            vec!["gpt-5.2".to_string(), "o4-mini".to_string()]
+        );
+
+        // Large catalog (>25) prioritizes curated models and caps at 20.
+        let mut large: Vec<String> = (0..30).map(|i| format!("misc-model-{i}")).collect();
+        large.push("gpt-5.2".into());
+        large.push("o3".into());
+        let curated = curated_provider_models("openai", Some(&large));
+        assert_eq!(curated.len(), 20);
+        assert_eq!(curated[0], "gpt-5.2");
+        assert_eq!(curated[1], "o3");
+
+        // Missing or empty upstream falls back to built-in curated list.
+        assert!(!curated_provider_models("gemini", None).is_empty());
+        assert!(!curated_provider_models("anthropic", Some(&[])).is_empty());
+    }
+
+    #[test]
+    fn egress_headers_cover_all_providers_with_placeholders() {
+        let h = egress_headers("groq");
+        assert!(h
+            .iter()
+            .any(|(k, v)| *k == "Authorization" && v == "Bearer exeat-egress-groq-placeholder"));
+        let h = egress_headers("openrouter");
+        assert!(h.iter().any(
+            |(k, v)| *k == "Authorization" && v == "Bearer exeat-egress-openrouter-placeholder"
+        ));
+        let h = egress_headers("anthropic");
+        assert!(h
+            .iter()
+            .any(|(k, v)| *k == "x-api-key" && v == "exeat-egress-anthropic-placeholder"));
+    }
 
     #[test]
     fn anthropic_adapter_shapes_system_tools_and_results() {
