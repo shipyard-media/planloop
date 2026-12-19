@@ -138,7 +138,7 @@ tools:
 exeat:                     # optional; no projects means no exeat.run tool
   projects: ["/Users/you/code/app"]  # absolute folders the model may hand to exeat
   max_minutes: 60          # planloopd stops a sandbox run after this
-  default_agent: grok      # exeat.run's agent when the request names none (default: Grok Build)
+  default_agent: claude    # exeat.run's agent when the request names none (default: Claude Code)
   tools: { project: "/Users/you/code/app" }   # exeat.read, write, edit, glob, grep, exec, web_fetch
 ```
 
@@ -210,7 +210,7 @@ Tool sets pick which tools a run is offered, the way Hermes toolsets and OpenCla
 
 ### Sandboxed work through exeat
 
-List the folders the model may work on under `exeat.projects`. The model then gets one more tool, `exeat.run {agent?, task, project, model?}`, with `agent` one of claude, codex, grok, agy (Google's Antigravity CLI, for Gemini models) or ollama. The model names an agent only when you asked for one. Otherwise Grok Build runs the task (`exeat.default_agent` changes that). If exeat's `GET /v1/setup` shows Grok Build isn't in the loaded policy or has no sign-in or key, the first agent that is ready runs instead (Claude Code, then Codex, then any other the policy defines; never a local model unasked), and the result tells the model which one ran and why, so it can tell you. With no agent ready, no run starts and the error says what to sign in to. planloopd checks the project against the list, calls exeat over `~/.exeat/exeat.sock` (or `$EXEAT_SOCKET`), and forwards exeat's approval events to you as they are. You answer in the exeat app or with `planloop approve ap_…` / `planloop deny ap_…`. When the sandbox exits, the model gets the exit code and the end of the output, marked as untrusted text. Only one exeat run happens at a time.
+List the folders the model may work on under `exeat.projects`. The model then gets one more tool, `exeat.run {agent?, task, project, model?}`, with `agent` one of claude, codex, grok, agy (Google's Antigravity CLI, for Gemini models) or ollama. The model names an agent only when you asked for one. Otherwise Claude Code runs the task (`exeat.default_agent`, or the default picked in an app, changes that). If exeat's `GET /v1/setup` shows Claude Code isn't in the loaded policy or has no sign-in or key, the first agent that is ready runs instead (Claude Code, then Codex, then any other the policy defines; never a local model unasked), and the result tells the model which one ran and why, so it can tell you. With no agent ready, no run starts and the error says what to sign in to. planloopd checks the project against the list, calls exeat over `~/.exeat/exeat.sock` (or `$EXEAT_SOCKET`), and forwards exeat's approval events to you as they are. You answer in the exeat app or with `planloop approve ap_…` / `planloop deny ap_…`. When the sandbox exits, the model gets the exit code and the end of the output, marked as untrusted text. Only one exeat run happens at a time.
 
 ## The socket API
 

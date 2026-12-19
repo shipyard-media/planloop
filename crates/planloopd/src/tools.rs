@@ -34,9 +34,10 @@ pub const KIP_GUIDE_TEXT: &str = include_str!("kip_guide.md");
 pub const MAX_TASK_BYTES: usize = 8 * 1024;
 /// `agy` is Google's Antigravity CLI (Gemini models); it needs exeat with `policies/agy.yaml`.
 pub const EXEAT_AGENTS: &[&str] = &["claude", "codex", "grok", "agy", "ollama"];
-/// The coding agent `exeat.run` uses when the request names none: Grok Build, unless
-/// `exeat.default_agent` says otherwise. When it isn't set up, the first agent that is runs.
-pub const DEFAULT_EXEAT_AGENT: &str = "grok";
+/// The coding agent `exeat.run` uses when the request names none: Claude Code, unless
+/// `exeat.default_agent` or the default picked in an app says otherwise. When it isn't set
+/// up, the first agent that is runs.
+pub const DEFAULT_EXEAT_AGENT: &str = "claude";
 
 /// What people call each agent: "Grok Build", never `grok`.
 pub fn agent_display_name(agent: &str) -> String {
@@ -1134,18 +1135,18 @@ mod tests {
     }
 
     #[test]
-    fn the_exeat_run_tool_says_grok_build_runs_by_default() {
+    fn the_exeat_run_tool_says_claude_code_runs_by_default() {
         let spec = exeat_spec(&["/p".into()], DEFAULT_EXEAT_AGENT, &[]);
         let f = &spec["function"];
         assert_eq!(f["parameters"]["required"], json!(["task", "project"]));
         assert!(f["description"]
             .as_str()
             .unwrap()
-            .contains("then Grok Build runs the task"));
+            .contains("then Claude Code runs the task"));
         assert!(f["parameters"]["properties"]["agent"]["description"]
             .as_str()
             .unwrap()
-            .contains("Left out, Grok Build runs it."));
+            .contains("Left out, Claude Code runs it."));
     }
 
     #[test]

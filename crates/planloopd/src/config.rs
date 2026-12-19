@@ -164,8 +164,8 @@ pub struct Exeat {
     /// Wall-clock cap for one exeat run, in minutes (default 60). planloopd stops it after that.
     #[serde(default)]
     pub max_minutes: Option<u64>,
-    /// The coding agent `exeat.run` uses when the request names none (default `grok`, Grok
-    /// Build). When it isn't set up in exeat, the first agent that is runs instead.
+    /// The coding agent `exeat.run` uses when the request names none (default `claude`,
+    /// Claude Code). When it isn't set up in exeat, the first agent that is runs instead.
     #[serde(default)]
     pub default_agent: Option<String>,
     /// The usual agent tools (`exeat.read`, `exeat.write`, `exeat.edit`, `exeat.glob`,
@@ -185,7 +185,7 @@ impl Exeat {
             .or_else(|| self.projects.first().cloned())
     }
 
-    /// `default_agent` when it is a valid agent name, else Grok Build.
+    /// `default_agent` when it is a valid agent name, else Claude Code.
     pub fn default_agent(&self) -> &str {
         self.default_agent
             .as_deref()
@@ -925,5 +925,17 @@ mod tests {
         assert_eq!(cw.max_revisions(), 5);
         assert_eq!(cw.max_verify_fixes(), 1);
         assert_eq!(cw.timeout_minutes(), 240);
+    }
+
+    #[test]
+    fn the_default_coding_agent_is_claude_code_unless_one_is_picked() {
+        let cfg: Config = serde_yaml_ng::from_str("schema: 1\nmodels:\n  default: local/x\n  aliases:\n    local/x: { base_url: \"http://127.0.0.1:1\", model: x }\n").unwrap();
+        assert_eq!(cfg.exeat.default_agent(), "claude");
+        let cfg: Config =
+            serde_yaml_ng::from_str("schema: 1\nmodels:\n  default: local/x\n  aliases:\n    local/x: { base_url: \"http://127.0.0.1:1\", model: x }\nexeat:\n  default_agent: codex\n").unwrap();
+        assert_eq!(cfg.exeat.default_agent(), "codex");
+        let cfg: Config =
+            serde_yaml_ng::from_str("schema: 1\nmodels:\n  default: local/x\n  aliases:\n    local/x: { base_url: \"http://127.0.0.1:1\", model: x }\nexeat:\n  default_agent: grok\n").unwrap();
+        assert_eq!(cfg.exeat.default_agent(), "grok");
     }
 }
