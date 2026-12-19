@@ -5960,9 +5960,12 @@ impl StreamSanitizer {
     /// BEGIN line whose END line (through its trailing dashes) has not fully arrived, or of a
     /// trailing partial BEGIN marker.
     fn pem_label(line: &str, kind: &str) -> Option<String> {
-        let t = line.trim();
-        let rest = t.strip_prefix(&format!("-----{kind} "))?;
-        let label = rest.strip_suffix("-----")?.trim();
+        let marker = format!("-----{kind} ");
+        let start = line.find(marker.as_str())? + marker.len();
+        let rest = &line[start..];
+        // The marker itself ends at its closing dashes; text may follow it on the same line.
+        let close = rest.find("-----")?;
+        let label = rest[..close].trim();
         (!label.is_empty() && label.contains("PRIVATE KEY"))
             .then(|| label.split_whitespace().collect::<Vec<_>>().join(" "))
     }
@@ -6062,6 +6065,9 @@ pub(crate) struct RawStreamReconciler {
     gap: bool,
 }
 
+/// Shortest overlap trusted to align a truncated log window with already-fed text.
+const MIN_TRUNCATED_OVERLAP: usize = 8;
+
 impl RawStreamReconciler {
     pub fn is_empty(&self) -> bool {
         self.fed.is_empty()
@@ -6104,6 +6110,9 @@ impl RawStreamReconciler {
             // bytes beyond the fed prefix, so split escapes and secrets arrive as sent.
             let rest = rest.to_string();
             self.sse_fed = sse.clone();
+            // SSE carried the stream contiguously from its start through fed, so anything the
+            // log could not line up has now been delivered.
+            self.gap = false;
             if rest.is_empty() {
                 return String::new();
             }
@@ -6160,16 +6169,17 @@ impl RawStreamReconciler {
         } else if truncated {
             // Tail-capped snapshot: the longest prefix of the tail that is a suffix of fed.
             // A stale slice that sits inside already-fed text was ignored above.
-            let mut k = tail.len();
-            while k > 0
-                && !(tail.is_char_boundary(k)
-                    && self.fed.ends_with(&tail[..k])
-                    && self.fed.ends_with(&tail[..k]))
-            {
-                k -= 1;
-            }
-            if k > 0 {
-                let rest = tail[k..].to_string();
+            let k = Self::suffix_prefix_overlap(&self.fed, tail);
+            let rest = &tail[k..];
+            // A short overlap (a lone newline, say) is ambiguous: a window that starts
+            // somewhere unrelated can share a newline with the end of fed. And a window whose
+            // new part closes a private-key block that was never opened in what was fed is an
+            // orphaned key body. Either way, do not splice it in.
+            let orphan_key_end = rest.contains("-----END")
+                && rest.contains("PRIVATE KEY")
+                && !self.fed.contains("-----BEGIN");
+            if k >= MIN_TRUNCATED_OVERLAP && !orphan_key_end {
+                let rest = rest.to_string();
                 out = self.feed(&rest, sanitizer);
                 self.gap = false;
             } else {
@@ -6180,6 +6190,39 @@ impl RawStreamReconciler {
         // Otherwise the snapshot does not line up with the streamed text: ignore it.
         self.learn_sse_from_fed();
         out
+    }
+
+    /// Length of the longest prefix of [tail] that is a suffix of [fed], in linear time
+    /// (KMP automaton over [fed]), always a char boundary.
+    fn suffix_prefix_overlap(fed: &str, tail: &str) -> usize {
+        let pat = tail.as_bytes();
+        if pat.is_empty() || fed.is_empty() {
+            return 0;
+        }
+        let mut fail = vec![0usize; pat.len()];
+        let mut k = 0;
+        for i in 1..pat.len() {
+            while k > 0 && pat[i] != pat[k] {
+                k = fail[k - 1];
+            }
+            if pat[i] == pat[k] {
+                k += 1;
+            }
+            fail[i] = k;
+        }
+        let mut j = 0;
+        for &c in fed.as_bytes() {
+            while j > 0 && (j == pat.len() || c != pat[j]) {
+                j = fail[j - 1];
+            }
+            if c == pat[j] {
+                j += 1;
+            }
+        }
+        while j > 0 && !tail.is_char_boundary(j) {
+            j -= 1;
+        }
+        j
     }
 
     /// After the log moved fed ahead, remember how much SSE text that covers.
@@ -6554,6 +6597,106 @@ mod bosun_review_6421431054_tests {
             ("l", &full, false),
         ]);
         assert_eq!(out, full);
+        assert!(!gap);
+    }
+}
+
+#[cfg(test)]
+mod bosun_review_6421586643_tests {
+    use super::{RawStreamReconciler, StreamSanitizer};
+
+    fn drive(steps: &[(&str, &str, bool)]) -> (String, bool) {
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for (k, t, tr) in steps {
+            let d = if *k == "s" {
+                r.sse_chunk(t, &mut s)
+            } else {
+                r.log_snapshot(t, *tr, &mut s)
+            };
+            out.push_str(&d);
+        }
+        out.push_str(&s.finish());
+        (out, r.has_gap())
+    }
+
+    #[test]
+    fn pem_begin_line_with_trailing_text_still_hides_the_body() {
+        let d = "-----";
+        let chunks = [
+            format!("{d}BEGIN RSA PRIVATE KEY{d} [captured]\n"),
+            "AAAABBBBCCCCDDDD\n".to_string(),
+            format!("{d}END RSA PRIVATE KEY{d} [done]\nafter \n"),
+        ];
+        let mut s = StreamSanitizer::default();
+        let mut live = String::new();
+        for c in &chunks {
+            let delta = s.push(c);
+            assert!(!delta.contains("AAAABBBB"), "live leak: {delta:?}");
+            live.push_str(&delta);
+        }
+        live.push_str(&s.finish());
+        assert!(!live.contains("AAAABBBB"), "{live:?}");
+        assert!(
+            live.contains("[redacted]") && live.contains("after"),
+            "{live:?}"
+        );
+    }
+
+    #[test]
+    fn one_character_overlap_does_not_splice_an_orphaned_key_body() {
+        let d = "-----";
+        let small = format!("{}\n", "Z".repeat(8191));
+        let big = format!(
+            "\nAAAABBBBCCCCDDDD\n{d}END RSA PRIVATE KEY{d}\n{}",
+            "Z".repeat(4000)
+        );
+        let (out, gap) = drive(&[
+            ("s", "intro\n", false),
+            ("l", &small, true),
+            ("l", &big, true),
+        ]);
+        assert!(!out.contains("AAAABBBB"), "{out:?}");
+        assert_eq!(out, "intro\n");
+        assert!(gap, "gap must stay set");
+    }
+
+    #[test]
+    fn legitimate_truncated_overlap_still_recovers() {
+        let (out, gap) = drive(&[
+            ("s", "aaaa bbbb ", false),
+            ("l", "aa bbbb cccc ", true),
+            ("l", "bbbb cccc dddd ", true),
+        ]);
+        assert_eq!(out, "aaaa bbbb cccc dddd ");
+        assert!(!gap);
+    }
+
+    #[test]
+    fn worst_case_four_mib_overlap_search_is_linear() {
+        let mib = 1024 * 1024;
+        let fed = format!("{}B", "A".repeat(4 * mib));
+        let tail = format!("{}C", "A".repeat(4 * mib - 1));
+        let start = std::time::Instant::now();
+        let (out, gap) = drive(&[("s", &fed, false), ("l", &tail, true)]);
+        let elapsed = start.elapsed();
+        assert_eq!(out.len(), fed.len());
+        assert!(gap);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "overlap search took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn later_sse_delivery_clears_a_log_gap() {
+        let small = format!("{}\n", "Z".repeat(8191));
+        let (_, gap) = drive(&[
+            ("s", "first ", false),
+            ("l", &small, true),
+            ("s", "second ", false),
+        ]);
         assert!(!gap);
     }
 }

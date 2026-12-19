@@ -182,10 +182,12 @@ pub fn find_secret(s: &str) -> Option<String> {
 
 /// Label of a PEM private-key marker line, e.g. RSA PRIVATE KEY or OPENSSH PRIVATE KEY.
 fn pem_label(line: &str, kind: &str) -> Option<String> {
-    let t = line.trim();
-    let start = format!("-----{kind} ");
-    let rest = t.strip_prefix(start.as_str())?;
-    let label = rest.strip_suffix("-----")?.trim();
+    let marker = format!("-----{kind} ");
+    let start = line.find(marker.as_str())? + marker.len();
+    let rest = &line[start..];
+    // The marker itself ends at its closing dashes; text may follow it on the same line.
+    let close = rest.find("-----")?;
+    let label = rest[..close].trim();
     (!label.is_empty() && label.contains("PRIVATE KEY"))
         .then(|| label.split_whitespace().collect::<Vec<_>>().join(" "))
 }
@@ -406,5 +408,17 @@ mod private_key_block_tests {
         assert!(!r.contains("abcdefghijklmnop"), "{r:?}");
         let r = redact_secrets("Bearer\u{3000}abcdefghijklmnopqrstuvwxyz0123 ok");
         assert!(!r.contains("abcdefghijklmnop"), "{r:?}");
+    }
+
+    #[test]
+    fn pem_markers_with_trailing_text_are_redacted_whole() {
+        let d = "-----";
+        let pem = format!("{d}BEGIN RSA PRIVATE KEY{d} [captured]\nAAAABBBBCCCCDDDD\n{d}END RSA PRIVATE KEY{d}\nafter\n");
+        let r = redact_secrets(&pem);
+        assert!(!r.contains("AAAABBBB"), "{r:?}");
+        let pem2 = format!("{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBBCCCCDDDD\n{d}END RSA PRIVATE KEY{d} [done]\nafter\n");
+        let r = redact_secrets(&pem2);
+        assert!(!r.contains("AAAABBBB"), "{r:?}");
+        assert!(r.contains("after"), "{r:?}");
     }
 }
