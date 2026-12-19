@@ -1968,6 +1968,10 @@ workflows:
         !review_req.contains("PREEXISTING_UNTRACKED_SECRET"),
         "pre-existing untracked file leaked into reviewer payload!"
     );
+    assert!(
+        review_req.contains("skipped untracked entry: symlink ->"),
+        "skipped symlink must be noted for the reviewer: {review_req}"
+    );
 
     let _ = validate_and_read_trace(&root, &conv);
     daemon.stop().await;
@@ -2202,6 +2206,143 @@ workflows:
     assert!(
         prompt.contains("Return 42 in src/lib.rs"),
         "missing user request: {prompt}"
+    );
+
+    let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn quoted_and_non_ascii_filenames_reach_reviewer_and_skips_are_noted() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    // Tracked non-ASCII file, committed at base; the coder edits it.
+    std::fs::write(proj.join("café.rs"), "pub fn cafe() -> i32 { 1 }\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&proj)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["add", "café.rs"]);
+    git(&["commit", "-q", "-m", "add cafe"]);
+
+    let host_secret = tmp.path().join("host-secret.txt");
+    std::fs::write(&host_secret, "HOST_SYMLINK_SECRET_424242\n").unwrap();
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    model.script.push(MockReply::text(
+        "## Deliverables\n- café.rs\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // Tracked non-ASCII edit.
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "café.rs", "content": "pub fn cafe() -> i32 { 2 } // TRACKED_CAFE_EDIT\n"}),
+    ));
+    // Untracked non-ASCII, quote, and backslash names.
+    model.script.push(MockReply::tool(
+        "exeat__exec",
+        json!({"command": "printf 'UNTRACKED_CAFE_NEW\\n' > 'src/café.rs'; printf 'QUOTE_NAME_NEW\\n' > 'we\"ird.rs'; printf 'BACKSLASH_NAME_NEW\\n' > 'back\\\\slash.rs'"}),
+    ));
+    // New symlink and FIFO: must be noted, and the symlink target contents must not leak.
+    model.script.push(MockReply::tool(
+        "exeat__exec",
+        json!({"command": format!("ln -s '{}' link-notes.txt; mkfifo pipe.fifo", host_secret.display())}),
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 3 }
+"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Improve the greeting helper", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let reqs = model.script.requests();
+    let review_req = reqs.last().expect("reviewer request").to_string();
+    for needle in [
+        "TRACKED_CAFE_EDIT",
+        "UNTRACKED_CAFE_NEW",
+        "QUOTE_NAME_NEW",
+        "BACKSLASH_NAME_NEW",
+        "café.rs",
+        "skipped untracked entry: symlink ->",
+        "skipped untracked entry: FIFO",
+    ] {
+        assert!(
+            review_req.contains(needle),
+            "reviewer payload missing {needle:?}: {review_req}"
+        );
+    }
+    assert!(
+        !review_req.contains("HOST_SYMLINK_SECRET_424242"),
+        "symlink target contents leaked into reviewer payload!"
+    );
+    assert!(
+        !review_req.contains("caf\\303\\251"),
+        "quoted filename leaked into reviewer payload: {review_req}"
     );
 
     let _ = validate_and_read_trace(&root, &conv);

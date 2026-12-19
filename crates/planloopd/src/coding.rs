@@ -479,6 +479,8 @@ fn build_safe_git_command(args: &[&str]) -> String {
         shell_quote("core.hooksPath=/dev/null"),
         "-c".to_string(),
         shell_quote("diff.external="),
+        "-c".to_string(),
+        shell_quote("core.quotePath=false"),
     ];
     if args.first() == Some(&"diff") {
         parts.push(shell_quote("diff"));
@@ -493,6 +495,77 @@ fn build_safe_git_command(args: &[&str]) -> String {
         }
     }
     parts.join(" ")
+}
+
+/// Exit code plus stdout and stderr kept apart.
+fn parse_exec_streams(res: &Value) -> (i32, String, String) {
+    let is_error = res["isError"].as_bool() == Some(true);
+    if let Some(j) = mcp::result_json(res) {
+        if j.get("stdout").is_some() || j.get("stderr").is_some() {
+            let code = j["exit_code"]
+                .as_i64()
+                .map(|c| c as i32)
+                .unwrap_or(if is_error { 1 } else { 0 });
+            return (
+                code,
+                j["stdout"].as_str().unwrap_or("").to_string(),
+                j["stderr"].as_str().unwrap_or("").to_string(),
+            );
+        }
+    }
+    let (code, text) = parse_exec_result(res);
+    (code, text, String::new())
+}
+
+/// Run git and return only its stdout, so warnings on stderr never mix into the output.
+async fn run_git_stdout(
+    toolbox: &mut Toolbox,
+    args: &[&str],
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    if !toolbox.has_session("exeat") {
+        return Err("exeat tools session is unavailable; refusing to run git on host".into());
+    }
+    let cmd = build_safe_git_command(args);
+    let call_res = tokio::select! {
+        _ = cancel.cancelled() => return Err("cancelled".into()),
+        r = tokio::time::timeout(
+            Duration::from_secs(30),
+            toolbox.call_direct("exeat.exec", json!({"command": cmd, "timeout_secs": 30})),
+        ) => r,
+    };
+    let val = call_res
+        .map_err(|_| "exeat git command timed out".to_string())?
+        .map_err(|e| format!("exeat git command failed: {e}"))?;
+    let (code, stdout, stderr) = parse_exec_streams(&val);
+    if code == 0 {
+        Ok(stdout)
+    } else {
+        Err(format!("git exited with status {code}: {}", stderr.trim()))
+    }
+}
+
+/// Split NUL-separated (\`-z\`) git filename output. Paths are kept verbatim: no trimming,
+/// since names may start or end with spaces, and no quote decoding is needed.
+fn split_nul_paths(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = raw
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// List file names with \`-z\` so non-ASCII, quote, backslash, and newline names come back raw.
+async fn git_list_paths(
+    toolbox: &mut Toolbox,
+    args: &[&str],
+    cancel: &CancellationToken,
+) -> Result<Vec<String>, String> {
+    let raw = run_git_stdout(toolbox, args, cancel).await?;
+    Ok(split_nul_paths(&raw))
 }
 
 async fn run_git_cmd(
@@ -572,16 +645,34 @@ fn format_untracked_diff(rel_path: &str, bytes: &[u8], truncated: bool) -> Strin
     out
 }
 
-/// Read an untracked regular file inside the exeat sandbox without following symlinks or
+/// Outcome of inspecting one untracked path inside the exeat sandbox.
+enum UntrackedEntry {
+    Content(Vec<u8>, bool),
+    /// Symlink (with its target path, never the target's contents), non-regular file,
+    /// missing path, or unsafe path. Listed for the reviewer instead of being dropped.
+    Skipped(String),
+}
+
+fn display_path(p: &str) -> String {
+    // Keep odd names (quotes, newlines, control chars) on one readable line.
+    if p.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+        format!("{p:?}")
+    } else {
+        p.to_string()
+    }
+}
+
+/// Inspect an untracked path inside the exeat sandbox without following symlinks or
 /// opening non-regular files (FIFOs, devices, sockets), capped at UNTRACKED_FILE_MAX_BYTES.
-/// Returns Ok(None) when the path is unsafe, a symlink, or not a regular file.
 async fn read_untracked_via_exeat(
     toolbox: &mut Toolbox,
     rel_path: &str,
     cancel: &CancellationToken,
-) -> Result<Option<(Vec<u8>, bool)>, String> {
+) -> Result<UntrackedEntry, String> {
     if !is_safe_repo_rel_path(rel_path) {
-        return Ok(None);
+        return Ok(UntrackedEntry::Skipped(
+            "unsafe path (skipped; contents not included)".into(),
+        ));
     }
     if !toolbox.has_session("exeat") {
         return Err(
@@ -590,10 +681,11 @@ async fn read_untracked_via_exeat(
     }
     let read_limit = UNTRACKED_FILE_MAX_BYTES + 1;
     let quoted = shell_quote(rel_path);
-    // Reject any symlink along the path or any non-regular file (FIFO, device, socket, dir)
-    // before opening, and cap bytes read to UNTRACKED_FILE_MAX_BYTES + 1.
+    // Reject any symlink along the path or any non-regular file before opening. A skipped
+    // entry exits 3 and prints one line: "symlink <target>", "directory", "fifo", "socket",
+    // "missing", or "other". Only the link target path is printed, never target contents.
     let cmd = format!(
-        "p={quoted}; cur=''; set -f; IFS=/; for seg in $p; do if [ -z \"$cur\" ]; then cur=\"$seg\"; else cur=\"$cur/$seg\"; fi; if [ -L \"$cur\" ]; then exit 3; fi; done; set +f; if [ ! -f \"$p\" ]; then exit 3; fi; head -c {read_limit} \"./$p\""
+        "p={quoted}; cur=''; set -f; IFS=/; for seg in $p; do if [ -z \"$cur\" ]; then cur=\"$seg\"; else cur=\"$cur/$seg\"; fi; if [ -L \"$cur\" ]; then printf 'symlink '; readlink -- \"$cur\" 2>/dev/null || printf '\\n'; exit 3; fi; done; set +f; if [ ! -e \"$p\" ]; then printf 'missing\\n'; exit 3; fi; if [ -d \"$p\" ]; then printf 'directory\\n'; exit 3; fi; if [ -p \"$p\" ]; then printf 'fifo\\n'; exit 3; fi; if [ -S \"$p\" ]; then printf 'socket\\n'; exit 3; fi; if [ ! -f \"$p\" ]; then printf 'other\\n'; exit 3; fi; head -c {read_limit} \"./$p\""
     );
     let call_res = tokio::select! {
         _ = cancel.cancelled() => return Err("cancelled".into()),
@@ -605,23 +697,109 @@ async fn read_untracked_via_exeat(
     let val = call_res
         .map_err(|_| format!("exeat read timed out for untracked file {rel_path}"))?
         .map_err(|e| format!("exeat read failed for untracked file {rel_path}: {e}"))?;
-    let (code, text) = parse_exec_result(&val);
+    let (code, stdout, _stderr) = parse_exec_streams(&val);
     if code == 3 {
-        // Symlink or non-regular file (FIFO, device, socket, dir): skip cleanly.
-        return Ok(None);
+        let line = stdout.trim_end_matches('\n');
+        let note = if let Some(target) = line.strip_prefix("symlink ") {
+            format!(
+                "symlink -> {} (skipped; target contents not included)",
+                display_path(target)
+            )
+        } else if let Some(target) = line.strip_prefix("symlink") {
+            let _ = target;
+            "symlink (skipped; target contents not included)".to_string()
+        } else {
+            match line.trim() {
+                "directory" => "directory (skipped; contents not included)".to_string(),
+                "fifo" => "FIFO (skipped; contents not included)".to_string(),
+                "socket" => "socket (skipped; contents not included)".to_string(),
+                "missing" => "missing (skipped)".to_string(),
+                _ => "non-regular file (skipped; contents not included)".to_string(),
+            }
+        };
+        return Ok(UntrackedEntry::Skipped(note));
     }
     if code != 0 {
         return Err(format!(
-            "failed to read untracked file {rel_path} via exeat (exit {code}): {}",
-            text.trim()
+            "failed to read untracked file {rel_path} via exeat (exit {code})"
         ));
     }
-    let mut bytes = text.into_bytes();
+    let mut bytes = stdout.into_bytes();
     let truncated = bytes.len() > UNTRACKED_FILE_MAX_BYTES;
     if truncated {
         bytes.truncate(UNTRACKED_FILE_MAX_BYTES);
     }
-    Ok(Some((bytes, truncated)))
+    Ok(UntrackedEntry::Content(bytes, truncated))
+}
+
+/// Git does not list FIFOs, sockets, or device nodes as untracked files, so find them
+/// inside exeat (without descending into .git) and drop ignored paths. Returns repo-relative
+/// paths, NUL-safe.
+async fn list_special_untracked(
+    toolbox: &mut Toolbox,
+    cancel: &CancellationToken,
+) -> Result<Vec<String>, String> {
+    if !toolbox.has_session("exeat") {
+        return Err(
+            "exeat tools session is unavailable; refusing to scan the project on host".into(),
+        );
+    }
+    let cmd =
+        "find . -path ./.git -prune -o \\( -type p -o -type s -o -type b -o -type c \\) -print0";
+    let call_res = tokio::select! {
+        _ = cancel.cancelled() => return Err("cancelled".into()),
+        r = tokio::time::timeout(
+            Duration::from_secs(30),
+            toolbox.call_direct("exeat.exec", json!({"command": cmd, "timeout_secs": 30})),
+        ) => r,
+    };
+    let val = call_res
+        .map_err(|_| "exeat scan for special files timed out".to_string())?
+        .map_err(|e| format!("exeat scan for special files failed: {e}"))?;
+    let (code, stdout, stderr) = parse_exec_streams(&val);
+    if code != 0 {
+        return Err(format!("find exited with status {code}: {}", stderr.trim()));
+    }
+    let mut found: Vec<String> = stdout
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("./").unwrap_or(s).to_string())
+        .collect();
+    if found.is_empty() {
+        return Ok(found);
+    }
+    // Drop ignored special files, matching what --exclude-standard does for regular files.
+    let stdin = found
+        .iter()
+        .map(|p| shell_quote(p))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ignore_cmd = format!(
+        "printf '%s\\0' {stdin} | git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotePath=false check-ignore -z --stdin"
+    );
+    let call_res = tokio::select! {
+        _ = cancel.cancelled() => return Err("cancelled".into()),
+        r = tokio::time::timeout(
+            Duration::from_secs(30),
+            toolbox.call_direct("exeat.exec", json!({"command": ignore_cmd, "timeout_secs": 30})),
+        ) => r,
+    };
+    // check-ignore exits 0 when any path is ignored and 1 when none is; either way stdout
+    // lists the ignored paths. Other failures leave the list unfiltered.
+    if let Ok(Ok(val)) = call_res {
+        let (code, out, _) = parse_exec_streams(&val);
+        if code == 0 || code == 1 {
+            let ignored: BTreeSet<String> = out
+                .split('\0')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            found.retain(|p| !ignored.contains(p));
+        }
+    }
+    found.sort();
+    found.dedup();
+    Ok(found)
 }
 
 async fn collect_diff_snapshot(
@@ -630,29 +808,27 @@ async fn collect_diff_snapshot(
     initial_untracked: &BTreeSet<String>,
     cancel: &CancellationToken,
 ) -> Result<DiffSnapshot, String> {
-    let tracked_raw = run_git_cmd(toolbox, &["diff", "--name-only", base], cancel).await?;
-    let untracked_raw = run_git_cmd(
+    let mut tracked_files =
+        git_list_paths(toolbox, &["diff", "--name-only", "-z", base], cancel).await?;
+    tracked_files.retain(|p| !p.is_empty());
+
+    let untracked_all = git_list_paths(
         toolbox,
-        &["ls-files", "--others", "--exclude-standard"],
+        &["ls-files", "-z", "--others", "--exclude-standard"],
         cancel,
     )
     .await?;
-
-    let mut tracked_files: Vec<String> = tracked_raw
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let mut untracked_files: Vec<String> = untracked_all
+        .into_iter()
+        .filter(|p| !initial_untracked.contains(p))
         .collect();
-    tracked_files.sort();
-    tracked_files.dedup();
-
-    let mut untracked_files: Vec<String> = untracked_raw
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !initial_untracked.contains(*s))
-        .map(str::to_string)
-        .collect();
+    // Special files git leaves out of ls-files (FIFOs, sockets, devices) are still listed,
+    // and noted as skipped, so the reviewer sees that they were created.
+    for p in list_special_untracked(toolbox, cancel).await? {
+        if !initial_untracked.contains(&p) && !untracked_files.contains(&p) {
+            untracked_files.push(p);
+        }
+    }
     untracked_files.sort();
     untracked_files.dedup();
 
@@ -663,7 +839,9 @@ async fn collect_diff_snapshot(
     let mut hasher = Sha256::new();
 
     for path in &tracked_files {
-        let diff = run_git_cmd(toolbox, &["diff", base, "--", path], cancel).await?;
+        // :(literal) keeps pathspec magic characters in names from changing the match.
+        let spec = format!(":(literal){path}");
+        let diff = run_git_cmd(toolbox, &["diff", base, "--", &spec], cancel).await?;
         changed_lines += count_diff_changed_lines(&diff);
         hasher.update(b"T:");
         hasher.update(path.as_bytes());
@@ -673,13 +851,21 @@ async fn collect_diff_snapshot(
         file_diffs.push((path.clone(), diff));
     }
 
-    let mut included_untracked = Vec::new();
+    let mut included_untracked: Vec<(String, String)> = Vec::new();
     for path in &untracked_files {
-        let Some((bytes, truncated)) = read_untracked_via_exeat(toolbox, path, cancel).await?
-        else {
-            continue;
+        let (diff, label) = match read_untracked_via_exeat(toolbox, path, cancel).await? {
+            UntrackedEntry::Content(bytes, truncated) => (
+                format_untracked_diff(path, &bytes, truncated),
+                "untracked".to_string(),
+            ),
+            UntrackedEntry::Skipped(note) => (
+                format!(
+                    "--- /dev/null\n+++ b/{}\n[skipped untracked entry: {note}]\n",
+                    display_path(path)
+                ),
+                format!("untracked, skipped: {note}"),
+            ),
         };
-        let diff = format_untracked_diff(path, &bytes, truncated);
         changed_lines += count_diff_changed_lines(&diff);
         hasher.update(b"U:");
         hasher.update(path.as_bytes());
@@ -687,20 +873,20 @@ async fn collect_diff_snapshot(
         hasher.update(diff.as_bytes());
         hasher.update(b"\0");
         file_diffs.push((path.clone(), diff));
-        included_untracked.push(path.clone());
+        included_untracked.push((path.clone(), label));
     }
 
     if !included_untracked.is_empty() {
         if !diff_stat.is_empty() && !diff_stat.ends_with('\n') {
             diff_stat.push('\n');
         }
-        for u in &included_untracked {
-            diff_stat.push_str(&format!(" {u} (untracked)\n"));
+        for (u, label) in &included_untracked {
+            diff_stat.push_str(&format!(" {} ({label})\n", display_path(u)));
         }
     }
 
     let mut diff_files = tracked_files;
-    diff_files.extend(included_untracked);
+    diff_files.extend(included_untracked.into_iter().map(|(p, _)| p));
     diff_files.sort();
     diff_files.dedup();
 
@@ -1329,19 +1515,20 @@ impl Engine {
             ));
         }
         ctx.base = base.clone();
-        let initial_untracked_raw = run_git_cmd(
+        ctx.initial_untracked = git_list_paths(
             toolbox,
-            &["ls-files", "--others", "--exclude-standard"],
+            &["ls-files", "-z", "--others", "--exclude-standard"],
             &ctx.cancel,
         )
         .await
-        .map_err(|e| map_git_err(e, &ctx.cancel))?;
-        ctx.initial_untracked = initial_untracked_raw
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        .map_err(|e| map_git_err(e, &ctx.cancel))?
+        .into_iter()
+        .collect();
+        ctx.initial_untracked.extend(
+            list_special_untracked(toolbox, &ctx.cancel)
+                .await
+                .map_err(|e| map_git_err(e, &ctx.cancel))?,
+        );
 
         let base_verify_commands = if !ctx.cfg.workflows.coding.verify.commands.is_empty() {
             ctx.cfg.workflows.coding.verify.commands.clone()
@@ -2537,7 +2724,7 @@ mod coding_security_tests {
         assert!(!is_safe_repo_rel_path("/etc/passwd"));
         assert!(!is_safe_repo_rel_path("../secret.txt"));
         assert!(!is_safe_repo_rel_path("a/../b.txt"));
-        assert!(!is_safe_repo_rel_path("bad name"));
+        assert!(!is_safe_repo_rel_path("bad\0name"));
     }
 
     #[test]
