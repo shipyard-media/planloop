@@ -1353,14 +1353,8 @@ impl Engine {
         if let Some(a) = settings::stored_conv_alias(&self.paths, id) {
             v["alias"] = json!(a);
         }
-        // `active` is taken before the plan is written and the run is registered, so a
-        // conversation is busy from that moment. Only report the run once it is
-        // registered: from then on its plan file exists and cancel/get find it.
-        let active = lock(&self.active).get(id).cloned();
-        if let Some(active) = active {
-            if lock(&self.runs).contains_key(&active) {
-                v["active_run"] = json!(active);
-            }
+        if let Some(active) = self.running_active(id) {
+            v["active_run"] = json!(active);
         }
         let queued_count = lock(&self.queued)
             .get(id)
@@ -1370,6 +1364,21 @@ impl Engine {
             v["queued_count"] = json!(queued_count);
         }
         v
+    }
+
+    /// The run `active_run` reports for `conv`: the one `active` holds, but only while it is
+    /// still running. A run is marked finished before `drain_next` releases `active` (or
+    /// hands it to the next queued run), and its terminal `run` event goes out in between,
+    /// so a client that fetches right after seeing the run end must not be told the
+    /// finished run is still active.
+    fn running_active(&self, conv: &str) -> Option<String> {
+        // `active` is taken before the plan is written and the run is registered, so a
+        // conversation is busy from that moment. Only report the run once it is
+        // registered: from then on its plan file exists and cancel/get find it.
+        let active = lock(&self.active).get(conv).cloned()?;
+        let runs = lock(&self.runs);
+        let info = runs.get(&active)?;
+        (info.state == "running").then_some(active)
     }
 
     /// `GET /v1/conversations`: in the person's order (`PUT /v1/conversations/order`), with
@@ -1658,11 +1667,8 @@ impl Engine {
         if !work.is_empty() {
             out["work"] = json!(work);
         }
-        let active = lock(&self.active).get(conv).cloned();
-        if let Some(active) = active {
-            if lock(&self.runs).contains_key(&active) {
-                out["active_run"] = json!(active);
-            }
+        if let Some(active) = self.running_active(conv) {
+            out["active_run"] = json!(active);
         }
         // The checklist the apps show above the conversation (see `emit_plan`).
         if let Some(plan) = self.latest_plan(conv) {
