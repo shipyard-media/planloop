@@ -514,6 +514,21 @@ impl Toolbox {
         self.sessions.get_mut(server)
     }
 
+    pub fn has_session(&self, server: &str) -> bool {
+        self.sessions.contains_key(server)
+    }
+
+    /// Directly invoke a dotted MCP tool (`server.tool`, e.g. `exeat.exec`) on an open session.
+    pub async fn call_direct(&mut self, dotted: &str, args: Value) -> Result<Value, String> {
+        let Some((server, short)) = dotted.split_once('.') else {
+            return Err(format!("invalid tool name `{dotted}`"));
+        };
+        let Some(session) = self.sessions.get_mut(server) else {
+            return Err(format!("MCP server `{server}` is not running"));
+        };
+        session.call_unbounded(short, args).await
+    }
+
     pub async fn stop(self) {
         for (_, s) in self.sessions {
             s.stop().await;

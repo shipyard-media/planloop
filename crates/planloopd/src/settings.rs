@@ -15,11 +15,13 @@
 //! so a paired iPhone or iPad changes them as easily as the Mac. A message that names its own
 //! `alias` still wins over both, for that message only.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::{Alias, Config};
+use crate::config::{Alias, Config, CrossFamily, EscalatePolicy, WorkflowEnabled};
 use crate::paths::Paths;
 use crate::util::atomic_write;
 
@@ -184,11 +186,112 @@ pub fn set_default_agent(paths: &Paths, agent: Option<&str>) -> Result<(), Strin
     write_field(&settings_path(paths), "default_agent", agent)
 }
 
-/// `config.yaml` with the choices made in the apps applied: the default coding agent.
+/// Persisted app/API overrides for the built-in coding workflow, kept in `settings.json`
+/// under `workflows.coding`. Precedence: settings override > `config.yaml` > built-in default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingWorkflowOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<WorkflowEnabled>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_family: Option<CrossFamily>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_revisions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_verify_fixes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalate: Option<EscalatePolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<String, Vec<String>>,
+}
+
+impl CodingWorkflowOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.cross_family.is_none()
+            && self.max_revisions.is_none()
+            && self.max_verify_fixes.is_none()
+            && self.escalate.is_none()
+            && self.roles.is_empty()
+    }
+}
+
+/// Read persisted coding workflow overrides from `settings.json`.
+pub fn stored_coding_workflow(paths: &Paths) -> CodingWorkflowOverrides {
+    let root = read_json(&settings_path(paths));
+    let Some(v) = root.get("workflows").and_then(|w| w.get("coding")) else {
+        return CodingWorkflowOverrides::default();
+    };
+    serde_json::from_value(v.clone()).unwrap_or_default()
+}
+
+/// Persist coding workflow overrides to `settings.json` atomically.
+pub fn save_coding_workflow(
+    paths: &Paths,
+    overrides: &CodingWorkflowOverrides,
+) -> Result<(), String> {
+    let path = settings_path(paths);
+    let mut root = read_json(&path);
+    if overrides.is_empty() {
+        if let Some(wf) = root.get_mut("workflows").and_then(Value::as_object_mut) {
+            wf.remove("coding");
+            if wf.is_empty() {
+                if let Some(obj) = root.as_object_mut() {
+                    obj.remove("workflows");
+                }
+            }
+        }
+    } else {
+        let val = serde_json::to_value(overrides).map_err(|e| e.to_string())?;
+        if !root.get("workflows").is_some_and(Value::is_object) {
+            root["workflows"] = json!({});
+        }
+        root["workflows"]["coding"] = val;
+    }
+    let mut bytes = serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    atomic_write(&path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Merge coding workflow settings overrides on top of `Config` (settings > config > default).
+pub fn apply_coding_workflow(cfg: &mut Config, overrides: &CodingWorkflowOverrides) {
+    let wf = &mut cfg.workflows.coding;
+    if let Some(enabled) = overrides.enabled {
+        wf.enabled = enabled;
+    }
+    if let Some(cf) = overrides.cross_family {
+        wf.cross_family = cf;
+    }
+    if let Some(mr) = overrides.max_revisions {
+        wf.max_revisions = Some(mr);
+    }
+    if let Some(mv) = overrides.max_verify_fixes {
+        wf.max_verify_fixes = Some(mv);
+    }
+    if let Some(esc) = overrides.escalate {
+        wf.escalate = esc;
+    }
+    if let Some(list) = overrides.roles.get("planner").filter(|l| !l.is_empty()) {
+        wf.roles.planner = list.clone();
+    }
+    if let Some(list) = overrides.roles.get("coder").filter(|l| !l.is_empty()) {
+        wf.roles.coder = list.clone();
+    }
+    if let Some(list) = overrides.roles.get("reviewer").filter(|l| !l.is_empty()) {
+        wf.roles.reviewer = list.clone();
+    }
+    if let Some(list) = overrides.roles.get("rereviewer").filter(|l| !l.is_empty()) {
+        wf.roles.rereviewer = list.clone();
+    }
+}
+
+/// `config.yaml` with the choices made in the apps applied: the default coding agent and
+/// coding workflow overrides.
 pub fn apply(paths: &Paths, mut cfg: Config) -> Config {
     if let Some(agent) = stored_default_agent(paths) {
         cfg.exeat.default_agent = Some(agent);
     }
+    let wf_overrides = stored_coding_workflow(paths);
+    apply_coding_workflow(&mut cfg, &wf_overrides);
     cfg
 }
 
@@ -564,6 +667,51 @@ mod tests {
         assert_eq!(
             effective_default_for_egress(&paths, &cfg, &[]),
             "local/keep"
+        );
+    }
+
+    #[test]
+    fn coding_workflow_overrides_win_over_config_and_clear_cleanly() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        let cfg: Config = serde_yaml_ng::from_str(
+            r#"
+models:
+  default: local/coder
+  aliases:
+    local/coder: { base_url: "http://127.0.0.1:11434/v1", model: qwen2.5-coder }
+workflows:
+  coding:
+    enabled: always
+    max_revisions: 3
+    roles:
+      reviewer: [anthropic/claude-sonnet-4-5]
+"#,
+        )
+        .unwrap();
+
+        let mut ov = CodingWorkflowOverrides {
+            enabled: Some(WorkflowEnabled::Auto),
+            max_revisions: Some(4),
+            ..Default::default()
+        };
+        ov.roles
+            .insert("reviewer".into(), vec!["openai/gpt-5".into()]);
+        save_coding_workflow(&paths, &ov).unwrap();
+
+        let merged = apply(&paths, cfg.clone());
+        assert_eq!(merged.workflows.coding.enabled, WorkflowEnabled::Auto);
+        assert_eq!(merged.workflows.coding.max_revisions(), 4);
+        assert_eq!(merged.workflows.coding.roles.reviewer, vec!["openai/gpt-5"]);
+
+        // Clearing overrides restores config.yaml values.
+        save_coding_workflow(&paths, &CodingWorkflowOverrides::default()).unwrap();
+        let restored = apply(&paths, cfg);
+        assert_eq!(restored.workflows.coding.enabled, WorkflowEnabled::Always);
+        assert_eq!(restored.workflows.coding.max_revisions(), 3);
+        assert_eq!(
+            restored.workflows.coding.roles.reviewer,
+            vec!["anthropic/claude-sonnet-4-5"]
         );
     }
 }

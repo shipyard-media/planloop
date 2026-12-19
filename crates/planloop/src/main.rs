@@ -12,10 +12,11 @@ use planloop_contract::{
 
 const USAGE: &str = "usage:
   planloop --version | --help
-  planloop chat [--conv ID] [--alias NAME] [--toolsets files,web] [MESSAGE...]
+  planloop chat [--conv ID] [--alias NAME] [--toolsets files,web] [--workflow auto|code|chat] [MESSAGE...]
                                                            one message, or a prompt loop without MESSAGE
   planloop health | conversations | tools | run RUN_ID | cancel RUN_ID
   planloop models                                          aliases, which are usable now, and exeat egress model lists
+  planloop roles                                           resolved coding workflow roles (planner, coder, reviewer, rereviewer)
   planloop approvals                                       what is waiting for you (Planloop tools and exeat)
   planloop approve ID | deny ID                            answer one: tc_… (a Planloop tool) or ap_… (passed to exeat)
   planloop answer ID TEXT...                               answer the model's question (deny ID declines it)
@@ -97,6 +98,7 @@ fn main() -> ExitCode {
         ["run", id] => print(client.call("GET", &format!("/v1/runs/{id}"), None)),
         ["cancel", id] => print(client.call("POST", &format!("/v1/runs/{id}/cancel"), None)),
         ["models"] => print(client.call("GET", "/v1/models", None)),
+        ["roles"] => print(client.call("GET", "/v1/workflows/coding", None)),
         ["approvals"] => print(client.call("GET", "/v1/approvals", None)),
         ["approve", id] => print(client.call("POST", &format!("/v1/approvals/{id}/approve"), None)),
         ["deny", id] => print(client.call("POST", &format!("/v1/approvals/{id}/deny"), None)),
@@ -165,13 +167,20 @@ fn init(force: bool) -> Result<(), String> {
 }
 
 fn chat(client: &Client, rest: &[&str]) -> Result<(), String> {
-    let (mut conv, mut alias, mut words) = (None::<String>, None::<String>, Vec::new());
+    let (mut conv, mut alias, mut workflow, mut words) =
+        (None::<String>, None::<String>, None::<String>, Vec::new());
     let mut toolsets = None::<Vec<String>>;
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match *a {
             "--conv" => conv = it.next().map(|s| s.to_string()),
             "--alias" => alias = it.next().map(|s| s.to_string()),
+            "--workflow" => {
+                let Some(val) = it.next() else {
+                    return Err("--workflow requires a value (auto, code, or chat)".into());
+                };
+                workflow = Some((*val).to_string());
+            }
             "--toolsets" => {
                 toolsets = it.next().map(|s| {
                     s.split(',')
@@ -188,16 +197,38 @@ fn chat(client: &Client, rest: &[&str]) -> Result<(), String> {
     let interactive = std::io::stdin().is_terminal();
     let send = |conv: Option<&str>, text: &str| -> Result<String, String> {
         let mut out = std::io::stdout();
-        let r = client.chat_with_toolsets(
+        let r = client.chat_with_options(
             conv,
             alias.as_deref(),
             toolsets.as_deref(),
+            workflow.as_deref(),
             text,
             |t| {
                 let _ = out.write_all(t.as_bytes());
                 let _ = out.flush();
             },
             |ev| match ev["type"].as_str() {
+                Some("workflow.stage") => {
+                    let stage = ev["stage"].as_str().unwrap_or("?");
+                    let state = ev["state"].as_str().unwrap_or("?");
+                    if let Some(a) = ev["alias"].as_str() {
+                        eprintln!("[workflow] {stage} {state} ({a})");
+                    } else {
+                        eprintln!("[workflow] {stage} {state}");
+                    }
+                }
+                Some("workflow.verify") => {
+                    let ok = if ev["ok"] == true { "pass" } else { "fail" };
+                    eprintln!("[workflow] verify {ok}");
+                }
+                Some("workflow.review") => {
+                    let verdict = ev["review"]["verdict"].as_str().unwrap_or("?");
+                    eprintln!("[workflow] review {verdict}");
+                }
+                Some("workflow.end") => {
+                    let status = ev["status"].as_str().unwrap_or("?");
+                    eprintln!("[workflow] ended: {status}");
+                }
                 Some("tool") if ev["state"] == "started" => eprintln!("\n[tool] {} …", ev["tool"].as_str().unwrap_or("?")),
                 Some("tool") if ev["state"] == "finished" => {
                     let mark = if ev["ok"] == true { "ok" } else { "failed" };

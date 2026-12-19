@@ -77,9 +77,29 @@ pub struct Totals {
 }
 
 impl Totals {
-    fn json(&self, ms: u64) -> Value {
+    pub(crate) fn json(&self, ms: u64) -> Value {
         json!({"input_tokens": self.input_tokens, "output_tokens": self.output_tokens, "tool_calls": self.tool_calls, "ms": ms})
     }
+}
+
+/// Token and cost usage recorded for a single model call inside a stage.
+#[derive(Debug, Clone)]
+pub(crate) struct StageCallUsage {
+    pub model: String,
+    pub egress: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: Option<f64>,
+    pub estimated: bool,
+}
+
+/// Result of running the reusable tool-calling step loop (`Engine::run_tool_steps`).
+pub(crate) struct ToolLoopResult {
+    pub outcome: Result<(String, String), ModelError>,
+    pub totals: Totals,
+    pub calls: Vec<StageCallUsage>,
+    pub run_steps: Vec<(String, String)>,
+    pub proven: HashSet<String>,
 }
 
 /// The plan file as one plain-loop run knows it. The model is sent the plan once at the start
@@ -188,7 +208,7 @@ const AGENTS_DOWN: &str =
     "Coding agents aren't available right now: the sandbox on this Mac isn't running";
 
 impl ApiError {
-    fn new(status: u16, msg: impl Into<String>) -> Self {
+    pub(crate) fn new(status: u16, msg: impl Into<String>) -> Self {
         Self(status, msg.into())
     }
 }
@@ -198,6 +218,17 @@ pub struct BusEvent {
     pub conv: String,
     pub run: String,
     pub json: Value,
+}
+
+/// Live coding workflow state exposed on `RunInfo` (omitted for plain chat runs so older
+/// clients ignore it cleanly).
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkflowRunInfo {
+    pub kind: String,
+    pub stage: String,
+    pub attempt: u32,
+    pub max_revisions: u32,
+    pub roles: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,19 +248,38 @@ pub struct RunInfo {
     /// resets (`usage::limit_hit`). An app shows a card that offers to raise it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<Value>,
+    /// Present when this run executes a multi-stage workflow (such as the coding workflow).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowRunInfo>,
     #[serde(skip)]
-    cancel: CancellationToken,
+    pub(crate) cancel: CancellationToken,
     /// Who the run speaks as: Planloop, or the app that started it (`client` on the message).
     #[serde(skip)]
-    voice: Voice,
+    pub(crate) voice: Voice,
+}
+
+struct QueuedCoding {
+    cfg: config::Config,
+    roles: crate::workflow::SelectedRoles,
+    bare_egress: Vec<String>,
+    avail_egress: Vec<String>,
+    avail_agents: Vec<String>,
+    proj_dir: std::path::PathBuf,
+}
+
+enum QueuedKind {
+    Chat {
+        chain: Vec<Resolved>,
+        toolsets: Option<Vec<String>>,
+    },
+    Coding(Box<QueuedCoding>),
 }
 
 /// A validated user message waiting for a conversation's active run to finish.
 struct QueuedMessage {
     run: String,
     content: String,
-    chain: Vec<Resolved>,
-    toolsets: Option<Vec<String>>,
+    kind: QueuedKind,
     atts: Vec<attachments::Meta>,
     voice: Voice,
     scheduled: Option<String>,
@@ -241,10 +291,10 @@ pub struct Engine {
     pub paths: Paths,
     pub(crate) devices: Arc<crate::devices::Devices>,
     pub(crate) profile_updates: Mutex<()>,
-    index: Mutex<Index>,
+    pub(crate) index: Mutex<Index>,
     bus: broadcast::Sender<BusEvent>,
-    runs: Mutex<HashMap<String, RunInfo>>,
-    active: Mutex<HashMap<String, String>>,
+    pub(crate) runs: Mutex<HashMap<String, RunInfo>>,
+    pub(crate) active: Mutex<HashMap<String, String>>,
     /// FIFO queue of messages waiting for a conversation's active run to finish.
     /// Lock order across run-lifecycle maps: `active` -> `queued` -> `runs`.
     queued: Mutex<HashMap<String, VecDeque<QueuedMessage>>>,
@@ -287,11 +337,11 @@ fn valid_id(prefix: &str, id: &str) -> bool {
     })
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn read_trace(paths: &Paths, conv: &str) -> Vec<Value> {
+pub(crate) fn read_trace(paths: &Paths, conv: &str) -> Vec<Value> {
     fs::read_to_string(paths.trace(conv))
         .unwrap_or_default()
         .lines()
@@ -407,7 +457,7 @@ impl Engine {
     /// Send the apps the conversation's checklist: `{"type": "plan", conv, run, plan}`, where
     /// `plan` is [plan::client_view]. Sent whenever planloopd writes the plan file and when a
     /// run ends, so the apps can show the plan live instead of the agent describing it.
-    fn emit_plan(&self, conv: &str, run: &str, rel: &str) {
+    pub(crate) fn emit_plan(&self, conv: &str, run: &str, rel: &str) {
         let Ok(doc) = PlanDoc::load(&self.paths, rel) else {
             return;
         };
@@ -682,6 +732,49 @@ impl Engine {
         }))
     }
 
+    /// Whether exeat's Unix socket answers `/v1/health` right now.
+    pub(crate) async fn exeat_reachable(&self) -> bool {
+        let Some(c) = exeat::Client::from_env() else {
+            return false;
+        };
+        c.request_within("GET", "/v1/health", None, std::time::Duration::from_secs(2))
+            .await
+            .ok()
+            .is_some_and(|r| r.ok())
+    }
+
+    /// Active egress provider slugs directly from exeat, regardless of whether `config.yaml`
+    /// defines any `via: exeat` alias.
+    pub(crate) async fn live_egress_providers(&self) -> Vec<String> {
+        match exeat::Client::from_env() {
+            Some(c) => c.egress_providers().await,
+            None => vec![],
+        }
+    }
+
+    /// Active egress providers plus curated discovered `{provider}/{model}` aliases, for
+    /// coding workflow role selection.
+    pub(crate) async fn available_workflow_egress(&self) -> (Vec<String>, Vec<String>) {
+        let providers = self.live_egress_providers().await;
+        if providers.is_empty() {
+            return (vec![], vec![]);
+        }
+        let fetched = self.fetch_egress_model_lists(&providers).await;
+        let mut combined = Vec::new();
+        for (p, res) in fetched {
+            let upstream_ids = match &res {
+                Ok(ids) => Some(ids.as_slice()),
+                Err(e) if e.is_denied() => continue,
+                Err(_) => None,
+            };
+            combined.push(p.clone());
+            for model_id in model::curated_provider_models(&p, upstream_ids) {
+                combined.push(format!("{p}/{model_id}"));
+            }
+        }
+        (providers, combined)
+    }
+
     /// Providers exeat's egress serves right now, asked only when config.yaml has a
     /// `via: exeat` alias (one `GET /v1/health` on the exeat socket per message).
     async fn egress_providers(&self, cfg: &config::Config) -> Vec<String> {
@@ -693,15 +786,12 @@ impl Engine {
         {
             return vec![];
         }
-        match exeat::Client::from_env() {
-            Some(c) => c.egress_providers().await,
-            None => vec![],
-        }
+        self.live_egress_providers().await
     }
 
     /// Signed-in subscription coding agents (`claude`, `codex`, `grok`, `agy`) currently
     /// usable through exeat. Empty when exeat is unreachable.
-    async fn subscription_agents(&self) -> Vec<exeat::SubscriptionAgentInfo> {
+    pub(crate) async fn subscription_agents(&self) -> Vec<exeat::SubscriptionAgentInfo> {
         match exeat::Client::from_env() {
             Some(c) => c.subscription_agents().await,
             None => vec![],
@@ -709,7 +799,7 @@ impl Engine {
     }
 
     /// Fetch raw upstream model IDs for every active egress provider in parallel.
-    async fn fetch_egress_model_lists(
+    pub(crate) async fn fetch_egress_model_lists(
         &self,
         egress: &[String],
     ) -> Vec<(String, Result<Vec<String>, model::EgressModelsError>)> {
@@ -1553,7 +1643,7 @@ impl Engine {
     /// unless it has one (the person's or an earlier suggestion) or config.yaml turns this off.
     /// The call is not part of the run and is not in the trace. On any failure the first
     /// message stays the name.
-    fn maybe_auto_title(
+    pub(crate) fn maybe_auto_title(
         self: &Arc<Self>,
         conv: &str,
         chain: &[Resolved],
@@ -1976,6 +2066,7 @@ impl Engine {
                             Vec::new(),
                             voice,
                             Some(&item.id),
+                            None,
                         )
                         .await;
                     match posted {
@@ -2092,6 +2183,7 @@ impl Engine {
 
     /// Start a run for one user message. Returns as soon as the run is recorded; progress
     /// arrives on `GET /v1/events`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn post_message(
         self: &Arc<Self>,
         conv: &str,
@@ -2100,9 +2192,19 @@ impl Engine {
         toolsets: Option<Vec<String>>,
         attachments: Vec<String>,
         voice: Voice,
+        workflow: Option<&str>,
     ) -> Result<Value, ApiError> {
-        self.post_message_for(conv, content, alias, toolsets, attachments, voice, None)
-            .await
+        self.post_message_for(
+            conv,
+            content,
+            alias,
+            toolsets,
+            attachments,
+            voice,
+            None,
+            workflow,
+        )
+        .await
     }
 
     /// `post_message`, for a scheduled task too: `scheduled` is its id, kept on the message
@@ -2117,6 +2219,7 @@ impl Engine {
         attachments: Vec<String>,
         voice: Voice,
         scheduled: Option<&str>,
+        workflow: Option<&str>,
     ) -> Result<Value, ApiError> {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
@@ -2133,16 +2236,310 @@ impl Engine {
         if self.shutdown.is_cancelled() {
             return Err(ApiError::new(503, "planloopd is shutting down"));
         }
+        let workflow_override = match workflow {
+            None | Some("auto") => crate::workflow::WorkflowOverride::Auto,
+            Some("code") => crate::workflow::WorkflowOverride::Code,
+            Some("chat") => crate::workflow::WorkflowOverride::Chat,
+            Some(other) => {
+                let msg = format!(
+                    "invalid `workflow` value `{other}`; expected \"auto\", \"code\", or \"chat\""
+                );
+                return Err(ApiError::new(400, msg));
+            }
+        };
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         // The run's tool sets: the ones the message names, else config's default (none: all).
         let toolsets = toolsets.or_else(|| {
             (!cfg.tools.default_toolsets.is_empty()).then(|| cfg.tools.default_toolsets.clone())
         });
-        if let Some(sets) = &toolsets {
-            cfg.tools
-                .toolset_patterns(sets)
-                .map_err(|e| ApiError::new(400, e))?;
+        let toolset_patterns = match &toolsets {
+            Some(sets) => Some(
+                cfg.tools
+                    .toolset_patterns(sets)
+                    .map_err(|e| ApiError::new(400, e))?,
+            ),
+            None => None,
+        };
+        let toolsets_allow_coding = match &toolset_patterns {
+            None => true,
+            Some(pats) => pats.iter().any(|p| {
+                p == "*"
+                    || p == "exeat.*"
+                    || p == "exeat.write"
+                    || p == "exeat.edit"
+                    || p == "exeat.exec"
+                    || p == "exeat.run"
+            }),
+        };
+
+        let project_dir = cfg.exeat.project_folder().map(std::path::PathBuf::from);
+        let has_git_project = project_dir
+            .as_ref()
+            .is_some_and(|p| p.join(".git").exists());
+
+        // Check whether we should enter the built-in coding workflow.
+        // Standalone rule: only enter coding workflow when exeat is reachable AND a git project
+        // folder is configured. In auto mode, missing prerequisites quietly fall back to chat;
+        // explicit workflow: "code" returns 409 Conflict with a clear message.
+        struct CodingSetup {
+            roles: crate::workflow::SelectedRoles,
+            bare_egress: Vec<String>,
+            avail_egress: Vec<String>,
+            avail_agents: Vec<String>,
+            proj_dir: std::path::PathBuf,
         }
+        let mut coding_setup: Option<CodingSetup> = None;
+
+        if workflow_override == crate::workflow::WorkflowOverride::Code {
+            if cfg.workflows.coding.enabled == config::WorkflowEnabled::Never {
+                return Err(ApiError::new(
+                    409,
+                    "coding workflow is disabled (workflows.coding.enabled is set to `never`)",
+                ));
+            }
+            if !self.exeat_reachable().await {
+                return Err(ApiError::new(
+                    409,
+                    "coding workflow requires exeat to be running and reachable",
+                ));
+            }
+            crate::workflow::decide(
+                &cfg,
+                content,
+                workflow_override,
+                has_git_project,
+                toolsets_allow_coding,
+            )
+            .map_err(|e| ApiError::new(409, e.to_string()))?;
+
+            let (bare_egress, avail_egress) = self.available_workflow_egress().await;
+            let avail_agents: Vec<String> = self
+                .subscription_agents()
+                .await
+                .into_iter()
+                .map(|a| a.id)
+                .collect();
+            let roles = crate::workflow::select_roles(&cfg, &avail_egress, &avail_agents)
+                .map_err(|e| ApiError::new(409, e.to_string()))?;
+            coding_setup = Some(CodingSetup {
+                roles,
+                bare_egress,
+                avail_egress,
+                avail_agents,
+                proj_dir: project_dir.clone().expect("checked has_git_project"),
+            });
+        } else if workflow_override == crate::workflow::WorkflowOverride::Auto
+            && has_git_project
+            && toolsets_allow_coding
+            && matches!(
+                crate::workflow::decide(
+                    &cfg,
+                    content,
+                    workflow_override,
+                    has_git_project,
+                    toolsets_allow_coding,
+                ),
+                Ok(crate::workflow::Decision::Code)
+            )
+            && self.exeat_reachable().await
+        {
+            let (bare_egress, avail_egress) = self.available_workflow_egress().await;
+            let avail_agents: Vec<String> = self
+                .subscription_agents()
+                .await
+                .into_iter()
+                .map(|a| a.id)
+                .collect();
+            if let Ok(roles) = crate::workflow::select_roles(&cfg, &avail_egress, &avail_agents) {
+                coding_setup = Some(CodingSetup {
+                    roles,
+                    bare_egress,
+                    avail_egress,
+                    avail_agents,
+                    proj_dir: project_dir.clone().expect("checked has_git_project"),
+                });
+            }
+        }
+
+        if let Some(CodingSetup {
+            roles,
+            bare_egress,
+            avail_egress,
+            avail_agents,
+            proj_dir,
+        }) = coding_setup
+        {
+            let atts = attachments::take(&self.paths, conv, &attachments)
+                .map_err(|(status, e)| ApiError::new(status, e))?;
+            if lock(&self.active).get(conv).is_some_and(|r| r == DELETING) {
+                return Err(ApiError::new(
+                    409,
+                    format!("conversation {conv} is being deleted"),
+                ));
+            }
+            let atts = attachments::send(&self.paths, conv, atts, Some(proj_dir.as_path()));
+            let run = new_id("run_");
+            let resolved_alias = roles.planner.clone();
+            let trace_rel = self.paths.rel(&self.paths.trace(conv));
+            let cancel = self.shutdown.child_token();
+            let ts = now_ts();
+            let redacted = redact_secrets(content);
+            let existing_plan = read_trace(&self.paths, conv)
+                .iter()
+                .rev()
+                .find(|e| e["type"] == "run.start")
+                .and_then(|e| e["plan"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            let mut roles_map = std::collections::BTreeMap::new();
+            roles_map.insert("planner".into(), roles.planner.clone());
+            roles_map.insert("coder".into(), roles.coder.clone());
+            roles_map.insert("reviewer".into(), roles.reviewer.clone());
+            roles_map.insert("rereviewer".into(), roles.rereviewer.clone());
+            let max_revisions = cfg.workflows.coding.max_revisions();
+
+            enum CodingPostAction {
+                Start {
+                    coding: Box<QueuedCoding>,
+                    atts: Vec<attachments::Meta>,
+                    content: String,
+                    cancel: CancellationToken,
+                },
+                Queued {
+                    info: Box<RunInfo>,
+                    pos: usize,
+                },
+            }
+
+            let action = {
+                let mut active = lock(&self.active);
+                if self.shutdown.is_cancelled() {
+                    return Err(ApiError::new(503, "planloopd is shutting down"));
+                }
+                match active.get(conv) {
+                    Some(other) if other == DELETING => {
+                        return Err(ApiError::new(
+                            409,
+                            format!("conversation {conv} is being deleted"),
+                        ));
+                    }
+                    Some(_) => {
+                        let mut queued = lock(&self.queued);
+                        let mut runs = lock(&self.runs);
+                        let q = queued.entry(conv.to_string()).or_default();
+                        q.push_back(QueuedMessage {
+                            run: run.clone(),
+                            content: redacted,
+                            kind: QueuedKind::Coding(Box::new(QueuedCoding {
+                                cfg,
+                                roles,
+                                bare_egress,
+                                avail_egress,
+                                avail_agents,
+                                proj_dir,
+                            })),
+                            atts,
+                            voice,
+                            scheduled: scheduled.map(str::to_string),
+                            cancel: cancel.clone(),
+                            ts: ts.clone(),
+                        });
+                        let pos = q.iter().filter(|m| !m.cancel.is_cancelled()).count();
+                        let info = RunInfo {
+                            id: run.clone(),
+                            conv: conv.to_string(),
+                            state: "queued".into(),
+                            alias: resolved_alias.clone(),
+                            plan: existing_plan,
+                            trace: trace_rel.clone(),
+                            started: ts,
+                            ended: None,
+                            error: None,
+                            limit: None,
+                            workflow: Some(WorkflowRunInfo {
+                                kind: "coding".into(),
+                                stage: "plan".into(),
+                                attempt: 1,
+                                max_revisions,
+                                roles: roles_map,
+                            }),
+                            cancel,
+                            voice,
+                        };
+                        runs.insert(run.clone(), info.clone());
+                        CodingPostAction::Queued {
+                            info: Box::new(info),
+                            pos,
+                        }
+                    }
+                    None => {
+                        active.insert(conv.to_string(), run.clone());
+                        CodingPostAction::Start {
+                            coding: Box::new(QueuedCoding {
+                                cfg,
+                                roles,
+                                bare_egress,
+                                avail_egress,
+                                avail_agents,
+                                proj_dir,
+                            }),
+                            atts,
+                            content: redacted,
+                            cancel,
+                        }
+                    }
+                }
+            };
+
+            return match action {
+                CodingPostAction::Queued { info, pos } => {
+                    self.emit(conv, &run, json!({"type": "run", "run": info}));
+                    Ok(json!({
+                        "run": run,
+                        "conv": conv,
+                        "alias": resolved_alias,
+                        "trace": trace_rel,
+                        "workflow": "coding",
+                        "queued": true,
+                        "position": pos,
+                    }))
+                }
+                CodingPostAction::Start {
+                    coding,
+                    atts,
+                    content,
+                    cancel,
+                } => {
+                    let QueuedCoding {
+                        cfg,
+                        roles,
+                        bare_egress,
+                        avail_egress,
+                        avail_agents,
+                        proj_dir,
+                    } = *coding;
+                    let started = self.start_coding_run(
+                        conv,
+                        &run,
+                        &content,
+                        cfg,
+                        roles,
+                        bare_egress,
+                        avail_egress,
+                        avail_agents,
+                        proj_dir,
+                        &atts,
+                        voice,
+                        scheduled,
+                        cancel,
+                    );
+                    if started.is_err() {
+                        self.drain_next(conv);
+                    }
+                    started
+                }
+            };
+        }
+
         let egress = self.egress_providers(&cfg).await;
         // The message's own alias, else the conversation's model, else the app-wide default.
         let alias = settings::alias_for_egress(&self.paths, &cfg, conv, alias, &egress);
@@ -2170,8 +2567,7 @@ impl Engine {
             ));
         }
         // The project folder the agent's tools work in gets a copy of each attachment.
-        let project = cfg.exeat.project_folder().map(std::path::PathBuf::from);
-        let atts = attachments::send(&self.paths, conv, atts, project.as_deref());
+        let atts = attachments::send(&self.paths, conv, atts, project_dir.as_deref());
         let run = new_id("run_");
         let resolved_alias = chain[0].alias.clone();
         let trace_rel = self.paths.rel(&self.paths.trace(conv));
@@ -2218,8 +2614,7 @@ impl Engine {
                     q.push_back(QueuedMessage {
                         run: run.clone(),
                         content: redacted,
-                        chain,
-                        toolsets,
+                        kind: QueuedKind::Chat { chain, toolsets },
                         atts,
                         voice,
                         scheduled: scheduled.map(str::to_string),
@@ -2238,6 +2633,7 @@ impl Engine {
                         ended: None,
                         error: None,
                         limit: None,
+                        workflow: None,
                         cancel,
                         voice,
                     };
@@ -2288,6 +2684,152 @@ impl Engine {
                 started
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_coding_run(
+        self: &Arc<Self>,
+        conv: &str,
+        run: &str,
+        content: &str,
+        cfg: config::Config,
+        roles: crate::workflow::SelectedRoles,
+        bare_egress: Vec<String>,
+        avail_egress: Vec<String>,
+        avail_agents: Vec<String>,
+        project_dir: std::path::PathBuf,
+        atts: &[attachments::Meta],
+        voice: Voice,
+        scheduled: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<Value, ApiError> {
+        let typed = redact_secrets(content);
+        let step_content = if typed.trim().is_empty() {
+            attachments_step(atts)
+        } else {
+            typed.clone()
+        };
+        let alias = roles.planner.clone();
+        let err500 = |e: String| ApiError::new(500, e);
+
+        let last_plan = read_trace(&self.paths, conv)
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "run.start")
+            .and_then(|e| e["plan"].as_str().map(str::to_string));
+        let step_id = std::sync::Mutex::new(String::new());
+        let add = |p: &mut PlanDoc| {
+            let id = p.next_step_id();
+            p.add_step(&step_content, &id);
+            p.set("status", "active");
+            p.set("run", run);
+            *lock(&step_id) = id;
+        };
+        let doc = match last_plan
+            .as_deref()
+            .map(|rel| plan::update(&self.paths, rel, add))
+        {
+            Some(Ok(doc)) => doc,
+            other => {
+                if let Some(Err(e)) = other {
+                    eprintln!("planloopd: starting a new plan for {conv}: {e}");
+                }
+                let created =
+                    PlanDoc::create(&self.paths, conv, run, &step_content).map_err(err500)?;
+                plan::update(&self.paths, &created.rel, add).map_err(err500)?
+            }
+        };
+        let step = lock(&step_id).clone();
+        let plan_hash = fnv_hex(doc.render().unwrap_or_default().as_bytes());
+
+        let mut start = json!({"alias": alias, "plan": doc.rel});
+        if let Some(c) = voice.client() {
+            start["client"] = json!(c);
+        }
+        self.append(conv, run, "run.start", start).map_err(err500)?;
+        let mut message = json!({"role": "user", "content": typed});
+        if let Some(id) = scheduled {
+            message["scheduled"] = json!(id);
+        }
+        if !atts.is_empty() {
+            message["attachments"] = json!(atts
+                .iter()
+                .map(attachments::Meta::public)
+                .collect::<Vec<_>>());
+        }
+        self.append(conv, run, "message", message).map_err(err500)?;
+        self.append(
+            conv,
+            run,
+            "file.change",
+            json!({"path": doc.rel, "hash": plan_hash}),
+        )
+        .map_err(err500)?;
+
+        let mut roles_map = std::collections::BTreeMap::new();
+        roles_map.insert("planner".into(), roles.planner.clone());
+        roles_map.insert("coder".into(), roles.coder.clone());
+        roles_map.insert("reviewer".into(), roles.reviewer.clone());
+        roles_map.insert("rereviewer".into(), roles.rereviewer.clone());
+
+        let info = RunInfo {
+            id: run.to_string(),
+            conv: conv.to_string(),
+            state: "running".into(),
+            alias: alias.clone(),
+            plan: doc.rel.clone(),
+            trace: self.paths.rel(&self.paths.trace(conv)),
+            started: now_ts(),
+            ended: None,
+            error: None,
+            limit: None,
+            workflow: Some(WorkflowRunInfo {
+                kind: "coding".into(),
+                stage: "plan".into(),
+                attempt: 1,
+                max_revisions: cfg.workflows.coding.max_revisions(),
+                roles: roles_map,
+            }),
+            cancel: cancel.clone(),
+            voice,
+        };
+        lock(&self.runs).insert(run.to_string(), info.clone());
+        self.emit(conv, run, json!({"type": "run", "run": info}));
+
+        let me = self.clone();
+        let (conv_s, run_s, plan_rel, user_text) = (
+            conv.to_string(),
+            run.to_string(),
+            doc.rel.clone(),
+            step_content,
+        );
+        tokio::spawn(async move {
+            me.run_coding_workflow(crate::coding::CodingRunParams {
+                conv: conv_s,
+                run: run_s,
+                plan_rel,
+                step,
+                user_content: user_text,
+                cfg,
+                roles,
+                bare_egress,
+                avail_egress,
+                avail_agents,
+                project_dir,
+                voice,
+                cancel,
+            })
+            .await;
+        });
+        Ok(json!({
+            "run": run,
+            "conv": conv,
+            "plan": doc.rel,
+            "alias": alias,
+            "trace": info.trace,
+            "workflow": "coding",
+            "queued": false,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2378,6 +2920,7 @@ impl Engine {
             ended: None,
             error: None,
             limit: None,
+            workflow: None,
             cancel: cancel.clone(),
             voice,
         };
@@ -2392,15 +2935,18 @@ impl Engine {
             )
             .await;
         });
-        Ok(
-            json!({"run": run, "conv": conv, "plan": doc.rel, "alias": alias, "trace": info.trace, "queued": false}),
-        )
+        Ok(json!({
+            "run": run,
+            "conv": conv,
+            "plan": doc.rel,
+            "alias": alias,
+            "trace": info.trace,
+            "workflow": Value::Null,
+            "queued": false,
+        }))
     }
 
-    /// After an active run finishes (or fails to start), pop and start the next non-cancelled
-    /// queued message for `conv` without leaving `self.active` empty, or remove `conv` from
-    /// `self.active` when the queue is drained (or during shutdown).
-    fn drain_next(self: &Arc<Self>, conv: &str) {
+    pub(crate) fn drain_next(self: &Arc<Self>, conv: &str) {
         loop {
             let (next, skipped) = {
                 let mut active = lock(&self.active);
@@ -2483,17 +3029,45 @@ impl Engine {
                 }
                 continue;
             }
-            match self.start_run(
-                conv,
-                &msg.run,
-                &msg.content,
-                msg.chain,
-                msg.toolsets,
-                &msg.atts,
-                msg.voice,
-                msg.scheduled.as_deref(),
-                msg.cancel,
-            ) {
+            let started = match msg.kind {
+                QueuedKind::Chat { chain, toolsets } => self.start_run(
+                    conv,
+                    &msg.run,
+                    &msg.content,
+                    chain,
+                    toolsets,
+                    &msg.atts,
+                    msg.voice,
+                    msg.scheduled.as_deref(),
+                    msg.cancel,
+                ),
+                QueuedKind::Coding(coding) => {
+                    let QueuedCoding {
+                        cfg,
+                        roles,
+                        bare_egress,
+                        avail_egress,
+                        avail_agents,
+                        proj_dir,
+                    } = *coding;
+                    self.start_coding_run(
+                        conv,
+                        &msg.run,
+                        &msg.content,
+                        cfg,
+                        roles,
+                        bare_egress,
+                        avail_egress,
+                        avail_agents,
+                        proj_dir,
+                        &msg.atts,
+                        msg.voice,
+                        msg.scheduled.as_deref(),
+                        msg.cancel,
+                    )
+                }
+            };
+            match started {
                 Ok(_) => return,
                 Err(e) => {
                     let info = {
@@ -2584,613 +3158,46 @@ impl Engine {
                 _ => json!({"role": e["role"], "content": e["content"]}),
             })
             .collect();
-        let skip = history.len().saturating_sub(HISTORY);
-        let mut turn: Vec<Value> = Vec::new(); // this run's tool calls and results
-        let mut totals = Totals::default();
-        let mut outcome: Result<(String, String), ModelError> =
-            Err(ModelError::Connect("no model call".into()));
-        let mut steps = 0;
 
-        let today = jiff::Zoned::now().strftime("%A, %B %-d, %Y").to_string();
-        let goal = history
-            .last()
-            .and_then(|m| m["content"].as_str())
-            .unwrap_or("")
-            .to_string();
-        // The enforced plan loop runs only when config turns it on (tools.plan_steps, default
-        // off) and there are tools to step through. Otherwise this is the plain tool loop.
-        let use_steps = !toolbox.specs.is_empty()
-            && cfg.as_ref().map(|c| c.tools.plan_steps()).unwrap_or(false);
-        let mut view = PlanView {
-            rel: plan_rel.clone(),
-            step: step.clone(),
-            shown: None,
-            items: Vec::new(),
-        };
-        // Plain loop: the plan as it was when the run started, sent just before the request on
-        // every call of the run (a fixed part of the prompt).
-        let mut plan_intro: Option<Value> = None;
-        // Enforced mode: the request with the first step status joined onto it, once that happened.
-        let mut status_in_request: Option<String> = None;
-        let know_ro = toolbox.knows_read_only();
-        let mut run_steps: Vec<(String, String)> = Vec::new(); // (step id, text), this run's
-        let mut cur_id: Option<String> = None;
-        // The request says no tools are needed: its steps are done by the answer.
-        let no_tools = evidence::goal_needs_no_tools(&goal);
-        let mut work = evidence::StepWork {
-            no_tools,
-            ..Default::default()
-        };
-        let mut nudges = 0u32;
-        // How many steps the plan had as received from the planning call.
-        let mut planned_len = 0usize;
-        // Where the ledger stood when the current step began, and the steps plan.done ticked in
-        // the current turn (one plan.done per step: a second one must not use up the next
-        // step's write).
-        let mut boundary = 0usize;
-        let mut ticked_turn: Vec<String> = Vec::new();
-        let mut seen: std::collections::HashMap<String, steps::Seen> = Default::default();
-        let mut changes = 0usize;
-        // The step plan.done last refused, why, and how many times in a row; and the note that
-        // ends the run when one refusal repeats too often.
-        let mut refused: Option<(String, String, u32)> = None;
-        // The repeated failed call last refused, and how many times in a row: like a plan.done
-        // refusal, asking again too often ends the run instead of using up its model calls.
-        let mut repeats: Option<(String, u32)> = None;
-        let mut stuck: Option<String> = None;
-        // Ids of the steps this run proved itself; the only record that decides success.
-        let mut proven: std::collections::HashSet<String> = Default::default();
-        // Successful calls this run, as evidence for steps (this step's and later ones).
-        let mut ledger = evidence::Ledger::default();
-        let mut failed = false;
-
-        if let Some(agent) = chain[0].subscription_agent.clone() {
-            outcome = self
-                .run_subscription_agent_turn(
-                    &conv,
-                    &run,
-                    &agent,
-                    &chain[0].alias,
-                    &history,
-                    cfg.as_ref(),
-                    &cancel,
-                )
-                .await;
-            failed = true;
-        }
-
-        if !failed && use_steps && steps < max_steps {
-            // 1. The planning call: no tools, only the request; its steps go into the plan file.
-            steps += 1;
-            let mut msgs = vec![json!({"role": "system", "content": steps::planner_prompt()})];
-            msgs.extend(history.iter().skip(skip).cloned());
-            match self
-                .call_model(&conv, &run, &chain, &msgs, &[], &cancel, false)
-                .await
-            {
-                Ok((out, _)) => {
-                    totals.input_tokens += out.input_tokens;
-                    totals.output_tokens += out.output_tokens;
-                    // Every planned step is checked, also when the plan has only one (#18): a
-                    // one-step plan goes through the same per-step path as a longer one.
-                    let planned = steps::parse_steps(&redact_secrets(&out.content));
-                    if !planned.is_empty() {
-                        run_steps = self.add_run_steps(&conv, &run, &plan_rel, &step, &planned);
-                    }
-                    planned_len = run_steps.len();
-                }
-                Err(e) => {
-                    outcome = Err(e);
-                    failed = true;
-                }
-            }
-        }
-
-        while !failed && steps < max_steps {
-            steps += 1;
-            // Re-read the plan right before every model call: a person may have edited it.
-            let doc = PlanDoc::load(&self.paths, &plan_rel);
-            // A step is done only when this run proved it (`proven`, filled where the engine
-            // ticks a step). The plan file's checkboxes are a display, not a record: a step
-            // line that was deleted or ticked by a tool still counts as open.
-            let checklist: Vec<(String, bool, String)> = run_steps
-                .iter()
-                .map(|(id, text)| (id.clone(), proven.contains(id), text.clone()))
-                .collect();
-            let current = checklist.iter().position(|c| !c.1);
-            let now_id = current.map(|i| checklist[i].0.clone());
-            if now_id != cur_id {
-                cur_id = now_id;
-                // A call made during an earlier step may already have done this one (the
-                // model often writes the file while on the step before); the ledger is
-                // searched for calls that name what the step names.
-                work = evidence::StepWork::starting_at(boundary);
-                work.no_tools = no_tools;
-            }
-            let mut plan_edit: Option<Value> = None;
-            let stepping = use_steps && !checklist.is_empty();
-            let mut status: Option<String> = None;
-            let (system, tools) = if !use_steps {
-                // The system prompt and tools stay the same for the whole run. The plan goes
-                // in a message: once at the start, then as a new message only when the file
-                // changed on disk since the model last had it (a person's edit). The model's
-                // own plan.update is not sent back: its tool result is enough.
-                let body = match &doc {
-                    Ok(d) => d.body.clone(),
-                    Err(e) => format!("(the plan file could not be read: {e})"),
-                };
-                let hash = fnv_hex(body.as_bytes());
-                match &view.shown {
-                    None => {
-                        plan_intro = Some(
-                            json!({"role": "user", "content": plan_message(voice, &plan_rel, &body, false)}),
-                        );
-                    }
-                    Some(h) if *h != hash => {
-                        let _ = self.append(
-                            &conv,
-                            &run,
-                            "message",
-                            json!({"role": "system", "content": "The plan file changed on disk during the run; the model was sent its current text."}),
-                        );
-                        plan_edit = Some(
-                            json!({"role": "user", "content": plan_message(voice, &plan_rel, &body, true)}),
-                        );
-                    }
-                    Some(_) => {}
-                }
-                view.shown = Some(hash);
-                (
-                    system_prompt(&plan_rel, &toolbox, voice),
-                    toolbox.specs.clone(),
-                )
-            } else if let (true, Some(i)) = (stepping, current) {
-                let list: Vec<(bool, String)> =
-                    checklist.iter().map(|c| (c.1, c.2.clone())).collect();
-                // A step that only the reply can finish gets no tools: a call cannot count for it,
-                // and a small model that is offered tools keeps calling them instead of replying.
-                let tools = if evidence::kind_of(&checklist[i].2) == evidence::StepKind::Final {
-                    Vec::new()
-                } else {
-                    let mut tools = toolbox.specs.clone();
-                    tools.extend(steps::builtin_specs());
-                    tools
-                };
-                status = Some(steps::step_status(&goal, &list, i, voice));
-                (
-                    steps::step_system(&today, voice)
-                        + &voice.identity(toolbox.resolve(EXEAT_RUN).is_some())
-                        + "\n\n"
-                        + PLAIN_WORDS
-                        + &tool_notes(&toolbox, voice),
-                    tools,
-                )
-            } else {
-                (
-                    steps::lean_prompt(&today, true, voice)
-                        + &voice.identity(toolbox.resolve(EXEAT_RUN).is_some())
-                        + &tool_notes(&toolbox, voice),
-                    toolbox.specs.clone(),
-                )
-            };
-            let system = system + &crate::preview::prompt_note(&tools);
-            let mut messages = vec![json!({"role": "system", "content": system})];
-            let recent = &history[skip..];
-            match (&plan_intro, recent.split_last()) {
-                // The plan goes in front of the request it was written for, inside the
-                // request's own user message: two user messages in a row are rejected by
-                // chat templates that require roles to alternate.
-                (Some(p), Some((request, earlier))) => {
-                    messages.extend(earlier.iter().cloned());
-                    messages.push(with_plan_in_front(p, request));
-                }
-                (Some(p), None) => messages.push(p.clone()),
-                (None, _) => messages.extend(recent.iter().cloned()),
-            }
-            // Earlier runs can leave two user messages in a row in the history (a run that
-            // ended without a reply). The separators go into this copy only, the same way on
-            // every call.
-            separate_adjacent_user_messages(&mut messages, voice);
-            if !use_steps {
-                // A person's plan edit is a user message. When it would follow another user
-                // message (the request, with no tool call yet), it goes after a separator.
-                // Both are kept in the turn, in this order, so later calls repeat them unchanged.
-                if let Some(edit) = plan_edit.take() {
-                    let prev = turn.last().unwrap_or(&messages[messages.len() - 1]);
-                    if prev["role"] == "user" {
-                        turn.push(separator(voice));
-                    }
-                    turn.push(edit);
-                }
-            }
-            if turn.is_empty() {
-                if let Some(saved) = &status_in_request {
-                    let last = messages.len() - 1;
-                    messages[last]["content"] = json!(saved.clone());
-                }
-            }
-            messages.extend(turn.iter().cloned());
-            if let Some(st) = &status {
-                // Enforced mode: the step status stays a user message, and the request always
-                // ends with it. After a tool result it is its own user message. When the
-                // message before it is a user message (the request, or a nudge), it is joined
-                // onto that message, as the plan is joined onto the request, so no two user
-                // messages are in a row. A join onto the request is kept for the rest of the
-                // run, and a join onto a message in the turn is kept in the turn, so later
-                // calls repeat the same bytes. The status only changes while it is the last
-                // message, so earlier messages stay the same from call to call.
-                if messages.last().is_some_and(|m| m["role"] == "user") {
-                    let last = messages.len() - 1;
-                    let prev = text_of(&messages[last]);
-                    let joined = format!("{prev}\n\n{st}");
-                    messages[last]["content"] = json!(joined.clone());
-                    if turn.is_empty() {
-                        status_in_request = Some(joined);
-                    } else if turn.last().is_some_and(|m| m["role"] == "user") {
-                        let k = turn.len() - 1;
-                        turn[k]["content"] = json!(joined);
-                    }
-                } else {
-                    messages.push(json!({"role": "user", "content": st}));
-                }
-            }
-
-            let out = match self
-                .call_model(&conv, &run, &chain, &messages, &tools, &cancel, true)
-                .await
-            {
-                Ok(o) => o,
-                Err(e) => {
-                    outcome = Err(e);
-                    break;
-                }
-            };
-            let (out, target) = out;
-            totals.input_tokens += out.input_tokens;
-            totals.output_tokens += out.output_tokens;
-            let content = redact_secrets(&out.content);
-            if out.tool_calls.is_empty() {
-                // 2. No final answer while steps are open: check the step, tick or nudge.
-                let mut nudge: Option<String> = None;
-                // Main's nudge for plans of fewer than two steps, unchanged: a request that names
-                // files or URLs needs at least one call. "Fewer than two" is decided from the
-                // plan as received (plan.add does not change it); any tool call, plan tools
-                // included, ends the nudge, as on main. It comes before the step check, as on
-                // main, and is soft: after MAX_NUDGES the step is checked as usual.
-                let main_nudge = use_steps
-                    && nudges < steps::MAX_NUDGES
-                    && know_ro
-                    && planned_len < 2
-                    && totals.tool_calls == 0
-                    && steps::needs_tool(&goal);
-                if main_nudge {
-                    // 5. One-step plans: a request that names files or URLs needs at least one call.
-                    nudges += 1;
-                    nudge = Some("This request needs your tools. Start now: call a tool to look at the files or URLs it names.".into());
-                } else if let (true, Some(i)) = (stepping, current) {
-                    let (id, _, text) = &checklist[i];
-                    match evidence::check_step(text, &work, &ledger, Some(&content)) {
-                        Ok(proof) => {
-                            ledger.claim(&proof);
-                            self.tick_step(&conv, &run, &plan_rel, id, &proof);
-                            proven.insert(id.clone());
-                            boundary = ledger.len();
-                            if let Some((n, next)) = checklist
-                                .iter()
-                                .enumerate()
-                                .skip(i + 1)
-                                .find(|(_, c)| !c.1)
-                                .map(|(n, c)| (n, c.2.clone()))
-                            {
-                                nudge = Some(format!("Step {} is done. Now do step {}: {next}. If you already did it, call plan__done.", i + 1, n + 1));
-                            }
-                        }
-                        Err(why) if nudges < steps::MAX_NUDGES => {
-                            nudges += 1;
-                            nudge = Some(format!(
-                                "Step {} is not done yet: {why}. Do it now by calling a tool: {text}",
-                                i + 1
-                            ));
-                        }
-                        Err(_) => {}
-                    }
-                } else if use_steps
-                    && nudges < steps::MAX_NUDGES
-                    && !(planned_len >= 2 && current.is_none())
-                    && steps::announces_action(&content)
-                {
-                    nudges += 1;
-                    nudge = Some("You said what you will do but did not call a tool. Call the tool now; do not describe it.".into());
-                }
-                match nudge {
-                    Some(n) => {
-                        if !content.trim().is_empty() {
-                            let _ = self.append(
-                                &conv,
-                                &run,
-                                "message",
-                                json!({"role": "assistant", "content": content}),
-                            );
-                            turn.push(json!({"role": "assistant", "content": content}));
-                        }
-                        let _ = self.append(
-                            &conv,
-                            &run,
-                            "message",
-                            json!({"role": "system", "content": redact_secrets(&n)}),
-                        );
-                        turn.push(json!({"role": "user", "content": n}));
-                        if steps == max_steps {
-                            outcome = Err(ModelError::Stream(format!(
-                                "stopped after {max_steps} model calls (tools.max_steps in config.yaml) without a final answer"
-                            )));
-                        }
-                        continue;
-                    }
-                    None => {
-                        outcome = Ok((content, target.alias.clone()));
-                        break;
-                    }
-                }
-            }
-            // The model asked for tools. Each call gets a tc_ id that is used both in the
-            // trace and as the OpenAI tool_call_id.
-            let ids: Vec<String> = out.tool_calls.iter().map(|_| new_id("tc_")).collect();
-            if !content.trim().is_empty() {
-                let _ = self.append(
-                    &conv,
-                    &run,
-                    "message",
-                    json!({"role": "assistant", "content": content}),
-                );
-            }
-            turn.push(json!({
-                "role": "assistant",
-                "content": content,
-                "tool_calls": out.tool_calls.iter().zip(&ids).map(|(c, id)| json!({
-                    "id": id, "type": "function",
-                    "function": {"name": c.name, "arguments": redact_secrets(&c.arguments)}
-                })).collect::<Vec<_>>(),
-            }));
-            ticked_turn.clear();
-            for (call, tc) in out.tool_calls.iter().zip(&ids) {
-                let text = if cancel.is_cancelled() {
-                    "Not run: the run was cancelled.".to_string()
-                } else if stepping && (call.name == steps::DONE_FN || call.name == steps::ADD_FN) {
-                    totals.tool_calls += 1;
-                    let cur = cur_id.as_ref().and_then(|id| {
-                        run_steps
-                            .iter()
-                            .position(|s| &s.0 == id)
-                            .map(|p| (p, id.clone()))
-                    });
-                    let ticked_before = ticked_turn.len();
-                    let text = self.plan_tool(
+        let (outcome, totals, run_steps, proven) =
+            if let Some(agent) = chain[0].subscription_agent.clone() {
+                let outcome = self
+                    .run_subscription_agent_turn(
                         &conv,
                         &run,
-                        tc,
-                        call,
+                        &agent,
+                        &chain[0].alias,
+                        &history,
+                        cfg.as_ref(),
+                        &cancel,
+                    )
+                    .await;
+                (outcome, Totals::default(), Vec::new(), HashSet::new())
+            } else {
+                // The enforced plan loop runs only when config turns it on (tools.plan_steps,
+                // default off) and there are tools to step through. Otherwise plain tool loop.
+                let use_steps = !toolbox.specs.is_empty()
+                    && cfg.as_ref().map(|c| c.tools.plan_steps()).unwrap_or(false);
+                let res = self
+                    .run_tool_steps(
+                        &conv,
+                        &run,
                         &plan_rel,
                         &step,
-                        cur,
-                        &mut run_steps,
-                        &work,
-                        &mut ledger,
-                        &mut ticked_turn,
-                        &mut proven,
-                        &mut refused,
-                        &mut stuck,
+                        &chain,
+                        &mut toolbox,
+                        cfg.as_ref(),
+                        &history,
+                        use_steps,
+                        None,
+                        max_steps,
                         voice,
-                    );
-                    if ticked_turn.len() > ticked_before {
-                        boundary = ledger.len();
-                    }
-                    text
-                } else {
-                    totals.tool_calls += 1;
-                    let key = format!("{}\u{1f}{}", call.name, call.arguments.trim());
-                    let ro = toolbox.is_read_only(&call.name);
-                    let policy = if use_steps {
-                        steps::repeat_policy(seen.get(&key), changes, ro)
-                    } else {
-                        steps::Repeat::Run
-                    };
-                    let (text, ok, last_tc) = match policy {
-                        steps::Repeat::Refuse(msg) => {
-                            let n = match &repeats {
-                                Some((k, n)) if *k == key => *n + 1,
-                                _ => 1,
-                            };
-                            repeats = Some((key.clone(), n));
-                            let _ = self.append(
-                                &conv,
-                                &run,
-                                "message",
-                                json!({"role": "system", "content": "Repeated failed call not run again."}),
-                            );
-                            if n >= steps::MAX_SAME_REFUSALS {
-                                stuck = Some(format!(
-                                    "the same failed {} call was asked for {n} more times in a row, so the run stopped instead of using up its model calls",
-                                    call.name.replace("__", ".")
-                                ));
-                            }
-                            (msg + &steps::refusal_advice(n), false, tc.clone())
-                        }
-                        p => {
-                            repeats = None;
-                            let (mut text, ok, last_tc) = self
-                                .exec_tool_retry(
-                                    &conv,
-                                    &run,
-                                    tc,
-                                    call,
-                                    &mut toolbox,
-                                    cfg.as_ref(),
-                                    &mut view,
-                                    &cancel,
-                                )
-                                .await;
-                            if let (steps::Repeat::RunWithNote(n), true) = (p, ok) {
-                                text.push_str(&n);
-                            }
-                            let e = seen.entry(key.clone()).or_default();
-                            e.count += 1;
-                            e.ok = ok;
-                            e.summary = text.chars().take(200).collect();
-                            e.changes = changes;
-                            if ok && !ro {
-                                changes += 1;
-                            }
-                            (text, ok, last_tc)
-                        }
-                    };
-                    let dotted = toolbox
-                        .resolve(&call.name)
-                        .unwrap_or_else(|| call.name.clone());
-                    if ok {
-                        // A write that came back 4xx/5xx did not happen: it is not evidence.
-                        let landed = ledger.record(
-                            &last_tc,
-                            &dotted,
-                            &call.arguments,
-                            toolbox.read_only_hint(&call.name),
-                            &text,
-                        );
-                        work.last_failed = !landed;
-                        // A write that did not land (a 4xx/5xx answer the tool did not mark as an
-                        // error) changed nothing: asking for it again is a repeated failed call.
-                        if !landed {
-                            if let Some(e) = seen.get_mut(&key) {
-                                if e.ok && !toolbox.is_read_only(&call.name) {
-                                    changes = changes.saturating_sub(1);
-                                }
-                                e.ok = false;
-                                e.changes = changes;
-                            }
-                        }
-                    } else {
-                        work.last_failed = true;
-                    }
-                    // 3. An http tool answered 3xx/410 with a new address. The step is rewritten only
-                    // if this very call was aimed at one of the step's own targets and the new
-                    // address names the same resource (see evidence::retarget). The original text
-                    // is kept and the new address appended, the step stays open, and from here
-                    // on only calls made after the move can prove it. Tool output never ticks.
-                    if stepping && ok {
-                        let args: Value =
-                            serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-                        let at = cur_id
-                            .as_ref()
-                            .and_then(|id| run_steps.iter().position(|s| &s.0 == id));
-                        let moved = at.and_then(|p| {
-                            evidence::retarget(
-                                &run_steps[p].1,
-                                &dotted,
-                                &args,
-                                toolbox.read_only_hint(&call.name),
-                                &text,
-                            )
-                            .map(|t| (p, t))
-                        });
-                        // Only a call that would move the step gets this check (a call that is
-                        // not a redirect must never clear `last_failed`). A move must not throw
-                        // away a write that already landed for this step (for example a 200
-                        // earlier in the same batch of calls). The redirect itself did not land,
-                        // so ignore that failure here: only whether an earlier write already
-                        // proves the step matters.
-                        let moved = match moved {
-                            Some((p, t)) => {
-                                let before = evidence::StepWork {
-                                    last_failed: false,
-                                    ..work.clone()
-                                };
-                                let proven_already =
-                                    evidence::check_step(&run_steps[p].1, &before, &ledger, None)
-                                        .is_ok()
-                                        || (evidence::kind_of(&run_steps[p].1)
-                                            == evidence::StepKind::WriteAndReply
-                                            && evidence::check_step(
-                                                &run_steps[p].1,
-                                                &before,
-                                                &ledger,
-                                                Some("reply"),
-                                            )
-                                            .is_ok());
-                                if proven_already {
-                                    // The step already has its write; the redirect does not undo it.
-                                    work.last_failed = false;
-                                    None
-                                } else {
-                                    Some((p, t))
-                                }
-                            }
-                            None => None,
-                        };
-                        if let Some((p, new_text)) = moved {
-                            let id = run_steps[p].0.clone();
-                            let old_text = run_steps[p].1.clone();
-                            let new_text = plan::step_text(&new_text, plan::MOVED_TEXT_MAX);
-                            if self.retarget_step(&conv, &run, &plan_rel, &id, &new_text) {
-                                let note = format!(
-                                    "Step {} was: {}\nIt now reads: {}",
-                                    p + 1,
-                                    one_line(&old_text, 400),
-                                    one_line(&new_text, 400)
-                                );
-                                let _ = self.append(
-                                    &conv,
-                                    &run,
-                                    "message",
-                                    json!({"role": "system", "content": redact_secrets(&note)}),
-                                );
-                                run_steps[p].1 = new_text;
-                                work.start = ledger.len();
-                                work.strict = true;
-                                work.origin = evidence::call_host(&args);
-                                work.last_failed = true;
-                            }
-                        }
-                    }
-                    text
-                };
-                turn.push(json!({"role": "tool", "tool_call_id": tc, "content": text}));
-                // The step is stuck: the rest of this turn's calls do not run.
-                if stuck.is_some() {
-                    break;
-                }
-            }
-            if let Some(why) = stuck.take() {
-                outcome = Err(ModelError::StepStuck(why));
-                break;
-            }
-            // 4. A step whose tool calls succeeded and pass its check is ticked right away, so a
-            // small model that never calls plan__done still moves on to the next step.
-            if let (true, Some(i)) = (stepping, current) {
-                let (id, _, text) = &checklist[i];
-                let real = out
-                    .tool_calls
-                    .iter()
-                    .any(|c| c.name != steps::DONE_FN && c.name != steps::ADD_FN);
-                let still_open = !proven.contains(id);
-                if real && still_open && ledger.len() > work.start && !cancel.is_cancelled() {
-                    if let Ok(proof) = evidence::check_step(text, &work, &ledger, None) {
-                        ledger.claim(&proof);
-                        self.tick_step(&conv, &run, &plan_rel, id, &proof);
-                        proven.insert(id.clone());
-                        boundary = ledger.len();
-                    }
-                }
-            }
-            if cancel.is_cancelled() {
-                outcome = Err(ModelError::Cancelled);
-                break;
-            }
-            if steps == max_steps {
-                outcome = Err(ModelError::Stream(format!(
-                    "stopped after {max_steps} model calls (tools.max_steps in config.yaml) without a final answer"
-                )));
-            }
-        }
+                        true,
+                        &cancel,
+                    )
+                    .await;
+                (res.outcome, res.totals, res.run_steps, res.proven)
+            };
         // A plan that cannot be read cannot show that its steps were done: fail closed.
         let plan_unreadable =
             !run_steps.is_empty() && PlanDoc::load(&self.paths, &plan_rel).is_err();
@@ -3342,10 +3349,567 @@ impl Engine {
         self.drain_next(&conv);
     }
 
+    /// Reusable tool-calling loop used by both `run_loop` (plain chat) and `coding.rs`
+    /// (coding/revision stages). When `initial_steps` is `Some`, those pre-planned steps are
+    /// used directly and no duplicate planning call is made.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_tool_steps(
+        &self,
+        conv: &str,
+        run: &str,
+        plan_rel: &str,
+        step: &str,
+        chain: &[Resolved],
+        toolbox: &mut Toolbox,
+        cfg: Option<&config::Config>,
+        history: &[Value],
+        use_steps: bool,
+        initial_steps: Option<Vec<(String, String)>>,
+        max_steps: u32,
+        voice: Voice,
+        stream_deltas: bool,
+        cancel: &CancellationToken,
+    ) -> ToolLoopResult {
+        let skip = history.len().saturating_sub(HISTORY);
+        let mut turn: Vec<Value> = Vec::new();
+        let mut totals = Totals::default();
+        let mut calls: Vec<StageCallUsage> = Vec::new();
+        let mut outcome: Result<(String, String), ModelError> =
+            Err(ModelError::Connect("no model call".into()));
+        let mut steps = 0u32;
+
+        let today = jiff::Zoned::now().strftime("%A, %B %-d, %Y").to_string();
+        let goal = history
+            .last()
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut view = PlanView {
+            rel: plan_rel.to_string(),
+            step: step.to_string(),
+            shown: None,
+            items: Vec::new(),
+        };
+        let mut plan_intro: Option<Value> = None;
+        let mut status_in_request: Option<String> = None;
+        let know_ro = toolbox.knows_read_only();
+        let mut run_steps: Vec<(String, String)> = initial_steps.clone().unwrap_or_default();
+        let skip_planning_call = initial_steps.is_some();
+        let mut cur_id: Option<String> = None;
+        let no_tools = evidence::goal_needs_no_tools(&goal);
+        let mut work = evidence::StepWork {
+            no_tools,
+            ..Default::default()
+        };
+        let mut nudges = 0u32;
+        let mut planned_len = run_steps.len();
+        let mut boundary = 0usize;
+        let mut ticked_turn: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashMap<String, steps::Seen> = Default::default();
+        let mut changes = 0usize;
+        let mut refused: Option<(String, String, u32)> = None;
+        let mut repeats: Option<(String, u32)> = None;
+        let mut stuck: Option<String> = None;
+        let mut proven: std::collections::HashSet<String> = Default::default();
+        let mut ledger = evidence::Ledger::default();
+        let mut failed = false;
+
+        if !skip_planning_call && use_steps && steps < max_steps {
+            // 1. The planning call: no tools, only the request; its steps go into the plan file.
+            steps += 1;
+            let mut msgs = vec![json!({"role": "system", "content": steps::planner_prompt()})];
+            msgs.extend(history.iter().skip(skip).cloned());
+            match self
+                .call_model(conv, run, chain, &msgs, &[], cancel, false)
+                .await
+            {
+                Ok((out, target)) => {
+                    totals.input_tokens += out.input_tokens;
+                    totals.output_tokens += out.output_tokens;
+                    calls.push(StageCallUsage {
+                        model: target.model,
+                        egress: target.egress,
+                        input_tokens: out.input_tokens,
+                        output_tokens: out.output_tokens,
+                        cost_usd: out.cost_usd,
+                        estimated: out.estimated,
+                    });
+                    let planned = steps::parse_steps(&redact_secrets(&out.content));
+                    if !planned.is_empty() {
+                        run_steps = self.add_run_steps(conv, run, plan_rel, step, &planned);
+                    }
+                    planned_len = run_steps.len();
+                }
+                Err(e) => {
+                    outcome = Err(e);
+                    failed = true;
+                }
+            }
+        }
+
+        while !failed && steps < max_steps {
+            steps += 1;
+            let doc = PlanDoc::load(&self.paths, plan_rel);
+            let checklist: Vec<(String, bool, String)> = run_steps
+                .iter()
+                .map(|(id, text)| (id.clone(), proven.contains(id), text.clone()))
+                .collect();
+            let current = checklist.iter().position(|c| !c.1);
+            let now_id = current.map(|i| checklist[i].0.clone());
+            if now_id != cur_id {
+                cur_id = now_id;
+                work = evidence::StepWork::starting_at(boundary);
+                work.no_tools = no_tools;
+            }
+            let mut plan_edit: Option<Value> = None;
+            let stepping = use_steps && !checklist.is_empty();
+            let mut status: Option<String> = None;
+            let (system, tools) = if !use_steps {
+                let body = match &doc {
+                    Ok(d) => d.body.clone(),
+                    Err(e) => format!("(the plan file could not be read: {e})"),
+                };
+                let hash = fnv_hex(body.as_bytes());
+                match &view.shown {
+                    None => {
+                        plan_intro = Some(
+                            json!({"role": "user", "content": plan_message(voice, plan_rel, &body, false)}),
+                        );
+                    }
+                    Some(h) if *h != hash => {
+                        let _ = self.append(
+                            conv,
+                            run,
+                            "message",
+                            json!({"role": "system", "content": "The plan file changed on disk during the run; the model was sent its current text."}),
+                        );
+                        plan_edit = Some(
+                            json!({"role": "user", "content": plan_message(voice, plan_rel, &body, true)}),
+                        );
+                    }
+                    Some(_) => {}
+                }
+                view.shown = Some(hash);
+                (
+                    system_prompt(plan_rel, toolbox, voice),
+                    toolbox.specs.clone(),
+                )
+            } else if let (true, Some(i)) = (stepping, current) {
+                let list: Vec<(bool, String)> =
+                    checklist.iter().map(|c| (c.1, c.2.clone())).collect();
+                let tools = if evidence::kind_of(&checklist[i].2) == evidence::StepKind::Final {
+                    Vec::new()
+                } else {
+                    let mut tools = toolbox.specs.clone();
+                    tools.extend(steps::builtin_specs());
+                    tools
+                };
+                status = Some(steps::step_status(&goal, &list, i, voice));
+                (
+                    steps::step_system(&today, voice)
+                        + &voice.identity(toolbox.resolve(EXEAT_RUN).is_some())
+                        + "\n\n"
+                        + PLAIN_WORDS
+                        + &tool_notes(toolbox, voice),
+                    tools,
+                )
+            } else {
+                (
+                    steps::lean_prompt(&today, !toolbox.specs.is_empty(), voice)
+                        + &voice.identity(toolbox.resolve(EXEAT_RUN).is_some())
+                        + &tool_notes(toolbox, voice),
+                    toolbox.specs.clone(),
+                )
+            };
+            let system = system + &crate::preview::prompt_note(&tools);
+            let mut messages = vec![json!({"role": "system", "content": system})];
+            let recent = &history[skip..];
+            match (&plan_intro, recent.split_last()) {
+                (Some(p), Some((request, earlier))) => {
+                    messages.extend(earlier.iter().cloned());
+                    messages.push(with_plan_in_front(p, request));
+                }
+                (Some(p), None) => messages.push(p.clone()),
+                (None, _) => messages.extend(recent.iter().cloned()),
+            }
+            separate_adjacent_user_messages(&mut messages, voice);
+            if !use_steps {
+                if let Some(edit) = plan_edit.take() {
+                    let prev = turn.last().unwrap_or(&messages[messages.len() - 1]);
+                    if prev["role"] == "user" {
+                        turn.push(separator(voice));
+                    }
+                    turn.push(edit);
+                }
+            }
+            if turn.is_empty() {
+                if let Some(saved) = &status_in_request {
+                    let last = messages.len() - 1;
+                    messages[last]["content"] = json!(saved.clone());
+                }
+            }
+            messages.extend(turn.iter().cloned());
+            if let Some(st) = &status {
+                if messages.last().is_some_and(|m| m["role"] == "user") {
+                    let last = messages.len() - 1;
+                    let prev = text_of(&messages[last]);
+                    let joined = format!("{prev}\n\n{st}");
+                    messages[last]["content"] = json!(joined.clone());
+                    if turn.is_empty() {
+                        status_in_request = Some(joined);
+                    } else if turn.last().is_some_and(|m| m["role"] == "user") {
+                        let k = turn.len() - 1;
+                        turn[k]["content"] = json!(joined);
+                    }
+                } else {
+                    messages.push(json!({"role": "user", "content": st}));
+                }
+            }
+
+            let out = match self
+                .call_model(conv, run, chain, &messages, &tools, cancel, stream_deltas)
+                .await
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
+            };
+            let (out, target) = out;
+            totals.input_tokens += out.input_tokens;
+            totals.output_tokens += out.output_tokens;
+            calls.push(StageCallUsage {
+                model: target.model.clone(),
+                egress: target.egress.clone(),
+                input_tokens: out.input_tokens,
+                output_tokens: out.output_tokens,
+                cost_usd: out.cost_usd,
+                estimated: out.estimated,
+            });
+            let content = redact_secrets(&out.content);
+            if out.tool_calls.is_empty() {
+                let mut nudge: Option<String> = None;
+                let main_nudge = use_steps
+                    && nudges < steps::MAX_NUDGES
+                    && know_ro
+                    && planned_len < 2
+                    && totals.tool_calls == 0
+                    && steps::needs_tool(&goal);
+                if main_nudge {
+                    nudges += 1;
+                    nudge = Some("This request needs your tools. Start now: call a tool to look at the files or URLs it names.".into());
+                } else if let (true, Some(i)) = (stepping, current) {
+                    let (id, _, text) = &checklist[i];
+                    match evidence::check_step(text, &work, &ledger, Some(&content)) {
+                        Ok(proof) => {
+                            ledger.claim(&proof);
+                            self.tick_step(conv, run, plan_rel, id, &proof);
+                            proven.insert(id.clone());
+                            boundary = ledger.len();
+                            if let Some((n, next)) = checklist
+                                .iter()
+                                .enumerate()
+                                .skip(i + 1)
+                                .find(|(_, c)| !c.1)
+                                .map(|(n, c)| (n, c.2.clone()))
+                            {
+                                nudge = Some(format!("Step {} is done. Now do step {}: {next}. If you already did it, call plan__done.", i + 1, n + 1));
+                            }
+                        }
+                        Err(why) if nudges < steps::MAX_NUDGES => {
+                            nudges += 1;
+                            nudge = Some(format!(
+                                "Step {} is not done yet: {why}. Do it now by calling a tool: {text}",
+                                i + 1
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                } else if use_steps
+                    && nudges < steps::MAX_NUDGES
+                    && !(planned_len >= 2 && current.is_none())
+                    && steps::announces_action(&content)
+                {
+                    nudges += 1;
+                    nudge = Some("You said what you will do but did not call a tool. Call the tool now; do not describe it.".into());
+                }
+                match nudge {
+                    Some(n) => {
+                        if !content.trim().is_empty() {
+                            let _ = self.append(
+                                conv,
+                                run,
+                                "message",
+                                json!({"role": "assistant", "content": content}),
+                            );
+                            turn.push(json!({"role": "assistant", "content": content}));
+                        }
+                        let _ = self.append(
+                            conv,
+                            run,
+                            "message",
+                            json!({"role": "system", "content": redact_secrets(&n)}),
+                        );
+                        turn.push(json!({"role": "user", "content": n}));
+                        if steps == max_steps {
+                            outcome = Err(ModelError::Stream(format!(
+                                "stopped after {max_steps} model calls (tools.max_steps in config.yaml) without a final answer"
+                            )));
+                        }
+                        continue;
+                    }
+                    None => {
+                        outcome = Ok((content, target.alias.clone()));
+                        break;
+                    }
+                }
+            }
+            let ids: Vec<String> = out.tool_calls.iter().map(|_| new_id("tc_")).collect();
+            if !content.trim().is_empty() {
+                let _ = self.append(
+                    conv,
+                    run,
+                    "message",
+                    json!({"role": "assistant", "content": content}),
+                );
+            }
+            turn.push(json!({
+                "role": "assistant",
+                "content": content,
+                "tool_calls": out.tool_calls.iter().zip(&ids).map(|(c, id)| json!({
+                    "id": id, "type": "function",
+                    "function": {"name": c.name, "arguments": redact_secrets(&c.arguments)}
+                })).collect::<Vec<_>>(),
+            }));
+            ticked_turn.clear();
+            for (call, tc) in out.tool_calls.iter().zip(&ids) {
+                let text = if cancel.is_cancelled() {
+                    "Not run: the run was cancelled.".to_string()
+                } else if stepping && (call.name == steps::DONE_FN || call.name == steps::ADD_FN) {
+                    totals.tool_calls += 1;
+                    let cur = cur_id.as_ref().and_then(|id| {
+                        run_steps
+                            .iter()
+                            .position(|s| &s.0 == id)
+                            .map(|p| (p, id.clone()))
+                    });
+                    let ticked_before = ticked_turn.len();
+                    let text = self.plan_tool(
+                        conv,
+                        run,
+                        tc,
+                        call,
+                        plan_rel,
+                        step,
+                        cur,
+                        &mut run_steps,
+                        &work,
+                        &mut ledger,
+                        &mut ticked_turn,
+                        &mut proven,
+                        &mut refused,
+                        &mut stuck,
+                        voice,
+                    );
+                    if ticked_turn.len() > ticked_before {
+                        boundary = ledger.len();
+                    }
+                    text
+                } else {
+                    totals.tool_calls += 1;
+                    let key = format!("{}\u{1f}{}", call.name, call.arguments.trim());
+                    let ro = toolbox.is_read_only(&call.name);
+                    let policy = if use_steps {
+                        steps::repeat_policy(seen.get(&key), changes, ro)
+                    } else {
+                        steps::Repeat::Run
+                    };
+                    let (text, ok, last_tc) = match policy {
+                        steps::Repeat::Refuse(msg) => {
+                            let n = match &repeats {
+                                Some((k, n)) if *k == key => *n + 1,
+                                _ => 1,
+                            };
+                            repeats = Some((key.clone(), n));
+                            let _ = self.append(
+                                conv,
+                                run,
+                                "message",
+                                json!({"role": "system", "content": "Repeated failed call not run again."}),
+                            );
+                            if n >= steps::MAX_SAME_REFUSALS {
+                                stuck = Some(format!(
+                                    "the same failed {} call was asked for {n} more times in a row, so the run stopped instead of using up its model calls",
+                                    call.name.replace("__", ".")
+                                ));
+                            }
+                            (msg + &steps::refusal_advice(n), false, tc.clone())
+                        }
+                        p => {
+                            repeats = None;
+                            let (mut text, ok, last_tc) = self
+                                .exec_tool_retry(
+                                    conv, run, tc, call, toolbox, cfg, &mut view, cancel,
+                                )
+                                .await;
+                            if let (steps::Repeat::RunWithNote(n), true) = (p, ok) {
+                                text.push_str(&n);
+                            }
+                            let e = seen.entry(key.clone()).or_default();
+                            e.count += 1;
+                            e.ok = ok;
+                            e.summary = text.chars().take(200).collect();
+                            e.changes = changes;
+                            if ok && !ro {
+                                changes += 1;
+                            }
+                            (text, ok, last_tc)
+                        }
+                    };
+                    let dotted = toolbox
+                        .resolve(&call.name)
+                        .unwrap_or_else(|| call.name.clone());
+                    if ok {
+                        let landed = ledger.record(
+                            &last_tc,
+                            &dotted,
+                            &call.arguments,
+                            toolbox.read_only_hint(&call.name),
+                            &text,
+                        );
+                        work.last_failed = !landed;
+                        if !landed {
+                            if let Some(e) = seen.get_mut(&key) {
+                                if e.ok && !toolbox.is_read_only(&call.name) {
+                                    changes = changes.saturating_sub(1);
+                                }
+                                e.ok = false;
+                                e.changes = changes;
+                            }
+                        }
+                    } else {
+                        work.last_failed = true;
+                    }
+                    if stepping && ok {
+                        let args: Value =
+                            serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                        let at = cur_id
+                            .as_ref()
+                            .and_then(|id| run_steps.iter().position(|s| &s.0 == id));
+                        let moved = at.and_then(|p| {
+                            evidence::retarget(
+                                &run_steps[p].1,
+                                &dotted,
+                                &args,
+                                toolbox.read_only_hint(&call.name),
+                                &text,
+                            )
+                            .map(|t| (p, t))
+                        });
+                        let moved = match moved {
+                            Some((p, t)) => {
+                                let before = evidence::StepWork {
+                                    last_failed: false,
+                                    ..work.clone()
+                                };
+                                let proven_already =
+                                    evidence::check_step(&run_steps[p].1, &before, &ledger, None)
+                                        .is_ok()
+                                        || (evidence::kind_of(&run_steps[p].1)
+                                            == evidence::StepKind::WriteAndReply
+                                            && evidence::check_step(
+                                                &run_steps[p].1,
+                                                &before,
+                                                &ledger,
+                                                Some("reply"),
+                                            )
+                                            .is_ok());
+                                if proven_already {
+                                    work.last_failed = false;
+                                    None
+                                } else {
+                                    Some((p, t))
+                                }
+                            }
+                            None => None,
+                        };
+                        if let Some((p, new_text)) = moved {
+                            let id = run_steps[p].0.clone();
+                            let old_text = run_steps[p].1.clone();
+                            let new_text = plan::step_text(&new_text, plan::MOVED_TEXT_MAX);
+                            if self.retarget_step(conv, run, plan_rel, &id, &new_text) {
+                                let note = format!(
+                                    "Step {} was: {}\nIt now reads: {}",
+                                    p + 1,
+                                    one_line(&old_text, 400),
+                                    one_line(&new_text, 400)
+                                );
+                                let _ = self.append(
+                                    conv,
+                                    run,
+                                    "message",
+                                    json!({"role": "system", "content": redact_secrets(&note)}),
+                                );
+                                run_steps[p].1 = new_text;
+                                work.start = ledger.len();
+                                work.strict = true;
+                                work.origin = evidence::call_host(&args);
+                                work.last_failed = true;
+                            }
+                        }
+                    }
+                    text
+                };
+                turn.push(json!({"role": "tool", "tool_call_id": tc, "content": text}));
+                if stuck.is_some() {
+                    break;
+                }
+            }
+            if let Some(why) = stuck.take() {
+                outcome = Err(ModelError::StepStuck(why));
+                break;
+            }
+            if let (true, Some(i)) = (stepping, current) {
+                let (id, _, text) = &checklist[i];
+                let real = out
+                    .tool_calls
+                    .iter()
+                    .any(|c| c.name != steps::DONE_FN && c.name != steps::ADD_FN);
+                let still_open = !proven.contains(id);
+                if real && still_open && ledger.len() > work.start && !cancel.is_cancelled() {
+                    if let Ok(proof) = evidence::check_step(text, &work, &ledger, None) {
+                        ledger.claim(&proof);
+                        self.tick_step(conv, run, plan_rel, id, &proof);
+                        proven.insert(id.clone());
+                        boundary = ledger.len();
+                    }
+                }
+            }
+            if cancel.is_cancelled() {
+                outcome = Err(ModelError::Cancelled);
+                break;
+            }
+            if steps == max_steps {
+                outcome = Err(ModelError::Stream(format!(
+                    "stopped after {max_steps} model calls (tools.max_steps in config.yaml) without a final answer"
+                )));
+            }
+        }
+
+        ToolLoopResult {
+            outcome,
+            totals,
+            calls,
+            run_steps,
+            proven,
+        }
+    }
+
     /// One model call through the alias chain (fallback only when a server cannot be reached).
     /// stream: false keeps deltas off the event bus (the planning call is not the answer).
     #[allow(clippy::too_many_arguments)]
-    async fn call_model(
+    pub(crate) async fn call_model(
         &self,
         conv: &str,
         run: &str,
@@ -3439,7 +4003,7 @@ impl Engine {
     }
 
     /// Write planned steps as sub-steps of this run's step, atomically. Returns (id, text).
-    fn add_run_steps(
+    pub(crate) fn add_run_steps(
         &self,
         conv: &str,
         run: &str,
@@ -4250,7 +4814,7 @@ impl Engine {
         (true, format!("Sent {}", meta.name))
     }
 
-    async fn ask_user(
+    pub(crate) async fn ask_user(
         &self,
         conv: &str,
         run: &str,
@@ -4345,7 +4909,7 @@ impl Engine {
     /// Nobody answering in time, or the run being cancelled, refuses it. Planloop never
     /// approves on its own.
     #[allow(clippy::too_many_arguments)]
-    async fn ask_person(
+    pub(crate) async fn ask_person(
         &self,
         conv: &str,
         run: &str,
@@ -4493,7 +5057,7 @@ impl Engine {
     /// secret-redacted output deltas as standard `assistant` delta events and bridging exeat
     /// tool/approval events verbatim.
     #[allow(clippy::too_many_arguments)]
-    async fn run_subscription_agent_turn(
+    pub(crate) async fn run_subscription_agent_turn(
         &self,
         conv: &str,
         run: &str,
@@ -5210,7 +5774,7 @@ impl Engine {
         note
     }
 
-    fn finish_plan(&self, conv: &str, run: &str, rel: &str, step: &str, status: &str) {
+    pub(crate) fn finish_plan(&self, conv: &str, run: &str, rel: &str, step: &str, status: &str) {
         let r = plan::update(&self.paths, rel, |p| {
             if status == "done" {
                 p.tick(step);
@@ -5229,7 +5793,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_summary(
+    pub(crate) fn write_summary(
         &self,
         conv: &str,
         run: &str,

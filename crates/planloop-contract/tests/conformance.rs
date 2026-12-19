@@ -112,6 +112,11 @@ fn invalid_replays_fail_for_the_intended_reason() {
         ("not-json", "not valid JSON"),
         ("approval-open-at-run-end", "unresolved approvals"),
         ("workflow-stage-unclosed", "unclosed workflow stage"),
+        (
+            "workflow-stage-double-started",
+            "started again while still open",
+        ),
+        ("workflow-unclosed-at-run-end", "unclosed workflow"),
     ];
     for (name, needle) in expect {
         let p = fixtures("trace-replay", "invalid")

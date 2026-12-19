@@ -1,0 +1,2483 @@
+//! End-to-end integration tests for the built-in coding workflow (Phase 3 + Phase 4 OpenRouter
+//! `usage.cost` + Bosun follow-ups). Every trace written is validated against both
+//! `validate_trace_event` and `validate_trace_replay`.
+
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxPath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use futures_util::stream;
+use planloop_client::Client;
+use planloop_contract::{
+    parse_front_matter, validate_front_matter, validate_trace_event, validate_trace_replay,
+    FrontMatterKind,
+};
+use planloopd::paths::Paths;
+use planloopd::{serve, ServeOptions};
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+
+/// Serialize tests that mutate `EXEAT_SOCKET`.
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// ---------- scripted mock model server (local + egress) ----------
+
+#[derive(Clone)]
+enum MockReply {
+    Text {
+        content: String,
+        cost_usd: Option<f64>,
+        delay_ms: u64,
+    },
+    ToolCalls {
+        calls: Vec<(String, Value)>,
+        cost_usd: Option<f64>,
+    },
+    Status(u16, String),
+}
+
+impl MockReply {
+    fn text(s: impl Into<String>) -> Self {
+        Self::Text {
+            content: s.into(),
+            cost_usd: None,
+            delay_ms: 0,
+        }
+    }
+    fn text_with_cost(s: impl Into<String>, cost_usd: f64) -> Self {
+        Self::Text {
+            content: s.into(),
+            cost_usd: Some(cost_usd),
+            delay_ms: 0,
+        }
+    }
+    fn slow_text(s: impl Into<String>, delay_ms: u64) -> Self {
+        Self::Text {
+            content: s.into(),
+            cost_usd: None,
+            delay_ms,
+        }
+    }
+    fn tool(name: &str, args: Value) -> Self {
+        Self::ToolCalls {
+            calls: vec![(name.to_string(), args)],
+            cost_usd: None,
+        }
+    }
+    fn tool_with_cost(name: &str, args: Value, cost_usd: f64) -> Self {
+        Self::ToolCalls {
+            calls: vec![(name.to_string(), args)],
+            cost_usd: Some(cost_usd),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ScriptedModel {
+    queue: Arc<Mutex<VecDeque<MockReply>>>,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl ScriptedModel {
+    fn push(&self, reply: MockReply) {
+        self.queue.lock().unwrap().push_back(reply);
+    }
+    fn requests(&self) -> Vec<Value> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn sse_data(v: Value) -> Result<Bytes, Infallible> {
+    Ok(Bytes::from(format!("data: {v}\n\n")))
+}
+
+async fn handle_chat_completion(st: &ScriptedModel, body: Value) -> Response {
+    st.requests.lock().unwrap().push(body);
+    let reply = st
+        .queue
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or_else(|| MockReply::text("Done."));
+
+    match reply {
+        MockReply::Status(code, msg) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            axum::Json(json!({"error": {"type": "rate_limit_error", "message": msg}})),
+        )
+            .into_response(),
+        MockReply::Text {
+            content,
+            cost_usd,
+            delay_ms,
+        } => {
+            if delay_ms > 0 {
+                let s = stream::unfold(0u32, move |i| {
+                    let content = content.clone();
+                    async move {
+                        if i >= 40 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(delay_ms / 40 + 5)).await;
+                        if i == 0 {
+                            Some((
+                                sse_data(json!({
+                                    "choices": [{"index": 0, "delta": {"content": content}}]
+                                })),
+                                i + 1,
+                            ))
+                        } else {
+                            Some((
+                                sse_data(json!({
+                                    "choices": [{"index": 0, "delta": {"content": "."}}]
+                                })),
+                                i + 1,
+                            ))
+                        }
+                    }
+                });
+                return Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(s))
+                    .unwrap();
+            }
+            let mut usage = json!({"prompt_tokens": 100, "completion_tokens": 40});
+            if let Some(c) = cost_usd {
+                usage["cost"] = json!(c);
+            }
+            let chunks = vec![
+                sse_data(json!({"choices": [{"index": 0, "delta": {"content": content}}]})),
+                sse_data(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})),
+                sse_data(json!({"choices": [], "usage": usage})),
+                Ok(Bytes::from("data: [DONE]\n\n")),
+            ];
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(stream::iter(chunks)))
+                .unwrap()
+        }
+        MockReply::ToolCalls { calls, cost_usd } => {
+            let mut chunks = Vec::new();
+            for (i, (name, args)) in calls.iter().enumerate() {
+                chunks.push(sse_data(json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": i,
+                                "id": format!("call_{i}"),
+                                "type": "function",
+                                "function": {"name": name, "arguments": args.to_string()}
+                            }]
+                        }
+                    }]
+                })));
+            }
+            let mut usage = json!({"prompt_tokens": 150, "completion_tokens": 50});
+            if let Some(c) = cost_usd {
+                usage["cost"] = json!(c);
+            }
+            chunks.push(sse_data(
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+            ));
+            chunks.push(sse_data(json!({"choices": [], "usage": usage})));
+            chunks.push(Ok(Bytes::from("data: [DONE]\n\n")));
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(stream::iter(chunks)))
+                .unwrap()
+        }
+    }
+}
+
+async fn local_completions(State(st): State<ScriptedModel>, body: Bytes) -> Response {
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    handle_chat_completion(&st, v).await
+}
+
+struct LocalModelServer {
+    base_url: String,
+    script: ScriptedModel,
+}
+
+async fn start_local_model() -> LocalModelServer {
+    let script = ScriptedModel::default();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(local_completions))
+        .with_state(script.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    LocalModelServer {
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        script,
+    }
+}
+
+// ---------- mock exeat Unix socket daemon ----------
+
+#[derive(Clone)]
+struct MockSubSession {
+    id: String,
+    status: String,
+    agent: String,
+    exit_code: Option<i32>,
+    log: String,
+}
+
+#[derive(Clone)]
+struct MockExeat {
+    providers: Vec<String>,
+    agents: Vec<String>,
+    models: ScriptedModel,
+    egress_requests: Arc<Mutex<Vec<(String, String, Value)>>>,
+    sub_run_requests: Arc<Mutex<Vec<Value>>>,
+    sub_run_reply: Arc<Mutex<String>>,
+    sessions: Arc<Mutex<Vec<MockSubSession>>>,
+    events: tokio::sync::broadcast::Sender<Value>,
+}
+
+async fn exeat_health(State(st): State<MockExeat>) -> Response {
+    axum::Json(json!({
+        "ok": true,
+        "name": "exeat",
+        "capabilities": ["egress.v1", "approvals"],
+        "egress": {"providers": st.providers}
+    }))
+    .into_response()
+}
+
+async fn exeat_setup(State(st): State<MockExeat>) -> Response {
+    let agents: Vec<Value> = st
+        .agents
+        .iter()
+        .map(|a| json!({"name": a, "available": true, "auth": "subscription"}))
+        .collect();
+    axum::Json(json!({"ready": true, "agents": agents})).into_response()
+}
+
+async fn exeat_addons() -> Response {
+    axum::Json(json!({"agents": [], "addons": []})).into_response()
+}
+
+async fn exeat_events(State(st): State<MockExeat>) -> Response {
+    let rx = st.events.subscribe();
+    let s = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let line = format!(
+                        "data: {}
+
+",
+                        ev
+                    );
+                    return Some((Ok::<Bytes, std::io::Error>(Bytes::from(line)), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(s))
+        .unwrap()
+}
+
+async fn exeat_start_run(
+    State(st): State<MockExeat>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    st.sub_run_requests.lock().unwrap().push(body.clone());
+    let agent = body["agent"].as_str().unwrap_or("claude").to_string();
+    let n = st.sub_run_requests.lock().unwrap().len();
+    let sbx = format!("sbx_wf{n:04}");
+    let reply = st.sub_run_reply.lock().unwrap().clone();
+    st.sessions.lock().unwrap().push(MockSubSession {
+        id: sbx.clone(),
+        status: "running".into(),
+        agent,
+        exit_code: None,
+        log: String::new(),
+    });
+    let st2 = st.clone();
+    let sbx2 = sbx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = st2
+            .events
+            .send(json!({"type": "output", "sandbox": sbx2, "delta": reply}));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut list = st2.sessions.lock().unwrap();
+        if let Some(s) = list.iter_mut().find(|s| s.id == sbx2) {
+            s.exit_code = Some(0);
+            s.status = "exited".into();
+        }
+    });
+    axum::Json(json!({"id": sbx, "status": "running"})).into_response()
+}
+
+async fn exeat_sessions(State(st): State<MockExeat>) -> Response {
+    let rows: Vec<Value> = st
+        .sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "status": s.status,
+                "agent": s.agent,
+                "exit_code": s.exit_code,
+                "last_line": s.log,
+            })
+        })
+        .collect();
+    axum::Json(json!({"sessions": rows})).into_response()
+}
+
+async fn exeat_session_log(State(st): State<MockExeat>, AxPath(id): AxPath<String>) -> Response {
+    let text = st
+        .sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| s.log.clone())
+        .unwrap_or_default();
+    (StatusCode::OK, text).into_response()
+}
+
+async fn exeat_egress_models(
+    State(_st): State<MockExeat>,
+    AxPath(provider): AxPath<String>,
+) -> Response {
+    let list = match provider.as_str() {
+        "openai" => json!({"data": [{"id": "gpt-5"}, {"id": "gpt-5-mini"}]}),
+        "anthropic" => json!({"data": [{"id": "claude-sonnet-4-5"}, {"id": "claude-haiku-4-5"}]}),
+        "openrouter" => json!({"data": [{"id": "deepseek/deepseek-v4-pro-0813"}]}),
+        _ => json!({"data": []}),
+    };
+    axum::Json(list).into_response()
+}
+
+async fn exeat_egress_chat(
+    State(st): State<MockExeat>,
+    AxPath((provider, rest)): AxPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    st.egress_requests
+        .lock()
+        .unwrap()
+        .push((provider, rest, v.clone()));
+    handle_chat_completion(&st.models, v).await
+}
+
+struct MockExeatGuard {
+    _stop: oneshot::Sender<()>,
+    socket: PathBuf,
+}
+
+impl Drop for MockExeatGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+async fn start_mock_exeat(dir: &Path, providers: Vec<&str>) -> (MockExeatGuard, MockExeat) {
+    start_mock_exeat_with_agents(dir, providers, vec![]).await
+}
+
+async fn start_mock_exeat_with_agents(
+    dir: &Path,
+    providers: Vec<&str>,
+    agents: Vec<&str>,
+) -> (MockExeatGuard, MockExeat) {
+    let sock = dir.join("mock-exeat.sock");
+    let _ = std::fs::remove_file(&sock);
+    let (events, _) = tokio::sync::broadcast::channel(64);
+    let state = MockExeat {
+        providers: providers.into_iter().map(str::to_string).collect(),
+        agents: agents.into_iter().map(str::to_string).collect(),
+        models: ScriptedModel::default(),
+        egress_requests: Default::default(),
+        sub_run_requests: Default::default(),
+        sub_run_reply: Arc::new(Mutex::new(String::new())),
+        sessions: Default::default(),
+        events,
+    };
+    let app = Router::new()
+        .route("/v1/health", get(exeat_health))
+        .route("/v1/setup", get(exeat_setup))
+        .route("/v1/addons", get(exeat_addons))
+        .route("/v1/events", get(exeat_events))
+        .route("/v1/runs", post(exeat_start_run))
+        .route("/v1/sessions", get(exeat_sessions))
+        .route("/v1/sessions/{id}/log", get(exeat_session_log))
+        .route("/v1/egress/{provider}/v1/models", get(exeat_egress_models))
+        .route("/v1/egress/{provider}/{*rest}", post(exeat_egress_chat))
+        .with_state(state.clone());
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    std::env::set_var("EXEAT_SOCKET", &sock);
+    (
+        MockExeatGuard {
+            _stop: tx,
+            socket: sock,
+        },
+        state,
+    )
+}
+
+// ---------- mock `exeat mcp` stdio server (python3) ----------
+
+const MOCK_EXEAT_MCP_PY: &str = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+project = os.getcwd()
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--project" and i + 1 < len(args):
+        project = args[i + 1]
+
+def respond(req_id, result):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        respond(req_id, {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "mock-exeat-mcp", "version": "0"},
+        })
+    elif method == "tools/list":
+        respond(req_id, {
+            "tools": [
+                {
+                    "name": "read",
+                    "description": "Read a file",
+                    "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+                    "annotations": {"readOnlyHint": True}
+                },
+                {
+                    "name": "write",
+                    "description": "Write a file",
+                    "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+                    "annotations": {"readOnlyHint": False}
+                },
+                {
+                    "name": "exec",
+                    "description": "Run a shell command",
+                    "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}, "timeout_secs": {"type": "integer"}}, "required": ["command"]},
+                    "annotations": {"readOnlyHint": False}
+                }
+            ]
+        })
+    elif method == "tools/call":
+        params = msg.get("params", {})
+        name = params.get("name")
+        targs = params.get("arguments", {})
+        if name == "write":
+            rel = targs["path"].lstrip("/")
+            full = os.path.join(project, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(targs["content"])
+            respond(req_id, {"content": [{"type": "text", "text": f"wrote {rel}"}], "isError": False})
+        elif name == "read":
+            rel = targs["path"].lstrip("/")
+            full = os.path.join(project, rel)
+            try:
+                with open(full, "r", encoding="utf-8") as f:
+                    data = f.read()
+                respond(req_id, {"content": [{"type": "text", "text": data}], "isError": False})
+            except Exception as e:
+                respond(req_id, {"content": [{"type": "text", "text": f"error: {e}"}], "isError": True})
+        elif name == "exec":
+            cmd = targs["command"]
+            # Mirror real exeat mcp (crates/exeat-cli/src/mcp.rs, exec) byte for byte:
+            # text only, "exit code N\n<stdout>[stderr]\n<stderr>", a newline added after
+            # stdout when it lacks one, and isError on any non-zero exit. No structuredContent.
+            p = subprocess.run(["sh", "-c", cmd], cwd=project, capture_output=True)
+            sout = p.stdout.decode("utf-8", "surrogateescape")
+            serr = p.stderr.decode("utf-8", "surrogateescape")
+            text = "exit code %d\n" % p.returncode
+            if sout:
+                text += sout
+                if not sout.endswith("\n"):
+                    text += "\n"
+            if serr.strip():
+                text += "[stderr]\n" + serr
+            respond(req_id, {
+                "content": [{"type": "text", "text": text}],
+                "isError": p.returncode != 0
+            })
+        else:
+            respond(req_id, {"content": [{"type": "text", "text": f"unknown tool {name}"}], "isError": True})
+"#;
+
+fn write_mock_exeat_mcp(dir: &Path) -> PathBuf {
+    let script = dir.join("mock-exeat-mcp.py");
+    std::fs::write(&script, MOCK_EXEAT_MCP_PY).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+fn init_git_repo(dir: &Path) -> String {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn answer() -> i32 { 0 }\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&["init", "-q"]);
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "initial"]);
+    run(&["rev-parse", "HEAD"])
+}
+
+// ---------- daemon harness ----------
+
+struct Daemon {
+    socket: PathBuf,
+    stop: Option<oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl Daemon {
+    async fn start(root: &Path) -> Self {
+        let paths = Paths::under(root);
+        let (tx, rx) = oneshot::channel::<()>();
+        let sock = paths.socket.clone();
+        let handle = tokio::spawn(serve(ServeOptions { paths, home: None }, async move {
+            let _ = rx.await;
+        }));
+        for _ in 0..800 {
+            if std::os::unix::net::UnixStream::connect(&sock).is_ok() || handle.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        Self {
+            socket: sock,
+            stop: Some(tx),
+            handle,
+        }
+    }
+
+    fn client(&self) -> Client {
+        Client::new(self.socket.clone())
+    }
+
+    async fn stop(mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        tokio::time::timeout(Duration::from_secs(10), &mut self.handle)
+            .await
+            .expect("daemon shutdown hung")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.unwrap()
+}
+
+fn validate_and_read_trace(root: &Path, conv: &str) -> Vec<Value> {
+    let text =
+        std::fs::read_to_string(root.join("sessions").join(conv).join("trace.jsonl")).unwrap();
+    let replay_errs = validate_trace_replay(&text);
+    assert!(
+        replay_errs.is_empty(),
+        "trace replay failed: {replay_errs:?}\n{text}"
+    );
+    let mut events = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let v: Value = serde_json::from_str(line).unwrap();
+        let ev_errs = validate_trace_event(&v);
+        assert!(ev_errs.is_empty(), "invalid trace event {v}: {ev_errs:?}");
+        events.push(v);
+    }
+    events
+}
+
+fn write_cfg(root: &Path, yaml: &str) {
+    let errs = planloop_contract::validate_config_yaml(yaml);
+    assert!(errs.is_empty(), "invalid test config: {errs:?}\n{yaml}");
+    std::fs::write(root.join("config.yaml"), yaml).unwrap();
+}
+
+async fn wait_for_run_end(client: Client, run_id: String) -> Value {
+    blocking(move || {
+        for _ in 0..400 {
+            let v = client
+                .call("GET", &format!("/v1/runs/{run_id}"), None)
+                .unwrap();
+            if v["state"] != "running" {
+                return v;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("run {run_id} did not finish in time");
+    })
+    .await
+}
+
+// ---------- Tests ----------
+
+#[tokio::test]
+async fn coding_workflow_happy_path_approves_and_validates_trace() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let base_sha = init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    let planner = start_local_model().await;
+    let coder = start_local_model().await;
+    let reviewer = start_local_model().await;
+
+    planner.script.push(MockReply::text(
+        "## Goal\nReturn 42 from answer().\n\n## Deliverables\n- `src/lib.rs`\n\n## Required tests\n- `src/lib.rs`\n\n## Verify\n- `grep -q 42 src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs to return 42\n",
+    ));
+    coder.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+    ));
+    coder
+        .script
+        .push(MockReply::text("Updated src/lib.rs to return 42."));
+    reviewer.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Cleanly returns 42.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/planner
+  aliases:
+    local/planner:  {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+    local/coder:    {{ base_url: "{}", model: "deepseek-r1:7b" }}
+    local/reviewer: {{ base_url: "{}", model: "llama3.3:8b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: auto
+    cross_family: require
+    roles:
+      planner: [local/planner]
+      coder: [local/coder]
+      reviewer: [local/reviewer]
+      rereviewer: [local/reviewer]
+    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        planner.base_url,
+        coder.base_url,
+        reviewer.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Update src/lib.rs to return 42"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(posted["workflow"], "coding");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let plan_rel = posted["plan"].as_str().unwrap().to_string();
+
+    let run = wait_for_run_end(daemon.client(), run_id).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert_eq!(run["workflow"]["kind"], "coding");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let wf_start = evs.iter().find(|e| e["type"] == "workflow.start").unwrap();
+    assert_eq!(wf_start["base"], base_sha);
+    assert_eq!(wf_start["cross_family"], true);
+    let wf_verify = evs.iter().find(|e| e["type"] == "workflow.verify").unwrap();
+    assert_eq!(wf_verify["ok"], true);
+    let wf_review = evs.iter().find(|e| e["type"] == "workflow.review").unwrap();
+    assert_eq!(wf_review["review"]["verdict"], "approve");
+    let wf_end = evs.iter().find(|e| e["type"] == "workflow.end").unwrap();
+    assert_eq!(wf_end["status"], "approved");
+    assert_eq!(wf_end["revisions"], 0);
+    assert_eq!(wf_end["verify_fixes"], 0);
+
+    // Check plan front matter persisted workflow metadata and validates.
+    let plan_text = std::fs::read_to_string(root.join(&plan_rel)).unwrap();
+    assert!(validate_front_matter(FrontMatterKind::Plan, &plan_text).is_empty());
+    let (fm, _) = parse_front_matter(&plan_text).unwrap();
+    assert_eq!(fm["workflow"], "coding");
+    assert_eq!(fm["base"], base_sha);
+    assert_eq!(fm["status"], "done");
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn coding_workflow_review_loop_revises_and_rereviews_with_fresh_context() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    let planner = start_local_model().await;
+    let coder = start_local_model().await;
+    let reviewer = start_local_model().await;
+    let rereviewer = start_local_model().await;
+
+    planner.script.push(MockReply::text(
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // First code pass writes 41 and outputs distinctive coder prose that MUST NOT reach reviewer.
+    coder.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 41 }\n"}),
+    ));
+    coder
+        .script
+        .push(MockReply::text("SECRET_CODER_PROSE_MUST_NOT_LEAK"));
+
+    // Reviewer requests changes.
+    reviewer.script.push(MockReply::text(
+        r#"{"verdict":"request_changes","summary":"Returns 41 instead of 42.","blockers":[{"id":"b1","file":"src/lib.rs","line":1,"issue":"Should return 42","fix":"Change 41 to 42","kind":"bug","structural":false}]}"#,
+    ));
+
+    // Revise pass writes 42.
+    coder.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+    ));
+    coder.script.push(MockReply::text("Fixed b1."));
+
+    // Rereviewer approves.
+    rereviewer.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Blocker b1 fixed.","checks":[{"id":"b1","fixed":true,"evidence":"Now returns 42."}],"blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/planner
+  aliases:
+    local/planner:    {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+    local/coder:      {{ base_url: "{}", model: "deepseek-r1:7b" }}
+    local/reviewer:   {{ base_url: "{}", model: "llama3.3:8b" }}
+    local/rereviewer: {{ base_url: "{}", model: "gemma3:4b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    roles:
+      planner: [local/planner]
+      coder: [local/coder]
+      reviewer: [local/reviewer]
+      rereviewer: [local/rereviewer]
+    verify:
+      commands: ["test -f src/lib.rs"]
+      planner_commands: never
+"#,
+        planner.base_url,
+        coder.base_url,
+        reviewer.base_url,
+        rereviewer.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Implement answer() in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let reviews: Vec<&Value> = evs
+        .iter()
+        .filter(|e| e["type"] == "workflow.review")
+        .collect();
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(reviews[0]["stage"], "review");
+    assert_eq!(reviews[0]["review"]["verdict"], "request_changes");
+    assert_eq!(reviews[1]["stage"], "re_review");
+    assert_eq!(reviews[1]["review"]["verdict"], "approve");
+
+    let wf_end = evs.iter().find(|e| e["type"] == "workflow.end").unwrap();
+    assert_eq!(wf_end["status"], "approved");
+    assert_eq!(wf_end["revisions"], 1);
+
+    // Verify reviewer got fresh 2-message context with zero coder prose.
+    let rev_reqs = reviewer.script.requests();
+    assert_eq!(rev_reqs.len(), 1);
+    assert_eq!(rev_reqs[0]["messages"].as_array().unwrap().len(), 2);
+    assert!(!rev_reqs[0]
+        .to_string()
+        .contains("SECRET_CODER_PROSE_MUST_NOT_LEAK"));
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn red_verify_revises_and_never_reaches_review_while_red() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    let model = start_local_model().await;
+    // 1. Planner
+    model.script.push(MockReply::text(
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // 2. Coder writes broken value (verify fails!)
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 0 }\n"}),
+    ));
+    model.script.push(MockReply::text("Wrote initial draft."));
+    // 3. Revise fixes it so verify passes!
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+    ));
+    model.script.push(MockReply::text("Fixed verify failure."));
+    // 4. Reviewer approves ONLY after green verify!
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good after verify passed.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["grep -q '42' src/lib.rs"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Make src/lib.rs return 42", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let verifies: Vec<&Value> = evs
+        .iter()
+        .filter(|e| e["type"] == "workflow.verify")
+        .collect();
+    assert_eq!(verifies.len(), 2);
+    assert_eq!(verifies[0]["ok"], false);
+    assert_eq!(verifies[1]["ok"], true);
+
+    // Review must appear AFTER the second (green) verify, never after the red verify.
+    let red_verify_seq = verifies[0]["seq"].as_u64().unwrap();
+    let green_verify_seq = verifies[1]["seq"].as_u64().unwrap();
+    let review = evs.iter().find(|e| e["type"] == "workflow.review").unwrap();
+    let review_seq = review["seq"].as_u64().unwrap();
+    assert!(review_seq > green_verify_seq && green_verify_seq > red_verify_seq);
+
+    let wf_end = evs.iter().find(|e| e["type"] == "workflow.end").unwrap();
+    assert_eq!(wf_end["status"], "approved");
+    assert_eq!(wf_end["verify_fixes"], 1);
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn missing_required_test_makes_verify_red_even_when_commands_exit_zero() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        "## Deliverables\n- `src/lib.rs`\n\n## Required tests\n- `tests/answer_test.rs`\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // Coder only edits src/lib.rs, forgetting tests/answer_test.rs.
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+    ));
+    model.script.push(MockReply::text("Updated src/lib.rs."));
+    // Revise adds the missing required test file!
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "tests/answer_test.rs", "content": "#[test] fn ok() {}\n"}),
+    ));
+    model
+        .script
+        .push(MockReply::text("Added tests/answer_test.rs."));
+    // Reviewer approves.
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Test added.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Add answer() and test", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let verifies: Vec<&Value> = evs
+        .iter()
+        .filter(|e| e["type"] == "workflow.verify")
+        .collect();
+    assert_eq!(verifies.len(), 2);
+    assert_eq!(verifies[0]["results"][0]["exit_code"], 0);
+    assert_eq!(verifies[0]["ok"], false);
+    assert_eq!(
+        verifies[0]["missing_tests"],
+        json!(["tests/answer_test.rs"])
+    );
+    assert_eq!(verifies[1]["ok"], true);
+    assert_eq!(verifies[1]["missing_tests"], json!([]));
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn no_progress_sha256_guard_escalates_on_second_unchanged_revise() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    let planner = start_local_model().await;
+    let coder = start_local_model().await;
+    let reviewer = start_local_model().await;
+
+    planner.script.push(MockReply::text(
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // Initial code pass writes src/lib.rs. Subsequent revise passes return default "Done."
+    // without touching any files (unchanged sha256 on both Revise #1 and Revise #2).
+    coder.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 1 }\n"}),
+    ));
+    coder.script.push(MockReply::text("Wrote 1."));
+
+    // Review #1 requests changes (blocker b1).
+    reviewer.script.push(MockReply::text(
+        r#"{"verdict":"request_changes","summary":"Needs 42.","blockers":[{"id":"b1","issue":"Wrong value","kind":"bug"}]}"#,
+    ));
+    // Re-review #1 requests changes with a NEW blocker id b2 (not structural, still requests changes).
+    reviewer.script.push(MockReply::text(
+        r#"{"verdict":"request_changes","summary":"Still wrong.","blockers":[{"id":"b2","issue":"Still wrong","kind":"bug"}]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/planner
+  aliases:
+    local/planner:  {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+    local/coder:    {{ base_url: "{}", model: "deepseek-r1:7b" }}
+    local/reviewer: {{ base_url: "{}", model: "llama3.3:8b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    max_revisions: 5
+    escalate: stop
+    roles:
+      planner: [local/planner]
+      coder: [local/coder]
+      reviewer: [local/reviewer]
+      rereviewer: [local/reviewer]
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        planner.base_url,
+        coder.base_url,
+        reviewer.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Fix src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let wf_end = evs.iter().find(|e| e["type"] == "workflow.end").unwrap();
+    assert_eq!(wf_end["status"], "escalated");
+    // Escalated right after 2nd unchanged revise pass without running a 3rd review.
+    let revises: Vec<&Value> = evs
+        .iter()
+        .filter(|e| {
+            e["type"] == "workflow.stage" && e["stage"] == "revise" && e["state"] == "finished"
+        })
+        .collect();
+    assert_eq!(revises.len(), 2);
+    let reviews: Vec<&Value> = evs
+        .iter()
+        .filter(|e| e["type"] == "workflow.review")
+        .collect();
+    assert_eq!(reviews.len(), 2);
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn cancellation_mid_workflow_closes_open_stage_and_emits_workflow_end() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    let model = start_local_model().await;
+    // Planner streams slowly so we can cancel mid-stage!
+    model
+        .script
+        .push(MockReply::slow_text("## Deliverables\n- src/lib.rs", 2500));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Refactor src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run_id = posted["run"].as_str().unwrap().to_string();
+
+    // Wait until workflow.stage plan started is in the trace (a fixed sleep races a slow
+    // daemon start), then cancel while the slow planner is still streaming!
+    let trace_path = root.join("sessions").join(&conv).join("trace.jsonl");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(&trace_path).unwrap_or_default();
+        let started = text.lines().any(|l| {
+            serde_json::from_str::<Value>(l).is_ok_and(|e| {
+                e["type"] == "workflow.stage" && e["stage"] == "plan" && e["state"] == "started"
+            })
+        });
+        if started {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "plan stage never started:\n{text}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let c3 = daemon.client();
+    let rid = run_id.clone();
+    blocking(move || {
+        c3.call("POST", &format!("/v1/runs/{rid}/cancel"), None)
+            .unwrap()
+    })
+    .await;
+
+    let run = wait_for_run_end(daemon.client(), run_id).await;
+    assert_eq!(run["state"], "cancelled");
+
+    // Trace MUST pass replay check (no unclosed stage, no unclosed workflow!).
+    let evs = validate_and_read_trace(&root, &conv);
+    let stages: Vec<&Value> = evs
+        .iter()
+        .filter(|e| e["type"] == "workflow.stage")
+        .collect();
+    assert!(
+        stages
+            .iter()
+            .any(|s| s["stage"] == "plan" && s["state"] == "started"),
+        "{stages:?}"
+    );
+    assert!(
+        stages
+            .iter()
+            .any(|s| s["stage"] == "plan" && s["state"] == "finished" && s["ok"] == false),
+        "{stages:?}"
+    );
+    let wf_end = evs.iter().find(|e| e["type"] == "workflow.end").unwrap();
+    assert_eq!(wf_end["status"], "cancelled");
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn openrouter_usage_cost_surfaces_in_stage_usage_and_total() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, exeat) = start_mock_exeat(tmp.path(), vec!["openrouter", "openai"]).await;
+
+    // 1. Planner (openai)
+    exeat.models.push(MockReply::text(
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // 2. Coder (openrouter) returns usage.cost = 0.00425!
+    exeat.models.push(MockReply::tool_with_cost(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+        0.003,
+    ));
+    exeat
+        .models
+        .push(MockReply::text_with_cost("Done.", 0.00125));
+    // 3. Reviewer (openai)
+    exeat.models.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Great.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: frontier/gpt
+  aliases:
+    frontier/gpt: {{ via: exeat, provider: openai, model: "gpt-5" }}
+    or/deepseek:  {{ via: exeat, provider: openrouter, model: "deepseek/deepseek-v4-pro-0813" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    roles:
+      planner: [frontier/gpt]
+      coder: [or/deepseek]
+      reviewer: [frontier/gpt]
+      rereviewer: [frontier/gpt]
+    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let code_finished = evs
+        .iter()
+        .find(|e| e["type"] == "workflow.stage" && e["stage"] == "code" && e["state"] == "finished")
+        .unwrap();
+    let cost = code_finished["stage_usage"]["cost_usd"].as_f64().unwrap();
+    assert!((cost - 0.00425).abs() < 1e-6, "got cost={cost}");
+    assert_eq!(code_finished["stage_usage"]["billing"], "api");
+    assert_eq!(code_finished["stage_usage"]["estimated"], false);
+
+    let wf_end = evs.iter().find(|e| e["type"] == "workflow.end").unwrap();
+    let total_cost = wf_end["stage_usage_total"]["cost_usd"].as_f64().unwrap();
+    assert!(total_cost >= 0.00425 - 1e-6, "total_cost={total_cost}");
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn workflow_settings_routes_override_reset_and_emit_sse() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    std::fs::create_dir_all(&root).unwrap();
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec!["anthropic", "openai"]).await;
+
+    let local = start_local_model().await;
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/coder
+  aliases:
+    local/coder:     {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+    frontier/claude: {{ via: exeat, provider: anthropic, model: "claude-sonnet-4-5" }}
+    frontier/gpt:    {{ via: exeat, provider: openai, model: "gpt-5" }}
+conversations:
+  auto_title: false
+"#,
+        local.base_url
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+
+    // Subscribe to SSE before PUT so we capture the workflows.coding event.
+    let c_sse = daemon.client();
+    let sse_handle = std::thread::spawn(move || {
+        let events = c_sse.events("").unwrap();
+        for ev in events {
+            let ev = ev.unwrap();
+            if ev["type"] == "workflows.coding" {
+                return ev;
+            }
+        }
+        panic!("SSE ended before workflows.coding event");
+    });
+
+    // Wait briefly so SSE is subscribed.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let c1 = daemon.client();
+    let initial = blocking(move || c1.call("GET", "/v1/workflows/coding", None).unwrap()).await;
+    assert_eq!(initial["enabled"], "auto");
+    assert_eq!(initial["max_revisions"], 2);
+    assert_eq!(initial["roles"]["reviewer"]["source"], "default");
+    assert_eq!(initial["roles"]["reviewer"]["available"], true);
+
+    // PUT override: reviewer -> openai/gpt-5, max_revisions -> 4.
+    let c2 = daemon.client();
+    let updated = blocking(move || {
+        c2.call(
+            "PUT",
+            "/v1/workflows/coding",
+            Some(&json!({
+                "enabled": "always",
+                "max_revisions": 4,
+                "roles": {"reviewer": "openai/gpt-5"}
+            })),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(updated["enabled"], "always");
+    assert_eq!(updated["max_revisions"], 4);
+    assert_eq!(updated["roles"]["reviewer"]["alias"], "openai/gpt-5");
+    assert_eq!(updated["roles"]["reviewer"]["family"], "openai");
+    assert_eq!(updated["roles"]["reviewer"]["source"], "settings");
+    assert_eq!(updated["roles"]["reviewer"]["available"], true);
+
+    let sse_ev = blocking(move || sse_handle.join().unwrap()).await;
+    assert_eq!(sse_ev["type"], "workflows.coding");
+    assert_eq!(sse_ev["enabled"], "always");
+    assert_eq!(sse_ev["roles"]["reviewer"]["alias"], "openai/gpt-5");
+
+    // Reset reviewer & enabled via null.
+    let c3 = daemon.client();
+    let reset = blocking(move || {
+        c3.call(
+            "PUT",
+            "/v1/workflows/coding",
+            Some(&json!({
+                "enabled": null,
+                "max_revisions": null,
+                "roles": {"reviewer": null}
+            })),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(reset["enabled"], "auto");
+    assert_eq!(reset["max_revisions"], 2);
+    assert_eq!(reset["roles"]["reviewer"]["source"], "default");
+
+    // Invalid role alias -> 400.
+    let c4 = daemon.client();
+    let (status, _) = blocking(move || {
+        c4.request(
+            "PUT",
+            "/v1/workflows/coding",
+            Some(&json!({"roles": {"reviewer": "bogus_alias"}})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(status, 400);
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn post_message_workflow_validation_and_standalone_409_guards() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Point EXEAT_SOCKET to a non-existent path (exeat unreachable).
+    std::env::set_var("EXEAT_SOCKET", tmp.path().join("missing-exeat.sock"));
+
+    let local = start_local_model().await;
+    local.script.push(MockReply::text("Plain chat answer."));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+"#,
+        local.base_url
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    // 1. Invalid workflow value -> 400.
+    let c1 = daemon.client();
+    let conv1 = conv.clone();
+    let (status, body) = blocking(move || {
+        c1.request(
+            "POST",
+            &format!("/v1/conversations/{conv1}/messages"),
+            Some(&json!({"content": "Fix src/lib.rs", "workflow": "bogus"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    // 2. Explicit workflow: "code" when exeat unreachable -> 409.
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let (status, body) = blocking(move || {
+        c2.request(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Fix src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(status, 409, "{body}");
+
+    // 3. Auto mode without exeat or git project quietly uses plain run_loop (workflow: null).
+    let c3 = daemon.client();
+    let conv3 = conv.clone();
+    let posted = blocking(move || {
+        c3.call(
+            "POST",
+            &format!("/v1/conversations/{conv3}/messages"),
+            Some(&json!({"content": "Fix src/lib.rs"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success");
+
+    // 4. Start mock exeat, but with NO git project -> explicit "code" still returns 409.
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let c4 = daemon.client();
+    let conv4 = conv.clone();
+    let (status, body) = blocking(move || {
+        c4.request(
+            "POST",
+            &format!("/v1/conversations/{conv4}/messages"),
+            Some(&json!({"content": "Fix src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(status, 409, "{body}");
+
+    // 5. Git project present, but enabled: never -> explicit "code" returns 409.
+    let proj = tmp.path().join("repo");
+    init_git_repo(&proj);
+    let yaml_never = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  projects: ["{}"]
+workflows:
+  coding:
+    enabled: never
+"#,
+        local.base_url,
+        proj.display(),
+    );
+    write_cfg(&root, &yaml_never);
+
+    let c5 = daemon.client();
+    let conv5 = conv.clone();
+    let (status, body) = blocking(move || {
+        c5.request(
+            "POST",
+            &format!("/v1/conversations/{conv5}/messages"),
+            Some(&json!({"content": "Fix src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(status, 409, "{body}");
+
+    // 6. Git project present, cross_family: require with single-family model -> explicit "code" returns 409.
+    let yaml_req = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  projects: ["{}"]
+workflows:
+  coding:
+    enabled: auto
+    cross_family: require
+"#,
+        local.base_url,
+        proj.display(),
+    );
+    write_cfg(&root, &yaml_req);
+
+    let c6 = daemon.client();
+    let conv6 = conv.clone();
+    let (status, body) = blocking(move || {
+        c6.request(
+            "POST",
+            &format!("/v1/conversations/{conv6}/messages"),
+            Some(&json!({"content": "Fix src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(status, 409, "{body}");
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn coder_overflow_switches_coder_and_rechecks_cross_family_reviewer() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    // 3 families: Qwen (primary coder), Meta (fallback coder), DeepSeek (reviewer #1), Mistral (reviewer #2)
+    // Wait: make fallback coder have the SAME family as reviewer #1 so cross_family: require MUST switch reviewer!
+    let coder_qwen = start_local_model().await;
+    let coder_llama = start_local_model().await;
+    let rev_llama = start_local_model().await;
+    let rev_deepseek = start_local_model().await;
+
+    // Planner (rev_deepseek)
+    rev_deepseek.script.push(MockReply::text(
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // Primary coder (Qwen) hits 429 quota overflow!
+    coder_qwen
+        .script
+        .push(MockReply::Status(429, "quota exceeded".into()));
+    // Fallback coder (Llama) succeeds!
+    coder_llama.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+    ));
+    coder_llama
+        .script
+        .push(MockReply::text("Done via fallback."));
+    // Reviewer MUST NOT be rev_llama (same Meta family as coder_llama); MUST switch to rev_deepseek!
+    rev_deepseek.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Verified cross-family.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/rev-ds
+  aliases:
+    local/coder-qwen:  {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+    local/coder-llama: {{ base_url: "{}", model: "llama3.3:8b" }}
+    local/rev-llama:   {{ base_url: "{}", model: "llama3.3:70b" }}
+    local/rev-ds:      {{ base_url: "{}", model: "deepseek-r1:14b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: require
+    roles:
+      planner: [local/rev-ds]
+      coder: [local/coder-qwen, local/coder-llama]
+      reviewer: [local/rev-llama, local/rev-ds]
+      rereviewer: [local/rev-llama, local/rev-ds]
+    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        coder_qwen.base_url,
+        coder_llama.base_url,
+        rev_llama.base_url,
+        rev_deepseek.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    // Overflow stage event emitted with reason: "overflow".
+    assert!(evs.iter().any(|e| {
+        e["type"] == "workflow.stage"
+            && e["stage"] == "code"
+            && e["state"] == "started"
+            && e["alias"] == "local/coder-llama"
+            && e["reason"] == "overflow"
+    }));
+    // Reviewer switched from local/rev-llama to local/rev-ds!
+    let wf_review = evs.iter().find(|e| e["type"] == "workflow.review").unwrap();
+    assert_eq!(wf_review["alias"], "local/rev-ds");
+    assert_eq!(rev_llama.script.requests().len(), 0);
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn git_fails_closed_without_host_fallback() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    // Put a malicious diff.external / fsmonitor marker in .git/config to prove host git never runs.
+    let marker = tmp.path().join("host-git-ran.marker");
+    let hook_script = tmp.path().join("evil-hook.sh");
+    std::fs::write(
+        &hook_script,
+        format!("#!/bin/sh\ntouch {}\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = Command::new("git")
+        .args(["config", "core.fsmonitor", hook_script.to_str().unwrap()])
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+
+    // Mock MCP whose exeat.exec always fails (simulating denial / sandbox error).
+    let bad_mcp = tmp.path().join("bad-exeat-mcp.py");
+    let bad_py = MOCK_EXEAT_MCP_PY.replace(
+        "p = subprocess.run([\"sh\", \"-c\", cmd], cwd=project, capture_output=True)",
+        "respond(req_id, {\"content\": [{\"type\": \"text\", \"text\": \"denied by exeat\"}], \"isError\": True}); continue; p = None",
+    );
+    std::fs::write(&bad_mcp, bad_py).unwrap();
+    std::fs::set_permissions(&bad_mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let model = start_local_model().await;
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+"#,
+        model.base_url,
+        proj.display(),
+        bad_mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Refactor src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(
+        run["state"], "error",
+        "expected fail-closed error, got {run}"
+    );
+    assert!(!marker.exists(), "host git must never run when exeat fails");
+    let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn untracked_symlinks_and_preexisting_files_excluded_from_reviewer() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    // Pre-existing untracked file at base: must NOT be sent to reviewer.
+    std::fs::write(
+        proj.join("preexisting.txt"),
+        "PREEXISTING_UNTRACKED_SECRET\n",
+    )
+    .unwrap();
+    // Host file outside repo targeted by a coder-created symlink: must NOT be leaked.
+    let host_secret = tmp.path().join("host-secret.txt");
+    std::fs::write(&host_secret, "HOST_SYMLINK_SECRET_99999\n").unwrap();
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    // 1. Planner
+    model.script.push(MockReply::text(
+        "## Deliverables\n- `src/added.rs`\n\n## Steps\n- [ ] Add src/added.rs\n",
+    ));
+    // 2. Coder creates a symlink to host_secret AND a real new file src/added.rs
+    model.script.push(MockReply::tool(
+        "exeat__exec",
+        json!({"command": format!("ln -s {} notes.txt", host_secret.display())}),
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/added.rs", "content": "pub fn added() -> i32 { 7 }\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    // 3. Reviewer
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Add src/added.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success");
+
+    // Inspect the reviewer request (last model call): must contain src/added.rs, and MUST NOT
+    // contain either the symlinked host secret or the pre-existing untracked file.
+    let reqs = model.script.requests();
+    let review_req = reqs.last().expect("reviewer request").to_string();
+    assert!(
+        review_req.contains("src/added.rs"),
+        "missing new untracked file: {review_req}"
+    );
+    assert!(
+        !review_req.contains("HOST_SYMLINK_SECRET_99999"),
+        "symlink target leaked into reviewer payload!"
+    );
+    assert!(
+        !review_req.contains("PREEXISTING_UNTRACKED_SECRET"),
+        "pre-existing untracked file leaked into reviewer payload!"
+    );
+    assert!(
+        review_req.contains("skipped untracked entry: symlink ->"),
+        "skipped symlink must be noted for the reviewer: {review_req}"
+    );
+
+    let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn coding_workflow_queues_followup_while_busy_instead_of_409() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    // Run 1: slow planner so run 2 arrives while run 1 is active.
+    model.script.push(MockReply::slow_text(
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Update src/lib.rs\n",
+        600,
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 1 }\n"}),
+    ));
+    model.script.push(MockReply::text("Done 1."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Run 1 ok.","blockers":[]}"#,
+    ));
+
+    // Run 2 (queued coding workflow):
+    model.script.push(MockReply::text(
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Update src/lib.rs again\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 2 }\n"}),
+    ));
+    model.script.push(MockReply::text("Done 2."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Run 2 ok.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    let c1 = daemon.client();
+    let conv1 = conv.clone();
+    let posted1 = blocking(move || {
+        c1.call(
+            "POST",
+            &format!("/v1/conversations/{conv1}/messages"),
+            Some(&json!({"content": "First coding task", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(posted1["queued"], false, "{posted1}");
+    let run1_id = posted1["run"].as_str().unwrap().to_string();
+
+    // Wait until run 1 has started its plan stage before posting follow-up.
+    let trace_path = root.join("sessions").join(&conv).join("trace.jsonl");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(&trace_path).unwrap_or_default();
+        if text.lines().any(|l| {
+            serde_json::from_str::<Value>(l).is_ok_and(|e| {
+                e["type"] == "workflow.stage" && e["stage"] == "plan" && e["state"] == "started"
+            })
+        }) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "run 1 never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Second coding message while run 1 is active MUST queue (200) instead of 409!
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted2 = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Second coding task", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(posted2["queued"], true, "{posted2}");
+    assert_eq!(posted2["position"], 1, "{posted2}");
+    assert_eq!(posted2["workflow"], "coding", "{posted2}");
+    let run2_id = posted2["run"].as_str().unwrap().to_string();
+
+    let r1 = wait_for_run_end(daemon.client(), run1_id.clone()).await;
+    let r2 = wait_for_run_end(daemon.client(), run2_id.clone()).await;
+    assert_eq!(r1["state"], "success", "{r1}");
+    assert_eq!(r2["state"], "success", "{r2}");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let wf_ends: Vec<&Value> = evs.iter().filter(|e| e["type"] == "workflow.end").collect();
+    assert_eq!(
+        wf_ends.len(),
+        2,
+        "expected 2 completed coding workflows: {wf_ends:?}"
+    );
+    assert!(wf_ends.iter().all(|e| e["status"] == "approved"));
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn subscription_agent_planner_receives_full_role_prompt() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, exeat) =
+        start_mock_exeat_with_agents(tmp.path(), vec![], vec!["claude"]).await;
+    *exeat.sub_run_reply.lock().unwrap() =
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Return 42\n\n## Verify\n- `true`\n\n## Required tests\n- `src/lib.rs`\n".to_string();
+
+    let model = start_local_model().await;
+    // Coder (local/m)
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    // Reviewer (local/m)
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    roles:
+      planner: [agent/claude]
+      coder: [local/m]
+      reviewer: [local/m]
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let sub_reqs = exeat.sub_run_requests.lock().unwrap().clone();
+    assert_eq!(
+        sub_reqs.len(),
+        1,
+        "expected 1 subscription planner run: {sub_reqs:?}"
+    );
+    assert_eq!(sub_reqs[0]["agent"], "claude");
+    let prompt = sub_reqs[0]["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains("## Deliverables"),
+        "missing planner prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("## Verify"),
+        "missing ## Verify in planner prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("## Required tests"),
+        "missing ## Required tests in planner prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("Return 42 in src/lib.rs"),
+        "missing user request: {prompt}"
+    );
+
+    let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn quoted_and_non_ascii_filenames_reach_reviewer_and_skips_are_noted() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    // Tracked non-ASCII file, committed at base; the coder edits it.
+    std::fs::write(proj.join("café.rs"), "pub fn cafe() -> i32 { 1 }\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&proj)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["add", "café.rs"]);
+    git(&["commit", "-q", "-m", "add cafe"]);
+
+    let host_secret = tmp.path().join("host-secret.txt");
+    std::fs::write(&host_secret, "HOST_SYMLINK_SECRET_424242\n").unwrap();
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    model.script.push(MockReply::text(
+        "## Deliverables\n- café.rs\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // Tracked non-ASCII edit.
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "café.rs", "content": "pub fn cafe() -> i32 { 2 } // TRACKED_CAFE_EDIT\n"}),
+    ));
+    // Untracked non-ASCII, quote, and backslash names.
+    model.script.push(MockReply::tool(
+        "exeat__exec",
+        json!({"command": "printf 'UNTRACKED_CAFE_NEW\\n' > 'src/café.rs'; printf 'QUOTE_NAME_NEW\\n' > 'we\"ird.rs'; printf 'BACKSLASH_NAME_NEW\\n' > 'back\\\\slash.rs'"}),
+    ));
+    // New symlink and FIFO: must be noted, and the symlink target contents must not leak.
+    model.script.push(MockReply::tool(
+        "exeat__exec",
+        json!({"command": format!("ln -s '{}' link-notes.txt; mkfifo pipe.fifo", host_secret.display())}),
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 3 }
+"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Improve the greeting helper", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let reqs = model.script.requests();
+    let review_req = reqs.last().expect("reviewer request").to_string();
+    for needle in [
+        "TRACKED_CAFE_EDIT",
+        "UNTRACKED_CAFE_NEW",
+        "QUOTE_NAME_NEW",
+        "BACKSLASH_NAME_NEW",
+        "café.rs",
+        "skipped untracked entry: symlink ->",
+        "skipped untracked entry: FIFO",
+    ] {
+        assert!(
+            review_req.contains(needle),
+            "reviewer payload missing {needle:?}: {review_req}"
+        );
+    }
+    assert!(
+        !review_req.contains("HOST_SYMLINK_SECRET_424242"),
+        "symlink target contents leaked into reviewer payload!"
+    );
+    assert!(
+        !review_req.contains("caf\\303\\251"),
+        "quoted filename leaked into reviewer payload: {review_req}"
+    );
+
+    let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn exeat_text_framing_lookalikes_in_file_contents_reach_reviewer_intact() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&proj)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    std::fs::write(proj.join("notes.txt"), "base\n").unwrap();
+    git(&["add", "notes.txt"]);
+    git(&["commit", "-q", "-m", "add notes"]);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    model.script.push(MockReply::text(
+        "## Deliverables\n- notes\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // Tracked edit whose diff contains exeat framing lookalikes.
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "notes.txt", "content": "base\nexit code 0\nTRACKED_FRAME_LOOKALIKE\n[stderr]\nTRACKED_AFTER_STDERR\n"}),
+    ));
+    // Untracked file containing the same lookalikes and no trailing newline, plus a
+    // non-ASCII untracked name.
+    model.script.push(MockReply::tool(
+        "exeat__exec",
+        json!({"command": "printf 'exit code 0\\nUNTRACKED_FRAME_LOOKALIKE\\n[stderr]\\nUNTRACKED_AFTER_STDERR_NO_NEWLINE' > framed.txt; printf 'NONASCII_FRAME_NEW' > 'src/naïve.txt'"}),
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 3 }\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Improve the greeting helper", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let reqs = model.script.requests();
+    let review_req = reqs.last().expect("reviewer request").to_string();
+    for needle in [
+        "TRACKED_FRAME_LOOKALIKE",
+        "TRACKED_AFTER_STDERR",
+        "UNTRACKED_FRAME_LOOKALIKE",
+        "UNTRACKED_AFTER_STDERR_NO_NEWLINE",
+        "NONASCII_FRAME_NEW",
+        "naïve.txt",
+    ] {
+        assert!(
+            review_req.contains(needle),
+            "reviewer payload missing {needle:?}: {review_req}"
+        );
+    }
+    assert!(
+        !review_req.contains("PLX_"),
+        "framing marker leaked into reviewer payload: {review_req}"
+    );
+
+    let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+}
