@@ -976,13 +976,17 @@ fn select_reviewer_with_availability(
     let wf = &cfg.workflows.coding;
     let coder_family = family_for_alias(cfg, coder);
 
-    // Reviewer (respecting cross_family)
+    // Reviewer (respecting cross_family).
+    // Subscription coding agents (agent/*) run with write access to the repo, so they are
+    // never eligible as reviewers or re-reviewers.
+    let is_review_eligible =
+        |c: &str| config::parse_subscription_alias(c).is_none() && avail.is_available(cfg, c);
     let reviewer_pool: Vec<String> = if !wf.roles.reviewer.is_empty() {
         let pool: Vec<String> = wf
             .roles
             .reviewer
             .iter()
-            .filter(|c| avail.is_available(cfg, c))
+            .filter(|c| is_review_eligible(c))
             .cloned()
             .collect();
         if pool.is_empty() {
@@ -991,10 +995,12 @@ fn select_reviewer_with_availability(
         pool
     } else if !frontier.is_empty() {
         frontier.to_vec()
-    } else if avail.is_available(cfg, &cfg.models.default) {
+    } else if is_review_eligible(&cfg.models.default) {
         vec![cfg.models.default.clone()]
-    } else {
+    } else if is_review_eligible(planner) {
         vec![planner.to_string()]
+    } else {
+        return Err(RoleSelectError::NoAvailableCandidate { role: "reviewer" });
     };
 
     let (ordered_reviewers, cross_family_satisfied) = match wf.cross_family {
@@ -1040,7 +1046,7 @@ fn select_reviewer_with_availability(
             .roles
             .rereviewer
             .iter()
-            .filter(|c| avail.is_available(cfg, c))
+            .filter(|c| is_review_eligible(c))
             .cloned()
             .collect();
         if pool.is_empty() {
@@ -2921,5 +2927,60 @@ Fix parser panic.
         assert!(planner_prompt().contains("Deliverables"));
         assert!(reviewer_prompt().contains("urn:planloop:schema:1:review-verdict"));
         assert!(rereviewer_prompt().contains("urn:planloop:schema:1:review-verdict"));
+    }
+
+    #[test]
+    fn select_roles_rejects_subscription_agents_as_reviewer_and_rereviewer() {
+        let cfg: Config = serde_yaml_ng::from_str(
+            r#"
+schema: 1
+models:
+  default: agent/claude
+  aliases:
+    local/m:
+      base_url: http://127.0.0.1:11434/v1
+      model: qwen2.5-coder:7b
+workflows:
+  coding:
+    cross_family: off
+    roles:
+      planner: [agent/claude]
+      coder: [local/m]
+      reviewer: [agent/claude, agent/codex]
+"#,
+        )
+        .unwrap();
+        let agents = vec!["claude".to_string(), "codex".to_string()];
+        let err = select_roles(&cfg, &[], &agents).unwrap_err();
+        assert_eq!(
+            err,
+            RoleSelectError::NoAvailableCandidate { role: "reviewer" }
+        );
+
+        let cfg_rerev: Config = serde_yaml_ng::from_str(
+            r#"
+schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m:
+      base_url: http://127.0.0.1:11434/v1
+      model: qwen2.5-coder:7b
+workflows:
+  coding:
+    cross_family: off
+    roles:
+      planner: [agent/claude]
+      coder: [local/m]
+      reviewer: [local/m]
+      rereviewer: [agent/codex]
+"#,
+        )
+        .unwrap();
+        let err2 = select_roles(&cfg_rerev, &[], &agents).unwrap_err();
+        assert_eq!(
+            err2,
+            RoleSelectError::NoAvailableCandidate { role: "rereviewer" }
+        );
     }
 }

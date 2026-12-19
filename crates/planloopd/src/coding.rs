@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use planloop_contract::redact_secrets;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
@@ -212,6 +211,7 @@ struct WorkflowCtx {
     cancel: CancellationToken,
 
     base: String,
+    initial_untracked: BTreeSet<String>,
     state: WorkflowState,
     open_stage: Option<OpenStage>,
     workflow_started: bool,
@@ -470,46 +470,63 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn build_safe_git_command(args: &[&str]) -> String {
+    let mut parts: Vec<String> = vec![
+        "git".to_string(),
+        "-c".to_string(),
+        shell_quote("core.fsmonitor=false"),
+        "-c".to_string(),
+        shell_quote("core.hooksPath=/dev/null"),
+        "-c".to_string(),
+        shell_quote("diff.external="),
+    ];
+    if args.first() == Some(&"diff") {
+        parts.push(shell_quote("diff"));
+        parts.push(shell_quote("--no-ext-diff"));
+        parts.push(shell_quote("--no-textconv"));
+        for a in &args[1..] {
+            parts.push(shell_quote(a));
+        }
+    } else {
+        for a in args {
+            parts.push(shell_quote(a));
+        }
+    }
+    parts.join(" ")
+}
+
 async fn run_git_cmd(
     toolbox: &mut Toolbox,
-    project_dir: &Path,
     args: &[&str],
     cancel: &CancellationToken,
 ) -> Result<String, String> {
-    if toolbox.has_session("exeat") {
-        let cmd = std::iter::once("git".to_string())
-            .chain(args.iter().map(|a| shell_quote(a)))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let call_res = tokio::select! {
-            _ = cancel.cancelled() => return Err("cancelled".into()),
-            r = tokio::time::timeout(
-                Duration::from_secs(30),
-                toolbox.call_direct("exeat.exec", json!({"command": cmd, "timeout_secs": 30})),
-            ) => r,
-        };
-        if let Ok(Ok(val)) = call_res {
-            let (code, text) = parse_exec_result(&val);
-            if code == 0 {
-                return Ok(text);
-            }
-        }
+    if !toolbox.has_session("exeat") {
+        return Err("exeat tools session is unavailable; refusing to run git on host".into());
     }
-    let fut = Command::new("git")
-        .args(args)
-        .current_dir(project_dir)
-        .output();
-    let output = tokio::select! {
+    let cmd = build_safe_git_command(args);
+    let call_res = tokio::select! {
         _ = cancel.cancelled() => return Err("cancelled".into()),
-        r = tokio::time::timeout(Duration::from_secs(30), fut) => {
-            r.map_err(|_| "git command timed out".to_string())?
-                .map_err(|e| format!("git failed: {e}"))?
-        }
+        r = tokio::time::timeout(
+            Duration::from_secs(30),
+            toolbox.call_direct("exeat.exec", json!({"command": cmd, "timeout_secs": 30})),
+        ) => r,
     };
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let val = call_res
+        .map_err(|_| "exeat git command timed out".to_string())?
+        .map_err(|e| format!("exeat git command failed: {e}"))?;
+    let (code, text) = parse_exec_result(&val);
+    if code == 0 {
+        Ok(text)
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        Err(format!("git exited with status {code}: {}", text.trim()))
+    }
+}
+
+fn map_git_err(e: String, cancel: &CancellationToken) -> ModelError {
+    if cancel.is_cancelled() || e == "cancelled" {
+        ModelError::Cancelled
+    } else {
+        ModelError::Stream(format!("failed to collect git state via exeat: {e}"))
     }
 }
 
@@ -522,16 +539,22 @@ fn count_diff_changed_lines(diff: &str) -> usize {
         .count()
 }
 
-fn synthetic_untracked_diff(rel_path: &str, project_dir: &Path) -> String {
-    let full = project_dir.join(rel_path);
-    let Ok(bytes) = std::fs::read(&full) else {
-        return format!("--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +0,0 @@\n");
-    };
+fn is_safe_repo_rel_path(rel_path: &str) -> bool {
+    if rel_path.is_empty() || rel_path.starts_with('/') || rel_path.contains('\0') {
+        return false;
+    }
+    Path::new(rel_path)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn format_untracked_diff(rel_path: &str, bytes: &[u8], truncated: bool) -> String {
     let slice = if bytes.len() > UNTRACKED_FILE_MAX_BYTES {
         &bytes[..UNTRACKED_FILE_MAX_BYTES]
     } else {
-        &bytes
+        bytes
     };
+    let was_truncated = truncated || bytes.len() > UNTRACKED_FILE_MAX_BYTES;
     let text = String::from_utf8_lossy(slice);
     let lines: Vec<&str> = text.lines().collect();
     let mut out = format!(
@@ -543,29 +566,77 @@ fn synthetic_untracked_diff(rel_path: &str, project_dir: &Path) -> String {
         out.push_str(l);
         out.push('\n');
     }
-    if bytes.len() > UNTRACKED_FILE_MAX_BYTES {
+    if was_truncated {
         out.push_str("[truncated]\n");
     }
     out
 }
 
+/// Read an untracked regular file inside the exeat sandbox without following symlinks or
+/// opening non-regular files (FIFOs, devices, sockets), capped at UNTRACKED_FILE_MAX_BYTES.
+/// Returns Ok(None) when the path is unsafe, a symlink, or not a regular file.
+async fn read_untracked_via_exeat(
+    toolbox: &mut Toolbox,
+    rel_path: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<(Vec<u8>, bool)>, String> {
+    if !is_safe_repo_rel_path(rel_path) {
+        return Ok(None);
+    }
+    if !toolbox.has_session("exeat") {
+        return Err(
+            "exeat tools session is unavailable; refusing to read untracked files on host".into(),
+        );
+    }
+    let read_limit = UNTRACKED_FILE_MAX_BYTES + 1;
+    let quoted = shell_quote(rel_path);
+    // Reject any symlink along the path or any non-regular file (FIFO, device, socket, dir)
+    // before opening, and cap bytes read to UNTRACKED_FILE_MAX_BYTES + 1.
+    let cmd = format!(
+        "p={quoted}; cur=''; set -f; IFS=/; for seg in $p; do if [ -z \"$cur\" ]; then cur=\"$seg\"; else cur=\"$cur/$seg\"; fi; if [ -L \"$cur\" ]; then exit 3; fi; done; set +f; if [ ! -f \"$p\" ]; then exit 3; fi; head -c {read_limit} \"./$p\""
+    );
+    let call_res = tokio::select! {
+        _ = cancel.cancelled() => return Err("cancelled".into()),
+        r = tokio::time::timeout(
+            Duration::from_secs(15),
+            toolbox.call_direct("exeat.exec", json!({"command": cmd, "timeout_secs": 15})),
+        ) => r,
+    };
+    let val = call_res
+        .map_err(|_| format!("exeat read timed out for untracked file {rel_path}"))?
+        .map_err(|e| format!("exeat read failed for untracked file {rel_path}: {e}"))?;
+    let (code, text) = parse_exec_result(&val);
+    if code == 3 {
+        // Symlink or non-regular file (FIFO, device, socket, dir): skip cleanly.
+        return Ok(None);
+    }
+    if code != 0 {
+        return Err(format!(
+            "failed to read untracked file {rel_path} via exeat (exit {code}): {}",
+            text.trim()
+        ));
+    }
+    let mut bytes = text.into_bytes();
+    let truncated = bytes.len() > UNTRACKED_FILE_MAX_BYTES;
+    if truncated {
+        bytes.truncate(UNTRACKED_FILE_MAX_BYTES);
+    }
+    Ok(Some((bytes, truncated)))
+}
+
 async fn collect_diff_snapshot(
     toolbox: &mut Toolbox,
-    project_dir: &Path,
     base: &str,
+    initial_untracked: &BTreeSet<String>,
     cancel: &CancellationToken,
-) -> DiffSnapshot {
-    let tracked_raw = run_git_cmd(toolbox, project_dir, &["diff", "--name-only", base], cancel)
-        .await
-        .unwrap_or_default();
+) -> Result<DiffSnapshot, String> {
+    let tracked_raw = run_git_cmd(toolbox, &["diff", "--name-only", base], cancel).await?;
     let untracked_raw = run_git_cmd(
         toolbox,
-        project_dir,
         &["ls-files", "--others", "--exclude-standard"],
         cancel,
     )
-    .await
-    .unwrap_or_default();
+    .await?;
 
     let mut tracked_files: Vec<String> = tracked_raw
         .lines()
@@ -579,32 +650,20 @@ async fn collect_diff_snapshot(
     let mut untracked_files: Vec<String> = untracked_raw
         .lines()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !initial_untracked.contains(*s))
         .map(str::to_string)
         .collect();
     untracked_files.sort();
     untracked_files.dedup();
 
-    let mut diff_stat = run_git_cmd(toolbox, project_dir, &["diff", "--stat", base], cancel)
-        .await
-        .unwrap_or_default();
-    if !untracked_files.is_empty() {
-        if !diff_stat.is_empty() && !diff_stat.ends_with('\n') {
-            diff_stat.push('\n');
-        }
-        for u in &untracked_files {
-            diff_stat.push_str(&format!(" {u} (untracked)\n"));
-        }
-    }
+    let mut diff_stat = run_git_cmd(toolbox, &["diff", "--stat", base], cancel).await?;
 
     let mut file_diffs = Vec::new();
     let mut changed_lines = 0usize;
     let mut hasher = Sha256::new();
 
     for path in &tracked_files {
-        let diff = run_git_cmd(toolbox, project_dir, &["diff", base, "--", path], cancel)
-            .await
-            .unwrap_or_default();
+        let diff = run_git_cmd(toolbox, &["diff", base, "--", path], cancel).await?;
         changed_lines += count_diff_changed_lines(&diff);
         hasher.update(b"T:");
         hasher.update(path.as_bytes());
@@ -614,8 +673,13 @@ async fn collect_diff_snapshot(
         file_diffs.push((path.clone(), diff));
     }
 
+    let mut included_untracked = Vec::new();
     for path in &untracked_files {
-        let diff = synthetic_untracked_diff(path, project_dir);
+        let Some((bytes, truncated)) = read_untracked_via_exeat(toolbox, path, cancel).await?
+        else {
+            continue;
+        };
+        let diff = format_untracked_diff(path, &bytes, truncated);
         changed_lines += count_diff_changed_lines(&diff);
         hasher.update(b"U:");
         hasher.update(path.as_bytes());
@@ -623,23 +687,65 @@ async fn collect_diff_snapshot(
         hasher.update(diff.as_bytes());
         hasher.update(b"\0");
         file_diffs.push((path.clone(), diff));
+        included_untracked.push(path.clone());
+    }
+
+    if !included_untracked.is_empty() {
+        if !diff_stat.is_empty() && !diff_stat.ends_with('\n') {
+            diff_stat.push('\n');
+        }
+        for u in &included_untracked {
+            diff_stat.push_str(&format!(" {u} (untracked)\n"));
+        }
     }
 
     let mut diff_files = tracked_files;
-    diff_files.extend(untracked_files);
+    diff_files.extend(included_untracked);
     diff_files.sort();
     diff_files.dedup();
 
     let digest = hasher.finalize();
     let sha256 = digest.iter().map(|b| format!("{b:02x}")).collect();
 
-    DiffSnapshot {
+    Ok(DiffSnapshot {
         diff_stat,
         file_diffs,
         diff_files,
         changed_lines,
         sha256,
+    })
+}
+
+/// Fold a role's system prompt into the user message for subscription coding agents,
+/// whose prompt formatter only forwards user/assistant turns.
+pub(crate) fn subscription_stage_messages(system_prompt: &str, msgs: &[Value]) -> Vec<Value> {
+    let sys = system_prompt.trim();
+    let mut out = Vec::new();
+    let mut injected = false;
+    for m in msgs {
+        let Some(role) = m["role"].as_str() else {
+            continue;
+        };
+        if role == "system" {
+            continue;
+        }
+        if !injected && role == "user" && !sys.is_empty() {
+            let content = m["content"].as_str().unwrap_or("");
+            let combined = if content.trim().is_empty() {
+                sys.to_string()
+            } else {
+                format!("{sys}\n\n{content}")
+            };
+            out.push(json!({"role": "user", "content": combined}));
+            injected = true;
+        } else {
+            out.push(m.clone());
+        }
     }
+    if !injected && !sys.is_empty() {
+        out.insert(0, json!({"role": "user", "content": sys}));
+    }
+    out
 }
 
 fn format_verify_summary(results: &[VerifyCmdResult], missing_tests: &[String]) -> String {
@@ -991,6 +1097,7 @@ impl Engine {
             voice: params.voice,
             cancel: params.cancel,
             base: String::new(),
+            initial_untracked: BTreeSet::new(),
             state,
             open_stage: None,
             workflow_started: false,
@@ -1172,8 +1279,6 @@ impl Engine {
             r.limit = ctx.limit_hit.clone();
             r.clone()
         };
-        // Hand `active` to the next queued message (#55) instead of just releasing it.
-        self.drain_next(&ctx.conv);
         {
             let mut idx = lock(&self.index);
             if let Err(e) =
@@ -1199,6 +1304,8 @@ impl Engine {
                 }
             }
         }
+        // Hand `active` to the next queued message (#55) after the terminal event has gone out.
+        self.drain_next(&ctx.conv);
     }
 
     async fn run_coding_body(
@@ -1210,19 +1317,31 @@ impl Engine {
             return Ok(WorkflowStatus::Cancelled);
         }
 
-        // Record base commit via exeat.exec (falling back to host git).
-        let base = run_git_cmd(
+        // Record base commit and pre-existing untracked files inside exeat (fail closed).
+        let base = run_git_cmd(toolbox, &["rev-parse", "HEAD"], &ctx.cancel)
+            .await
+            .map_err(|e| map_git_err(e, &ctx.cancel))?
+            .trim()
+            .to_string();
+        if base.is_empty() {
+            return Err(ModelError::Stream(
+                "failed to read base git commit via exeat: empty rev-parse output".into(),
+            ));
+        }
+        ctx.base = base.clone();
+        let initial_untracked_raw = run_git_cmd(
             toolbox,
-            &ctx.project_dir,
-            &["rev-parse", "HEAD"],
+            &["ls-files", "--others", "--exclude-standard"],
             &ctx.cancel,
         )
         .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "HEAD".to_string());
-        ctx.base = base.clone();
+        .map_err(|e| map_git_err(e, &ctx.cancel))?;
+        ctx.initial_untracked = initial_untracked_raw
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
 
         let base_verify_commands = if !ctx.cfg.workflows.coding.verify.commands.is_empty() {
             ctx.cfg.workflows.coding.verify.commands.clone()
@@ -1365,13 +1484,20 @@ impl Engine {
         ];
 
         let (plan_text, stage_usage) = if let Some(agent) = chain[0].subscription_agent.clone() {
+            let sub_role_prompt = format!(
+                "{}
+
+Do not modify any files in the repository during planning; output only the markdown plan.",
+                workflow::planner_prompt()
+            );
+            let sub_msgs = subscription_stage_messages(&sub_role_prompt, &msgs);
             let (reply, _) = self
                 .run_subscription_agent_turn(
                     &ctx.conv,
                     &ctx.run,
                     &agent,
                     &planner_alias,
-                    &msgs[1..],
+                    &sub_msgs,
                     Some(&ctx.cfg),
                     &ctx.cancel,
                 )
@@ -1462,7 +1588,9 @@ impl Engine {
 
         let before_hash = if is_revise {
             let snap =
-                collect_diff_snapshot(toolbox, &ctx.project_dir, &ctx.base, &ctx.cancel).await;
+                collect_diff_snapshot(toolbox, &ctx.base, &ctx.initial_untracked, &ctx.cancel)
+                    .await
+                    .map_err(|e| map_git_err(e, &ctx.cancel))?;
             Some(snap.sha256)
         } else {
             None
@@ -1583,7 +1711,9 @@ impl Engine {
         };
 
         let after_snap =
-            collect_diff_snapshot(toolbox, &ctx.project_dir, &ctx.base, &ctx.cancel).await;
+            collect_diff_snapshot(toolbox, &ctx.base, &ctx.initial_untracked, &ctx.cancel)
+                .await
+                .map_err(|e| map_git_err(e, &ctx.cancel))?;
         ctx.last_diff_hash = after_snap.sha256.clone();
 
         if let Some(before) = before_hash {
@@ -1801,7 +1931,9 @@ impl Engine {
         }
 
         // Check missing_tests: planned ## Required tests paths absent from diff + untracked files.
-        let snap = collect_diff_snapshot(toolbox, &ctx.project_dir, &ctx.base, &ctx.cancel).await;
+        let snap = collect_diff_snapshot(toolbox, &ctx.base, &ctx.initial_untracked, &ctx.cancel)
+            .await
+            .map_err(|e| map_git_err(e, &ctx.cancel))?;
         let touched: BTreeSet<String> = snap
             .diff_files
             .iter()
@@ -1906,7 +2038,9 @@ impl Engine {
         }
 
         // Collect fresh diff snapshot (NO coder prose!).
-        let snap = collect_diff_snapshot(toolbox, &ctx.project_dir, &ctx.base, &ctx.cancel).await;
+        let snap = collect_diff_snapshot(toolbox, &ctx.base, &ctx.initial_untracked, &ctx.cancel)
+            .await
+            .map_err(|e| map_git_err(e, &ctx.cancel))?;
         let redacted_plan = redact_secrets(&ctx.plan_body);
         let redacted_verify = redact_secrets(&ctx.last_verify_summary);
         let redacted_stat = redact_secrets(&snap.diff_stat);
@@ -1965,6 +2099,13 @@ impl Engine {
                 last_err = format!("reviewer alias `{cand_alias}` is unavailable");
                 continue;
             };
+            if chain[0].subscription_agent.is_some() {
+                ctx.finish_stage(self, false, None);
+                last_err = format!(
+                    "reviewer alias `{cand_alias}` is a subscription coding agent with write access and cannot run as reviewer"
+                );
+                continue;
+            }
 
             let mut msgs = vec![
                 json!({"role": "system", "content": system_prompt}),
@@ -1977,35 +2118,22 @@ impl Engine {
                 if ctx.cancel.is_cancelled() {
                     return Err(ModelError::Cancelled);
                 }
-                let call_res = if let Some(agent) = chain[0].subscription_agent.clone() {
-                    self.run_subscription_agent_turn(
-                        &ctx.conv,
-                        &ctx.run,
-                        &agent,
-                        cand_alias,
-                        &msgs[1..],
-                        Some(&ctx.cfg),
-                        &ctx.cancel,
-                    )
+                let call_res = self
+                    .call_model(&ctx.conv, &ctx.run, &chain, &msgs, &[], &ctx.cancel, false)
                     .await
-                    .map(|(text, _)| (text, None))
-                } else {
-                    self.call_model(&ctx.conv, &ctx.run, &chain, &msgs, &[], &ctx.cancel, false)
-                        .await
-                        .map(|(out, target)| {
-                            ctx.totals.input_tokens += out.input_tokens;
-                            ctx.totals.output_tokens += out.output_tokens;
-                            let call = StageCallUsage {
-                                model: target.model,
-                                egress: target.egress,
-                                input_tokens: out.input_tokens,
-                                output_tokens: out.output_tokens,
-                                cost_usd: out.cost_usd,
-                                estimated: out.estimated,
-                            };
-                            (out.content, Some(call))
-                        })
-                };
+                    .map(|(out, target)| {
+                        ctx.totals.input_tokens += out.input_tokens;
+                        ctx.totals.output_tokens += out.output_tokens;
+                        let call = StageCallUsage {
+                            model: target.model,
+                            egress: target.egress,
+                            input_tokens: out.input_tokens,
+                            output_tokens: out.output_tokens,
+                            cost_usd: out.cost_usd,
+                            estimated: out.estimated,
+                        };
+                        (out.content, Some(call))
+                    });
 
                 let (reply_text, maybe_call) = match call_res {
                     Ok(pair) => pair,
@@ -2380,4 +2508,51 @@ pub(crate) fn conversation_has_workflow(paths: &crate::paths::Paths, conv: &str)
     read_trace(paths, conv)
         .iter()
         .any(|e| e["type"] == "workflow.start")
+}
+
+#[cfg(test)]
+mod coding_security_tests {
+    use super::*;
+
+    #[test]
+    fn safe_git_command_disables_hooks_fsmonitor_and_ext_diff() {
+        let diff_cmd = build_safe_git_command(&["diff", "HEAD", "--", "src/lib.rs"]);
+        assert!(diff_cmd.contains("core.fsmonitor=false"), "{diff_cmd}");
+        assert!(diff_cmd.contains("core.hooksPath=/dev/null"), "{diff_cmd}");
+        assert!(diff_cmd.contains("diff.external="), "{diff_cmd}");
+        assert!(diff_cmd.contains("--no-ext-diff"), "{diff_cmd}");
+        assert!(diff_cmd.contains("--no-textconv"), "{diff_cmd}");
+
+        let rev_cmd = build_safe_git_command(&["rev-parse", "HEAD"]);
+        assert!(rev_cmd.contains("core.fsmonitor=false"), "{rev_cmd}");
+        assert!(rev_cmd.contains("core.hooksPath=/dev/null"), "{rev_cmd}");
+        assert!(!rev_cmd.contains("--no-ext-diff"), "{rev_cmd}");
+    }
+
+    #[test]
+    fn untracked_rel_path_rejects_traversal_and_absolute() {
+        assert!(is_safe_repo_rel_path("src/lib.rs"));
+        assert!(is_safe_repo_rel_path("notes.txt"));
+        assert!(!is_safe_repo_rel_path(""));
+        assert!(!is_safe_repo_rel_path("/etc/passwd"));
+        assert!(!is_safe_repo_rel_path("../secret.txt"));
+        assert!(!is_safe_repo_rel_path("a/../b.txt"));
+        assert!(!is_safe_repo_rel_path("bad name"));
+    }
+
+    #[test]
+    fn subscription_stage_messages_injects_role_prompt_into_user_turn() {
+        let msgs = vec![
+            json!({"role": "system", "content": workflow::planner_prompt()}),
+            json!({"role": "user", "content": "Add a helper in src/lib.rs"}),
+        ];
+        let out = subscription_stage_messages(workflow::planner_prompt(), &msgs);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["role"], "user");
+        let content = out[0]["content"].as_str().unwrap();
+        assert!(content.contains("## Deliverables"), "{content}");
+        assert!(content.contains("## Verify"), "{content}");
+        assert!(content.contains("## Required tests"), "{content}");
+        assert!(content.contains("Add a helper in src/lib.rs"), "{content}");
+    }
 }

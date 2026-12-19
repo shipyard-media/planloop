@@ -258,12 +258,28 @@ pub struct RunInfo {
     pub(crate) voice: Voice,
 }
 
+struct QueuedCoding {
+    cfg: config::Config,
+    roles: crate::workflow::SelectedRoles,
+    bare_egress: Vec<String>,
+    avail_egress: Vec<String>,
+    avail_agents: Vec<String>,
+    proj_dir: std::path::PathBuf,
+}
+
+enum QueuedKind {
+    Chat {
+        chain: Vec<Resolved>,
+        toolsets: Option<Vec<String>>,
+    },
+    Coding(Box<QueuedCoding>),
+}
+
 /// A validated user message waiting for a conversation's active run to finish.
 struct QueuedMessage {
     run: String,
     content: String,
-    chain: Vec<Resolved>,
-    toolsets: Option<Vec<String>>,
+    kind: QueuedKind,
     atts: Vec<attachments::Meta>,
     voice: Voice,
     scheduled: Option<String>,
@@ -2355,36 +2371,173 @@ impl Engine {
         {
             let atts = attachments::take(&self.paths, conv, &attachments)
                 .map_err(|(status, e)| ApiError::new(status, e))?;
-            let run = new_id("run_");
-            {
-                let mut active = lock(&self.active);
-                if let Some(other) = active.get(conv) {
-                    return Err(ApiError::new(
-                        409,
-                        format!("conversation {conv} already has a running run {other}"),
-                    ));
-                }
-                active.insert(conv.to_string(), run.clone());
+            if lock(&self.active).get(conv).is_some_and(|r| r == DELETING) {
+                return Err(ApiError::new(
+                    409,
+                    format!("conversation {conv} is being deleted"),
+                ));
             }
             let atts = attachments::send(&self.paths, conv, atts, Some(proj_dir.as_path()));
-            let started = self.start_coding_run(
-                conv,
-                &run,
-                content,
-                cfg,
-                roles,
-                bare_egress,
-                avail_egress,
-                avail_agents,
-                proj_dir,
-                &atts,
-                voice,
-                scheduled,
-            );
-            if started.is_err() {
-                self.drain_next(conv);
+            let run = new_id("run_");
+            let resolved_alias = roles.planner.clone();
+            let trace_rel = self.paths.rel(&self.paths.trace(conv));
+            let cancel = self.shutdown.child_token();
+            let ts = now_ts();
+            let redacted = redact_secrets(content);
+            let existing_plan = read_trace(&self.paths, conv)
+                .iter()
+                .rev()
+                .find(|e| e["type"] == "run.start")
+                .and_then(|e| e["plan"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            let mut roles_map = std::collections::BTreeMap::new();
+            roles_map.insert("planner".into(), roles.planner.clone());
+            roles_map.insert("coder".into(), roles.coder.clone());
+            roles_map.insert("reviewer".into(), roles.reviewer.clone());
+            roles_map.insert("rereviewer".into(), roles.rereviewer.clone());
+            let max_revisions = cfg.workflows.coding.max_revisions();
+
+            enum CodingPostAction {
+                Start {
+                    coding: Box<QueuedCoding>,
+                    atts: Vec<attachments::Meta>,
+                    content: String,
+                    cancel: CancellationToken,
+                },
+                Queued {
+                    info: Box<RunInfo>,
+                    pos: usize,
+                },
             }
-            return started;
+
+            let action = {
+                let mut active = lock(&self.active);
+                if self.shutdown.is_cancelled() {
+                    return Err(ApiError::new(503, "planloopd is shutting down"));
+                }
+                match active.get(conv) {
+                    Some(other) if other == DELETING => {
+                        return Err(ApiError::new(
+                            409,
+                            format!("conversation {conv} is being deleted"),
+                        ));
+                    }
+                    Some(_) => {
+                        let mut queued = lock(&self.queued);
+                        let mut runs = lock(&self.runs);
+                        let q = queued.entry(conv.to_string()).or_default();
+                        q.push_back(QueuedMessage {
+                            run: run.clone(),
+                            content: redacted,
+                            kind: QueuedKind::Coding(Box::new(QueuedCoding {
+                                cfg,
+                                roles,
+                                bare_egress,
+                                avail_egress,
+                                avail_agents,
+                                proj_dir,
+                            })),
+                            atts,
+                            voice,
+                            scheduled: scheduled.map(str::to_string),
+                            cancel: cancel.clone(),
+                            ts: ts.clone(),
+                        });
+                        let pos = q.iter().filter(|m| !m.cancel.is_cancelled()).count();
+                        let info = RunInfo {
+                            id: run.clone(),
+                            conv: conv.to_string(),
+                            state: "queued".into(),
+                            alias: resolved_alias.clone(),
+                            plan: existing_plan,
+                            trace: trace_rel.clone(),
+                            started: ts,
+                            ended: None,
+                            error: None,
+                            limit: None,
+                            workflow: Some(WorkflowRunInfo {
+                                kind: "coding".into(),
+                                stage: "plan".into(),
+                                attempt: 1,
+                                max_revisions,
+                                roles: roles_map,
+                            }),
+                            cancel,
+                            voice,
+                        };
+                        runs.insert(run.clone(), info.clone());
+                        CodingPostAction::Queued {
+                            info: Box::new(info),
+                            pos,
+                        }
+                    }
+                    None => {
+                        active.insert(conv.to_string(), run.clone());
+                        CodingPostAction::Start {
+                            coding: Box::new(QueuedCoding {
+                                cfg,
+                                roles,
+                                bare_egress,
+                                avail_egress,
+                                avail_agents,
+                                proj_dir,
+                            }),
+                            atts,
+                            content: redacted,
+                            cancel,
+                        }
+                    }
+                }
+            };
+
+            return match action {
+                CodingPostAction::Queued { info, pos } => {
+                    self.emit(conv, &run, json!({"type": "run", "run": info}));
+                    Ok(json!({
+                        "run": run,
+                        "conv": conv,
+                        "alias": resolved_alias,
+                        "trace": trace_rel,
+                        "workflow": "coding",
+                        "queued": true,
+                        "position": pos,
+                    }))
+                }
+                CodingPostAction::Start {
+                    coding,
+                    atts,
+                    content,
+                    cancel,
+                } => {
+                    let QueuedCoding {
+                        cfg,
+                        roles,
+                        bare_egress,
+                        avail_egress,
+                        avail_agents,
+                        proj_dir,
+                    } = *coding;
+                    let started = self.start_coding_run(
+                        conv,
+                        &run,
+                        &content,
+                        cfg,
+                        roles,
+                        bare_egress,
+                        avail_egress,
+                        avail_agents,
+                        proj_dir,
+                        &atts,
+                        voice,
+                        scheduled,
+                        cancel,
+                    );
+                    if started.is_err() {
+                        self.drain_next(conv);
+                    }
+                    started
+                }
+            };
         }
 
         let egress = self.egress_providers(&cfg).await;
@@ -2461,8 +2614,7 @@ impl Engine {
                     q.push_back(QueuedMessage {
                         run: run.clone(),
                         content: redacted,
-                        chain,
-                        toolsets,
+                        kind: QueuedKind::Chat { chain, toolsets },
                         atts,
                         voice,
                         scheduled: scheduled.map(str::to_string),
@@ -2549,6 +2701,7 @@ impl Engine {
         atts: &[attachments::Meta],
         voice: Voice,
         scheduled: Option<&str>,
+        cancel: CancellationToken,
     ) -> Result<Value, ApiError> {
         let typed = redact_secrets(content);
         let step_content = if typed.trim().is_empty() {
@@ -2637,10 +2790,9 @@ impl Engine {
                 max_revisions: cfg.workflows.coding.max_revisions(),
                 roles: roles_map,
             }),
-            cancel: self.shutdown.child_token(),
+            cancel: cancel.clone(),
             voice,
         };
-        let cancel = info.cancel.clone();
         lock(&self.runs).insert(run.to_string(), info.clone());
         self.emit(conv, run, json!({"type": "run", "run": info}));
 
@@ -2676,6 +2828,7 @@ impl Engine {
             "alias": alias,
             "trace": info.trace,
             "workflow": "coding",
+            "queued": false,
         }))
     }
 
@@ -2876,17 +3029,45 @@ impl Engine {
                 }
                 continue;
             }
-            match self.start_run(
-                conv,
-                &msg.run,
-                &msg.content,
-                msg.chain,
-                msg.toolsets,
-                &msg.atts,
-                msg.voice,
-                msg.scheduled.as_deref(),
-                msg.cancel,
-            ) {
+            let started = match msg.kind {
+                QueuedKind::Chat { chain, toolsets } => self.start_run(
+                    conv,
+                    &msg.run,
+                    &msg.content,
+                    chain,
+                    toolsets,
+                    &msg.atts,
+                    msg.voice,
+                    msg.scheduled.as_deref(),
+                    msg.cancel,
+                ),
+                QueuedKind::Coding(coding) => {
+                    let QueuedCoding {
+                        cfg,
+                        roles,
+                        bare_egress,
+                        avail_egress,
+                        avail_agents,
+                        proj_dir,
+                    } = *coding;
+                    self.start_coding_run(
+                        conv,
+                        &msg.run,
+                        &msg.content,
+                        cfg,
+                        roles,
+                        bare_egress,
+                        avail_egress,
+                        avail_agents,
+                        proj_dir,
+                        &msg.atts,
+                        msg.voice,
+                        msg.scheduled.as_deref(),
+                        msg.cancel,
+                    )
+                }
+            };
+            match started {
                 Ok(_) => return,
                 Err(e) => {
                     let info = {

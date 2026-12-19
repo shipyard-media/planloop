@@ -229,10 +229,24 @@ async fn start_local_model() -> LocalModelServer {
 // ---------- mock exeat Unix socket daemon ----------
 
 #[derive(Clone)]
+struct MockSubSession {
+    id: String,
+    status: String,
+    agent: String,
+    exit_code: Option<i32>,
+    log: String,
+}
+
+#[derive(Clone)]
 struct MockExeat {
     providers: Vec<String>,
+    agents: Vec<String>,
     models: ScriptedModel,
     egress_requests: Arc<Mutex<Vec<(String, String, Value)>>>,
+    sub_run_requests: Arc<Mutex<Vec<Value>>>,
+    sub_run_reply: Arc<Mutex<String>>,
+    sessions: Arc<Mutex<Vec<MockSubSession>>>,
+    events: tokio::sync::broadcast::Sender<Value>,
 }
 
 async fn exeat_health(State(st): State<MockExeat>) -> Response {
@@ -245,12 +259,106 @@ async fn exeat_health(State(st): State<MockExeat>) -> Response {
     .into_response()
 }
 
-async fn exeat_setup() -> Response {
-    axum::Json(json!({"ready": true, "agents": []})).into_response()
+async fn exeat_setup(State(st): State<MockExeat>) -> Response {
+    let agents: Vec<Value> = st
+        .agents
+        .iter()
+        .map(|a| json!({"name": a, "available": true, "auth": "subscription"}))
+        .collect();
+    axum::Json(json!({"ready": true, "agents": agents})).into_response()
 }
 
 async fn exeat_addons() -> Response {
     axum::Json(json!({"agents": [], "addons": []})).into_response()
+}
+
+async fn exeat_events(State(st): State<MockExeat>) -> Response {
+    let rx = st.events.subscribe();
+    let s = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let line = format!(
+                        "data: {}
+
+",
+                        ev
+                    );
+                    return Some((Ok::<Bytes, std::io::Error>(Bytes::from(line)), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(s))
+        .unwrap()
+}
+
+async fn exeat_start_run(
+    State(st): State<MockExeat>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    st.sub_run_requests.lock().unwrap().push(body.clone());
+    let agent = body["agent"].as_str().unwrap_or("claude").to_string();
+    let n = st.sub_run_requests.lock().unwrap().len();
+    let sbx = format!("sbx_wf{n:04}");
+    let reply = st.sub_run_reply.lock().unwrap().clone();
+    st.sessions.lock().unwrap().push(MockSubSession {
+        id: sbx.clone(),
+        status: "running".into(),
+        agent,
+        exit_code: None,
+        log: String::new(),
+    });
+    let st2 = st.clone();
+    let sbx2 = sbx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = st2
+            .events
+            .send(json!({"type": "output", "sandbox": sbx2, "delta": reply}));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut list = st2.sessions.lock().unwrap();
+        if let Some(s) = list.iter_mut().find(|s| s.id == sbx2) {
+            s.exit_code = Some(0);
+            s.status = "exited".into();
+        }
+    });
+    axum::Json(json!({"id": sbx, "status": "running"})).into_response()
+}
+
+async fn exeat_sessions(State(st): State<MockExeat>) -> Response {
+    let rows: Vec<Value> = st
+        .sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "status": s.status,
+                "agent": s.agent,
+                "exit_code": s.exit_code,
+                "last_line": s.log,
+            })
+        })
+        .collect();
+    axum::Json(json!({"sessions": rows})).into_response()
+}
+
+async fn exeat_session_log(State(st): State<MockExeat>, AxPath(id): AxPath<String>) -> Response {
+    let text = st
+        .sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| s.log.clone())
+        .unwrap_or_default();
+    (StatusCode::OK, text).into_response()
 }
 
 async fn exeat_egress_models(
@@ -291,17 +399,35 @@ impl Drop for MockExeatGuard {
 }
 
 async fn start_mock_exeat(dir: &Path, providers: Vec<&str>) -> (MockExeatGuard, MockExeat) {
+    start_mock_exeat_with_agents(dir, providers, vec![]).await
+}
+
+async fn start_mock_exeat_with_agents(
+    dir: &Path,
+    providers: Vec<&str>,
+    agents: Vec<&str>,
+) -> (MockExeatGuard, MockExeat) {
     let sock = dir.join("mock-exeat.sock");
     let _ = std::fs::remove_file(&sock);
+    let (events, _) = tokio::sync::broadcast::channel(64);
     let state = MockExeat {
         providers: providers.into_iter().map(str::to_string).collect(),
+        agents: agents.into_iter().map(str::to_string).collect(),
         models: ScriptedModel::default(),
         egress_requests: Default::default(),
+        sub_run_requests: Default::default(),
+        sub_run_reply: Arc::new(Mutex::new(String::new())),
+        sessions: Default::default(),
+        events,
     };
     let app = Router::new()
         .route("/v1/health", get(exeat_health))
         .route("/v1/setup", get(exeat_setup))
         .route("/v1/addons", get(exeat_addons))
+        .route("/v1/events", get(exeat_events))
+        .route("/v1/runs", post(exeat_start_run))
+        .route("/v1/sessions", get(exeat_sessions))
+        .route("/v1/sessions/{id}/log", get(exeat_session_log))
         .route("/v1/egress/{provider}/v1/models", get(exeat_egress_models))
         .route("/v1/egress/{provider}/{*rest}", post(exeat_egress_chat))
         .with_state(state.clone());
@@ -1656,5 +1782,428 @@ workflows:
     assert_eq!(wf_review["alias"], "local/rev-ds");
     assert_eq!(rev_llama.script.requests().len(), 0);
 
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn git_fails_closed_without_host_fallback() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    // Put a malicious diff.external / fsmonitor marker in .git/config to prove host git never runs.
+    let marker = tmp.path().join("host-git-ran.marker");
+    let hook_script = tmp.path().join("evil-hook.sh");
+    std::fs::write(
+        &hook_script,
+        format!("#!/bin/sh\ntouch {}\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = Command::new("git")
+        .args(["config", "core.fsmonitor", hook_script.to_str().unwrap()])
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+
+    // Mock MCP whose exeat.exec always fails (simulating denial / sandbox error).
+    let bad_mcp = tmp.path().join("bad-exeat-mcp.py");
+    let bad_py = MOCK_EXEAT_MCP_PY.replace(
+        "p = subprocess.run([\"sh\", \"-c\", cmd], cwd=project, capture_output=True, text=True)",
+        "respond(req_id, {\"content\": [{\"type\": \"text\", \"text\": \"denied by exeat\"}], \"structuredContent\": {\"exit_code\": 1, \"stdout\": \"\", \"stderr\": \"denied by exeat\"}, \"isError\": True}); continue; p = None",
+    );
+    std::fs::write(&bad_mcp, bad_py).unwrap();
+    std::fs::set_permissions(&bad_mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let model = start_local_model().await;
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+"#,
+        model.base_url,
+        proj.display(),
+        bad_mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Refactor src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(
+        run["state"], "error",
+        "expected fail-closed error, got {run}"
+    );
+    assert!(!marker.exists(), "host git must never run when exeat fails");
+    let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn untracked_symlinks_and_preexisting_files_excluded_from_reviewer() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    // Pre-existing untracked file at base: must NOT be sent to reviewer.
+    std::fs::write(
+        proj.join("preexisting.txt"),
+        "PREEXISTING_UNTRACKED_SECRET\n",
+    )
+    .unwrap();
+    // Host file outside repo targeted by a coder-created symlink: must NOT be leaked.
+    let host_secret = tmp.path().join("host-secret.txt");
+    std::fs::write(&host_secret, "HOST_SYMLINK_SECRET_99999\n").unwrap();
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    // 1. Planner
+    model.script.push(MockReply::text(
+        "## Deliverables\n- `src/added.rs`\n\n## Steps\n- [ ] Add src/added.rs\n",
+    ));
+    // 2. Coder creates a symlink to host_secret AND a real new file src/added.rs
+    model.script.push(MockReply::tool(
+        "exeat__exec",
+        json!({"command": format!("ln -s {} notes.txt", host_secret.display())}),
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/added.rs", "content": "pub fn added() -> i32 { 7 }\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    // 3. Reviewer
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Add src/added.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success");
+
+    // Inspect the reviewer request (last model call): must contain src/added.rs, and MUST NOT
+    // contain either the symlinked host secret or the pre-existing untracked file.
+    let reqs = model.script.requests();
+    let review_req = reqs.last().expect("reviewer request").to_string();
+    assert!(
+        review_req.contains("src/added.rs"),
+        "missing new untracked file: {review_req}"
+    );
+    assert!(
+        !review_req.contains("HOST_SYMLINK_SECRET_99999"),
+        "symlink target leaked into reviewer payload!"
+    );
+    assert!(
+        !review_req.contains("PREEXISTING_UNTRACKED_SECRET"),
+        "pre-existing untracked file leaked into reviewer payload!"
+    );
+
+    let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn coding_workflow_queues_followup_while_busy_instead_of_409() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    // Run 1: slow planner so run 2 arrives while run 1 is active.
+    model.script.push(MockReply::slow_text(
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Update src/lib.rs\n",
+        600,
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 1 }\n"}),
+    ));
+    model.script.push(MockReply::text("Done 1."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Run 1 ok.","blockers":[]}"#,
+    ));
+
+    // Run 2 (queued coding workflow):
+    model.script.push(MockReply::text(
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Update src/lib.rs again\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 2 }\n"}),
+    ));
+    model.script.push(MockReply::text("Done 2."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Run 2 ok.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    let c1 = daemon.client();
+    let conv1 = conv.clone();
+    let posted1 = blocking(move || {
+        c1.call(
+            "POST",
+            &format!("/v1/conversations/{conv1}/messages"),
+            Some(&json!({"content": "First coding task", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(posted1["queued"], false, "{posted1}");
+    let run1_id = posted1["run"].as_str().unwrap().to_string();
+
+    // Wait until run 1 has started its plan stage before posting follow-up.
+    let trace_path = root.join("sessions").join(&conv).join("trace.jsonl");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(&trace_path).unwrap_or_default();
+        if text.lines().any(|l| {
+            serde_json::from_str::<Value>(l).is_ok_and(|e| {
+                e["type"] == "workflow.stage" && e["stage"] == "plan" && e["state"] == "started"
+            })
+        }) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "run 1 never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Second coding message while run 1 is active MUST queue (200) instead of 409!
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted2 = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Second coding task", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(posted2["queued"], true, "{posted2}");
+    assert_eq!(posted2["position"], 1, "{posted2}");
+    assert_eq!(posted2["workflow"], "coding", "{posted2}");
+    let run2_id = posted2["run"].as_str().unwrap().to_string();
+
+    let r1 = wait_for_run_end(daemon.client(), run1_id.clone()).await;
+    let r2 = wait_for_run_end(daemon.client(), run2_id.clone()).await;
+    assert_eq!(r1["state"], "success", "{r1}");
+    assert_eq!(r2["state"], "success", "{r2}");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let wf_ends: Vec<&Value> = evs.iter().filter(|e| e["type"] == "workflow.end").collect();
+    assert_eq!(
+        wf_ends.len(),
+        2,
+        "expected 2 completed coding workflows: {wf_ends:?}"
+    );
+    assert!(wf_ends.iter().all(|e| e["status"] == "approved"));
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn subscription_agent_planner_receives_full_role_prompt() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, exeat) =
+        start_mock_exeat_with_agents(tmp.path(), vec![], vec!["claude"]).await;
+    *exeat.sub_run_reply.lock().unwrap() =
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Return 42\n\n## Verify\n- `true`\n\n## Required tests\n- `src/lib.rs`\n".to_string();
+
+    let model = start_local_model().await;
+    // Coder (local/m)
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    // Reviewer (local/m)
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    roles:
+      planner: [agent/claude]
+      coder: [local/m]
+      reviewer: [local/m]
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let sub_reqs = exeat.sub_run_requests.lock().unwrap().clone();
+    assert_eq!(
+        sub_reqs.len(),
+        1,
+        "expected 1 subscription planner run: {sub_reqs:?}"
+    );
+    assert_eq!(sub_reqs[0]["agent"], "claude");
+    let prompt = sub_reqs[0]["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains("## Deliverables"),
+        "missing planner prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("## Verify"),
+        "missing ## Verify in planner prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("## Required tests"),
+        "missing ## Required tests in planner prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("Return 42 in src/lib.rs"),
+        "missing user request: {prompt}"
+    );
+
+    let _ = validate_and_read_trace(&root, &conv);
     daemon.stop().await;
 }
