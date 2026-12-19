@@ -113,6 +113,11 @@ pub struct Item {
     /// A task whose conversation was busy: not before this time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_until: Option<String>,
+    /// Set with `in_minutes`: the exact instant it starts (RFC 3339). Its wall-clock `start`
+    /// alone can't tell the two 1:30 AMs apart when daylight saving ends, so the first
+    /// occurrence is this instant, not the earlier of the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instant: Option<String>,
 }
 
 impl Item {
@@ -132,6 +137,17 @@ impl Item {
     /// has passed).
     pub fn next_after(&self, after: Timestamp) -> Option<Zoned> {
         let start = self.start_dt()?;
+        // Set with `in_minutes`: until its exact start has passed, that is the next time
+        // (when the start is one of its occurrences).
+        if let Some(t) = self
+            .instant
+            .as_deref()
+            .and_then(|t| t.parse::<Timestamp>().ok())
+        {
+            if t > after && starts_on_an_occurrence(start, self.repeat.as_ref()) {
+                return Some(t.to_zoned(self.tz()));
+            }
+        }
         next_after(start, &self.tz(), self.repeat.as_ref(), after)
     }
 
@@ -399,14 +415,27 @@ pub fn next_after(
             Some(t.to_zoned(tz.clone()))
         }
         Every::Day | Every::Month | Every::Year => {
-            // Estimate how many periods have gone by, then step from a little before.
-            let period_days = match r.every {
-                Every::Day => n,
-                Every::Month => 28 * n,
-                _ => 365 * n,
-            };
-            let gone_days = (after.as_second() - first.timestamp().as_second()) / 86_400;
-            let first_k = (gone_days / period_days - 2).max(0);
+            // Estimate how many periods have gone by, then step from a little before. The
+            // estimate must never land past the answer, so months and years are counted on
+            // the calendar: dividing elapsed days by 28 runs ahead of real months.
+            let after_date = after.to_zoned(tz.clone()).date();
+            let first_k = match r.every {
+                Every::Month => {
+                    let months = (i64::from(after_date.year()) - i64::from(start.year())) * 12
+                        + i64::from(after_date.month())
+                        - i64::from(start.month());
+                    months.max(0) / n - 1
+                }
+                Every::Year => {
+                    let years = i64::from(after_date.year()) - i64::from(start.year());
+                    years.max(0) / n - 1
+                }
+                _ => {
+                    let gone_days = (after.as_second() - first.timestamp().as_second()) / 86_400;
+                    gone_days / n - 2
+                }
+            }
+            .max(0);
             for k in (first_k..).take(SCAN_LIMIT) {
                 let dt = match r.every {
                     Every::Day => start.checked_add((k * n).days()).ok()?,
@@ -462,12 +491,28 @@ pub fn next_after(
     }
 }
 
+/// Whether `start` itself is one of the repeat's occurrences. Weekly repeats can start on a
+/// day that isn't one of their days; the others always start on their first occurrence.
+fn starts_on_an_occurrence(start: DateTime, repeat: Option<&Repeat>) -> bool {
+    let Some(r) = repeat else {
+        return true;
+    };
+    match r.every {
+        Every::Weekday => !matches!(start.weekday(), Weekday::Saturday | Weekday::Sunday),
+        Every::Week => week_days(r, start).contains(&start.weekday()),
+        _ => true,
+    }
+}
+
 /// What `schedule.add` was asked for, checked. `now` is the person's own time.
 pub struct Request {
     pub kind: Kind,
     pub text: String,
     pub start: DateTime,
     pub repeat: Option<Repeat>,
+    /// With `in_minutes`: the exact instant of `start`, which a repeated wall-clock hour
+    /// (the end of daylight saving) can't name on its own.
+    pub instant: Option<Timestamp>,
 }
 
 /// Reads `schedule.add`'s arguments. Errors are written for the model.
@@ -522,6 +567,7 @@ pub fn parse_request(args: &Value, now: &Zoned) -> Result<Request, String> {
         ),
     };
     let at = args["at"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let mut instant = None;
     let start = match (in_minutes, at) {
         (Some(_), Some(_)) => return Err("Give `in_minutes` or `at`, not both.".into()),
         (None, None) => return Err("Say when: `in_minutes` or `at`.".into()),
@@ -529,7 +575,9 @@ pub fn parse_request(args: &Value, now: &Zoned) -> Result<Request, String> {
             let secs = (m * 60.0).round() as i64;
             let t = Timestamp::from_second(now.timestamp().as_second() + secs)
                 .map_err(|_| "That is too far away.")?;
-            // To the second, so "in 10 minutes" is ten minutes from now.
+            // To the second, so "in 10 minutes" is ten minutes from now. Keep the instant:
+            // the wall clock repeats an hour when daylight saving ends.
+            instant = Some(t);
             t.to_zoned(now.time_zone().clone()).datetime()
         }
         (None, Some(s)) => parse_at(s, now)?,
@@ -537,8 +585,13 @@ pub fn parse_request(args: &Value, now: &Zoned) -> Result<Request, String> {
     // A one-time one must still be ahead; a repeating one starts from its next time.
     let tz = now.time_zone().clone();
     if repeat.is_none() {
-        let z = at_zone(start, &tz).ok_or("That time doesn't exist in this time zone.")?;
-        if z.timestamp() <= now.timestamp() {
+        let t = match instant {
+            Some(t) => t,
+            None => at_zone(start, &tz)
+                .ok_or("That time doesn't exist in this time zone.")?
+                .timestamp(),
+        };
+        if t <= now.timestamp() {
             return Err(format!(
                 "That time has already passed: it is {} now. Pick a time ahead.",
                 when_words(now, now)
@@ -546,7 +599,7 @@ pub fn parse_request(args: &Value, now: &Zoned) -> Result<Request, String> {
         }
         let max = Timestamp::from_second(now.timestamp().as_second() + MAX_MINUTES * 60)
             .unwrap_or(Timestamp::MAX);
-        if z.timestamp() > max {
+        if t > max {
             return Err("That is too far away.".into());
         }
     }
@@ -555,6 +608,7 @@ pub fn parse_request(args: &Value, now: &Zoned) -> Result<Request, String> {
         text,
         start,
         repeat,
+        instant,
     })
 }
 
@@ -666,6 +720,9 @@ impl Schedule {
             fired: 0,
             last_fired: None,
             hold_until: None,
+            instant: req
+                .instant
+                .map(|t| rfc3339(&t.to_zoned(zone(tz).unwrap_or_else(TimeZone::system)))),
         };
         let next = item
             .next_after(Timestamp::now())
@@ -1155,5 +1212,196 @@ mod tests {
         assert!(s.due(later).is_empty());
         assert_eq!(s.cancel_conv("conv_BBBB2222").len(), 1);
         assert!(s.list(Some("conv_BBBB2222"), false).is_empty());
+    }
+
+    #[test]
+    fn monthly_repeats_keep_their_month_years_later() {
+        let s = dt("2020-01-01T09:00");
+        let m = rep(Every::Month, 1, &[]);
+        let next = |after: &str| {
+            next_after(s, &la(), Some(&m), at(after).timestamp())
+                .unwrap()
+                .datetime()
+        };
+        assert_eq!(next("2022-01-15T00:00"), dt("2022-02-01T09:00"));
+        assert_eq!(next("2023-01-15T00:00"), dt("2023-02-01T09:00"));
+        assert_eq!(next("2024-01-15T00:00"), dt("2024-02-01T09:00"));
+        assert_eq!(next("2025-01-15T00:00"), dt("2025-02-01T09:00"));
+        assert_eq!(next("2026-01-15T00:00"), dt("2026-02-01T09:00"));
+        // Just before and just after an occurrence, years on.
+        assert_eq!(next("2026-02-01T08:59"), dt("2026-02-01T09:00"));
+        assert_eq!(next("2026-02-01T09:00"), dt("2026-03-01T09:00"));
+        // Before the start: the start itself.
+        assert_eq!(next("2019-06-01T00:00"), dt("2020-01-01T09:00"));
+
+        // Every 3 months from January: January, April, July, October.
+        let q = rep(Every::Month, 3, &[]);
+        let n = next_after(s, &la(), Some(&q), at("2026-01-15T00:00").timestamp()).unwrap();
+        assert_eq!(n.datetime(), dt("2026-04-01T09:00"));
+        let n = next_after(s, &la(), Some(&q), at("2025-10-01T09:00").timestamp()).unwrap();
+        assert_eq!(n.datetime(), dt("2026-01-01T09:00"));
+
+        // Month ends stay counted from the start, years later: Jan 31 gives Feb 29 in 2024.
+        let end = dt("2020-01-31T09:00");
+        let n = next_after(end, &la(), Some(&m), at("2024-02-01T00:00").timestamp()).unwrap();
+        assert_eq!(n.datetime(), dt("2024-02-29T09:00"));
+        let n = next_after(end, &la(), Some(&m), n.timestamp()).unwrap();
+        assert_eq!(n.datetime(), dt("2024-03-31T09:00"));
+        let n = next_after(end, &la(), Some(&m), at("2026-02-01T00:00").timestamp()).unwrap();
+        assert_eq!(n.datetime(), dt("2026-02-28T09:00"));
+
+        // Yearly, decades on.
+        let y = rep(Every::Year, 1, &[]);
+        let n = next_after(s, &la(), Some(&y), at("2041-06-01T00:00").timestamp()).unwrap();
+        assert_eq!(n.datetime(), dt("2042-01-01T09:00"));
+    }
+
+    fn stored(start: &str, repeat: Option<Repeat>, next: &str, instant: Option<&str>) -> Item {
+        Item {
+            id: "sch_TEST0001".into(),
+            conv: "conv_TEST0001".into(),
+            kind: Kind::Reminder,
+            text: "x".into(),
+            time_zone: "America/Los_Angeles".into(),
+            start: start.into(),
+            repeat,
+            next: Some(next.into()),
+            state: "active".into(),
+            created: "2020-01-01T00:00:00Z".into(),
+            ended: None,
+            client: None,
+            fired: 0,
+            last_fired: None,
+            hold_until: None,
+            instant: instant.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn upcoming_monthly_times_keep_their_month_years_later() {
+        let i = stored(
+            "2020-01-01T09:00",
+            Some(rep(Every::Month, 1, &[])),
+            "2024-02-01T09:00:00-08:00",
+            None,
+        );
+        let got: Vec<DateTime> = i.upcoming(4).iter().map(|z| z.datetime()).collect();
+        assert_eq!(
+            got,
+            [
+                dt("2024-02-01T09:00"),
+                dt("2024-03-01T09:00"),
+                dt("2024-04-01T09:00"),
+                dt("2024-05-01T09:00"),
+            ]
+        );
+        let i = stored(
+            "2020-01-01T09:00",
+            Some(rep(Every::Month, 1, &[])),
+            "2026-02-01T09:00:00-08:00",
+            None,
+        );
+        let got: Vec<DateTime> = i.upcoming(3).iter().map(|z| z.datetime()).collect();
+        assert_eq!(
+            got,
+            [
+                dt("2026-02-01T09:00"),
+                dt("2026-03-01T09:00"),
+                dt("2026-04-01T09:00"),
+            ]
+        );
+    }
+
+    #[test]
+    fn in_minutes_keeps_its_instant_across_the_fall_back() {
+        // November 1, 2026: at 2:00 AM PDT the clock goes back to 1:00 AM PST.
+        let now = at("2026-11-01T00:30");
+        assert_eq!(now.offset().seconds(), -7 * 3600);
+        let r = parse_request(
+            &json!({"kind": "reminder", "text": "x", "in_minutes": 120}),
+            &now,
+        )
+        .unwrap();
+        assert_eq!(r.start, dt("2026-11-01T01:30"));
+        let want: Timestamp = "2026-11-01T09:30:00Z".parse().unwrap();
+        assert_eq!(r.instant, Some(want), "01:30 PST, not 01:30 PDT");
+
+        // The daemon adds it with its own clock, so check the stored item itself, as `add`
+        // builds it, at the time it was asked for.
+        let start = r.start.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+        let instant = rfc3339(&r.instant.unwrap().to_zoned(la()));
+        let mut a = stored(&start, None, &instant, Some(&instant));
+        a.next = a.next_after(now.timestamp()).map(|z| rfc3339(&z));
+        assert_eq!(
+            a.next.as_deref().map(|t| t.parse::<Timestamp>().unwrap()),
+            Some(want)
+        );
+        let up = a.upcoming(UPCOMING);
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].timestamp(), want);
+        assert_eq!(up[0].offset().seconds(), -8 * 3600);
+        assert_eq!(a.view()["upcoming"][0], "2026-11-01T01:30:00-08:00");
+
+        // Saved and reopened from disk, still the later 1:30.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedule.json");
+        std::fs::write(&path, serde_json::to_vec(&vec![&a]).unwrap()).unwrap();
+        let s = Schedule::open(path);
+        let b = s.get(&a.id).unwrap();
+        assert_eq!(b.instant, a.instant);
+        assert_eq!(b.upcoming(1)[0].timestamp(), want);
+
+        // Not due at 01:30 PDT (08:30 UTC); due at 01:30 PST (09:30 UTC).
+        let pdt: Timestamp = "2026-11-01T08:30:00Z".parse().unwrap();
+        assert!(s.due(pdt).is_empty(), "an hour early");
+        assert_eq!(s.due(want).len(), 1);
+    }
+
+    #[test]
+    fn in_seconds_inside_the_repeated_hour_is_not_refused() {
+        // 01:10 PST, the second time the clock shows 1:10. Ninety seconds on is 01:11:30 PST.
+        let now: Zoned = "2026-11-01T01:10:00-08:00[America/Los_Angeles]"
+            .parse()
+            .unwrap();
+        let r = parse_request(
+            &json!({"kind": "reminder", "text": "x", "in_minutes": 1.5}),
+            &now,
+        )
+        .unwrap();
+        let want: Timestamp = "2026-11-01T09:11:30Z".parse().unwrap();
+        assert_eq!(r.instant, Some(want));
+        let mut i = stored(
+            &r.start.strftime("%Y-%m-%dT%H:%M:%S").to_string(),
+            None,
+            &rfc3339(&want.to_zoned(la())),
+            Some(&rfc3339(&want.to_zoned(la()))),
+        );
+        i.repeat = r.repeat;
+        assert_eq!(i.next_after(now.timestamp()).unwrap().timestamp(), want);
+        assert!(i.next_after(want).is_none());
+    }
+
+    #[test]
+    fn a_repeating_one_set_in_minutes_starts_at_its_instant_then_follows_the_wall_clock() {
+        let now = at("2026-11-01T00:30");
+        let r = parse_request(
+            &json!({"kind": "task", "text": "x", "in_minutes": 120, "repeat": {"every": "day"}}),
+            &now,
+        )
+        .unwrap();
+        let start = r.start.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+        let instant = rfc3339(&r.instant.unwrap().to_zoned(la()));
+        let i = stored(&start, r.repeat.clone(), &instant, Some(&instant));
+        let first: Timestamp = "2026-11-01T09:30:00Z".parse().unwrap();
+        assert_eq!(i.next_after(now.timestamp()).unwrap().timestamp(), first);
+        let up: Vec<String> = i.upcoming(3).iter().map(rfc3339).collect();
+        assert_eq!(
+            up,
+            [
+                "2026-11-01T01:30:00-08:00",
+                "2026-11-02T01:30:00-08:00",
+                "2026-11-03T01:30:00-08:00",
+            ]
+        );
     }
 }
