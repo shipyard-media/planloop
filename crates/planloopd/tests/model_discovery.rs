@@ -562,3 +562,87 @@ models:
 
     d.stop().await;
 }
+
+#[tokio::test]
+async fn legacy_saved_choices_without_source_do_not_route_off_machine() {
+    let _guard = env_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let exeat_sock = root.join("exeat.sock");
+    let ex = start_exeat(&exeat_sock, vec!["openai".into()]).await;
+    // SAFETY: serialized by env_lock within this test binary.
+    unsafe {
+        std::env::set_var("EXEAT_SOCKET", &exeat_sock);
+    }
+    let paths = Paths::under(&root);
+    // openai/local-only used to be a configured local alias; it is gone from config.yaml now.
+    let cfg = r#"schema: 1
+models:
+  default: local/keep
+  aliases:
+    local/keep: { base_url: "http://127.0.0.1:9/v1", model: qwen3 }
+"#;
+    std::fs::write(root.join("config.yaml"), cfg).unwrap();
+    // Files as written before sources were recorded: no default_source / source field.
+    std::fs::write(
+        paths.home.join("settings.json"),
+        b"{\n  \"default_alias\": \"openai/local-only\"\n}\n",
+    )
+    .unwrap();
+    let d = Daemon::start(&root).await;
+
+    let c = d.client();
+    let m = tokio::task::spawn_blocking(move || c.call("GET", "/v1/models", None).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(m["default"], "local/keep", "{m}");
+
+    let c = d.client();
+    let conv_default = tokio::task::spawn_blocking(move || {
+        c.call("POST", "/v1/conversations", Some(&json!({})))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await
+    .unwrap();
+    let c = d.client();
+    let conv_legacy = tokio::task::spawn_blocking(move || {
+        c.call("POST", "/v1/conversations", Some(&json!({})))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await
+    .unwrap();
+    std::fs::write(
+        paths.conv_dir(&conv_legacy).join("model.json"),
+        b"{\n  \"alias\": \"openai/local-only\"\n}\n",
+    )
+    .unwrap();
+
+    for conv in [&conv_default, &conv_legacy] {
+        let c = d.client();
+        let path = format!("/v1/conversations/{conv}/messages");
+        let _ = tokio::task::spawn_blocking(move || {
+            c.request("POST", &path, Some(&json!({"content": "hi"})))
+        })
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let routed: Vec<String> = ex
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.0.clone())
+        .collect();
+    assert!(
+        routed.is_empty(),
+        "a removed legacy local alias was routed off-machine: {routed:?}"
+    );
+    d.stop().await;
+}
