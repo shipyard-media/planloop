@@ -467,6 +467,16 @@ impl Toolbox {
             .map(|(func, _)| func.clone())
     }
 
+    /// The offered tool whose dotted name is `<server>.<suffix>` (for example `skills.write`),
+    /// as `(dotted, function name)`.
+    pub fn function_ending(&self, suffix: &str) -> Option<(String, String)> {
+        let tail = format!(".{suffix}");
+        self.names
+            .iter()
+            .find(|(_, d)| d.ends_with(&tail) && d.len() > tail.len())
+            .map(|(func, d)| (d.clone(), func.clone()))
+    }
+
     /// True when at least one tool declared readOnlyHint, so writes can be told from reads.
     pub fn knows_read_only(&self) -> bool {
         !self.read_only.is_empty()
