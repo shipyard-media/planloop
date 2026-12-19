@@ -194,7 +194,11 @@ impl Engine {
         let cfg = config::load(&self.paths.config()).ok();
         let default_model = cfg.as_ref().and_then(|c| {
             let alias = settings::effective_default(&self.paths, c);
-            c.models.aliases.get(&alias).map(|a| a.model.clone())
+            c.models
+                .aliases
+                .get(&alias)
+                .map(|a| a.model.clone())
+                .or_else(|| config::parse_discovered_alias(&alias).map(|(_, m)| m.to_string()))
         });
         shape(exeat, cfg.as_ref(), default_model.as_deref())
     }

@@ -92,18 +92,23 @@ pub fn apply(paths: &Paths, mut cfg: Config) -> Config {
     cfg
 }
 
-/// The app-wide default in effect: the one set in an app while config.yaml still has it, else
-/// config.yaml's `models.default`.
+fn known_or_discovered(cfg: &Config, alias: &str) -> bool {
+    cfg.models.aliases.contains_key(alias) || crate::config::parse_discovered_alias(alias).is_some()
+}
+
+/// The app-wide default in effect: the one set in an app while config.yaml still has it or it
+/// names an auto-discovered egress model (`{provider}/{model}`), else config.yaml's
+/// `models.default`.
 pub fn effective_default(paths: &Paths, cfg: &Config) -> String {
     stored_default(paths)
-        .filter(|a| cfg.models.aliases.contains_key(a))
+        .filter(|a| known_or_discovered(cfg, a))
         .unwrap_or_else(|| cfg.models.default.clone())
 }
 
-/// A conversation's own model while config.yaml still has it. `None` means it follows the
-/// app-wide default.
+/// A conversation's own model while config.yaml still has it or it names an auto-discovered
+/// egress model. `None` means it follows the app-wide default.
 pub fn conv_alias(paths: &Paths, cfg: &Config, conv: &str) -> Option<String> {
-    stored_conv_alias(paths, conv).filter(|a| cfg.models.aliases.contains_key(a))
+    stored_conv_alias(paths, conv).filter(|a| known_or_discovered(cfg, a))
 }
 
 /// The alias a message uses: the one it names, else its conversation's, else the default.
@@ -180,7 +185,15 @@ pub fn provider_label(a: &Alias) -> String {
         Some("openai") => "OpenAI".into(),
         Some("xai") => "xAI".into(),
         Some("google") | Some("gemini") => "Google".into(),
-        Some(p) => p.to_string(),
+        Some("groq") => "Groq".into(),
+        Some("openrouter") => "OpenRouter".into(),
+        Some(p) => {
+            let mut c = p.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        }
         None => "On this Mac".into(),
     }
 }

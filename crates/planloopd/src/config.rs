@@ -301,6 +301,7 @@ pub fn vision_guess(provider: Option<&str>, model: &str) -> bool {
                 || m.starts_with("o4")
         }
         Some("xai") => has(&["vision", "grok-4", "grok-5"]) && !has(&["code"]),
+        Some("gemini") => has(&["gemini-2", "gemini-3", "flash", "pro", "vision"]),
         _ => has(&[
             "llava",
             "vision",
@@ -322,7 +323,49 @@ pub fn vision_guess(provider: Option<&str>, model: &str) -> bool {
     }
 }
 
+/// Known exeat egress provider slugs. Any provider advertised in exeat's `egress.providers`
+/// is also accepted dynamically; this list distinguishes inactive egress providers (409) from
+/// typos or local alias names like `local/nope` (400 unknown model alias).
+pub const KNOWN_EGRESS_PROVIDERS: &[&str] =
+    &["anthropic", "openai", "xai", "gemini", "groq", "openrouter"];
+
+pub fn is_known_egress_provider(provider: &str) -> bool {
+    KNOWN_EGRESS_PROVIDERS.contains(&provider)
+}
+
+/// Parse an auto-discovered egress alias of the form `{provider}/{model_id}`.
+/// Returns `Some((provider, model_id))` when `provider` is a valid non-reserved egress provider
+/// slug (not `agent`, which is reserved for subscription coding agents) and `model_id` is a
+/// non-empty single-line model identifier.
+pub fn parse_discovered_alias(alias: &str) -> Option<(&str, &str)> {
+    let (provider, model) = alias.split_once('/')?;
+    if provider.is_empty()
+        || provider == "agent"
+        || !provider
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    if model.is_empty() || model.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return None;
+    }
+    Some((provider, model))
+}
+
 impl Alias {
+    /// Synthetic alias for an auto-discovered exeat egress model.
+    pub fn discovered(provider: &str, model: &str) -> Self {
+        Self {
+            base_url: String::new(),
+            model: model.to_string(),
+            secret: None,
+            via: Some("exeat".to_string()),
+            provider: Some(provider.to_string()),
+            vision: None,
+        }
+    }
+
     /// Config's `vision`, else `vision_guess`.
     pub fn sees_images(&self) -> bool {
         self.vision
@@ -388,13 +431,21 @@ impl Config {
         egress: &[String],
     ) -> Result<Vec<Resolved>, String> {
         let name = requested.unwrap_or(&self.models.default);
-        let primary = self.models.aliases.get(name).ok_or_else(|| {
+        let synth: Option<Alias>;
+        let primary: &Alias = if let Some(a) = self.models.aliases.get(name) {
+            a
+        } else if let Some((provider, model)) = parse_discovered_alias(name)
+            .filter(|(p, _)| egress.iter().any(|e| e == p) || is_known_egress_provider(p))
+        {
+            synth = Some(Alias::discovered(provider, model));
+            synth.as_ref().unwrap()
+        } else {
             let known: Vec<_> = self.models.aliases.keys().cloned().collect();
-            format!(
+            return Err(format!(
                 "unknown model alias `{name}`; config.yaml has: {}",
                 known.join(", ")
-            )
-        })?;
+            ));
+        };
         let usable = |a: &Alias| match a.egress_provider() {
             Some(p) => egress.iter().any(|e| e == p),
             None => a.is_local(),
@@ -447,6 +498,51 @@ mod tests {
             provider: None,
             vision: None,
         }
+    }
+
+    #[test]
+    fn discovered_alias_parsing_and_resolution() {
+        assert_eq!(
+            parse_discovered_alias("anthropic/claude-sonnet-4-5"),
+            Some(("anthropic", "claude-sonnet-4-5"))
+        );
+        assert_eq!(
+            parse_discovered_alias("openrouter/anthropic/claude-sonnet-4.5"),
+            Some(("openrouter", "anthropic/claude-sonnet-4.5"))
+        );
+        // Reserved for subscription coding agents.
+        assert_eq!(parse_discovered_alias("agent/claude"), None);
+        assert_eq!(parse_discovered_alias("no-slash"), None);
+        assert_eq!(parse_discovered_alias("/missing-provider"), None);
+        assert_eq!(parse_discovered_alias("openai/"), None);
+        assert_eq!(parse_discovered_alias("OpenAI/gpt-5"), None);
+        assert_eq!(parse_discovered_alias("openai/bad model"), None);
+
+        let cfg: Config = serde_yaml_ng::from_str(
+            "models:\n  default: local\n  aliases:\n    local: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\n    frontier/claude: { via: exeat, provider: anthropic, model: claude-opus-4-5 }\n",
+        )
+        .unwrap();
+        let egress = vec!["anthropic".to_string(), "xai".to_string()];
+
+        // Config alias (even with a slash) still resolves first.
+        let c = cfg.resolve(Some("frontier/claude"), &egress).unwrap();
+        assert_eq!(c[0].alias, "frontier/claude");
+        assert_eq!(c[0].model, "claude-opus-4-5");
+        assert_eq!(c[0].egress.as_deref(), Some("anthropic"));
+
+        // Auto-discovered model resolves directly when its provider is active in egress.
+        let d = cfg.resolve(Some("xai/grok-4"), &egress).unwrap();
+        assert_eq!(d[0].alias, "xai/grok-4");
+        assert_eq!(d[0].model, "grok-4");
+        assert_eq!(d[0].egress.as_deref(), Some("xai"));
+        assert!(d[0].vision);
+
+        // Auto-discovered model for an inactive provider returns a clear frontier error.
+        let err = cfg.resolve(Some("openai/gpt-5.2"), &egress).unwrap_err();
+        assert!(
+            err.contains("openai") && err.contains("exeat egress"),
+            "{err}"
+        );
     }
 
     #[test]
