@@ -10,6 +10,8 @@ added when it is tagged.
 
 ### Added
 
+- Any paired device or the local socket can read the owner profile with `GET /v1/profile` and set or clear its shared display name with `PUT /v1/profile`. The `profile` event delivers name changes to connected clients.
+
 - Daily usage limit for the apps. `GET /v1/usage` shows today's model tokens against the
   daily limit, when it resets, and an estimated cost for Anthropic models;
   `PUT /v1/usage/limit` changes the limit and `POST /v1/usage/raise` adds tokens for today,
