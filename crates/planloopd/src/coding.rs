@@ -622,16 +622,72 @@ fn build_safe_git_command(args: &[&str]) -> String {
     parts.join(" ")
 }
 
+/// Largest framed result printed inline. exeat mcp clips every tool result to 60,000
+/// characters (MAX_RESULT_CHARS), so a bigger frame is saved to a temp file in the sandbox
+/// and read back in pieces that each stay under that clip (see exec_framed).
+const FRAME_INLINE_MAX_BYTES: usize = 48_000;
+/// Raw bytes per piece when reading a saved frame back (base64 grows it by 4/3, to ~53 KB).
+const FRAME_CHUNK_BYTES: usize = 40_000;
+/// Refuse saved frames bigger than this rather than making thousands of piece calls.
+const FRAME_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+fn frame_file_path(marker: &str) -> String {
+    format!("/tmp/planloop-frame-{marker}")
+}
+
 /// Wrap a sandboxed command so its result survives real exeat mcp text framing losslessly.
 /// The wrapper runs the command in a subshell, then prints a per-call random marker with the
 /// exact exit status and base64 of stdout and of stderr. Base64 output never contains the
 /// marker, so file contents or paths holding the stderr separator, an exit-code line, NUL
 /// bytes, or no trailing newline come back byte for byte, and exit 3 is kept exactly.
+/// The frame is built in a file first. When it is small it is printed as before; when it is
+/// too big to fit exeat mcp's 60,000-character clip, the file is kept at
+/// /tmp/planloop-frame-<marker> and only "<marker> chunked bytes=<n>" is printed.
 fn frame_exec_command(cmd: &str, marker: &str) -> String {
     let m = shell_quote(marker);
+    let f = shell_quote(&frame_file_path(marker));
     format!(
-        "__pl_o=$(mktemp) && __pl_e=$(mktemp) || exit 125; ( {cmd}\n) >\"$__pl_o\" 2>\"$__pl_e\"; __pl_c=$?; printf '%s code=%s\\n' {m} \"$__pl_c\"; printf '%s stdout\\n' {m}; base64 < \"$__pl_o\" | tr -d '\\n'; printf '\\n%s stderr\\n' {m}; base64 < \"$__pl_e\" | tr -d '\\n'; printf '\\n%s end\\n' {m}; rm -f \"$__pl_o\" \"$__pl_e\""
+        "__pl_o=$(mktemp) && __pl_e=$(mktemp) && __pl_f=$(mktemp) || exit 125; ( {cmd}\n) >\"$__pl_o\" 2>\"$__pl_e\"; __pl_c=$?; {{ printf '%s code=%s\\n' {m} \"$__pl_c\"; printf '%s stdout\\n' {m}; base64 < \"$__pl_o\" | tr -d '\\n'; printf '\\n%s stderr\\n' {m}; base64 < \"$__pl_e\" | tr -d '\\n'; printf '\\n%s end\\n' {m}; }} > \"$__pl_f\"; __pl_n=$(wc -c < \"$__pl_f\" | tr -d ' '); if [ \"$__pl_n\" -le {FRAME_INLINE_MAX_BYTES} ]; then cat \"$__pl_f\"; else cp \"$__pl_f\" {f} && printf '%s chunked bytes=%s\\n' {m} \"$__pl_n\"; fi; rm -f \"$__pl_o\" \"$__pl_e\" \"$__pl_f\""
     )
+}
+
+/// Command that prints piece INDEX of a saved frame as base64, between
+/// "<marker> piece=INDEX" and "<marker> piece-end" lines.
+fn frame_chunk_command(marker: &str, index: usize) -> String {
+    let m = shell_quote(marker);
+    let f = shell_quote(&frame_file_path(marker));
+    format!(
+        "printf '%s piece=%s\\n' {m} {index}; dd if={f} bs={FRAME_CHUNK_BYTES} skip={index} count=1 2>/dev/null | base64 | tr -d '\\n'; printf '\\n%s piece-end\\n' {m}"
+    )
+}
+
+fn frame_cleanup_command(marker: &str) -> String {
+    format!("rm -f {}", shell_quote(&frame_file_path(marker)))
+}
+
+/// If the wrapper saved a big frame instead of printing it, return its byte length.
+fn parse_chunked_header(text: &str, marker: &str) -> Option<usize> {
+    let tag = format!("{marker} chunked bytes=");
+    let pos = text.find(&tag)?;
+    let rest = &text[pos + tag.len()..];
+    let n = rest.lines().next()?.trim();
+    n.parse().ok()
+}
+
+/// Decode one piece printed by frame_chunk_command.
+fn parse_frame_chunk(text: &str, marker: &str, index: usize) -> Result<Vec<u8>, String> {
+    let tag = format!("{marker} piece={index}\n");
+    let end_tag = format!("\n{marker} piece-end");
+    let start = text
+        .find(&tag)
+        .ok_or_else(|| format!("exeat exec frame piece {index} is missing"))?
+        + tag.len();
+    let rest = &text[start..];
+    let (b64, _) = rest
+        .split_once(&end_tag)
+        .ok_or_else(|| format!("exeat exec frame piece {index} is incomplete (output cut?)"))?;
+    b64_decode(b64.trim())
+        .ok_or_else(|| format!("exeat exec frame piece {index} was not valid base64"))
 }
 
 fn new_frame_marker() -> String {
@@ -691,6 +747,61 @@ fn parse_framed(res: &Value, marker: &str) -> Result<ExecOutcome, String> {
     })
 }
 
+/// Call exeat.exec with a shell command and return the raw MCP result.
+async fn call_exeat_exec(
+    toolbox: &mut Toolbox,
+    command: String,
+    timeout_secs: u64,
+    cancel: &CancellationToken,
+) -> Result<Value, String> {
+    let call_res = tokio::select! {
+        _ = cancel.cancelled() => return Err("cancelled".into()),
+        r = tokio::time::timeout(
+            Duration::from_secs(timeout_secs + 5),
+            toolbox.call_direct("exeat.exec", json!({"command": command, "timeout_secs": timeout_secs})),
+        ) => r,
+    };
+    call_res
+        .map_err(|_| "exeat exec timed out".to_string())?
+        .map_err(|e| format!("exeat exec failed: {e}"))
+}
+
+/// Read back a frame the wrapper saved to /tmp/planloop-frame-<marker> because it was too
+/// big for exeat mcp's 60,000-character result clip. Pieces come back base64-encoded, each
+/// well under the clip, and are joined into the original frame text.
+async fn read_saved_frame(
+    toolbox: &mut Toolbox,
+    marker: &str,
+    total: usize,
+    timeout_secs: u64,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    if total > FRAME_MAX_BYTES {
+        return Err(format!(
+            "exeat exec output is too large to collect ({total} bytes framed)"
+        ));
+    }
+    let pieces = total.div_ceil(FRAME_CHUNK_BYTES);
+    let mut frame: Vec<u8> = Vec::with_capacity(total);
+    for index in 0..pieces {
+        let val = call_exeat_exec(
+            toolbox,
+            frame_chunk_command(marker, index),
+            timeout_secs,
+            cancel,
+        )
+        .await?;
+        frame.extend(parse_frame_chunk(&mcp::result_text(&val), marker, index)?);
+    }
+    if frame.len() != total {
+        return Err(format!(
+            "exeat exec saved frame is {} bytes, expected {total} (output cut?)",
+            frame.len()
+        ));
+    }
+    String::from_utf8(frame).map_err(|_| "exeat exec saved frame was not text".to_string())
+}
+
 /// Run a sandboxed command through the lossless frame and decode it.
 async fn exec_framed(
     toolbox: &mut Toolbox,
@@ -700,16 +811,22 @@ async fn exec_framed(
 ) -> Result<ExecOutcome, String> {
     let marker = new_frame_marker();
     let wrapped = frame_exec_command(cmd, &marker);
-    let call_res = tokio::select! {
-        _ = cancel.cancelled() => return Err("cancelled".into()),
-        r = tokio::time::timeout(
-            Duration::from_secs(timeout_secs + 5),
-            toolbox.call_direct("exeat.exec", json!({"command": wrapped, "timeout_secs": timeout_secs})),
-        ) => r,
-    };
-    let val = call_res
-        .map_err(|_| "exeat exec timed out".to_string())?
-        .map_err(|e| format!("exeat exec failed: {e}"))?;
+    let val = call_exeat_exec(toolbox, wrapped, timeout_secs, cancel).await?;
+    let text = mcp::result_text(&val);
+    if let Some(total) = parse_chunked_header(&text, &marker) {
+        let saved = read_saved_frame(toolbox, &marker, total, timeout_secs, cancel).await;
+        // Best effort: remove the saved frame whether or not reading it worked.
+        let _ = call_exeat_exec(
+            toolbox,
+            frame_cleanup_command(&marker),
+            timeout_secs,
+            cancel,
+        )
+        .await;
+        let frame = saved?;
+        let res = json!({"content": [{"type": "text", "text": frame}], "isError": false});
+        return parse_framed(&res, &marker);
+    }
     parse_framed(&val, &marker)
 }
 
@@ -2984,6 +3101,79 @@ mod coding_security_tests {
         // A different marker, or an unframed denial, is rejected rather than misread.
         let res = real_exeat_text(Some(0), "plain\n", "");
         assert!(parse_framed(&res, marker).is_err());
+    }
+
+    /// Emulate exeat mcp's result clip (MAX_RESULT_CHARS = 60,000 characters).
+    fn clip_like_exeat_mcp(text: String) -> String {
+        const MAX: usize = 60_000;
+        if text.chars().count() <= MAX {
+            return text;
+        }
+        let cut: String = text.chars().take(MAX).collect();
+        format!("{cut}\n[cut at {MAX} characters]")
+    }
+
+    fn sh(cmd: &str) -> String {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn text_result(text: String) -> Value {
+        json!({"content": [{"type": "text", "text": clip_like_exeat_mcp(format!("exit code 0\n{text}"))}], "isError": false})
+    }
+
+    #[test]
+    fn framed_exec_survives_exeat_mcp_clip_on_large_output() {
+        let marker = "PLX_big_marker_";
+        let saved = frame_file_path(marker);
+        let _ = std::fs::remove_file(&saved);
+        // ~1.5 MB of NUL-separated paths, like git ls-files -z --others in a project with
+        // vendored toolchains left untracked.
+        let cmd = "i=0; while [ $i -lt 15000 ]; do printf 'some/untracked/dir/node-v22/lib/file-%05d.js\\0' $i; i=$((i+1)); done; printf 'warning\\n' >&2; exit 0";
+        let direct = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .output()
+            .unwrap();
+        assert!(direct.stdout.len() > 500_000);
+
+        let first = text_result(sh(&frame_exec_command(cmd, marker)));
+        let header = mcp::result_text(&first);
+        // Before this fix the frame itself came back clipped and lost its stderr section.
+        assert!(parse_framed(&first, marker).is_err() || header.contains("chunked"));
+        let total = parse_chunked_header(&header, marker).expect("big frame is saved, not printed");
+        assert!(std::path::Path::new(&saved).exists());
+
+        let mut frame = Vec::new();
+        for index in 0..total.div_ceil(FRAME_CHUNK_BYTES) {
+            let piece = text_result(sh(&frame_chunk_command(marker, index)));
+            let piece_text = mcp::result_text(&piece);
+            assert!(!piece_text.contains("[cut at"), "piece {index} was clipped");
+            frame.extend(parse_frame_chunk(&piece_text, marker, index).unwrap());
+        }
+        assert_eq!(frame.len(), total);
+        sh(&frame_cleanup_command(marker));
+        assert!(!std::path::Path::new(&saved).exists());
+
+        let res = json!({"content": [{"type": "text", "text": String::from_utf8(frame).unwrap()}]});
+        let decoded = parse_framed(&res, marker).unwrap();
+        assert_eq!(decoded.code, Some(0));
+        assert_eq!(decoded.stdout, direct.stdout);
+        assert_eq!(decoded.stderr.as_bytes(), direct.stderr.as_slice());
+    }
+
+    #[test]
+    fn framed_exec_small_output_is_still_printed_inline() {
+        let marker = "PLX_small_marker_";
+        let out = sh(&frame_exec_command("printf 'hello\\n'", marker));
+        assert!(parse_chunked_header(&out, marker).is_none());
+        let decoded = parse_framed(&text_result(out), marker).unwrap();
+        assert_eq!(decoded.stdout, b"hello\n");
+        assert!(!std::path::Path::new(&frame_file_path(marker)).exists());
     }
 
     #[test]
