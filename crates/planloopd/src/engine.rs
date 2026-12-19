@@ -1,6 +1,6 @@
 //! The loop and its state: conversations, runs, plans, traces, events.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -258,6 +258,19 @@ pub struct RunInfo {
     pub(crate) voice: Voice,
 }
 
+/// A validated user message waiting for a conversation's active run to finish.
+struct QueuedMessage {
+    run: String,
+    content: String,
+    chain: Vec<Resolved>,
+    toolsets: Option<Vec<String>>,
+    atts: Vec<attachments::Meta>,
+    voice: Voice,
+    scheduled: Option<String>,
+    cancel: CancellationToken,
+    ts: String,
+}
+
 pub struct Engine {
     pub paths: Paths,
     pub(crate) devices: Arc<crate::devices::Devices>,
@@ -266,6 +279,9 @@ pub struct Engine {
     bus: broadcast::Sender<BusEvent>,
     pub(crate) runs: Mutex<HashMap<String, RunInfo>>,
     pub(crate) active: Mutex<HashMap<String, String>>,
+    /// FIFO queue of messages waiting for a conversation's active run to finish.
+    /// Lock order across run-lifecycle maps: `active` -> `queued` -> `runs`.
+    queued: Mutex<HashMap<String, VecDeque<QueuedMessage>>>,
     traces: Mutex<HashMap<String, Arc<Mutex<TraceFile>>>>,
     http: reqwest::Client,
     approvals: Mutex<HashMap<String, Pending>>,
@@ -362,6 +378,7 @@ impl Engine {
             bus,
             runs: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
+            queued: Mutex::new(HashMap::new()),
             traces: Mutex::new(HashMap::new()),
             http: model::http_client(),
             approvals: Mutex::new(HashMap::new()),
@@ -1414,16 +1431,32 @@ impl Engine {
         if let Some(a) = settings::stored_conv_alias(&self.paths, id) {
             v["alias"] = json!(a);
         }
+        if let Some(active) = self.running_active(id) {
+            v["active_run"] = json!(active);
+        }
+        let queued_count = lock(&self.queued)
+            .get(id)
+            .map(|q| q.iter().filter(|m| !m.cancel.is_cancelled()).count())
+            .unwrap_or(0);
+        if queued_count > 0 {
+            v["queued_count"] = json!(queued_count);
+        }
+        v
+    }
+
+    /// The run `active_run` reports for `conv`: the one `active` holds, but only while it is
+    /// still running. A run is marked finished before `drain_next` releases `active` (or
+    /// hands it to the next queued run), and its terminal `run` event goes out in between,
+    /// so a client that fetches right after seeing the run end must not be told the
+    /// finished run is still active.
+    fn running_active(&self, conv: &str) -> Option<String> {
         // `active` is taken before the plan is written and the run is registered, so a
         // conversation is busy from that moment. Only report the run once it is
         // registered: from then on its plan file exists and cancel/get find it.
-        let active = lock(&self.active).get(id).cloned();
-        if let Some(active) = active {
-            if lock(&self.runs).contains_key(&active) {
-                v["active_run"] = json!(active);
-            }
-        }
-        v
+        let active = lock(&self.active).get(conv).cloned()?;
+        let runs = lock(&self.runs);
+        let info = runs.get(&active)?;
+        (info.state == "running").then_some(active)
     }
 
     /// `GET /v1/conversations`: in the person's order (`PUT /v1/conversations/order`), with
@@ -1486,27 +1519,54 @@ impl Engine {
         self.known_conversation(conv)?;
         let deadline = Instant::now() + DELETE_WAIT;
         loop {
+            let mut cancelled_queued = Vec::new();
             let running = {
                 let mut active = lock(&self.active);
+                let mut queued = lock(&self.queued);
+                let mut runs = lock(&self.runs);
                 match active.get(conv).cloned() {
-                    None => {
-                        active.insert(conv.to_string(), DELETING.to_string());
-                        break;
-                    }
                     Some(r) if r == DELETING => {
                         return Err(ApiError::new(
                             409,
                             format!("conversation {conv} is already being deleted"),
                         ));
                     }
-                    Some(run) => run,
+                    other => {
+                        if let Some(q) = queued.remove(conv) {
+                            for msg in q {
+                                msg.cancel.cancel();
+                                if let Some(r) = runs.get_mut(&msg.run) {
+                                    if r.state == "queued" {
+                                        r.state = "cancelled".into();
+                                        r.ended = Some(now_ts());
+                                        cancelled_queued.push(r.clone());
+                                    }
+                                }
+                            }
+                        }
+                        match other {
+                            None => {
+                                active.insert(conv.to_string(), DELETING.to_string());
+                                None
+                            }
+                            Some(run) => {
+                                if let Some(r) = runs.get(&run) {
+                                    if r.state == "running" || r.state == "queued" {
+                                        r.cancel.cancel();
+                                    }
+                                }
+                                Some(run)
+                            }
+                        }
+                    }
                 }
             };
-            if let Some(r) = lock(&self.runs).get(&running) {
-                if r.state == "running" {
-                    r.cancel.cancel();
-                }
+            for info in cancelled_queued {
+                self.emit(conv, &info.id, json!({"type": "run", "run": info}));
             }
+            let Some(running) = running else {
+                break;
+            };
             if Instant::now() >= deadline {
                 return Err(ApiError::new(
                     409,
@@ -1549,6 +1609,7 @@ impl Engine {
         if let Err(e) = lock(&self.index).delete_conv(conv) {
             eprintln!("planloopd: index {conv}: {e}");
         }
+        lock(&self.queued).remove(conv);
         lock(&self.runs).retain(|_, r| r.conv != conv);
         lock(&self.zones).remove(conv);
         for item in self.schedule.cancel_conv(conv) {
@@ -1631,10 +1692,47 @@ impl Engine {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
         }
+        // Snapshot queued messages before reading the trace, then drop any that already
+        // landed in the trace so a transition from queued to running never misses or duplicates.
+        let mut queued_rows: Vec<Value> = lock(&self.queued)
+            .get(conv)
+            .map(|q| {
+                q.iter()
+                    .filter(|m| !m.cancel.is_cancelled())
+                    .map(|m| {
+                        let mut row = json!({
+                            "run": m.run,
+                            "role": "user",
+                            "content": m.content,
+                            "ts": m.ts,
+                        });
+                        if !m.atts.is_empty() {
+                            row["attachments"] = json!(m
+                                .atts
+                                .iter()
+                                .map(attachments::Meta::public)
+                                .collect::<Vec<_>>());
+                        }
+                        if let Some(id) = &m.scheduled {
+                            row["scheduled"] = json!(id);
+                        }
+                        row
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let trace = read_trace(&self.paths, conv);
         let previews = crate::preview::history(&trace);
         let messages = transcript(&trace);
+        if !queued_rows.is_empty() {
+            let started_runs: HashSet<&str> =
+                messages.iter().filter_map(|m| m["run"].as_str()).collect();
+            queued_rows.retain(|q| q["run"].as_str().is_none_or(|r| !started_runs.contains(r)));
+        }
         let mut out = json!({"id": conv, "messages": messages});
+        if !queued_rows.is_empty() {
+            out["queued"] = json!(queued_rows);
+        }
         if !previews.is_empty() {
             out["previews"] = json!(previews);
         }
@@ -1647,11 +1745,8 @@ impl Engine {
         if !work.is_empty() {
             out["work"] = json!(work);
         }
-        let active = lock(&self.active).get(conv).cloned();
-        if let Some(active) = active {
-            if lock(&self.runs).contains_key(&active) {
-                out["active_run"] = json!(active);
-            }
+        if let Some(active) = self.running_active(conv) {
+            out["active_run"] = json!(active);
         }
         // The checklist the apps show above the conversation (see `emit_plan`).
         if let Some(plan) = self.latest_plan(conv) {
@@ -1704,18 +1799,45 @@ impl Engine {
     }
 
     pub fn cancel_run(&self, id: &str) -> Result<Value, ApiError> {
-        let runs = lock(&self.runs);
-        match runs.get(id) {
-            Some(r) if r.state == "running" => {
-                r.cancel.cancel();
-                Ok(serde_json::to_value(r).unwrap())
+        let mut emitted: Option<RunInfo> = None;
+        let outcome = {
+            let mut queued = lock(&self.queued);
+            let mut runs = lock(&self.runs);
+            match runs.get_mut(id) {
+                Some(r) if r.state == "running" => {
+                    r.cancel.cancel();
+                    Some(Ok(serde_json::to_value(&*r).unwrap()))
+                }
+                Some(r) if r.state == "queued" => {
+                    r.cancel.cancel();
+                    let removed = queued.get_mut(&r.conv).is_some_and(|q| {
+                        let before = q.len();
+                        q.retain(|m| m.run != id);
+                        q.len() < before
+                    });
+                    if queued.get(&r.conv).is_some_and(VecDeque::is_empty) {
+                        queued.remove(&r.conv);
+                    }
+                    if removed {
+                        r.state = "cancelled".into();
+                        r.ended = Some(now_ts());
+                        emitted = Some(r.clone());
+                    }
+                    Some(Ok(serde_json::to_value(&*r).unwrap()))
+                }
+                Some(r) => Some(Err(ApiError::new(
+                    409,
+                    format!("run {id} already ended ({})", r.state),
+                ))),
+                None => None,
             }
-            Some(r) => Err(ApiError::new(
-                409,
-                format!("run {id} already ended ({})", r.state),
-            )),
+        };
+        if let Some(info) = emitted {
+            self.emit(&info.conv, &info.id, json!({"type": "run", "run": info}));
+        }
+        match outcome {
+            Some(res) => res,
             None => {
-                drop(runs);
                 self.get_run(id)?;
                 Err(ApiError::new(409, format!("run {id} already ended")))
             }
@@ -2260,7 +2382,7 @@ impl Engine {
                 scheduled,
             );
             if started.is_err() {
-                lock(&self.active).remove(conv);
+                self.drain_next(conv);
             }
             return started;
         }
@@ -2285,26 +2407,131 @@ impl Engine {
         };
         let atts = attachments::take(&self.paths, conv, &attachments)
             .map_err(|(status, e)| ApiError::new(status, e))?;
-        let run = new_id("run_");
-        {
-            let mut active = lock(&self.active);
-            if let Some(other) = active.get(conv) {
-                return Err(ApiError::new(
-                    409,
-                    format!("conversation {conv} already has a running run {other}"),
-                ));
-            }
-            active.insert(conv.to_string(), run.clone());
+        if lock(&self.active).get(conv).is_some_and(|r| r == DELETING) {
+            return Err(ApiError::new(
+                409,
+                format!("conversation {conv} is being deleted"),
+            ));
         }
         // The project folder the agent's tools work in gets a copy of each attachment.
         let atts = attachments::send(&self.paths, conv, atts, project_dir.as_deref());
-        let started = self.start_run(
-            conv, &run, content, chain, toolsets, &atts, voice, scheduled,
-        );
-        if started.is_err() {
-            lock(&self.active).remove(conv);
+        let run = new_id("run_");
+        let resolved_alias = chain[0].alias.clone();
+        let trace_rel = self.paths.rel(&self.paths.trace(conv));
+        let cancel = self.shutdown.child_token();
+        let ts = now_ts();
+        let redacted = redact_secrets(content);
+        let existing_plan = read_trace(&self.paths, conv)
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "run.start")
+            .and_then(|e| e["plan"].as_str().map(str::to_string))
+            .unwrap_or_default();
+
+        enum PostAction {
+            Start {
+                chain: Vec<Resolved>,
+                toolsets: Option<Vec<String>>,
+                atts: Vec<attachments::Meta>,
+                content: String,
+                cancel: CancellationToken,
+            },
+            Queued {
+                info: Box<RunInfo>,
+                pos: usize,
+            },
         }
-        started
+
+        let action = {
+            let mut active = lock(&self.active);
+            if self.shutdown.is_cancelled() {
+                return Err(ApiError::new(503, "planloopd is shutting down"));
+            }
+            match active.get(conv) {
+                Some(other) if other == DELETING => {
+                    return Err(ApiError::new(
+                        409,
+                        format!("conversation {conv} is being deleted"),
+                    ));
+                }
+                Some(_) => {
+                    let mut queued = lock(&self.queued);
+                    let mut runs = lock(&self.runs);
+                    let q = queued.entry(conv.to_string()).or_default();
+                    q.push_back(QueuedMessage {
+                        run: run.clone(),
+                        content: redacted,
+                        chain,
+                        toolsets,
+                        atts,
+                        voice,
+                        scheduled: scheduled.map(str::to_string),
+                        cancel: cancel.clone(),
+                        ts: ts.clone(),
+                    });
+                    let pos = q.iter().filter(|m| !m.cancel.is_cancelled()).count();
+                    let info = RunInfo {
+                        id: run.clone(),
+                        conv: conv.to_string(),
+                        state: "queued".into(),
+                        alias: resolved_alias.clone(),
+                        plan: existing_plan,
+                        trace: trace_rel.clone(),
+                        started: ts,
+                        ended: None,
+                        error: None,
+                        limit: None,
+                        workflow: None,
+                        cancel,
+                        voice,
+                    };
+                    runs.insert(run.clone(), info.clone());
+                    PostAction::Queued {
+                        info: Box::new(info),
+                        pos,
+                    }
+                }
+                None => {
+                    active.insert(conv.to_string(), run.clone());
+                    PostAction::Start {
+                        chain,
+                        toolsets,
+                        atts,
+                        content: redacted,
+                        cancel,
+                    }
+                }
+            }
+        };
+
+        match action {
+            PostAction::Queued { info, pos } => {
+                self.emit(conv, &run, json!({"type": "run", "run": info}));
+                Ok(json!({
+                    "run": run,
+                    "conv": conv,
+                    "alias": resolved_alias,
+                    "trace": trace_rel,
+                    "queued": true,
+                    "position": pos,
+                }))
+            }
+            PostAction::Start {
+                chain,
+                toolsets,
+                atts,
+                content,
+                cancel,
+            } => {
+                let started = self.start_run(
+                    conv, &run, &content, chain, toolsets, &atts, voice, scheduled, cancel,
+                );
+                if started.is_err() {
+                    self.drain_next(conv);
+                }
+                started
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2463,6 +2690,7 @@ impl Engine {
         atts: &[attachments::Meta],
         voice: Voice,
         scheduled: Option<&str>,
+        cancel: CancellationToken,
     ) -> Result<Value, ApiError> {
         let typed = redact_secrets(content);
         // A message that is only attachments still names a step: what was sent.
@@ -2540,10 +2768,9 @@ impl Engine {
             error: None,
             limit: None,
             workflow: None,
-            cancel: self.shutdown.child_token(),
+            cancel: cancel.clone(),
             voice,
         };
-        let cancel = info.cancel.clone();
         lock(&self.runs).insert(run.to_string(), info.clone());
         self.emit(conv, run, json!({"type": "run", "run": info}));
 
@@ -2562,7 +2789,121 @@ impl Engine {
             "alias": alias,
             "trace": info.trace,
             "workflow": Value::Null,
+            "queued": false,
         }))
+    }
+
+    pub(crate) fn drain_next(self: &Arc<Self>, conv: &str) {
+        loop {
+            let (next, skipped) = {
+                let mut active = lock(&self.active);
+                let mut queued = lock(&self.queued);
+                let mut runs = lock(&self.runs);
+                if active.get(conv).is_some_and(|r| r == DELETING) {
+                    return;
+                }
+                if self.shutdown.is_cancelled() {
+                    let mut cancelled = Vec::new();
+                    if let Some(q) = queued.remove(conv) {
+                        for msg in q {
+                            msg.cancel.cancel();
+                            if let Some(r) = runs.get_mut(&msg.run) {
+                                if r.state == "queued" {
+                                    r.state = "cancelled".into();
+                                    r.ended = Some(now_ts());
+                                    cancelled.push(r.clone());
+                                }
+                            }
+                        }
+                    }
+                    active.remove(conv);
+                    (None, cancelled)
+                } else {
+                    let mut skipped = Vec::new();
+                    let mut chosen = None;
+                    if let Some(q) = queued.get_mut(conv) {
+                        while let Some(msg) = q.pop_front() {
+                            if msg.cancel.is_cancelled() {
+                                if let Some(r) = runs.get_mut(&msg.run) {
+                                    if r.state == "queued" {
+                                        r.state = "cancelled".into();
+                                        r.ended = Some(now_ts());
+                                        skipped.push(r.clone());
+                                    }
+                                }
+                                continue;
+                            }
+                            chosen = Some(msg);
+                            break;
+                        }
+                        if q.is_empty() {
+                            queued.remove(conv);
+                        }
+                    }
+                    match &chosen {
+                        Some(msg) => {
+                            active.insert(conv.to_string(), msg.run.clone());
+                        }
+                        None => {
+                            active.remove(conv);
+                        }
+                    }
+                    (chosen, skipped)
+                }
+            };
+            for info in skipped {
+                self.emit(conv, &info.id, json!({"type": "run", "run": info}));
+            }
+            let Some(msg) = next else {
+                return;
+            };
+            // If cancelled between pop and start_run, finish it cleanly without touching the trace.
+            if msg.cancel.is_cancelled() {
+                let info = {
+                    let mut runs = lock(&self.runs);
+                    runs.get_mut(&msg.run).and_then(|r| {
+                        if r.state == "queued" {
+                            r.state = "cancelled".into();
+                            r.ended = Some(now_ts());
+                            Some(r.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(info) = info {
+                    self.emit(conv, &info.id, json!({"type": "run", "run": info}));
+                }
+                continue;
+            }
+            match self.start_run(
+                conv,
+                &msg.run,
+                &msg.content,
+                msg.chain,
+                msg.toolsets,
+                &msg.atts,
+                msg.voice,
+                msg.scheduled.as_deref(),
+                msg.cancel,
+            ) {
+                Ok(_) => return,
+                Err(e) => {
+                    let info = {
+                        let mut runs = lock(&self.runs);
+                        runs.get_mut(&msg.run).map(|r| {
+                            r.state = "error".into();
+                            r.ended = Some(now_ts());
+                            r.error = Some(r.voice.words(&e.1));
+                            r.clone()
+                        })
+                    };
+                    if let Some(info) = info {
+                        self.emit(conv, &info.id, json!({"type": "run", "run": info}));
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2810,7 +3151,6 @@ impl Engine {
             r.limit = limit_hit;
             r.clone()
         };
-        lock(&self.active).remove(&conv);
         {
             let mut idx = lock(&self.index);
             if let Err(e) = idx.reindex_conv(&conv, &self.paths.trace(&conv), &self.paths.home) {
@@ -2825,6 +3165,7 @@ impl Engine {
                 self.maybe_auto_title(&conv, &chain, &alias, &reply);
             }
         }
+        self.drain_next(&conv);
     }
 
     /// Reusable tool-calling loop used by both `run_loop` (plain chat) and `coding.rs`
@@ -5300,9 +5641,30 @@ impl Engine {
         }
     }
 
-    /// Cancel every running run and wait (briefly) for their run.end lines.
+    /// Cancel every running and queued run and wait (briefly) for their run.end lines.
     pub async fn shutdown_runs(&self) {
         self.shutdown.cancel();
+        let cancelled = {
+            let mut queued = lock(&self.queued);
+            let mut runs = lock(&self.runs);
+            let mut out = Vec::new();
+            for (_, q) in queued.drain() {
+                for msg in q {
+                    msg.cancel.cancel();
+                    if let Some(r) = runs.get_mut(&msg.run) {
+                        if r.state == "queued" {
+                            r.state = "cancelled".into();
+                            r.ended = Some(now_ts());
+                            out.push(r.clone());
+                        }
+                    }
+                }
+            }
+            out
+        };
+        for info in cancelled {
+            self.emit(&info.conv, &info.id, json!({"type": "run", "run": info}));
+        }
         for _ in 0..100 {
             if lock(&self.active).is_empty() {
                 return;

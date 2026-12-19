@@ -1172,7 +1172,8 @@ impl Engine {
             r.limit = ctx.limit_hit.clone();
             r.clone()
         };
-        lock(&self.active).remove(&ctx.conv);
+        // Hand `active` to the next queued message (#55) instead of just releasing it.
+        self.drain_next(&ctx.conv);
         {
             let mut idx = lock(&self.index);
             if let Err(e) =
