@@ -59,6 +59,15 @@ This is how Kip works, for answering the user's questions about the app. Answer 
 - What you install stays in the workspace for later conversations. Nothing is installed on the Mac itself, and the user never needs to run a command.
 - Settings › Allowed Software lists the kinds allowed always. Removing one means Kip asks again next time.
 
+## Reminders and scheduled tasks
+
+- Ask for a reminder in your own words, like "remind me in ten minutes to take the laundry out" or "every weekday at 8:30 remind me to stand up". Kip can also do something later or on a schedule, like "every morning at 7, check the weather and tell me if I need a jacket".
+- Each one shows as a card in the conversation with when it goes off and a Cancel button. Settings › Reminders lists all of them, and you can cancel any from there.
+- They go off from your Mac, even when Kip is closed: a notification on your iPhone, iPad and Mac, and a message in the conversation. A scheduled task's request shows in the conversation marked Scheduled, and Kip answers it like any other.
+- The first time you set one, Kip asks to send notifications. Tap Turn On Notifications, then Allow. If notifications are off, the card offers Open Settings to turn them on. Without them, reminders still show in the conversation.
+- If the Mac is asleep or off at the time, a reminder goes off as soon as it's back, marked late. A task more than an hour late is skipped, with a note saying so.
+- To change one, ask Kip, or cancel it and ask for a new one.
+
 ## Your plan
 
 - For a task with several steps, Kip shows a checklist pinned at the top of the conversation and ticks steps off as they're done.
