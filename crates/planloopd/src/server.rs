@@ -503,6 +503,22 @@ async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Byt
     ok(e.decide_approval_with(&id, true, always).await?)
 }
 
+async fn profile(
+    State(e): State<Arc<Engine>>,
+    caller: Option<axum::Extension<crate::devices::Caller>>,
+) -> Api {
+    ok(e.profile(caller.as_deref()).await?)
+}
+
+async fn set_profile(
+    State(e): State<Arc<Engine>>,
+    caller: Option<axum::Extension<crate::devices::Caller>>,
+    body: Bytes,
+) -> Api {
+    ok(e.set_profile(caller.as_deref(), &parse_body(&body)?)
+        .await?)
+}
+
 async fn usage(State(e): State<Arc<Engine>>) -> Api {
     ok(e.usage().await?)
 }
@@ -719,6 +735,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/deny", post(deny))
         .route("/v1/approvals/{id}/answer", post(answer))
+        .route("/v1/profile", get(profile).put(set_profile))
         .route("/v1/usage", get(usage))
         .route("/v1/usage/limit", put(set_usage_limit))
         .route("/v1/usage/raise", post(raise_usage_limit))
@@ -1120,7 +1137,7 @@ pub async fn serve_with(
             stop.cancel();
         });
     }
-    let devices = Arc::new(Devices::new(&paths));
+    let devices = engine.devices.clone();
     let reach = remote
         .as_ref()
         .map(|r| Reach {
