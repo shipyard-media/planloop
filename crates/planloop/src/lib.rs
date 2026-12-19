@@ -323,7 +323,7 @@ impl Client {
             Some(&body),
         )?;
         let run = started["run"].as_str().unwrap_or_default().to_string();
-        let plan = started["plan"].as_str().unwrap_or_default().to_string();
+        let mut plan = started["plan"].as_str().unwrap_or_default().to_string();
         let mut content_out = String::new();
         for ev in events {
             let ev = ev?;
@@ -341,8 +341,11 @@ impl Client {
                 }
                 Some("tool") | Some("approval") | Some("notify") => on_event(&ev),
                 Some("run") => {
+                    if let Some(p) = ev["run"]["plan"].as_str().filter(|p| !p.is_empty()) {
+                        plan = p.to_string();
+                    }
                     let state = ev["run"]["state"].as_str().unwrap_or("").to_string();
-                    if state != "running" {
+                    if state != "running" && state != "queued" {
                         return Ok(ChatResult {
                             conv,
                             run,
