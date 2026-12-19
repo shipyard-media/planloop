@@ -700,6 +700,165 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": { "type": { "const": "workflow.start" } },
+        "required": ["type"]
+      },
+      "then": {
+        "description": "PROPOSED: start of a coding workflow run.",
+        "required": ["roles", "cross_family", "base", "verify"],
+        "properties": {
+          "roles": {
+            "type": "object",
+            "propertyNames": { "enum": ["planner", "coder", "reviewer", "rereviewer"] },
+            "additionalProperties": { "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias" }
+          },
+          "cross_family": { "type": "boolean" },
+          "base": { "type": "string", "minLength": 1 },
+          "verify": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "type": { "const": "workflow.stage" } },
+        "required": ["type"]
+      },
+      "then": {
+        "description": "PROPOSED: lifecycle transition for one stage of a coding workflow.",
+        "required": ["stage", "state"],
+        "properties": {
+          "stage": {
+            "enum": ["plan", "code", "verify", "review", "revise", "re_review"]
+          },
+          "state": {
+            "enum": ["started", "finished", "skipped"]
+          },
+          "role": {
+            "enum": ["planner", "coder", "reviewer", "rereviewer"]
+          },
+          "alias": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias"
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reason": {
+            "enum": ["overflow", "escalated", "structural", "fallback"]
+          },
+          "stage_usage": {
+            "$ref": "#/$defs/stageUsage"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "type": { "const": "workflow.verify" } },
+        "required": ["type"]
+      },
+      "then": {
+        "description": "PROPOSED: verification command results for a coding workflow attempt.",
+        "required": ["attempt", "ok", "results"],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["command", "exit_code", "ms", "tail"],
+              "properties": {
+                "command": { "type": "string", "minLength": 1 },
+                "exit_code": { "type": "integer" },
+                "ms": { "type": "integer", "minimum": 0 },
+                "tail": { "type": "string" }
+              }
+            }
+          },
+          "missing_tests": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "type": { "const": "workflow.review" } },
+        "required": ["type"]
+      },
+      "then": {
+        "description": "PROPOSED: review or re_review verdict for a coding workflow.",
+        "required": ["stage", "alias", "review"],
+        "properties": {
+          "stage": {
+            "enum": ["review", "re_review"]
+          },
+          "alias": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias"
+          },
+          "review": {
+            "$ref": "urn:planloop:schema:1:review-verdict"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "type": { "const": "workflow.end" } },
+        "required": ["type"]
+      },
+      "then": {
+        "description": "PROPOSED: final outcome of a coding workflow run.",
+        "required": ["status", "revisions", "verify_fixes"],
+        "properties": {
+          "status": {
+            "enum": ["approved", "escalated", "stopped", "failed", "cancelled"]
+          },
+          "revisions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "verify_fixes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "stage_usage_total": {
+            "$ref": "#/$defs/stageUsage"
+          }
+        }
+      }
     }
-  ]
+  ],
+  "$defs": {
+    "stageUsage": {
+      "type": "object",
+      "properties": {
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "cost_usd": { "type": "number", "minimum": 0 },
+        "billing": { "enum": ["api", "subscription", "local"] },
+        "estimated": { "type": "boolean" }
+      }
+    }
+  }
 }

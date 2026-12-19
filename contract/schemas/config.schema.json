@@ -89,9 +89,53 @@
       "properties": {
         "auto_title": { "type": "boolean", "description": "After a conversation's first reply, ask the model that answered for a 2 to 5 word name in one small extra call (default true). A name the person gives always wins." }
       }
-    }
+    },
+    "workflows": { "$ref": "#/$defs/workflows" }
   },
   "$defs": {
+    "workflows": {
+      "description": "PROPOSED: built-in multi-stage workflows.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "coding": { "$ref": "#/$defs/codingWorkflow" }
+      }
+    },
+    "codingWorkflow": {
+      "description": "PROPOSED: plan -> code -> verify -> review -> revise -> re_review coding workflow.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "enum": ["auto", "always", "never"] },
+        "roles": {
+          "type": "object",
+          "propertyNames": { "enum": ["planner", "coder", "reviewer", "rereviewer"] },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias" }
+          }
+        },
+        "cross_family": { "enum": ["prefer", "require", "off"] },
+        "max_revisions": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "max_verify_fixes": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "escalate": { "enum": ["model_then_ask", "ask", "stop"] },
+        "verify": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "commands": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+            },
+            "timeout_minutes": { "type": "integer", "minimum": 1, "maximum": 240 },
+            "profile": { "type": "string", "minLength": 1 },
+            "cwd": { "type": "string", "pattern": "^/" },
+            "planner_commands": { "enum": ["ask", "never"] }
+          }
+        }
+      }
+    },
     "alias": {
       "type": "object",
       "required": ["model"],
@@ -102,7 +146,7 @@
         "secret":   { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$", "description": "Id in the exeat policy. Never a key value." },
         "tool_calls": { "enum": ["auto", "native", "text"], "description": "PROPOSED: how to do tool calls for this alias." },
         "via":      { "const": "exeat", "description": "PROPOSED (M5): model calls go over the exeat socket to exeat's egress (E1); exeat holds the key." },
-        "provider": { "enum": ["anthropic", "openai", "xai", "gemini"], "description": "PROPOSED (M5): the exeat egress provider. Only with via: exeat." },
+        "provider": { "enum": ["anthropic", "openai", "xai", "gemini", "groq", "openrouter"], "description": "PROPOSED (M5): the exeat egress provider. Only with via: exeat." },
         "vision":   { "type": "boolean", "description": "PROPOSED: the model takes pictures as input. Absent: guessed from the provider and the model's name." }
       },
       "allOf": [

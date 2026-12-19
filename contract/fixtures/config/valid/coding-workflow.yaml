@@ -1,0 +1,26 @@
+schema: 1
+models:
+  default: frontier/claude
+  aliases:
+    local/coder:      { base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b" }
+    frontier/claude:  { via: exeat, provider: anthropic, model: "claude-sonnet-4-5" }
+    frontier/gpt:     { via: exeat, provider: openai, model: "gpt-5" }
+    frontier/gemini:  { via: exeat, provider: gemini, model: "gemini-2.5-pro" }
+workflows:
+  coding:
+    enabled: auto
+    roles:
+      planner: [frontier/claude, frontier/gpt]
+      coder: [agent/claude, agent/codex, local/coder]
+      reviewer: [frontier/gpt, frontier/gemini]
+      rereviewer: [frontier/gemini]
+    cross_family: prefer
+    max_revisions: 2
+    max_verify_fixes: 3
+    escalate: model_then_ask
+    verify:
+      commands: ["cargo build --locked", "cargo test --workspace --locked"]
+      timeout_minutes: 20
+      profile: build
+      cwd: /Users/me/app
+      planner_commands: ask

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -17,6 +17,128 @@ pub struct Config {
     /// The conversation list: whether the model names a conversation after its first reply.
     #[serde(default)]
     pub conversations: Conversations,
+    /// Built-in multi-stage workflows (such as the coding workflow).
+    #[serde(default)]
+    pub workflows: Workflows,
+}
+
+pub const DEFAULT_MAX_REVISIONS: u32 = 2;
+pub const DEFAULT_MAX_VERIFY_FIXES: u32 = 3;
+pub const DEFAULT_VERIFY_TIMEOUT_MINUTES: u32 = 20;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Workflows {
+    #[serde(default)]
+    pub coding: CodingWorkflow,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowEnabled {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossFamily {
+    #[default]
+    Prefer,
+    Require,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscalatePolicy {
+    #[default]
+    ModelThenAsk,
+    Ask,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerCommands {
+    #[default]
+    Ask,
+    Never,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WorkflowRoles {
+    #[serde(default)]
+    pub planner: Vec<String>,
+    #[serde(default)]
+    pub coder: Vec<String>,
+    #[serde(default)]
+    pub reviewer: Vec<String>,
+    #[serde(default)]
+    pub rereviewer: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VerifyConfig {
+    #[serde(default)]
+    pub commands: Vec<String>,
+    #[serde(default)]
+    pub timeout_minutes: Option<u32>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub planner_commands: PlannerCommands,
+}
+
+impl VerifyConfig {
+    /// Wall-clock cap for verification commands, in minutes (default 20, clamped 1..=240).
+    pub fn timeout_minutes(&self) -> u32 {
+        self.timeout_minutes
+            .unwrap_or(DEFAULT_VERIFY_TIMEOUT_MINUTES)
+            .clamp(1, 240)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CodingWorkflow {
+    #[serde(default)]
+    pub enabled: WorkflowEnabled,
+    #[serde(default)]
+    pub roles: WorkflowRoles,
+    #[serde(default)]
+    pub cross_family: CrossFamily,
+    #[serde(default)]
+    pub max_revisions: Option<u32>,
+    #[serde(default)]
+    pub max_verify_fixes: Option<u32>,
+    #[serde(default)]
+    pub escalate: EscalatePolicy,
+    #[serde(default)]
+    pub verify: VerifyConfig,
+}
+
+impl CodingWorkflow {
+    /// Maximum review-driven revision rounds (default 2, clamped 1..=5).
+    pub fn max_revisions(&self) -> u32 {
+        self.max_revisions
+            .unwrap_or(DEFAULT_MAX_REVISIONS)
+            .clamp(1, 5)
+    }
+
+    /// Maximum verification-failure fix attempts (default 3, clamped 1..=5).
+    pub fn max_verify_fixes(&self) -> u32 {
+        self.max_verify_fixes
+            .unwrap_or(DEFAULT_MAX_VERIFY_FIXES)
+            .clamp(1, 5)
+    }
+
+    /// Wall-clock cap for verification commands, in minutes (default 20, clamped 1..=240).
+    pub fn timeout_minutes(&self) -> u32 {
+        self.verify.timeout_minutes()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -265,7 +387,7 @@ pub struct Alias {
     /// `exeat`: calls go over the exeat socket to its egress (E1), which holds the key.
     #[serde(default)]
     pub via: Option<String>,
-    /// `anthropic | openai | xai | gemini`, with `via: exeat`.
+    /// `anthropic | openai | xai | gemini | groq | openrouter`, with `via: exeat`.
     #[serde(default)]
     pub provider: Option<String>,
     /// Whether the model takes pictures as input. Absent: guessed from the provider and the
@@ -763,5 +885,35 @@ mod tests {
         assert!(!alias("http://127.0.0.1.evil.com/v1").is_local());
         assert!(!alias("http://192.168.1.5:11434/v1").is_local());
         assert!(!alias("https://api.anthropic.com").is_local());
+    }
+
+    #[test]
+    fn workflow_config_defaults_and_clamping() {
+        let cfg: Config = serde_yaml_ng::from_str(
+            "models:\n  default: local/coder\n  aliases:\n    local/coder: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\n",
+        )
+        .unwrap();
+        let w = &cfg.workflows.coding;
+        assert_eq!(w.enabled, WorkflowEnabled::Auto);
+        assert_eq!(w.cross_family, CrossFamily::Prefer);
+        assert_eq!(w.escalate, EscalatePolicy::ModelThenAsk);
+        assert_eq!(w.verify.planner_commands, PlannerCommands::Ask);
+        assert_eq!(w.max_revisions(), 2);
+        assert_eq!(w.max_verify_fixes(), 3);
+        assert_eq!(w.timeout_minutes(), 20);
+        assert_eq!(w.verify.timeout_minutes(), 20);
+
+        let clamped: Config = serde_yaml_ng::from_str(
+            "models:\n  default: local/coder\n  aliases:\n    local/coder: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\nworkflows:\n  coding:\n    enabled: always\n    cross_family: require\n    max_revisions: 99\n    max_verify_fixes: 0\n    escalate: stop\n    verify:\n      timeout_minutes: 999\n      planner_commands: never\n",
+        )
+        .unwrap();
+        let cw = &clamped.workflows.coding;
+        assert_eq!(cw.enabled, WorkflowEnabled::Always);
+        assert_eq!(cw.cross_family, CrossFamily::Require);
+        assert_eq!(cw.escalate, EscalatePolicy::Stop);
+        assert_eq!(cw.verify.planner_commands, PlannerCommands::Never);
+        assert_eq!(cw.max_revisions(), 5);
+        assert_eq!(cw.max_verify_fixes(), 1);
+        assert_eq!(cw.timeout_minutes(), 240);
     }
 }

@@ -1,0 +1,13 @@
+{
+  "verdict": "approve",
+  "summary": "Looks mostly fine except one bug.",
+  "blockers": [
+    {
+      "id": "b1",
+      "file": "src/parser.rs",
+      "line": 10,
+      "issue": "Null dereference on empty input.",
+      "kind": "bug"
+    }
+  ]
+}
