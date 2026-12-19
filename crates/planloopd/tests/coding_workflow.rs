@@ -536,6 +536,9 @@ for raw in sys.stdin:
                     text += "\n"
             if serr.strip():
                 text += "[stderr]\n" + serr
+            # Real exeat mcp clips every tool result to 60,000 characters.
+            if len(text) > 60000:
+                text = text[:60000] + "\n[cut at 60000 characters]"
             respond(req_id, {
                 "content": [{"type": "text", "text": text}],
                 "isError": p.returncode != 0
@@ -2479,5 +2482,123 @@ workflows:
     );
 
     let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn coding_workflow_collects_git_state_when_untracked_listing_exceeds_mcp_clip() {
+    // Regression: exeat mcp clips tool results at 60,000 characters. A project with many
+    // untracked files (vendored toolchains, caches) made the framed git ls-files -z --others
+    // result lose its stderr section: "exeat exec frame missing stderr section (output cut?)".
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let vendor = proj.join("vendor-tools/node/lib");
+    std::fs::create_dir_all(&vendor).unwrap();
+    for i in 0..3000 {
+        std::fs::write(
+            vendor.join(format!(
+                "untracked-vendored-module-with-a-long-name-{i:05}.js"
+            )),
+            "",
+        )
+        .unwrap();
+    }
+    let listing = Command::new("git")
+        .args(["ls-files", "-z", "--others", "--exclude-standard"])
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(listing.stdout.len() > 150_000, "{}", listing.stdout.len());
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        "## Deliverables\n- src/lib.rs\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Fine.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Make answer return 42", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let errors: Vec<String> = evs
+        .iter()
+        .filter(|e| e["type"] == "message" && e["role"] == "system")
+        .map(|e| e["content"].as_str().unwrap_or("").to_string())
+        .filter(|c| c.contains("missing stderr section") || c.contains("collect git state"))
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let reqs = model.script.requests();
+    let review_req = reqs.last().expect("reviewer request").to_string();
+    assert!(
+        review_req.contains("answer() -> i32 { 42 }") || review_req.contains("src/lib.rs"),
+        "reviewer did not see the change: {review_req}"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir("/tmp")
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("planloop-frame-")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "saved frames left behind: {leftovers:?}"
+    );
     daemon.stop().await;
 }
