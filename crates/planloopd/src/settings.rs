@@ -194,6 +194,9 @@ fn selection_valid(
     if !matches!(source, Some("discovered") | Some("subscription")) {
         return false;
     }
+    if crate::config::parse_subscription_alias(alias).is_some() {
+        return true;
+    }
     if let Some((provider, model_id)) = crate::config::parse_discovered_alias(alias) {
         if !crate::model::is_usable_chat_model(provider, model_id) {
             return false;

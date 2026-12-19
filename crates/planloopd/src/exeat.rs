@@ -18,6 +18,16 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// A signed-in coding agent CLI discovered from exeat (`GET /v1/setup` and/or `GET /v1/addons`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionAgentInfo {
+    pub id: String,
+    pub name: String,
+    pub provider_name: String,
+    pub auth: String,
+    pub description: String,
+}
+
 /// exeat's cap for `tail_bytes`.
 pub const MAX_LOG_TAIL: usize = 4 * 1024 * 1024;
 
@@ -427,6 +437,19 @@ impl Client {
         Ok(rx)
     }
 
+    /// Signed-in subscription coding agents (`claude`, `codex`, `grok`, `agy`) currently
+    /// usable through exeat. Checks `GET /v1/setup` (active policy + auth status) and
+    /// supplements/falls back with `GET /v1/addons` when available.
+    pub async fn subscription_agents(&self) -> Vec<SubscriptionAgentInfo> {
+        let (setup_res, addons_res) = tokio::join!(
+            self.request_within("GET", "/v1/setup", None, Duration::from_secs(2)),
+            self.request_within("GET", "/v1/addons", None, Duration::from_secs(2)),
+        );
+        let setup = setup_res.ok().filter(Response::ok).map(|r| r.json());
+        let addons = addons_res.ok().filter(Response::ok).map(|r| r.json());
+        parse_subscription_agents(setup.as_ref(), addons.as_ref())
+    }
+
     /// E1 discovery: the providers exeat's egress serves. `GET /v1/health` must list the
     /// `egress.v1` capability and the provider under `egress.providers`; anything else
     /// (older exeat, no egress, not running) is an empty list. /v1/models is never probed.
@@ -554,6 +577,63 @@ impl Client {
     }
 }
 
+/// Pure parser for signed-in subscription coding agents from exeat's `/v1/setup` and `/v1/addons`.
+pub fn parse_subscription_agents(
+    setup: Option<&Value>,
+    addons: Option<&Value>,
+) -> Vec<SubscriptionAgentInfo> {
+    let setup_agents = setup.and_then(|s| s["agents"].as_array());
+    let addon_agents = addons.and_then(|a| a["agents"].as_array());
+    let mut out = Vec::new();
+    for &id in crate::config::SUBSCRIPTION_AGENTS {
+        let s_row =
+            setup_agents.and_then(|arr| arr.iter().find(|r| r["name"].as_str() == Some(id)));
+        let a_row =
+            addon_agents.and_then(|arr| arr.iter().find(|r| r["name"].as_str() == Some(id)));
+
+        let (usable, auth) = if let Some(s) = s_row {
+            let avail = s["available"].as_bool() == Some(true);
+            let auth_str = s["auth"].as_str().unwrap_or("").trim();
+            let signed_in = !auth_str.is_empty() && auth_str != "none";
+            (avail && signed_in, auth_str.to_string())
+        } else if let Some(a) = a_row {
+            let installed = a["installed"].as_bool() == Some(true);
+            let signed_in = a["signed_in"].as_bool() == Some(true);
+            let auth_str = a["auth"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("subscription");
+            (installed && signed_in, auth_str.to_string())
+        } else {
+            (false, String::new())
+        };
+
+        if !usable {
+            continue;
+        }
+        let name = a_row
+            .and_then(|r| r["title"].as_str())
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::tools::agent_display_name(id));
+        let description = s_row
+            .and_then(|r| r["description"].as_str())
+            .filter(|d| !d.trim().is_empty())
+            .or_else(|| a_row.and_then(|r| r["description"].as_str()))
+            .unwrap_or("")
+            .to_string();
+        out.push(SubscriptionAgentInfo {
+            id: id.to_string(),
+            name,
+            provider_name: crate::config::subscription_provider_label(id).to_string(),
+            auth,
+            description,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,5 +723,35 @@ mod hardening_tests {
             }
             let _ = dechunk(&mut raw, &mut Vec::new());
         }
+    }
+}
+
+#[cfg(test)]
+mod subscription_agent_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_signed_in_subscription_agents_from_setup_and_addons() {
+        let setup = json!({
+            "agents": [
+                {"name": "claude", "available": true, "auth": "subscription", "description": "Claude Code CLI"},
+                {"name": "codex", "available": true, "auth": "none"},
+                {"name": "grok", "available": false, "auth": "subscription"},
+                {"name": "ollama", "available": true, "auth": "local"}
+            ]
+        });
+        let addons = json!({
+            "agents": [
+                {"name": "claude", "title": "Claude Code", "installed": true, "signed_in": true},
+                {"name": "agy", "title": "Antigravity", "installed": true, "signed_in": true}
+            ]
+        });
+        let got = parse_subscription_agents(Some(&setup), Some(&addons));
+        let ids: Vec<&str> = got.iter().map(|a| a.id.as_str()).collect();
+        // claude from setup, agy from addons fallback (not listed in setup); codex has auth=none, grok available=false, ollama excluded.
+        assert_eq!(ids, vec!["claude", "agy"]);
+        assert_eq!(got[0].provider_name, "Claude Subscription");
+        assert_eq!(got[1].provider_name, "Google Subscription");
     }
 }

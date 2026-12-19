@@ -406,6 +406,7 @@ mod tests {
             model: model.into(),
             vision: false,
             egress: egress.map(str::to_string),
+            subscription_agent: None,
         }
     }
 

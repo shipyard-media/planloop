@@ -678,6 +678,15 @@ impl Engine {
         }
     }
 
+    /// Signed-in subscription coding agents (`claude`, `codex`, `grok`, `agy`) currently
+    /// usable through exeat. Empty when exeat is unreachable.
+    async fn subscription_agents(&self) -> Vec<exeat::SubscriptionAgentInfo> {
+        match exeat::Client::from_env() {
+            Some(c) => c.subscription_agents().await,
+            None => vec![],
+        }
+    }
+
     /// Fetch raw upstream model IDs for every active egress provider in parallel.
     async fn fetch_egress_model_lists(
         &self,
@@ -701,7 +710,8 @@ impl Engine {
     /// every active exeat egress provider (`GET /v1/egress/{provider}/v1/models`).
     pub async fn models(&self) -> Result<Value, ApiError> {
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
-        let egress = self.egress_providers(&cfg).await;
+        let (egress, sub_agents) =
+            tokio::join!(self.egress_providers(&cfg), self.subscription_agents());
         let default = settings::effective_default_for_egress(&self.paths, &cfg, &egress);
         let mut aliases = Vec::new();
         let mut configured_pairs: std::collections::HashSet<(String, String)> =
@@ -782,8 +792,41 @@ impl Engine {
             }
         }
 
+        let mut subscription_agents_json = Vec::new();
+        for sa in &sub_agents {
+            let id = format!("agent/{}", sa.id);
+            if seen_aliases.contains(&id) {
+                continue;
+            }
+            aliases.push(json!({
+                "alias": id,
+                "model": sa.id,
+                "default": id == default,
+                "name": sa.name,
+                "provider_name": sa.provider_name,
+                "via": "exeat-agent",
+                "provider": sa.id,
+                "agent": sa.id,
+                "auth": sa.auth,
+                "available": true,
+                "source": "subscription",
+                "kind": "subscription",
+            }));
+            subscription_agents_json.push(json!({
+                "alias": id,
+                "agent": sa.id,
+                "name": sa.name,
+                "provider_name": sa.provider_name,
+                "auth": sa.auth,
+                "description": sa.description,
+                "available": true,
+            }));
+            seen_aliases.insert(id);
+        }
+
         // If the saved default is a discovered model outside the curated cap (or from an
-        // inactive provider), still surface it so the UI knows what is selected.
+        // inactive provider) or an unavailable subscription agent, still surface it so the UI
+        // knows what is selected.
         if !seen_aliases.contains(&default) {
             if let Some((p, m)) = config::parse_discovered_alias(&default) {
                 let synth = config::Alias::discovered(p, m);
@@ -804,6 +847,21 @@ impl Engine {
                     v["why"] = json!(config::frontier_error(&default, &synth));
                 }
                 aliases.push(v);
+            } else if let Some(agent) = config::parse_subscription_alias(&default) {
+                aliases.push(json!({
+                    "alias": default,
+                    "model": agent,
+                    "default": true,
+                    "name": agent_display_name(agent),
+                    "provider_name": config::subscription_provider_label(agent),
+                    "via": "exeat-agent",
+                    "provider": agent,
+                    "agent": agent,
+                    "available": false,
+                    "source": "subscription",
+                    "kind": "subscription",
+                    "why": config::subscription_agent_error(agent),
+                }));
             }
         }
 
@@ -812,6 +870,7 @@ impl Engine {
             "default": default,
             "config_default": cfg.models.default,
             "egress": {"providers": egress, "models": providers},
+            "subscription_agents": subscription_agents_json,
         }))
     }
 
@@ -865,6 +924,18 @@ impl Engine {
                 });
             }
         }
+        for sa in self.subscription_agents().await {
+            let id = format!("agent/{}", sa.id);
+            if seen_aliases.contains(&id) {
+                continue;
+            }
+            seen_aliases.insert(id.clone());
+            out.push(crate::tools::ModelChoice {
+                alias: id,
+                name: sa.name,
+                provider: sa.provider_name,
+            });
+        }
         out
     }
 
@@ -883,6 +954,13 @@ impl Engine {
                 return Err(ApiError::new(409, config::frontier_error(alias, a)));
             }
             return Ok("config");
+        }
+        if let Some(agent) = config::parse_subscription_alias(alias) {
+            let subs = self.subscription_agents().await;
+            if subs.iter().any(|a| a.id == agent) {
+                return Ok("subscription");
+            }
+            return Err(ApiError::new(409, config::subscription_agent_error(agent)));
         }
         if let Some((provider, model_id)) = config::parse_discovered_alias(alias) {
             let active = egress.iter().any(|e| e == provider);
@@ -1942,9 +2020,21 @@ impl Engine {
         let egress = self.egress_providers(&cfg).await;
         // The message's own alias, else the conversation's model, else the app-wide default.
         let alias = settings::alias_for_egress(&self.paths, &cfg, conv, alias, &egress);
-        let chain = cfg
-            .resolve(Some(&alias), &egress)
-            .map_err(|e| ApiError::new(400, e))?;
+        let chain = if !cfg.models.aliases.contains_key(&alias)
+            && config::parse_subscription_alias(&alias).is_some()
+        {
+            let subs: Vec<String> = self
+                .subscription_agents()
+                .await
+                .into_iter()
+                .map(|a| a.id)
+                .collect();
+            cfg.resolve_with_agents(Some(&alias), &egress, &subs)
+                .map_err(|e| ApiError::new(409, e))?
+        } else {
+            cfg.resolve(Some(&alias), &egress)
+                .map_err(|e| ApiError::new(400, e))?
+        };
         let atts = attachments::take(&self.paths, conv, &attachments)
             .map_err(|(status, e)| ApiError::new(status, e))?;
         let run = new_id("run_");
@@ -2091,12 +2181,17 @@ impl Engine {
         // config.yaml was valid a moment ago (post_message loaded it); a failure here only
         // means no tools for this run.
         let cfg = self.load_config().ok();
-        let mut toolbox = match &cfg {
-            Some(c) => tokio::select! {
-                tb = Toolbox::open(c) => tb,
-                _ = cancel.cancelled() => Toolbox::empty(),
-            },
-            None => Toolbox::empty(),
+        let is_subscription_agent = chain[0].subscription_agent.is_some();
+        let mut toolbox = if is_subscription_agent {
+            Toolbox::empty()
+        } else {
+            match &cfg {
+                Some(c) => tokio::select! {
+                    tb = Toolbox::open(c) => tb,
+                    _ = cancel.cancelled() => Toolbox::empty(),
+                },
+                None => Toolbox::empty(),
+            }
         };
         // Reminders and scheduled tasks: before the run's tool sets narrow what it gets.
         if let Some(c) = &cfg {
@@ -2201,7 +2296,22 @@ impl Engine {
         let mut ledger = evidence::Ledger::default();
         let mut failed = false;
 
-        if use_steps && steps < max_steps {
+        if let Some(agent) = chain[0].subscription_agent.clone() {
+            outcome = self
+                .run_subscription_agent_turn(
+                    &conv,
+                    &run,
+                    &agent,
+                    &chain[0].alias,
+                    &history,
+                    cfg.as_ref(),
+                    &cancel,
+                )
+                .await;
+            failed = true;
+        }
+
+        if !failed && use_steps && steps < max_steps {
             // 1. The planning call: no tools, only the request; its steps go into the plan file.
             steps += 1;
             let mut msgs = vec![json!({"role": "system", "content": steps::planner_prompt()})];
@@ -3937,6 +4047,385 @@ impl Engine {
         (state == "approved", format!("{state}: {by}"))
     }
 
+    /// Format conversation history into a prompt for an exeat-backed subscription coding agent,
+    /// keeping the latest user message intact and capping total size to `MAX_TASK_BYTES`.
+    fn format_subscription_prompt(history: &[Value], max_bytes: usize) -> String {
+        let extract = |v: &Value| -> String {
+            if let Some(s) = v["content"].as_str() {
+                return redact_secrets(s).trim().to_string();
+            }
+            if let Some(arr) = v["content"].as_array() {
+                let parts: Vec<String> = arr
+                    .iter()
+                    .filter_map(|p| {
+                        if p["type"] == "text" {
+                            p["text"].as_str().map(redact_secrets)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                return parts.join("\n").trim().to_string();
+            }
+            String::new()
+        };
+        let turns: Vec<(&str, String)> = history
+            .iter()
+            .filter_map(|m| {
+                let role = m["role"].as_str()?;
+                if role != "user" && role != "assistant" {
+                    return None;
+                }
+                let text = extract(m);
+                (!text.is_empty()).then_some((role, text))
+            })
+            .collect();
+        if turns.is_empty() {
+            return String::new();
+        }
+        if turns.len() == 1 {
+            let mut s = turns[0].1.clone();
+            if s.len() > max_bytes {
+                let mut end = max_bytes;
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s.truncate(end);
+            }
+            return s;
+        }
+        let latest = &turns[turns.len() - 1].1;
+        let mut latest_trimmed = latest.clone();
+        if latest_trimmed.len() > max_bytes {
+            let mut end = max_bytes;
+            while !latest_trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            latest_trimmed.truncate(end);
+            return latest_trimmed;
+        }
+        let footer = format!("User: {latest_trimmed}");
+        if footer.len() >= max_bytes {
+            return latest_trimmed;
+        }
+        let mut prefix_lines: Vec<String> = Vec::new();
+        let mut used = footer.len();
+        for (role, text) in turns[..turns.len() - 1].iter().rev() {
+            let who = if *role == "user" { "User" } else { "Assistant" };
+            let line = format!("{who}: {text}\n\n");
+            if used + line.len() > max_bytes {
+                break;
+            }
+            used += line.len();
+            prefix_lines.push(line);
+        }
+        prefix_lines.reverse();
+        let mut out = String::with_capacity(used);
+        for line in prefix_lines {
+            out.push_str(&line);
+        }
+        out.push_str(&footer);
+        out
+    }
+
+    /// Run a main chat conversation turn through a signed-in subscription coding agent CLI
+    /// inside exeat (`POST /v1/runs`), streaming chunk-boundary-safe ANSI-stripped and
+    /// secret-redacted output deltas as standard `assistant` delta events and bridging exeat
+    /// tool/approval events verbatim.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_subscription_agent_turn(
+        &self,
+        conv: &str,
+        run: &str,
+        agent: &str,
+        alias: &str,
+        history: &[Value],
+        cfg: Option<&config::Config>,
+        cancel: &CancellationToken,
+    ) -> Result<(String, String), ModelError> {
+        let Some(client) = exeat::Client::from_env() else {
+            return Err(ModelError::Connect(
+                "no HOME and no EXEAT_SOCKET; cannot reach exeat".into(),
+            ));
+        };
+        let agent_name = agent_display_name(agent);
+        let project = cfg
+            .and_then(|c| c.exeat.project_folder())
+            .unwrap_or_else(|| self.paths.conv_dir(conv).display().to_string());
+        let prompt = Self::format_subscription_prompt(history, crate::tools::MAX_TASK_BYTES);
+        if prompt.trim().is_empty() {
+            return Err(ModelError::Stream("empty prompt".into()));
+        }
+
+        // One exeat run at a time per planloopd keeps approval attribution safe.
+        let _one_at_a_time = tokio::select! {
+            g = self.exeat_lock.lock() => g,
+            _ = cancel.cancelled() => return Err(ModelError::Cancelled),
+        };
+
+        // Subscribe to exeat's event stream BEFORE starting the run so no approval or output
+        // event is missed, and abort immediately if cancelled while connecting.
+        let mut events = tokio::select! {
+            res = client.events() => res.map_err(|e| ModelError::Connect(redact_secrets(&e)))?,
+            _ = cancel.cancelled() => return Err(ModelError::Cancelled),
+        };
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+
+        let body = json!({
+            "project": project,
+            "agent": agent,
+            "prompt": prompt,
+        });
+        let started = match client.request("POST", "/v1/runs", Some(&body)).await {
+            Ok(r) if r.ok() => r.json(),
+            Ok(r) => {
+                return Err(ModelError::Status(
+                    r.status,
+                    format!("exeat refused the run: {}", redact_secrets(&r.error())),
+                ));
+            }
+            Err(e) => return Err(ModelError::Connect(redact_secrets(&e))),
+        };
+        let Some(sbx) = started["id"]
+            .as_str()
+            .filter(|s| s.starts_with("sbx_"))
+            .map(str::to_string)
+        else {
+            return Err(ModelError::Stream("exeat's answer had no sbx_ id".into()));
+        };
+
+        let tc = new_id("tc_");
+        let tool_label = format!("agent.{agent}");
+        let max = std::time::Duration::from_secs(
+            60 * cfg
+                .and_then(|c| c.exeat.max_minutes)
+                .unwrap_or(60)
+                .clamp(1, 1440),
+        );
+        let deadline = tokio::time::Instant::now() + max;
+        let mut open: Vec<String> = Vec::new();
+        let mut cancelled_by_user = false;
+        let mut timed_out: Option<String> = None;
+        let mut stop_sent: Option<std::time::Instant> = None;
+        let mut events_open = true;
+        let mut poll = tokio::time::interval(EXEAT_POLL);
+        let mut missing = 0u32;
+        let mut sanitizer = StreamSanitizer::default();
+        let mut recon = RawStreamReconciler::default();
+
+        let emit_delta = |delta: &str| {
+            if delta.is_empty() {
+                return;
+            }
+            self.emit(
+                conv,
+                run,
+                json!({
+                    "type": "message",
+                    "conv": conv,
+                    "run": run,
+                    "role": "assistant",
+                    "delta": delta,
+                }),
+            );
+        };
+
+        fn extract_output_chunk<'a>(ev: &'a Value, sbx: &str) -> Option<&'a str> {
+            let kind = ev["type"].as_str().unwrap_or("");
+            // Strict exact sandbox match: ignore foreign or unscoped events on shared /v1/events.
+            if ev["sandbox"].as_str() != Some(sbx) {
+                return None;
+            }
+            if !matches!(kind, "output" | "log" | "delta") {
+                return None;
+            }
+            ev["delta"]
+                .as_str()
+                .or_else(|| ev["text"].as_str())
+                .or_else(|| ev["chunk"].as_str())
+        }
+
+        let session = loop {
+            let stopping = cancelled_by_user || timed_out.is_some();
+            tokio::select! {
+                _ = cancel.cancelled(), if !stopping => {
+                    cancelled_by_user = true;
+                    // Revoke any pending approvals IMMEDIATELY — do not wait for exeat /stop.
+                    self.end_open_approvals(
+                        conv,
+                        run,
+                        std::mem::take(&mut open),
+                        "planloopd: the run was cancelled before this was answered",
+                    );
+                    let _ = client.stop(&sbx).await;
+                    stop_sent = Some(std::time::Instant::now());
+                }
+                _ = tokio::time::sleep_until(deadline), if !stopping => {
+                    timed_out = Some(format!(
+                        "{agent_name} stopped after {} minutes (exeat.max_minutes)",
+                        max.as_secs() / 60
+                    ));
+                    self.end_open_approvals(
+                        conv,
+                        run,
+                        std::mem::take(&mut open),
+                        "planloopd: the exeat run timed out before this was answered",
+                    );
+                    let _ = client.stop(&sbx).await;
+                    stop_sent = Some(std::time::Instant::now());
+                }
+                ev = events.recv(), if events_open => match ev {
+                    Some(ev) => {
+                        if !stopping {
+                            let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
+                            if let Some(raw) = extract_output_chunk(&ev, &sbx) {
+                                let delta = recon.sse_chunk(raw, &mut sanitizer);
+                                emit_delta(&delta);
+                            }
+                        }
+                    }
+                    None => events_open = false,
+                },
+                _ = poll.tick() => {
+                    // Poll the log on every tick: it is the only source before SSE delivers
+                    // anything, and it takes over again if the SSE stream closes or errors
+                    // mid-run. The reconciler drops whatever SSE already delivered.
+                    if !stopping {
+                        if let Some((tail, truncated)) = client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+                            let delta = recon.log_snapshot(&tail, truncated, &mut sanitizer);
+                            emit_delta(&delta);
+                            // The 8 KiB window moved past what was fed (or starts without
+                            // context): read a larger window so the missing range lines up.
+                            if truncated && recon.has_gap() {
+                                if let Some((big, big_trunc)) =
+                                    client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
+                                {
+                                    let delta = recon.log_snapshot(&big, big_trunc, &mut sanitizer);
+                                    emit_delta(&delta);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(at) = stop_sent {
+                        if at.elapsed() > EXEAT_STOP_GRACE {
+                            break None;
+                        }
+                    }
+                    match client.sessions().await {
+                        Ok(list) => match list.into_iter().find(|s| s.id == sbx) {
+                            Some(s) if s.status != "running" && s.status != "starting" && s.status != "stopping" => {
+                                break Some(s);
+                            }
+                            Some(_) => missing = 0,
+                            None => {
+                                missing += 1;
+                                if missing >= 3 {
+                                    break None;
+                                }
+                            }
+                        },
+                        Err(_) if cancelled_by_user || timed_out.is_some() => break None,
+                        Err(_) => {}
+                    }
+                }
+            }
+        };
+
+        let stopping = cancelled_by_user || timed_out.is_some();
+        // Drain queued events: never accept new pending approvals after exit/cancel,
+        // only resolve already-open approvals (if not stopping) and drain queued output deltas.
+        while let Ok(ev) = events.try_recv() {
+            if !stopping && ev["type"] == "approval" {
+                let state = ev["approval"]["state"].as_str().unwrap_or("");
+                if matches!(state, "approved" | "denied" | "expired") {
+                    let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
+                }
+            }
+            if !stopping {
+                if let Some(raw) = extract_output_chunk(&ev, &sbx) {
+                    let delta = recon.sse_chunk(raw, &mut sanitizer);
+                    emit_delta(&delta);
+                }
+            }
+        }
+        self.end_open_approvals(
+            conv,
+            run,
+            open,
+            "planloopd: the exeat run ended before this was answered",
+        );
+        drop(events);
+
+        if cancelled_by_user {
+            return Err(ModelError::Cancelled);
+        }
+        if let Some(msg) = timed_out {
+            return Err(ModelError::Stream(msg));
+        }
+
+        // Always reconcile the final log against what was already fed, so a tail that only
+        // reached the log (for example after the SSE stream dropped) is still delivered. A
+        // final log that does not line up with the streamed text is ignored.
+        match client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+            Some((t, truncated)) => {
+                let delta = recon.log_snapshot(&t, truncated, &mut sanitizer);
+                emit_delta(&delta);
+                if truncated && recon.has_gap() {
+                    if let Some((big, big_trunc)) = client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
+                    {
+                        let delta = recon.log_snapshot(&big, big_trunc, &mut sanitizer);
+                        emit_delta(&delta);
+                    }
+                }
+            }
+            None if recon.is_empty() && !recon.has_gap() => {
+                if let Some(last) = session.as_ref().and_then(|s| s.last_line.clone()) {
+                    let delta =
+                        recon.log_snapshot(&exeat::strip_ansi(&last), false, &mut sanitizer);
+                    emit_delta(&delta);
+                }
+            }
+            None => {}
+        }
+        let tail_delta = sanitizer.finish();
+        emit_delta(&tail_delta);
+        let final_output = sanitizer.emitted().to_string();
+
+        let exit_code = session.as_ref().and_then(|s| s.exit_code);
+        if exit_code == Some(0) && recon.has_gap() {
+            // Part of the log could not be lined up with what was delivered, so the reply may
+            // be missing text. Never report that as a complete, successful reply.
+            Err(ModelError::Stream(format!(
+                "{agent_name} finished, but part of its output could not be recovered from exeat's log, so the reply may be incomplete"
+            )))
+        } else if exit_code == Some(0) {
+            let reply = final_output.trim().to_string();
+            let reply = if reply.is_empty() {
+                format!("{agent_name} completed with no output.")
+            } else {
+                reply
+            };
+            Ok((reply, alias.to_string()))
+        } else {
+            let last = final_output
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            let why = match exit_code {
+                Some(c) if !last.is_empty() => {
+                    format!("{agent_name} exited with code {c}: {last}")
+                }
+                Some(c) => format!("{agent_name} exited with code {c}"),
+                None => format!("{agent_name} ended; exeat reported no exit code"),
+            };
+            Err(ModelError::Stream(why))
+        }
+    }
+
     /// M3: `exeat.run`. Checks the arguments, starts the run with `POST /v1/runs`, forwards
     /// exeat's approvals verbatim, polls `GET /v1/sessions` until the sandbox exits, and returns
     /// (ok, summary, text for the model, extra tool.result fields).
@@ -5345,6 +5834,352 @@ mod work_tests {
     }
 }
 
+/// Stateful chunk-boundary-safe ANSI stripper and secret redactor for live streaming deltas.
+/// Holds back trailing incomplete ANSI escape sequences, unclosed private-key blocks, and
+/// trailing incomplete tokens (or secret-introducer words like Bearer / api_key:) until
+/// a safe boundary or finish(), ensuring neither corrupted escapes nor split secrets ever
+/// leak live while keeping normal prose streaming immediately.
+#[derive(Default)]
+pub(crate) struct StreamSanitizer {
+    raw: String,
+    emitted: String,
+}
+
+impl StreamSanitizer {
+    pub fn emitted(&self) -> &str {
+        &self.emitted
+    }
+
+    /// Append a raw chunk and return any newly confirmed safe (ANSI-stripped, secret-redacted)
+    /// delta to emit live.
+    pub fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        self.raw.push_str(chunk);
+        let ansi_end = Self::ansi_complete_prefix_end(&self.raw);
+        let stripped = exeat::strip_ansi(&self.raw[..ansi_end]);
+        let pem_end = planloop_contract::pem_complete_prefix_end(&stripped);
+        let safe_end = Self::safe_secret_boundary(&stripped[..pem_end]);
+        let redacted_safe = redact_secrets(&stripped[..safe_end]);
+        self.advance(&redacted_safe)
+    }
+
+    /// Flush all remaining buffered bytes at EOF and return the final delta.
+    pub fn finish(&mut self) -> String {
+        let stripped = exeat::strip_ansi(&self.raw);
+        let redacted = redact_secrets(&stripped);
+        self.advance(&redacted)
+    }
+
+    fn advance(&mut self, target: &str) -> String {
+        if target.len() > self.emitted.len() && target.starts_with(&self.emitted) {
+            let delta = target[self.emitted.len()..].to_string();
+            self.emitted.push_str(&delta);
+            delta
+        } else {
+            String::new()
+        }
+    }
+
+    fn ansi_complete_prefix_end(s: &str) -> usize {
+        let bytes = s.as_bytes();
+        let mut limit = bytes.len();
+        if bytes.ends_with(b"\r") {
+            limit -= 1;
+        }
+        let prefix = &s[..limit];
+        if let Some(esc_pos) = prefix.rfind('\x1b') {
+            if !Self::ansi_escape_is_complete(&prefix[esc_pos..]) {
+                return esc_pos;
+            }
+        }
+        if let Some(csi_pos) = prefix.rfind('\u{9b}') {
+            let after = &prefix[csi_pos + '\u{9b}'.len_utf8()..];
+            if !after.chars().any(|c| ('@'..='~').contains(&c)) {
+                return csi_pos;
+            }
+        }
+        limit
+    }
+
+    fn ansi_escape_is_complete(esc: &str) -> bool {
+        let mut chars = esc.chars();
+        if chars.next() != Some('\x1b') {
+            return true;
+        }
+        match chars.next() {
+            None => false,
+            Some('[') => chars.any(|c| ('@'..='~').contains(&c)),
+            Some(']') => {
+                let rest = chars.as_str();
+                rest.contains('\x07') || rest.contains("\x1b\\")
+            }
+            Some(c) if (' '..='/').contains(&c) => {
+                for d in chars {
+                    if ('0'..='~').contains(&d) {
+                        return true;
+                    }
+                    if !(' '..='/').contains(&d) {
+                        return true;
+                    }
+                }
+                false
+            }
+            Some(_) => true,
+        }
+    }
+
+    fn safe_secret_boundary(stripped: &str) -> usize {
+        let Some(ws_idx) = stripped.rfind([' ', '\n', '\t']) else {
+            return 0;
+        };
+        // Advance past the whole whitespace character: it may be multibyte (U+00A0, U+3000).
+        let ws_len = stripped[ws_idx..].chars().next().map_or(1, char::len_utf8);
+        let mut boundary = ws_idx + ws_len;
+        let before_ws = stripped[..ws_idx].trim_end_matches([' ', '\t']);
+        if let Some(word_start) = before_ws.rfind(|c: char| c.is_whitespace()) {
+            let sep_len = before_ws[word_start..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            let word = &before_ws[word_start + sep_len..];
+            if Self::is_secret_introducer(word) {
+                boundary = word_start + sep_len;
+            }
+        } else if !before_ws.is_empty() && Self::is_secret_introducer(before_ws) {
+            boundary = 0;
+        }
+        boundary
+    }
+
+    fn is_secret_introducer(word: &str) -> bool {
+        let lower = word.to_ascii_lowercase();
+        let trimmed = lower.trim_matches(|c: char| matches!(c, '"' | '\'' | ':' | '='));
+        if lower.ends_with(':') || lower.ends_with('=') {
+            return true;
+        }
+        matches!(
+            trimmed,
+            "bearer"
+                | "api_key"
+                | "api-key"
+                | "apikey"
+                | "secret"
+                | "secret_key"
+                | "secret-key"
+                | "token"
+                | "password"
+                | "passwd"
+                | "private_key"
+                | "private-key"
+                | "client_secret"
+                | "client-secret"
+                | "auth_token"
+                | "auth-token"
+                | "access_key"
+                | "access-key"
+                | "authorization"
+                | "-----begin"
+        )
+    }
+}
+
+/// Reconciles the two sources of a subscription run's output, exeat's SSE output chunks and
+/// log_tail snapshots, into one raw stream for the [StreamSanitizer], so text delivered by
+/// both is fed exactly once and text only one of them saw is still fed.
+///
+/// Comparison happens in ANSI-stripped space, because log_tail is already stripped while SSE
+/// chunks may carry escapes. [fed](Self::fed) is the stripped text handed to the sanitizer so
+/// far, in order. [sse](Self::stripped_sse) is the stripped text of every SSE chunk received.
+/// [sse_fed](Self::sse_fed) is how much of that SSE text has already been accounted for.
+#[derive(Default)]
+pub(crate) struct RawStreamReconciler {
+    sse_raw: String,
+    sse_fed: String,
+    fed: String,
+    /// A truncated snapshot could not be lined up with what was fed, so log text between the
+    /// two may be missing. Cleared once a snapshot holding the whole log lines up.
+    gap: bool,
+}
+
+/// Shortest overlap trusted to align a truncated log window with already-fed text.
+const MIN_TRUNCATED_OVERLAP: usize = 8;
+
+impl RawStreamReconciler {
+    pub fn is_empty(&self) -> bool {
+        self.fed.is_empty()
+    }
+
+    /// Whether some log text may be missing because a truncated snapshot could not be aligned.
+    pub fn has_gap(&self) -> bool {
+        self.gap
+    }
+
+    fn strip_prefix_of(raw: &str) -> String {
+        let end = StreamSanitizer::ansi_complete_prefix_end(raw);
+        exeat::strip_ansi(&raw[..end])
+    }
+
+    fn stripped_sse(&self) -> String {
+        Self::strip_prefix_of(&self.sse_raw)
+    }
+
+    fn feed(&mut self, part: &str, sanitizer: &mut StreamSanitizer) -> String {
+        if part.is_empty() {
+            return String::new();
+        }
+        self.fed.push_str(part);
+        sanitizer.push(part)
+    }
+
+    /// An incremental SSE output chunk (also used for chunks drained after the loop).
+    pub fn sse_chunk(&mut self, chunk: &str, sanitizer: &mut StreamSanitizer) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        self.sse_raw.push_str(chunk);
+        let sse = self.stripped_sse();
+        if sse.len() <= self.sse_fed.len() {
+            return String::new();
+        }
+        if let Some(rest) = sse.strip_prefix(self.fed.as_str()) {
+            // SSE has caught up with everything fed (possibly by the log): feed only the
+            // stripped suffix beyond `fed` (never raw bytes, because the sanitizer may not
+            // line up raw escapes against already-stripped log text).
+            let rest = rest.to_string();
+            let had_fed = !self.fed.is_empty();
+            self.sse_fed = sse;
+            if rest.is_empty() {
+                return String::new();
+            }
+            // Only clear an earlier log gap when SSE proved continuity with non-empty `fed`
+            // and actually advanced past it.
+            if had_fed {
+                self.gap = false;
+            }
+            self.feed(&rest, sanitizer)
+        } else if self.fed.starts_with(sse.as_str()) {
+            // The log already delivered everything SSE has sent so far.
+            self.sse_fed = sse;
+            String::new()
+        } else if let Some(rest) = sse.strip_prefix(self.sse_fed.as_str()) {
+            // SSE and the fed text do not line up (SSE missed earlier output that the log
+            // filled in). Add only what SSE produced beyond what it had already contributed,
+            // without clearing any existing gap.
+            let rest = rest.to_string();
+            self.sse_fed = sse;
+            if self.fed.ends_with(&rest) {
+                return String::new();
+            }
+            self.feed(&rest, sanitizer)
+        } else {
+            String::new()
+        }
+    }
+
+    /// A log_tail snapshot (already ANSI-stripped). `truncated` means it is only the tail.
+    pub fn log_snapshot(
+        &mut self,
+        tail: &str,
+        truncated: bool,
+        sanitizer: &mut StreamSanitizer,
+    ) -> String {
+        if tail.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        if !truncated {
+            // Full log from byte 0: if it extends (or equals) what we already fed, feed the
+            // remainder and clear any gap. Lagging prefixes or unrelated logs are ignored.
+            if let Some(rest) = tail.strip_prefix(self.fed.as_str()) {
+                let rest = rest.to_string();
+                out = self.feed(&rest, sanitizer);
+                self.gap = false;
+            }
+        } else if self.fed.is_empty() {
+            // First snapshot is already truncated: its start may sit inside a private-key
+            // body whose BEGIN marker was cut off. Withhold until we have full context.
+            self.gap = true;
+        } else if self.fed.contains(tail) {
+            // Already covered (including a lagging or identical truncated slice): ignore
+            // without clearing any existing gap.
+        } else {
+            // Truncated tail window: align its longest prefix that is a suffix of `fed`
+            // (including when `tail` starts with all of `fed`, i.e. overlap == fed.len()).
+            let k = if tail.starts_with(self.fed.as_str()) {
+                self.fed.len()
+            } else {
+                Self::suffix_prefix_overlap(&self.fed, tail)
+            };
+            let rest = tail[k..].to_string();
+            if Self::truncated_append_is_safe(&self.fed, k, &rest) {
+                out = self.feed(&rest, sanitizer);
+                self.gap = false;
+            } else {
+                // Overlap is missing, too short/ambiguous, or introduces an orphaned PEM END.
+                self.gap = true;
+            }
+        }
+        self.learn_sse_from_fed();
+        out
+    }
+
+    /// Whether the new part [rest] of a truncated window may be appended to [fed] on an
+    /// overlap of [overlap] bytes. The overlap must be substantial, and [rest] must not close
+    /// a private-key block that is not open at the end of [fed] (an orphaned key body whose
+    /// BEGIN marker fell outside the window).
+    fn truncated_append_is_safe(fed: &str, overlap: usize, rest: &str) -> bool {
+        if rest.is_empty() {
+            return true;
+        }
+        overlap >= MIN_TRUNCATED_OVERLAP && !planloop_contract::pem_append_has_orphan_end(fed, rest)
+    }
+
+    fn suffix_prefix_overlap(fed: &str, tail: &str) -> usize {
+        let pat = tail.as_bytes();
+        if pat.is_empty() || fed.is_empty() {
+            return 0;
+        }
+        let mut fail = vec![0usize; pat.len()];
+        let mut k = 0;
+        for i in 1..pat.len() {
+            while k > 0 && pat[i] != pat[k] {
+                k = fail[k - 1];
+            }
+            if pat[i] == pat[k] {
+                k += 1;
+            }
+            fail[i] = k;
+        }
+        let mut j = 0;
+        for &c in fed.as_bytes() {
+            while j > 0 && (j == pat.len() || c != pat[j]) {
+                j = fail[j - 1];
+            }
+            if c == pat[j] {
+                j += 1;
+            }
+        }
+        while j > 0 && !tail.is_char_boundary(j) {
+            j -= 1;
+        }
+        j
+    }
+
+    /// After the log moved fed ahead, remember how much SSE text that covers.
+    fn learn_sse_from_fed(&mut self) {
+        let sse = self.stripped_sse();
+        if self.fed.starts_with(sse.as_str()) {
+            if sse.len() > self.sse_fed.len() {
+                self.sse_fed = sse;
+            }
+        } else if sse.starts_with(self.fed.as_str()) && self.fed.len() > self.sse_fed.len() {
+            self.sse_fed = self.fed.clone();
+        }
+    }
+}
+
 #[cfg(test)]
 mod resend_tests {
     use super::*;
@@ -5404,5 +6239,601 @@ mod resend_tests {
             user(3, "run_b", "plan my surf"),
         ];
         assert_eq!(transcript(&other_stop).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod stream_sanitizer_tests {
+    use super::StreamSanitizer;
+
+    #[test]
+    fn splits_ansi_and_secrets_across_chunks_without_leaking() {
+        let mut san = StreamSanitizer::default();
+        // Split ANSI sequence across two chunks
+        let d1 = san.push("Hi \x1b[");
+        assert_eq!(d1, "Hi ");
+        let d2 = san.push("32mworld\x1b[0m ");
+        assert_eq!(d2, "world ");
+
+        // Split Anthropic key across two chunks: must NOT leak prefix live
+        let d3 = san.push("Key: sk-ant-api03-");
+        assert!(!d3.contains("sk-ant"), "secret prefix leaked: {d3:?}");
+        let d4 = san.push("1234567890abcdef1234567890abcdef done\n");
+        assert!(!d4.contains("sk-ant"), "secret leaked: {d4:?}");
+        assert!(d4.contains("[redacted]") && d4.contains("done\n"), "{d4:?}");
+
+        // Split Bearer + JWT across chunks
+        let d5 = san.push("Bearer ");
+        assert!(!d5.contains("Bearer"), "bearer introducer leaked: {d5:?}");
+        let synthetic_tok = format!(
+            "{} ok",
+            ["eyJaaaaaaaaaa", "eyJbbbbbbbbbb", "ccccccccccccc"].join(".")
+        );
+        let d6 = san.push(&synthetic_tok);
+        let d7 = san.finish();
+        let all = format!("{d1}{d2}{d3}{d4}{d5}{d6}{d7}");
+        assert!(!all.contains("sk-ant"), "{all:?}");
+        assert!(!all.contains("eyJaaaaaaaaaa"), "{all:?}");
+        assert!(!all.contains("\x1b"), "{all:?}");
+        assert_eq!(all, san.emitted());
+    }
+    #[test]
+    fn multibyte_whitespace_and_unicode_never_panic_or_split_chars() {
+        for chunks in [
+            vec!["hello\u{a0}world "],
+            vec!["hello\u{a0}", "world ", "caf\u{e9}\u{3000}x"],
+            vec!["Bearer\u{a0}", "abc\u{2003}def\u{2028}", "ghi\u{2029}j "],
+            vec!["\u{3000}", "\u{a0}", "\u{2009}end"],
+            vec![
+                "emoji \u{1f344}\u{a0}\u{1f30a} ok ",
+                "\u{65e5}\u{672c}\u{8a9e}\u{3000}text",
+            ],
+        ] {
+            let mut san = StreamSanitizer::default();
+            let mut out = String::new();
+            for c in &chunks {
+                out.push_str(&san.push(c));
+            }
+            out.push_str(&san.finish());
+            let all: String = chunks.concat();
+            assert_eq!(out, all, "plain unicode text streams through unchanged");
+        }
+    }
+
+    #[test]
+    fn pem_private_key_block_never_leaks_live_or_at_finish() {
+        let body = ["AAAABBBBCCCCDDDD", "EEEEFFFFGGGGHHHH", "IIIIJJJJKKKKLLLL"];
+        let chunks = [
+            "here is the key:\n-----BEGIN RSA PRIVATE",
+            " KEY-----\nAAAABBBBCCCCDDDD\nEEEE",
+            "FFFFGGGGHHHH\nIIIIJJJJKKKKLLLL\n-----",
+            "END RSA PRIV",
+            "ATE KEY--",
+            "---\nafter the key ",
+        ];
+        let mut san = StreamSanitizer::default();
+        let mut live = String::new();
+        for c in chunks {
+            let d = san.push(c);
+            for b in body {
+                assert!(!d.contains(b), "key body leaked live: {d:?}");
+            }
+            assert!(!d.contains("AAAABB") && !d.contains("IIIIJJ"), "{d:?}");
+            live.push_str(&d);
+        }
+        let end = san.finish();
+        live.push_str(&end);
+        for b in body {
+            assert!(!live.contains(b), "key body leaked: {live:?}");
+        }
+        assert_eq!(live, "here is the key:\n[redacted]\nafter the key ");
+
+        // Unclosed block: nothing of the body is released, even by finish().
+        let mut san = StreamSanitizer::default();
+        let mut live = String::new();
+        for c in [
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nZZZZYYYYXXXX",
+            "WWWW\nVVVV",
+        ] {
+            live.push_str(&san.push(c));
+        }
+        live.push_str(&san.finish());
+        assert!(
+            !live.contains("ZZZZ") && !live.contains("WWWW") && !live.contains("VVVV"),
+            "{live:?}"
+        );
+        assert_eq!(live, "[redacted]");
+    }
+}
+
+#[cfg(test)]
+mod raw_stream_reconciler_tests {
+    use super::{RawStreamReconciler, StreamSanitizer};
+
+    /// Runs (kind, text, truncated) steps; kind "s" is SSE, "l" is a log snapshot, "d" is a
+    /// post-loop drained SSE chunk. Returns the live output including finish().
+    fn run(steps: &[(&str, &str, bool)]) -> String {
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for (k, t, tr) in steps {
+            let d = match *k {
+                "l" => r.log_snapshot(t, *tr, &mut s),
+                _ => r.sse_chunk(t, &mut s),
+            };
+            out.push_str(&d);
+        }
+        out.push_str(&s.finish());
+        out
+    }
+
+    #[test]
+    fn poll_ahead_of_sse_then_drained_chunks_do_not_duplicate() {
+        let out = run(&[
+            ("l", "one two ", false),
+            ("s", "one ", false),
+            ("s", "two ", false),
+            ("d", "three ", false),
+            ("l", "one two three ", false),
+        ]);
+        assert_eq!(out, "one two three ");
+        let out = run(&[
+            ("l", "one two ", false),
+            ("s", "one ", false),
+            ("d", "two ", false),
+            ("d", "three ", false),
+            ("l", "one two three ", false),
+        ]);
+        assert_eq!(out, "one two three ");
+    }
+
+    #[test]
+    fn sse_then_log_and_log_then_sse_agree() {
+        assert_eq!(
+            run(&[
+                ("s", "one ", false),
+                ("l", "one two ", false),
+                ("s", "two ", false),
+                ("s", "three ", false),
+                ("l", "one two three ", false)
+            ]),
+            "one two three "
+        );
+        assert_eq!(
+            run(&[
+                ("l", "Hello from ", false),
+                ("s", "Hello \u{1b}[32mfrom ", false),
+                ("s", "there ", false)
+            ]),
+            "Hello from there "
+        );
+    }
+
+    #[test]
+    fn dropped_sse_is_completed_from_the_log_without_duplication() {
+        let out = run(&[
+            ("s", "first chunk ", false),
+            ("l", "first chunk second ", false),
+            ("l", "first chunk second third ", false),
+            ("l", "first chunk second third ", false),
+        ]);
+        assert_eq!(out, "first chunk second third ");
+        // Only the final snapshot carries the remainder.
+        let out = run(&[
+            ("s", "first chunk ", false),
+            ("l", "first chunk rest of reply", false),
+        ]);
+        assert_eq!(out, "first chunk rest of reply");
+    }
+
+    #[test]
+    fn tail_capped_snapshots_append_only_the_new_suffix() {
+        let out = run(&[
+            ("s", "aaaa bbbb ", false),
+            ("l", "aa bbbb cccc ", true),
+            ("l", "bbbb cccc dddd ", true),
+        ]);
+        assert_eq!(out, "aaaa bbbb cccc dddd ");
+    }
+
+    #[test]
+    fn unrelated_final_log_does_not_override_streamed_reply() {
+        let out = run(&[
+            ("s", "Hello from x ", false),
+            ("l", "SHOULD_NOT_OVERRIDE_STREAMED_REPLY", false),
+        ]);
+        assert_eq!(out, "Hello from x ");
+    }
+}
+
+#[cfg(test)]
+mod bosun_review_6421431054_tests {
+    use super::{RawStreamReconciler, StreamSanitizer};
+
+    fn drive(steps: &[(&str, &str, bool)]) -> (String, bool) {
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for (k, t, tr) in steps {
+            let d = if *k == "s" {
+                r.sse_chunk(t, &mut s)
+            } else {
+                r.log_snapshot(t, *tr, &mut s)
+            };
+            out.push_str(&d);
+        }
+        out.push_str(&s.finish());
+        (out, r.has_gap())
+    }
+
+    #[test]
+    fn truncated_first_snapshot_starting_inside_a_key_body_is_withheld() {
+        let d = "-----";
+        let tail = format!("EEEEFFFFGGGGHHHH\n{d}END RSA PRIVATE KEY{d}\nafter the key\n");
+        let (out, gap) = drive(&[("l", &tail, true)]);
+        assert!(!out.contains("EEEEFFFF"), "{out:?}");
+        assert_eq!(out, "");
+        assert!(gap, "withheld text must be reported as a gap");
+        // A larger window holding the whole log recovers it, redacted.
+        let full = format!("intro\n{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBBCCCCDDDD\n{tail}");
+        let (out, gap) = drive(&[("l", &tail, true), ("l", &full, false)]);
+        assert!(
+            !out.contains("EEEEFFFF") && !out.contains("AAAABBBB"),
+            "{out:?}"
+        );
+        assert_eq!(out, "intro\n[redacted]\nafter the key\n");
+        assert!(!gap);
+    }
+
+    #[test]
+    fn mismatched_end_line_does_not_release_key_body_live() {
+        let d = "-----";
+        let chunks = [
+            format!("{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBBCCCCDDDD\n"),
+            format!("{d}END EC PRIVATE KEY{d}\nEEEEFFFFGGGGHHHH\n"),
+            format!("{d}END RSA PRIVATE KEY{d}\nafter "),
+        ];
+        let mut s = StreamSanitizer::default();
+        let mut live = String::new();
+        for c in &chunks {
+            let delta = s.push(c);
+            assert!(
+                !delta.contains("EEEEFFFF") && !delta.contains("AAAABBBB"),
+                "{delta:?}"
+            );
+            live.push_str(&delta);
+        }
+        live.push_str(&s.finish());
+        assert_eq!(live, "[redacted]\nafter ");
+    }
+
+    #[test]
+    fn bearer_with_multibyte_whitespace_does_not_panic_in_stream() {
+        let mut s = StreamSanitizer::default();
+        let mut out = s.push("Bearer\u{a0}abcdefghijklmnopqrstuvwxyz0123 ");
+        out.push_str(&s.finish());
+        assert!(!out.contains("abcdefghijklmnop"), "{out:?}");
+    }
+
+    #[test]
+    fn lagging_truncated_snapshot_does_not_duplicate() {
+        let (out, _) = drive(&[
+            ("s", "A b c b ", false),
+            ("l", "b c ", true),
+            ("l", "A b c b ", false),
+        ]);
+        assert_eq!(out, "A b c b ");
+    }
+
+    #[test]
+    fn truncated_snapshot_past_the_fed_text_is_a_gap_until_recovered() {
+        let big = format!("{}\n", "Z".repeat(8191));
+        let (out, gap) = drive(&[("s", "first chunk ", false), ("l", &big, true)]);
+        assert_eq!(out, "first chunk ");
+        assert!(gap, "unalignable truncated snapshot must be flagged");
+        // Recovery from a larger window holding the whole log.
+        let full = format!("first chunk middle {big}");
+        let (out, gap) = drive(&[
+            ("s", "first chunk ", false),
+            ("l", &big, true),
+            ("l", &full, false),
+        ]);
+        assert_eq!(out, full);
+        assert!(!gap);
+    }
+}
+
+#[cfg(test)]
+mod bosun_review_6421586643_tests {
+    use super::{RawStreamReconciler, StreamSanitizer};
+
+    fn drive(steps: &[(&str, &str, bool)]) -> (String, bool) {
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for (k, t, tr) in steps {
+            let d = if *k == "s" {
+                r.sse_chunk(t, &mut s)
+            } else {
+                r.log_snapshot(t, *tr, &mut s)
+            };
+            out.push_str(&d);
+        }
+        out.push_str(&s.finish());
+        (out, r.has_gap())
+    }
+
+    #[test]
+    fn pem_begin_line_with_trailing_text_still_hides_the_body() {
+        let d = "-----";
+        let chunks = [
+            format!("{d}BEGIN RSA PRIVATE KEY{d} [captured]\n"),
+            "AAAABBBBCCCCDDDD\n".to_string(),
+            format!("{d}END RSA PRIVATE KEY{d} [done]\nafter \n"),
+        ];
+        let mut s = StreamSanitizer::default();
+        let mut live = String::new();
+        for c in &chunks {
+            let delta = s.push(c);
+            assert!(!delta.contains("AAAABBBB"), "live leak: {delta:?}");
+            live.push_str(&delta);
+        }
+        live.push_str(&s.finish());
+        assert!(!live.contains("AAAABBBB"), "{live:?}");
+        assert!(
+            live.contains("[redacted]") && live.contains("after"),
+            "{live:?}"
+        );
+    }
+
+    #[test]
+    fn one_character_overlap_does_not_splice_an_orphaned_key_body() {
+        let d = "-----";
+        let small = format!("{}\n", "Z".repeat(8191));
+        let big = format!(
+            "\nAAAABBBBCCCCDDDD\n{d}END RSA PRIVATE KEY{d}\n{}",
+            "Z".repeat(4000)
+        );
+        let (out, gap) = drive(&[
+            ("s", "intro\n", false),
+            ("l", &small, true),
+            ("l", &big, true),
+        ]);
+        assert!(!out.contains("AAAABBBB"), "{out:?}");
+        assert_eq!(out, "intro\n");
+        assert!(gap, "gap must stay set");
+    }
+
+    #[test]
+    fn legitimate_truncated_overlap_still_recovers() {
+        let (out, gap) = drive(&[
+            ("s", "aaaa bbbb ", false),
+            ("l", "aa bbbb cccc ", true),
+            ("l", "bbbb cccc dddd ", true),
+        ]);
+        assert_eq!(out, "aaaa bbbb cccc dddd ");
+        assert!(!gap);
+    }
+
+    #[test]
+    fn worst_case_four_mib_overlap_search_is_linear() {
+        let mib = 1024 * 1024;
+        let fed = format!("{}B", "A".repeat(4 * mib));
+        let tail = format!("{}C", "A".repeat(4 * mib - 1));
+        let start = std::time::Instant::now();
+        let (out, gap) = drive(&[("s", &fed, false), ("l", &tail, true)]);
+        let elapsed = start.elapsed();
+        assert_eq!(out.len(), fed.len());
+        assert!(gap);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "overlap search took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn later_sse_delivery_clears_a_log_gap() {
+        let small = format!("{}\n", "Z".repeat(8191));
+        let (_, gap) = drive(&[
+            ("s", "first ", false),
+            ("l", &small, true),
+            ("s", "second ", false),
+        ]);
+        assert!(!gap);
+    }
+}
+
+#[cfg(test)]
+mod bosun_review_6421722589_tests {
+    use super::{RawStreamReconciler, StreamSanitizer};
+
+    fn drive(steps: &[(&str, &str, bool)]) -> (String, bool) {
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for (k, t, tr) in steps {
+            let d = if *k == "s" {
+                r.sse_chunk(t, &mut s)
+            } else {
+                r.log_snapshot(t, *tr, &mut s)
+            };
+            out.push_str(&d);
+        }
+        out.push_str(&s.finish());
+        (out, r.has_gap())
+    }
+
+    #[test]
+    fn blocker1_truncated_starts_with_fed_rejects_short_overlap_and_orphan_key() {
+        let d = "-----";
+        // Exact repro: short SSE prefix, then truncated tail starting with `fed` and an orphaned key body.
+        let tail = format!("QUJD\nAAAABBBBCCCCDDDD\n{d}END RSA PRIVATE KEY{d}\nafter\n");
+        let (out, gap) = drive(&[("s", "QUJD\n", false), ("l", &tail, true)]);
+        assert!(!out.contains("AAAABBBB"), "orphaned key leaked: {out:?}");
+        assert_eq!(out, "QUJD\n");
+        assert!(gap, "gap must remain set");
+
+        // Even when `fed` is >= MIN_TRUNCATED_OVERLAP and `tail.starts_with(fed)`, an orphaned END is rejected.
+        let long_tail = format!("QUJDREVG\nAAAABBBBCCCCDDDD\n{d}END RSA PRIVATE KEY{d}\nafter\n");
+        let (out, gap) = drive(&[("s", "QUJDREVG\n", false), ("l", &long_tail, true)]);
+        assert!(!out.contains("AAAABBBB"), "orphaned key leaked: {out:?}");
+        assert_eq!(out, "QUJDREVG\n");
+        assert!(gap, "gap must remain set");
+
+        // Short `fed` with plain truncated tail is withheld until a full snapshot recovers it.
+        let (out, gap) = drive(&[("s", "QUJD\n", false), ("l", "QUJD\nmore\n", true)]);
+        assert_eq!(out, "QUJD\n");
+        assert!(gap);
+        let (out, gap) = drive(&[
+            ("s", "QUJD\n", false),
+            ("l", "QUJD\nmore\n", true),
+            ("l", "QUJD\nmore\n", false),
+        ]);
+        assert_eq!(out, "QUJD\nmore\n");
+        assert!(!gap);
+    }
+
+    #[test]
+    fn blocker2_closed_earlier_pem_block_still_rejects_orphaned_key_in_truncated_tail() {
+        let d = "-----";
+        let sse = format!(
+            "{d}BEGIN RSA PRIVATE KEY{d}\n1111222233334444\n{d}END RSA PRIVATE KEY{d}\nQUJDREVG\n"
+        );
+        let tail = format!("QUJDREVG\nAAAABBBBCCCCDDDD\n{d}END EC PRIVATE KEY{d}\nafter\n");
+        let (out, gap) = drive(&[("s", &sse, false), ("l", &tail, true)]);
+        assert!(!out.contains("AAAABBBB"), "orphaned EC key leaked: {out:?}");
+        assert!(!out.contains("11112222"), "first RSA key leaked: {out:?}");
+        assert_eq!(out, "[redacted]\nQUJDREVG\n");
+        assert!(gap, "gap must remain set");
+
+        // Open RSA block closed in truncated tail, followed by a second orphaned EC END, is also rejected.
+        let open_sse = format!("{d}BEGIN RSA PRIVATE KEY{d}\nQUJDREVG\n");
+        let close_then_orphan = format!(
+            "QUJDREVG\n11112222\n{d}END RSA PRIVATE KEY{d}\nAAAABBBB\n{d}END EC PRIVATE KEY{d}\nafter\n"
+        );
+        let (out, gap) = drive(&[("s", &open_sse, false), ("l", &close_then_orphan, true)]);
+        assert!(!out.contains("AAAABBBB"), "{out:?}");
+        assert!(gap);
+
+        // Legitimate continuation of an actually open RSA block succeeds and stays redacted.
+        let legitimate_tail = format!("QUJDREVG\n11112222\n{d}END RSA PRIVATE KEY{d}\nafter\n");
+        let (out, gap) = drive(&[("s", &open_sse, false), ("l", &legitimate_tail, true)]);
+        assert!(
+            !out.contains("QUJDREVG") && !out.contains("11112222"),
+            "{out:?}"
+        );
+        assert_eq!(out, "[redacted]\nafter\n");
+        assert!(!gap);
+    }
+
+    #[test]
+    fn blocker3_second_begin_on_same_line_as_matching_end_redacts_both_in_stream() {
+        let d = "-----";
+        let input = format!(
+            "{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBBCCCCDDDD\n{d}END RSA PRIVATE KEY{d} [done] {d}BEGIN EC PRIVATE KEY{d}\nEEEEFFFFGGGGHHHH\n{d}END EC PRIVATE KEY{d}\nafter\n"
+        );
+        // Single push + finish and multiple fixed chunk sizes (splitting inside markers and across boundaries).
+        for step in [input.len(), 1, 2, 3, 5, 7, 13, 31] {
+            let mut s = StreamSanitizer::default();
+            let mut out = String::new();
+            for chunk in input.as_bytes().chunks(step) {
+                let c = std::str::from_utf8(chunk).unwrap();
+                let delta = s.push(c);
+                assert!(
+                    !delta.contains("AAAABBBB") && !delta.contains("EEEEFFFF"),
+                    "live leak at step={step}: {delta:?}"
+                );
+                out.push_str(&delta);
+            }
+            out.push_str(&s.finish());
+            assert!(
+                !out.contains("AAAABBBB") && !out.contains("EEEEFFFF"),
+                "final leak at step={step}: {out:?}"
+            );
+            assert_eq!(
+                out, "[redacted] [done] [redacted]\nafter\n",
+                "mismatch at step={step}"
+            );
+        }
+
+        // BEGIN and END on the same line, streamed in 3-byte chunks.
+        let same_line = format!(
+            "before {d}BEGIN RSA PRIVATE KEY{d}AAAABBBBCCCCDDDD{d}END RSA PRIVATE KEY{d} after\n"
+        );
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for chunk in same_line.as_bytes().chunks(3) {
+            let delta = s.push(std::str::from_utf8(chunk).unwrap());
+            assert!(!delta.contains("AAAABBBB"), "live leak: {delta:?}");
+            out.push_str(&delta);
+        }
+        out.push_str(&s.finish());
+        assert_eq!(out, "before [redacted] after\n");
+
+        // END immediately followed by BEGIN (zero whitespace) and unclosed second block.
+        let adjacent = format!(
+            "{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBB\n{d}END RSA PRIVATE KEY{d}{d}BEGIN EC PRIVATE KEY{d}\nEEEEFFFF\n{d}END EC PRIVATE KEY{d}\nafter\n"
+        );
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for chunk in adjacent.as_bytes().chunks(4) {
+            let delta = s.push(std::str::from_utf8(chunk).unwrap());
+            assert!(
+                !delta.contains("AAAABBBB") && !delta.contains("EEEEFFFF"),
+                "live leak: {delta:?}"
+            );
+            out.push_str(&delta);
+        }
+        out.push_str(&s.finish());
+        assert_eq!(out, "[redacted][redacted]\nafter\n");
+
+        let unclosed_second = format!(
+            "{d}BEGIN RSA PRIVATE KEY{d}\nAAAABBBB\n{d}END RSA PRIVATE KEY{d} [done] {d}BEGIN EC PRIVATE KEY{d}\nEEEEFFFF\n"
+        );
+        let mut s = StreamSanitizer::default();
+        let mut out = String::new();
+        for chunk in unclosed_second.as_bytes().chunks(6) {
+            let delta = s.push(std::str::from_utf8(chunk).unwrap());
+            assert!(
+                !delta.contains("AAAABBBB") && !delta.contains("EEEEFFFF"),
+                "live leak: {delta:?}"
+            );
+            out.push_str(&delta);
+        }
+        out.push_str(&s.finish());
+        assert_eq!(out, "[redacted] [done] [redacted]");
+    }
+
+    #[test]
+    fn non_advancing_or_late_sse_does_not_clear_existing_gap() {
+        let small = format!("{}\n", "Z".repeat(8191));
+        // Log delivered "first ", then truncated gap occurred, then SSE merely catches up to "first ".
+        let (out, gap) = drive(&[
+            ("l", "first ", false),
+            ("l", &small, true),
+            ("s", "first ", false),
+        ]);
+        assert_eq!(out, "first ");
+        assert!(
+            gap,
+            "catching up without advancing past fed must not clear gap"
+        );
+
+        // Truncated first log withheld while fed is empty; a single late SSE chunk must not clear gap.
+        let (out, gap) = drive(&[("l", &small, true), ("s", "late tail\n", false)]);
+        assert_eq!(out, "late tail\n");
+        assert!(
+            gap,
+            "first SSE chunk after empty-fed gap must not clear gap alone"
+        );
+
+        // Divergent SSE chunk (missed earlier log prefix) must not clear gap.
+        let (out, gap) = drive(&[
+            ("l", "log-only prefix ", false),
+            ("l", &small, true),
+            ("s", "divergent sse ", false),
+        ]);
+        assert_eq!(out, "log-only prefix divergent sse ");
+        assert!(gap, "divergent SSE must not clear gap");
     }
 }
