@@ -268,7 +268,13 @@ pub fn builtin_ask(tool: &str) -> bool {
     let t = tool.split_once('.').map(|(_, t)| t).unwrap_or(tool);
     matches!(
         t,
-        "memory.write" | "memory.append" | "export_html" | "export_pdf" | "open_in_hashmark"
+        "memory.write"
+            | "memory.append"
+            | "skills.write"
+            | "skills.delete"
+            | "export_html"
+            | "export_pdf"
+            | "open_in_hashmark"
     )
 }
 
@@ -309,7 +315,7 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// Policy for a dotted tool name. Built-in asks (memory writes, Hashmark exports and
+    /// Policy for a dotted tool name. Built-in asks (memory and skill writes, Hashmark exports and
     /// `open_in_hashmark`) can be tightened to `deny` but never loosened to `allow`.
     pub fn policy(&self, tool: &str) -> Policy {
         let server = tool.split('.').next().unwrap_or("");
@@ -805,6 +811,10 @@ mod tests {
         assert_eq!(t.policy("musterbook.memory.search"), Policy::Allow);
         assert_eq!(t.policy("musterbook.memory.write"), Policy::Ask);
         assert_eq!(t.policy("musterbook.memory.append"), Policy::Ask);
+        assert_eq!(t.policy("musterbook.skills.write"), Policy::Ask);
+        assert_eq!(t.policy("musterbook.skills.delete"), Policy::Ask);
+        assert_eq!(t.policy("musterbook.skills.list"), Policy::Allow);
+        assert_eq!(t.policy("musterbook.skills.read"), Policy::Allow);
         assert_eq!(t.policy("hashmark.export_pdf"), Policy::Ask);
         t.approvals
             .insert("musterbook.memory.write".into(), "allow".into());
