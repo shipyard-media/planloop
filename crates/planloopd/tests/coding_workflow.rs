@@ -1129,8 +1129,26 @@ workflows:
     .await;
     let run_id = posted["run"].as_str().unwrap().to_string();
 
-    // Wait briefly for workflow.stage plan started, then cancel!
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Wait until workflow.stage plan started is in the trace (a fixed sleep races a slow
+    // daemon start), then cancel while the slow planner is still streaming!
+    let trace_path = root.join("sessions").join(&conv).join("trace.jsonl");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(&trace_path).unwrap_or_default();
+        let started = text.lines().any(|l| {
+            serde_json::from_str::<Value>(l).is_ok_and(|e| {
+                e["type"] == "workflow.stage" && e["stage"] == "plan" && e["state"] == "started"
+            })
+        });
+        if started {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "plan stage never started:\n{text}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let c3 = daemon.client();
     let rid = run_id.clone();
     blocking(move || {
