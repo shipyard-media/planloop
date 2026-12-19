@@ -670,6 +670,15 @@ impl Engine {
         }
     }
 
+    /// Signed-in subscription coding agents (`claude`, `codex`, `grok`, `agy`) currently
+    /// usable through exeat. Empty when exeat is unreachable.
+    async fn subscription_agents(&self) -> Vec<exeat::SubscriptionAgentInfo> {
+        match exeat::Client::from_env() {
+            Some(c) => c.subscription_agents().await,
+            None => vec![],
+        }
+    }
+
     /// Fetch raw upstream model IDs for every active egress provider in parallel.
     async fn fetch_egress_model_lists(
         &self,
@@ -693,7 +702,8 @@ impl Engine {
     /// every active exeat egress provider (`GET /v1/egress/{provider}/v1/models`).
     pub async fn models(&self) -> Result<Value, ApiError> {
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
-        let egress = self.egress_providers(&cfg).await;
+        let (egress, sub_agents) =
+            tokio::join!(self.egress_providers(&cfg), self.subscription_agents(),);
         let default = settings::effective_default(&self.paths, &cfg);
         let mut aliases = Vec::new();
         let mut configured_pairs: std::collections::HashSet<(String, String)> =
@@ -767,8 +777,38 @@ impl Engine {
             }
         }
 
+        let mut subscription_agents_json = Vec::new();
+        for sa in &sub_agents {
+            let id = format!("agent/{}", sa.id);
+            aliases.push(json!({
+                "alias": id,
+                "model": sa.id,
+                "default": id == default,
+                "name": sa.name,
+                "provider_name": sa.provider_name,
+                "via": "exeat-agent",
+                "provider": sa.id,
+                "agent": sa.id,
+                "auth": sa.auth,
+                "available": true,
+                "source": "subscription",
+                "kind": "subscription",
+            }));
+            subscription_agents_json.push(json!({
+                "alias": id,
+                "agent": sa.id,
+                "name": sa.name,
+                "provider_name": sa.provider_name,
+                "auth": sa.auth,
+                "description": sa.description,
+                "available": true,
+            }));
+            seen_aliases.insert(id);
+        }
+
         // If the saved default is a discovered model outside the curated cap (or from an
-        // inactive provider), still surface it so the UI knows what is selected.
+        // inactive provider) or an unavailable subscription agent, still surface it so the UI
+        // knows what is selected.
         if !seen_aliases.contains(&default) {
             if let Some((p, m)) = config::parse_discovered_alias(&default) {
                 let synth = config::Alias::discovered(p, m);
@@ -789,6 +829,21 @@ impl Engine {
                     v["why"] = json!(config::frontier_error(&default, &synth));
                 }
                 aliases.push(v);
+            } else if let Some(agent) = config::parse_subscription_alias(&default) {
+                aliases.push(json!({
+                    "alias": default,
+                    "model": agent,
+                    "default": true,
+                    "name": agent_display_name(agent),
+                    "provider_name": config::subscription_provider_label(agent),
+                    "via": "exeat-agent",
+                    "provider": agent,
+                    "agent": agent,
+                    "available": false,
+                    "source": "subscription",
+                    "kind": "subscription",
+                    "why": config::subscription_agent_error(agent),
+                }));
             }
         }
 
@@ -797,6 +852,7 @@ impl Engine {
             "default": default,
             "config_default": cfg.models.default,
             "egress": {"providers": egress, "models": providers},
+            "subscription_agents": subscription_agents_json,
         }))
     }
 
@@ -844,6 +900,13 @@ impl Engine {
                 });
             }
         }
+        for sa in self.subscription_agents().await {
+            out.push(crate::tools::ModelChoice {
+                alias: format!("agent/{}", sa.id),
+                name: sa.name,
+                provider: sa.provider_name,
+            });
+        }
         out
     }
 
@@ -861,6 +924,13 @@ impl Engine {
                 return Err(ApiError::new(409, config::frontier_error(alias, a)));
             }
             return Ok(());
+        }
+        if let Some(agent) = config::parse_subscription_alias(alias) {
+            let subs = self.subscription_agents().await;
+            if subs.iter().any(|a| a.id == agent) {
+                return Ok(());
+            }
+            return Err(ApiError::new(409, config::subscription_agent_error(agent)));
         }
         if let Some((provider, model_id)) = config::parse_discovered_alias(alias) {
             if egress.iter().any(|e| e == provider) {
@@ -1564,12 +1634,21 @@ impl Engine {
                 .toolset_patterns(sets)
                 .map_err(|e| ApiError::new(400, e))?;
         }
-        let egress = self.egress_providers(&cfg).await;
-        // The message's own alias, else the conversation's model, else the app-wide default.
         let alias = settings::alias_for(&self.paths, &cfg, conv, alias);
-        let chain = cfg
-            .resolve(Some(&alias), &egress)
-            .map_err(|e| ApiError::new(400, e))?;
+        let chain = if config::parse_subscription_alias(&alias).is_some() {
+            let subs: Vec<String> = self
+                .subscription_agents()
+                .await
+                .into_iter()
+                .map(|a| a.id)
+                .collect();
+            cfg.resolve_with_agents(Some(&alias), &[], &subs)
+                .map_err(|e| ApiError::new(409, e))?
+        } else {
+            let egress = self.egress_providers(&cfg).await;
+            cfg.resolve(Some(&alias), &egress)
+                .map_err(|e| ApiError::new(400, e))?
+        };
         let atts = attachments::take(&self.paths, conv, &attachments)
             .map_err(|(status, e)| ApiError::new(status, e))?;
         let run = new_id("run_");
@@ -1710,12 +1789,17 @@ impl Engine {
         // config.yaml was valid a moment ago (post_message loaded it); a failure here only
         // means no tools for this run.
         let cfg = self.load_config().ok();
-        let mut toolbox = match &cfg {
-            Some(c) => tokio::select! {
-                tb = Toolbox::open(c) => tb,
-                _ = cancel.cancelled() => Toolbox::empty(),
-            },
-            None => Toolbox::empty(),
+        let is_subscription_agent = chain[0].subscription_agent.is_some();
+        let mut toolbox = if is_subscription_agent {
+            Toolbox::empty()
+        } else {
+            match &cfg {
+                Some(c) => tokio::select! {
+                    tb = Toolbox::open(c) => tb,
+                    _ = cancel.cancelled() => Toolbox::empty(),
+                },
+                None => Toolbox::empty(),
+            }
         };
         if let (Some(c), Some(sets)) = (&cfg, &toolsets) {
             if let Ok(patterns) = c.tools.toolset_patterns(sets) {
@@ -1815,7 +1899,22 @@ impl Engine {
         let mut ledger = evidence::Ledger::default();
         let mut failed = false;
 
-        if use_steps && steps < max_steps {
+        if let Some(agent) = chain[0].subscription_agent.clone() {
+            outcome = self
+                .run_subscription_agent_turn(
+                    &conv,
+                    &run,
+                    &agent,
+                    &chain[0].alias,
+                    &history,
+                    cfg.as_ref(),
+                    &cancel,
+                )
+                .await;
+            failed = true;
+        }
+
+        if !failed && use_steps && steps < max_steps {
             // 1. The planning call: no tools, only the request; its steps go into the plan file.
             steps += 1;
             let mut msgs = vec![json!({"role": "system", "content": steps::planner_prompt()})];
@@ -3544,6 +3643,319 @@ impl Engine {
             json!({"type": "approval", "conv": conv, "run": run, "approval": done}),
         );
         (state == "approved", format!("{state}: {by}"))
+    }
+
+    /// Format conversation history into a prompt for an exeat-backed subscription coding agent,
+    /// keeping the latest user message intact and capping total size to `MAX_TASK_BYTES`.
+    fn format_subscription_prompt(history: &[Value], max_bytes: usize) -> String {
+        let extract = |v: &Value| -> String {
+            if let Some(s) = v["content"].as_str() {
+                return redact_secrets(s).trim().to_string();
+            }
+            if let Some(arr) = v["content"].as_array() {
+                let parts: Vec<String> = arr
+                    .iter()
+                    .filter_map(|p| {
+                        if p["type"] == "text" {
+                            p["text"].as_str().map(redact_secrets)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                return parts.join("\n").trim().to_string();
+            }
+            String::new()
+        };
+        let turns: Vec<(&str, String)> = history
+            .iter()
+            .filter_map(|m| {
+                let role = m["role"].as_str()?;
+                if role != "user" && role != "assistant" {
+                    return None;
+                }
+                let text = extract(m);
+                (!text.is_empty()).then_some((role, text))
+            })
+            .collect();
+        if turns.is_empty() {
+            return String::new();
+        }
+        if turns.len() == 1 {
+            let mut s = turns[0].1.clone();
+            if s.len() > max_bytes {
+                let mut end = max_bytes;
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s.truncate(end);
+            }
+            return s;
+        }
+        let latest = &turns[turns.len() - 1].1;
+        let mut latest_trimmed = latest.clone();
+        if latest_trimmed.len() > max_bytes {
+            let mut end = max_bytes;
+            while !latest_trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            latest_trimmed.truncate(end);
+            return latest_trimmed;
+        }
+        let footer = format!("User: {latest_trimmed}");
+        if footer.len() >= max_bytes {
+            return latest_trimmed;
+        }
+        let mut prefix_lines: Vec<String> = Vec::new();
+        let mut used = footer.len();
+        for (role, text) in turns[..turns.len() - 1].iter().rev() {
+            let who = if *role == "user" { "User" } else { "Assistant" };
+            let line = format!("{who}: {text}\n\n");
+            if used + line.len() > max_bytes {
+                break;
+            }
+            used += line.len();
+            prefix_lines.push(line);
+        }
+        prefix_lines.reverse();
+        let mut out = String::with_capacity(used);
+        for line in prefix_lines {
+            out.push_str(&line);
+        }
+        out.push_str(&footer);
+        out
+    }
+
+    /// Run a main chat conversation turn through a signed-in subscription coding agent CLI
+    /// inside exeat (`POST /v1/runs`), streaming output deltas as standard `assistant` delta
+    /// events and bridging exeat tool/approval events verbatim.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_subscription_agent_turn(
+        &self,
+        conv: &str,
+        run: &str,
+        agent: &str,
+        alias: &str,
+        history: &[Value],
+        cfg: Option<&config::Config>,
+        cancel: &CancellationToken,
+    ) -> Result<(String, String), ModelError> {
+        let Some(client) = exeat::Client::from_env() else {
+            return Err(ModelError::Connect(
+                "no HOME and no EXEAT_SOCKET; cannot reach exeat".into(),
+            ));
+        };
+        let agent_name = agent_display_name(agent);
+        let project = cfg
+            .and_then(|c| c.exeat.project_folder())
+            .unwrap_or_else(|| self.paths.conv_dir(conv).display().to_string());
+        let prompt = Self::format_subscription_prompt(history, crate::tools::MAX_TASK_BYTES);
+        if prompt.trim().is_empty() {
+            return Err(ModelError::Stream("empty prompt".into()));
+        }
+
+        // One exeat run at a time per planloopd keeps approval attribution safe.
+        let _one_at_a_time = tokio::select! {
+            g = self.exeat_lock.lock() => g,
+            _ = cancel.cancelled() => return Err(ModelError::Cancelled),
+        };
+
+        // Subscribe to exeat's event stream BEFORE starting the run so no approval or output
+        // event is missed.
+        let mut events = client
+            .events()
+            .await
+            .map_err(|e| ModelError::Connect(redact_secrets(&e)))?;
+
+        let body = json!({
+            "project": project,
+            "agent": agent,
+            "prompt": prompt,
+        });
+        let started = match client.request("POST", "/v1/runs", Some(&body)).await {
+            Ok(r) if r.ok() => r.json(),
+            Ok(r) => {
+                return Err(ModelError::Status(
+                    r.status,
+                    format!("exeat refused the run: {}", redact_secrets(&r.error())),
+                ));
+            }
+            Err(e) => return Err(ModelError::Connect(redact_secrets(&e))),
+        };
+        let Some(sbx) = started["id"]
+            .as_str()
+            .filter(|s| s.starts_with("sbx_"))
+            .map(str::to_string)
+        else {
+            return Err(ModelError::Stream("exeat's answer had no sbx_ id".into()));
+        };
+
+        let tc = new_id("tc_");
+        let tool_label = format!("agent.{agent}");
+        let max = std::time::Duration::from_secs(
+            60 * cfg
+                .and_then(|c| c.exeat.max_minutes)
+                .unwrap_or(60)
+                .clamp(1, 1440),
+        );
+        let deadline = tokio::time::Instant::now() + max;
+        let mut open: Vec<String> = Vec::new();
+        let mut cancelled_by_user = false;
+        let mut timed_out: Option<String> = None;
+        let mut stop_sent: Option<std::time::Instant> = None;
+        let mut events_open = true;
+        let mut poll = tokio::time::interval(EXEAT_POLL);
+        let mut missing = 0u32;
+        let mut emitted = String::new();
+        let mut saw_stream_event = false;
+
+        let emit_delta = |delta: &str| {
+            if delta.is_empty() {
+                return;
+            }
+            self.emit(
+                conv,
+                run,
+                json!({
+                    "type": "message",
+                    "conv": conv,
+                    "run": run,
+                    "role": "assistant",
+                    "delta": delta,
+                }),
+            );
+        };
+
+        let session = loop {
+            tokio::select! {
+                _ = cancel.cancelled(), if !cancelled_by_user && timed_out.is_none() => {
+                    let _ = client.stop(&sbx).await;
+                    stop_sent = Some(std::time::Instant::now());
+                    cancelled_by_user = true;
+                }
+                _ = tokio::time::sleep_until(deadline), if !cancelled_by_user && timed_out.is_none() => {
+                    let _ = client.stop(&sbx).await;
+                    stop_sent = Some(std::time::Instant::now());
+                    timed_out = Some(format!(
+                        "{agent_name} stopped after {} minutes (exeat.max_minutes)",
+                        max.as_secs() / 60
+                    ));
+                }
+                ev = events.recv(), if events_open => match ev {
+                    Some(ev) => {
+                        let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
+                        let kind = ev["type"].as_str().unwrap_or("");
+                        let sbx_match = ev["sandbox"].as_str().is_none_or(|s| s == sbx);
+                        if sbx_match && matches!(kind, "output" | "log" | "delta") {
+                            if let Some(raw) = ev["delta"]
+                                .as_str()
+                                .or_else(|| ev["text"].as_str())
+                                .or_else(|| ev["chunk"].as_str())
+                            {
+                                let clean = redact_secrets(&exeat::strip_ansi(raw));
+                                if !clean.is_empty() {
+                                    saw_stream_event = true;
+                                    emit_delta(&clean);
+                                    emitted.push_str(&clean);
+                                }
+                            }
+                        }
+                    }
+                    None => events_open = false,
+                },
+                _ = poll.tick() => {
+                    if !saw_stream_event {
+                        if let Some((tail, _)) = client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+                            let clean = redact_secrets(&exeat::strip_ansi(&tail));
+                            if clean.len() > emitted.len() && clean.starts_with(&emitted) {
+                                let suffix = &clean[emitted.len()..];
+                                emit_delta(suffix);
+                                emitted.push_str(suffix);
+                            }
+                        }
+                    }
+                    if let Some(at) = stop_sent {
+                        if at.elapsed() > EXEAT_STOP_GRACE {
+                            break None;
+                        }
+                    }
+                    match client.sessions().await {
+                        Ok(list) => match list.into_iter().find(|s| s.id == sbx) {
+                            Some(s) if s.status != "running" && s.status != "starting" && s.status != "stopping" => {
+                                break Some(s);
+                            }
+                            Some(_) => missing = 0,
+                            None => {
+                                missing += 1;
+                                if missing >= 3 {
+                                    break None;
+                                }
+                            }
+                        },
+                        Err(_) if cancelled_by_user || timed_out.is_some() => break None,
+                        Err(_) => {}
+                    }
+                }
+            }
+        };
+
+        while let Ok(ev) = events.try_recv() {
+            let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
+        }
+        self.end_open_approvals(
+            conv,
+            run,
+            open,
+            "planloopd: the exeat run ended before this was answered",
+        );
+        drop(events);
+
+        if cancelled_by_user {
+            return Err(ModelError::Cancelled);
+        }
+        if let Some(msg) = timed_out {
+            return Err(ModelError::Stream(msg));
+        }
+
+        let final_output = match client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+            Some((t, _)) => redact_secrets(&exeat::strip_ansi(&t)),
+            None if !emitted.is_empty() => emitted.clone(),
+            None => redact_secrets(&exeat::strip_ansi(
+                &session
+                    .as_ref()
+                    .and_then(|s| s.last_line.clone())
+                    .unwrap_or_default(),
+            )),
+        };
+        if final_output.len() > emitted.len() && final_output.starts_with(&emitted) {
+            emit_delta(&final_output[emitted.len()..]);
+        } else if emitted.is_empty() && !final_output.is_empty() {
+            emit_delta(&final_output);
+        }
+
+        let exit_code = session.as_ref().and_then(|s| s.exit_code);
+        if exit_code == Some(0) {
+            let reply = final_output.trim().to_string();
+            let reply = if reply.is_empty() {
+                format!("{agent_name} completed with no output.")
+            } else {
+                reply
+            };
+            Ok((reply, alias.to_string()))
+        } else {
+            let last = final_output
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            let why = match exit_code {
+                Some(c) if !last.is_empty() => format!("{agent_name} exited with code {c}: {last}"),
+                Some(c) => format!("{agent_name} exited with code {c}"),
+                None => format!("{agent_name} ended; exeat reported no exit code"),
+            };
+            Err(ModelError::Stream(why))
+        }
     }
 
     /// M3: `exeat.run`. Checks the arguments, starts the run with `POST /v1/runs`, forwards

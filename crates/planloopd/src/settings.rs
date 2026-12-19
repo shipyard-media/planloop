@@ -93,7 +93,9 @@ pub fn apply(paths: &Paths, mut cfg: Config) -> Config {
 }
 
 fn known_or_discovered(cfg: &Config, alias: &str) -> bool {
-    cfg.models.aliases.contains_key(alias) || crate::config::parse_discovered_alias(alias).is_some()
+    cfg.models.aliases.contains_key(alias)
+        || crate::config::parse_discovered_alias(alias).is_some()
+        || crate::config::parse_subscription_alias(alias).is_some()
 }
 
 /// The app-wide default in effect: the one set in an app while config.yaml still has it or it

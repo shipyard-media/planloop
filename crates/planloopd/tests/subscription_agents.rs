@@ -1,0 +1,524 @@
+//! E2E tests for subscription-backed coding-agent models (agent/claude, agent/codex,
+//! agent/grok, agent/agy) surfaced in GET /v1/models, selectable as default or
+//! per-conversation overrides, and running main chat turns through exeat with streaming
+//! output deltas, approval bridging, and error handling.
+
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxPath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use futures_util::stream;
+use planloop_client::Client;
+use planloop_contract::validate_trace_replay;
+use planloopd::paths::Paths;
+use planloopd::{serve, ServeOptions};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, oneshot};
+
+#[derive(Clone)]
+struct MockSession {
+    id: String,
+    status: String,
+    agent: String,
+    exit_code: Option<i64>,
+    log: String,
+}
+
+#[derive(Clone)]
+struct MockExeat {
+    events: broadcast::Sender<Value>,
+    sessions: Arc<Mutex<Vec<MockSession>>>,
+    run_requests: Arc<Mutex<Vec<Value>>>,
+    approved_ids: Arc<Mutex<Vec<String>>>,
+    next_exit_code: Arc<Mutex<i64>>,
+    require_approval: Arc<Mutex<bool>>,
+}
+
+impl MockExeat {
+    fn new() -> Self {
+        let (tx, _) = broadcast::channel(64);
+        Self {
+            events: tx,
+            sessions: Default::default(),
+            run_requests: Default::default(),
+            approved_ids: Default::default(),
+            next_exit_code: Arc::new(Mutex::new(0)),
+            require_approval: Arc::new(Mutex::new(true)),
+        }
+    }
+}
+
+async fn health() -> Response {
+    axum::Json(json!({
+        "ok": true,
+        "name": "exeat",
+        "session": "ses_sub",
+        "capabilities": ["approvals", "egress.v1"],
+        "egress": {"providers": []}
+    }))
+    .into_response()
+}
+
+async fn setup() -> Response {
+    axum::Json(json!({
+        "ready": true,
+        "agents": [
+            {"name": "claude", "description": "Claude Code CLI", "available": true, "auth": "subscription"},
+            {"name": "codex", "description": "OpenAI Codex CLI", "available": true, "auth": "subscription"},
+            {"name": "grok", "description": "Grok Build", "available": true, "auth": "none"},
+            {"name": "agy", "description": "Antigravity", "available": false, "auth": "none"}
+        ]
+    }))
+    .into_response()
+}
+
+async fn addons() -> Response {
+    axum::Json(json!({
+        "agents": [
+            {"name": "claude", "title": "Claude Code", "installed": true, "signed_in": true},
+            {"name": "codex", "title": "Codex", "installed": true, "signed_in": true}
+        ],
+        "addons": []
+    }))
+    .into_response()
+}
+
+async fn events_sse(State(st): State<MockExeat>) -> Response {
+    let rx = st.events.subscribe();
+    let stream = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(v) => {
+                    let msg = format!(
+                        "data: {v}
+
+"
+                    );
+                    return Some((Ok::<Bytes, Infallible>(Bytes::from(msg)), rx));
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+async fn start_run(State(st): State<MockExeat>, axum::Json(body): axum::Json<Value>) -> Response {
+    st.run_requests.lock().unwrap().push(body.clone());
+    let agent = body["agent"].as_str().unwrap_or("claude").to_string();
+    let n = st.run_requests.lock().unwrap().len();
+    let sbx = format!("sbx_test{n:04}");
+    let exit_code = *st.next_exit_code.lock().unwrap();
+    let need_approval = *st.require_approval.lock().unwrap();
+
+    st.sessions.lock().unwrap().push(MockSession {
+        id: sbx.clone(),
+        status: "running".into(),
+        agent: agent.clone(),
+        exit_code: None,
+        log: String::new(),
+    });
+
+    let st2 = st.clone();
+    let sbx2 = sbx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        if need_approval {
+            let _ = st2.events.send(json!({
+                "type": "approval",
+                "approval": {
+                    "id": "ap_deadbeef",
+                    "sandbox": sbx2,
+                    "label": "git push origin main",
+                    "state": "pending"
+                }
+            }));
+            for _ in 0..100 {
+                if st2
+                    .approved_ids
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|id| id == "ap_deadbeef")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }
+        if exit_code == 0 {
+            let _ = st2.events.send(json!({
+                "type": "output",
+                "sandbox": sbx2,
+                "delta": "\u{1b}[32mHello from \u{1b}[0m"
+            }));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = st2.events.send(json!({
+                "type": "output",
+                "sandbox": sbx2,
+                "delta": format!("{agent} subscription!")
+            }));
+            let mut list = st2.sessions.lock().unwrap();
+            if let Some(s) = list.iter_mut().find(|s| s.id == sbx2) {
+                s.log = format!("Hello from {agent} subscription!");
+                s.exit_code = Some(0);
+                s.status = "exited".into();
+            }
+        } else {
+            let _ = st2.events.send(json!({
+                "type": "approval",
+                "approval": {
+                    "id": "ap_cafe1234",
+                    "sandbox": sbx2,
+                    "label": "rm -rf /",
+                    "state": "pending"
+                }
+            }));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut list = st2.sessions.lock().unwrap();
+            if let Some(s) = list.iter_mut().find(|s| s.id == sbx2) {
+                s.log = "fatal: permission denied".into();
+                s.exit_code = Some(exit_code);
+                s.status = "exited".into();
+            }
+        }
+    });
+
+    axum::Json(json!({"id": sbx, "status": "running"})).into_response()
+}
+
+async fn list_sessions(State(st): State<MockExeat>) -> Response {
+    let rows: Vec<Value> = st
+        .sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "status": s.status,
+                "agent": s.agent,
+                "exit_code": s.exit_code,
+                "last_line": s.log,
+            })
+        })
+        .collect();
+    axum::Json(json!({"sessions": rows})).into_response()
+}
+
+async fn session_log(State(st): State<MockExeat>, AxPath(id): AxPath<String>) -> Response {
+    let text = st
+        .sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| s.log.clone())
+        .unwrap_or_default();
+    (StatusCode::OK, text).into_response()
+}
+
+async fn approve_exeat(State(st): State<MockExeat>, AxPath(id): AxPath<String>) -> Response {
+    st.approved_ids.lock().unwrap().push(id.clone());
+    let _ = st.events.send(json!({
+        "type": "approval",
+        "approval": {
+            "id": id,
+            "state": "approved"
+        }
+    }));
+    axum::Json(json!({"ok": true})).into_response()
+}
+
+async fn start_mock_exeat(sock: &Path) -> MockExeat {
+    let st = MockExeat::new();
+    let app = Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/setup", get(setup))
+        .route("/v1/addons", get(addons))
+        .route("/v1/events", get(events_sse))
+        .route("/v1/runs", post(start_run))
+        .route("/v1/sessions", get(list_sessions))
+        .route("/v1/sessions/{id}/log", get(session_log))
+        .route("/v1/approvals/{id}/approve", post(approve_exeat))
+        .with_state(st.clone());
+    let l = tokio::net::UnixListener::bind(sock).unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    st
+}
+
+struct Daemon {
+    socket: PathBuf,
+    stop: Option<oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl Daemon {
+    async fn start(root: &Path) -> Daemon {
+        let paths = Paths::under(root);
+        let (tx, rx) = oneshot::channel::<()>();
+        let sock = paths.socket.clone();
+        let handle = tokio::spawn(serve(ServeOptions { paths, home: None }, async move {
+            let _ = rx.await;
+        }));
+        for _ in 0..2400 {
+            if std::os::unix::net::UnixStream::connect(&sock).is_ok() || handle.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Daemon {
+            socket: sock,
+            stop: Some(tx),
+            handle,
+        }
+    }
+    fn client(&self) -> Client {
+        Client::new(self.socket.clone())
+    }
+    async fn stop(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        tokio::time::timeout(Duration::from_secs(10), &mut self.handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn subscription_agent_discovery_streaming_approvals_and_errors_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let exeat_sock = root.join("exeat.sock");
+    let ex = start_mock_exeat(&exeat_sock).await;
+    // SAFETY: single test in its own integration test binary.
+    unsafe {
+        std::env::set_var("EXEAT_SOCKET", &exeat_sock);
+    }
+
+    let cfg = r#"schema: 1
+models:
+  default: local/qwen3
+  aliases:
+    local/qwen3: { base_url: "http://127.0.0.1:11434/v1", model: qwen3 }
+"#;
+    std::fs::write(root.join("config.yaml"), cfg).unwrap();
+    let d = Daemon::start(&root).await;
+
+    // 1. GET /v1/models surfaces signed-in subscription agents (claude, codex) and omits unsigned/unavailable ones.
+    let c = d.client();
+    let m = tokio::task::spawn_blocking(move || c.call("GET", "/v1/models", None).unwrap())
+        .await
+        .unwrap();
+    let aliases = m["aliases"].as_array().unwrap();
+    let find = |id: &str| aliases.iter().find(|a| a["alias"] == id).cloned();
+
+    let claude = find("agent/claude").expect("agent/claude surfaced");
+    assert_eq!(claude["kind"], "subscription");
+    assert_eq!(claude["source"], "subscription");
+    assert_eq!(claude["via"], "exeat-agent");
+    assert_eq!(claude["agent"], "claude");
+    assert_eq!(claude["name"], "Claude Code");
+    assert_eq!(claude["provider_name"], "Claude Subscription");
+    assert_eq!(claude["auth"], "subscription");
+    assert_eq!(claude["available"], true);
+
+    let codex = find("agent/codex").expect("agent/codex surfaced");
+    assert_eq!(codex["kind"], "subscription");
+    assert_eq!(codex["provider_name"], "Codex Subscription");
+
+    assert!(
+        find("agent/grok").is_none(),
+        "unsigned grok must not be surfaced"
+    );
+    assert!(
+        find("agent/agy").is_none(),
+        "unavailable agy must not be surfaced"
+    );
+    assert_eq!(m["subscription_agents"].as_array().unwrap().len(), 2);
+
+    // 2. Setting default model to agent/claude succeeds; setting to unsigned agent/grok fails.
+    let c = d.client();
+    let set_def = tokio::task::spawn_blocking(move || {
+        c.call(
+            "PUT",
+            "/v1/models/default",
+            Some(&json!({"alias": "agent/claude"})),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(set_def["default"], "agent/claude");
+
+    let c = d.client();
+    let bad = tokio::task::spawn_blocking(move || {
+        c.call(
+            "PUT",
+            "/v1/models/default",
+            Some(&json!({"alias": "agent/grok"})),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(bad.is_err());
+
+    // 3. Run a conversation turn through agent/claude with approval bridging + streaming output.
+    let c = d.client();
+    let conv_id = tokio::task::spawn_blocking(move || {
+        c.call("POST", "/v1/conversations", Some(&json!({})))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await
+    .unwrap();
+
+    let c = d.client();
+    let msg_path = format!("/v1/conversations/{conv_id}/messages");
+    let run_id = tokio::task::spawn_blocking(move || {
+        c.call("POST", &msg_path, Some(&json!({"content": "Ship the PR"})))
+            .unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let c = d.client();
+    tokio::task::spawn_blocking(move || {
+        c.call(
+            "POST",
+            "/v1/approvals/ap_deadbeef/approve",
+            Some(&json!({})),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let run_path = format!("/v1/runs/{run_id}");
+    let mut final_run = Value::Null;
+    for _ in 0..100 {
+        let sock = d.socket.clone();
+        let rp = run_path.clone();
+        let r =
+            tokio::task::spawn_blocking(move || Client::new(sock).call("GET", &rp, None).unwrap())
+                .await
+                .unwrap();
+        let st = r["state"].as_str().unwrap_or("");
+        if st != "running" && st != "queued" {
+            final_run = r;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(final_run["state"], "success", "{final_run}");
+    assert_eq!(final_run["alias"], "agent/claude");
+    assert_eq!(ex.approved_ids.lock().unwrap().as_slice(), ["ap_deadbeef"]);
+
+    let trace_path = root.join("sessions").join(&conv_id).join("trace.jsonl");
+    let trace_text = std::fs::read_to_string(&trace_path).unwrap();
+    let trace_events: Vec<Value> = trace_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        validate_trace_replay(&trace_text).is_empty(),
+        "trace replay conforms to contract"
+    );
+    assert!(trace_events
+        .iter()
+        .any(|e| e["type"] == "approval.requested" && e["approval"] == "ap_deadbeef"));
+    assert!(trace_events.iter().any(|e| e["type"] == "approval.resolved"
+        && e["approval"] == "ap_deadbeef"
+        && e["state"] == "approved"));
+    let reply = trace_events
+        .iter()
+        .find(|e| e["type"] == "message" && e["role"] == "assistant")
+        .expect("assistant message in trace");
+    assert_eq!(reply["content"], "Hello from claude subscription!");
+
+    // 4. Per-conversation override to agent/codex + error handling (non-zero exit + unanswered approval cleanup).
+    let c = d.client();
+    let model_path = format!("/v1/conversations/{conv_id}/model");
+    tokio::task::spawn_blocking(move || {
+        c.call("PUT", &model_path, Some(&json!({"alias": "agent/codex"})))
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    *ex.require_approval.lock().unwrap() = false;
+    *ex.next_exit_code.lock().unwrap() = 1;
+    let c = d.client();
+    let msg_path = format!("/v1/conversations/{conv_id}/messages");
+    let run2_id = tokio::task::spawn_blocking(move || {
+        c.call(
+            "POST",
+            &msg_path,
+            Some(&json!({"content": "Do risky thing"})),
+        )
+        .unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await
+    .unwrap();
+
+    let run2_path = format!("/v1/runs/{run2_id}");
+    let mut final_run2 = Value::Null;
+    for _ in 0..100 {
+        let sock = d.socket.clone();
+        let rp = run2_path.clone();
+        let r =
+            tokio::task::spawn_blocking(move || Client::new(sock).call("GET", &rp, None).unwrap())
+                .await
+                .unwrap();
+        let st = r["state"].as_str().unwrap_or("");
+        if st != "running" && st != "queued" {
+            final_run2 = r;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(final_run2["state"], "error", "{final_run2}");
+    assert_eq!(final_run2["alias"], "agent/codex");
+    assert!(
+        final_run2["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("exited with code 1"),
+        "{final_run2}"
+    );
+    let trace_text2 = std::fs::read_to_string(&trace_path).unwrap();
+    let trace_events2: Vec<Value> = trace_text2
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        validate_trace_replay(&trace_text2).is_empty(),
+        "trace replay still conforms after error"
+    );
+    assert!(trace_events2
+        .iter()
+        .any(|e| e["type"] == "approval.resolved" && e["approval"] == "ap_cafe1234"));
+
+    d.stop().await;
+}

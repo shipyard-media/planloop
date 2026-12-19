@@ -283,6 +283,9 @@ pub struct Resolved {
     pub egress: Option<String>,
     /// The model takes pictures as input (`Alias::sees_images`).
     pub vision: bool,
+    /// `Some(agent)`: run the conversation turn through a signed-in coding agent CLI in exeat
+    /// (`claude`, `codex`, `grok`, `agy`).
+    pub subscription_agent: Option<String>,
 }
 
 /// Whether a model takes pictures, when config doesn't say. Claude models do; OpenAI's
@@ -321,6 +324,34 @@ pub fn vision_guess(provider: Option<&str>, model: &str) -> bool {
             "mistral-small3.2",
         ]),
     }
+}
+
+/// Coding agent CLIs that can back main chat turns via a user's subscription in exeat.
+pub const SUBSCRIPTION_AGENTS: &[&str] = &["claude", "codex", "grok", "agy"];
+
+/// Parse a subscription coding-agent alias of the form `agent/{name}`.
+pub fn parse_subscription_alias(alias: &str) -> Option<&str> {
+    let agent = alias.strip_prefix("agent/")?;
+    SUBSCRIPTION_AGENTS.contains(&agent).then_some(agent)
+}
+
+/// Human-readable provider label for a subscription-backed coding agent.
+pub fn subscription_provider_label(agent: &str) -> &'static str {
+    match agent {
+        "claude" => "Claude Subscription",
+        "codex" => "Codex Subscription",
+        "grok" => "SuperGrok Subscription",
+        "agy" => "Google Subscription",
+        _ => "Subscription",
+    }
+}
+
+/// Error returned when a subscription agent alias is requested but not currently signed in or
+/// available in exeat.
+pub fn subscription_agent_error(agent: &str) -> String {
+    format!(
+        "subscription agent `agent/{agent}` is not signed in or available in exeat right now. Sign in on the Mac (`exeat login {agent}`) and make sure exeat's policy enables {agent}."
+    )
 }
 
 /// Known exeat egress provider slugs. Any provider advertised in exeat's `egress.providers`
@@ -430,7 +461,29 @@ impl Config {
         requested: Option<&str>,
         egress: &[String],
     ) -> Result<Vec<Resolved>, String> {
+        self.resolve_with_agents(requested, egress, &[])
+    }
+
+    pub fn resolve_with_agents(
+        &self,
+        requested: Option<&str>,
+        egress: &[String],
+        subscription_agents: &[String],
+    ) -> Result<Vec<Resolved>, String> {
         let name = requested.unwrap_or(&self.models.default);
+        if let Some(agent) = parse_subscription_alias(name) {
+            if !subscription_agents.iter().any(|a| a == agent) {
+                return Err(subscription_agent_error(agent));
+            }
+            return Ok(vec![Resolved {
+                alias: name.to_string(),
+                base_url: String::new(),
+                model: agent.to_string(),
+                egress: None,
+                vision: false,
+                subscription_agent: Some(agent.to_string()),
+            }]);
+        }
         let synth: Option<Alias>;
         let primary: &Alias = if let Some(a) = self.models.aliases.get(name) {
             a
@@ -456,6 +509,7 @@ impl Config {
             model: a.model.clone(),
             egress: a.egress_provider().map(str::to_string),
             vision: a.sees_images(),
+            subscription_agent: None,
         };
         if !usable(primary) {
             return Err(frontier_error(name, primary));
@@ -498,6 +552,36 @@ mod tests {
             provider: None,
             vision: None,
         }
+    }
+
+    #[test]
+    fn subscription_alias_parsing_and_resolution() {
+        assert_eq!(parse_subscription_alias("agent/claude"), Some("claude"));
+        assert_eq!(parse_subscription_alias("agent/codex"), Some("codex"));
+        assert_eq!(parse_subscription_alias("agent/grok"), Some("grok"));
+        assert_eq!(parse_subscription_alias("agent/agy"), Some("agy"));
+        assert_eq!(parse_subscription_alias("agent/ollama"), None);
+        assert_eq!(parse_subscription_alias("claude"), None);
+
+        let cfg: Config = serde_yaml_ng::from_str(
+            "models:\n  default: local/q\n  aliases:\n    local/q: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\n",
+        )
+        .unwrap();
+        let subs = vec!["claude".to_string()];
+        let resolved = cfg
+            .resolve_with_agents(Some("agent/claude"), &[], &subs)
+            .unwrap();
+        assert_eq!(resolved[0].alias, "agent/claude");
+        assert_eq!(resolved[0].subscription_agent.as_deref(), Some("claude"));
+        assert!(resolved[0].egress.is_none());
+
+        let err = cfg
+            .resolve_with_agents(Some("agent/codex"), &[], &subs)
+            .unwrap_err();
+        assert!(
+            err.contains("agent/codex") && err.contains("exeat"),
+            "{err}"
+        );
     }
 
     #[test]
