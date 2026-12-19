@@ -437,6 +437,9 @@ impl Config {
         } else if let Some((provider, model)) = parse_discovered_alias(name)
             .filter(|(p, _)| egress.iter().any(|e| e == p) || is_known_egress_provider(p))
         {
+            if !crate::model::is_usable_chat_model(provider, model) {
+                return Err(format!("model `{name}` is not a usable chat model"));
+            }
             synth = Some(Alias::discovered(provider, model));
             synth.as_ref().unwrap()
         } else {
@@ -536,6 +539,15 @@ mod tests {
         assert_eq!(d[0].model, "grok-4");
         assert_eq!(d[0].egress.as_deref(), Some("xai"));
         assert!(d[0].vision);
+
+        // Non-chat discovered models are rejected at resolution time.
+        let non_chat = cfg
+            .resolve(
+                Some("openai/text-embedding-3-large"),
+                &["openai".to_string()],
+            )
+            .unwrap_err();
+        assert!(non_chat.contains("not a usable chat model"), "{non_chat}");
 
         // Auto-discovered model for an inactive provider returns a clear frontier error.
         let err = cfg.resolve(Some("openai/gpt-5.2"), &egress).unwrap_err();

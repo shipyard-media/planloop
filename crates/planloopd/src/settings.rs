@@ -50,9 +50,45 @@ fn write_field(path: &Path, key: &str, value: Option<&str>) -> Result<(), String
     atomic_write(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+fn write_selection(
+    path: &Path,
+    alias_key: &str,
+    source_key: &str,
+    alias: Option<&str>,
+    source: Option<&str>,
+) -> Result<(), String> {
+    let mut v = read_json(path);
+    match alias {
+        Some(a) => {
+            v[alias_key] = json!(a);
+            match source {
+                Some(s) => v[source_key] = json!(s),
+                None => {
+                    v.as_object_mut().map(|o| o.remove(source_key));
+                }
+            }
+        }
+        None => {
+            if let Some(o) = v.as_object_mut() {
+                o.remove(alias_key);
+                o.remove(source_key);
+            }
+        }
+    }
+    let mut bytes = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    atomic_write(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 /// The app-wide default set in an app, as stored (it may name an alias config.yaml dropped).
 pub fn stored_default(paths: &Paths) -> Option<String> {
     read_json(&settings_path(paths))["default_alias"]
+        .as_str()
+        .map(str::to_string)
+}
+
+pub fn stored_default_source(paths: &Paths) -> Option<String> {
+    read_json(&settings_path(paths))["default_source"]
         .as_str()
         .map(str::to_string)
 }
@@ -64,12 +100,59 @@ pub fn stored_conv_alias(paths: &Paths, conv: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+pub fn stored_conv_source(paths: &Paths, conv: &str) -> Option<String> {
+    read_json(&conv_model_path(paths, conv))["source"]
+        .as_str()
+        .map(str::to_string)
+}
+
 pub fn set_default(paths: &Paths, alias: Option<&str>) -> Result<(), String> {
-    write_field(&settings_path(paths), "default_alias", alias)
+    write_selection(
+        &settings_path(paths),
+        "default_alias",
+        "default_source",
+        alias,
+        None,
+    )
+}
+
+pub fn set_default_with_source(
+    paths: &Paths,
+    alias: Option<&str>,
+    source: Option<&str>,
+) -> Result<(), String> {
+    write_selection(
+        &settings_path(paths),
+        "default_alias",
+        "default_source",
+        alias,
+        source,
+    )
 }
 
 pub fn set_conv_alias(paths: &Paths, conv: &str, alias: Option<&str>) -> Result<(), String> {
-    write_field(&conv_model_path(paths, conv), "alias", alias)
+    write_selection(
+        &conv_model_path(paths, conv),
+        "alias",
+        "source",
+        alias,
+        None,
+    )
+}
+
+pub fn set_conv_alias_with_source(
+    paths: &Paths,
+    conv: &str,
+    alias: Option<&str>,
+    source: Option<&str>,
+) -> Result<(), String> {
+    write_selection(
+        &conv_model_path(paths, conv),
+        "alias",
+        "source",
+        alias,
+        source,
+    )
 }
 
 /// The default coding agent set in an app, if it's a valid agent name.
@@ -92,23 +175,68 @@ pub fn apply(paths: &Paths, mut cfg: Config) -> Config {
     cfg
 }
 
-fn known_or_discovered(cfg: &Config, alias: &str) -> bool {
-    cfg.models.aliases.contains_key(alias) || crate::config::parse_discovered_alias(alias).is_some()
+fn selection_valid(
+    cfg: &Config,
+    egress: Option<&[String]>,
+    alias: &str,
+    source: Option<&str>,
+) -> bool {
+    if cfg.models.aliases.contains_key(alias) {
+        return true;
+    }
+    // If the user explicitly selected a config.yaml alias and later removed it from config.yaml,
+    // fall back to config.yaml's default rather than silently rerouting off-machine to an egress
+    // provider whose prefix happens to match the removed alias name.
+    if source == Some("config") {
+        return false;
+    }
+    if let Some((provider, model_id)) = crate::config::parse_discovered_alias(alias) {
+        if !crate::model::is_usable_chat_model(provider, model_id) {
+            return false;
+        }
+        return match egress {
+            Some(active) => active.iter().any(|e| e == provider),
+            None => crate::config::is_known_egress_provider(provider),
+        };
+    }
+    false
 }
 
 /// The app-wide default in effect: the one set in an app while config.yaml still has it or it
-/// names an auto-discovered egress model (`{provider}/{model}`), else config.yaml's
+/// names a valid auto-discovered egress model (`{provider}/{model}`), else config.yaml's
 /// `models.default`.
 pub fn effective_default(paths: &Paths, cfg: &Config) -> String {
+    let source = stored_default_source(paths);
     stored_default(paths)
-        .filter(|a| known_or_discovered(cfg, a))
+        .filter(|a| selection_valid(cfg, None, a, source.as_deref()))
         .unwrap_or_else(|| cfg.models.default.clone())
 }
 
-/// A conversation's own model while config.yaml still has it or it names an auto-discovered
+/// Like `effective_default`, but checks discovered selections against the live active egress
+/// provider list.
+pub fn effective_default_for_egress(paths: &Paths, cfg: &Config, egress: &[String]) -> String {
+    let source = stored_default_source(paths);
+    stored_default(paths)
+        .filter(|a| selection_valid(cfg, Some(egress), a, source.as_deref()))
+        .unwrap_or_else(|| cfg.models.default.clone())
+}
+
+/// A conversation's own model while config.yaml still has it or it names a valid auto-discovered
 /// egress model. `None` means it follows the app-wide default.
 pub fn conv_alias(paths: &Paths, cfg: &Config, conv: &str) -> Option<String> {
-    stored_conv_alias(paths, conv).filter(|a| known_or_discovered(cfg, a))
+    let source = stored_conv_source(paths, conv);
+    stored_conv_alias(paths, conv).filter(|a| selection_valid(cfg, None, a, source.as_deref()))
+}
+
+pub fn conv_alias_for_egress(
+    paths: &Paths,
+    cfg: &Config,
+    conv: &str,
+    egress: &[String],
+) -> Option<String> {
+    let source = stored_conv_source(paths, conv);
+    stored_conv_alias(paths, conv)
+        .filter(|a| selection_valid(cfg, Some(egress), a, source.as_deref()))
 }
 
 /// The alias a message uses: the one it names, else its conversation's, else the default.
@@ -117,6 +245,19 @@ pub fn alias_for(paths: &Paths, cfg: &Config, conv: &str, requested: Option<&str
         .map(str::to_string)
         .or_else(|| conv_alias(paths, cfg, conv))
         .unwrap_or_else(|| effective_default(paths, cfg))
+}
+
+pub fn alias_for_egress(
+    paths: &Paths,
+    cfg: &Config,
+    conv: &str,
+    requested: Option<&str>,
+    egress: &[String],
+) -> String {
+    requested
+        .map(str::to_string)
+        .or_else(|| conv_alias_for_egress(paths, cfg, conv, egress))
+        .unwrap_or_else(|| effective_default_for_egress(paths, cfg, egress))
 }
 
 /// The name a person knows a model by: "Claude Opus 4.5" for `claude-opus-4-5`, "GPT-5.1" for
@@ -285,5 +426,57 @@ mod tests {
         assert_eq!(alias_for(&paths, &cfg, "conv_A", Some("fast")), "fast");
         set_conv_alias(&paths, "conv_A", None).unwrap();
         assert_eq!(conv_alias(&paths, &cfg, "conv_A"), None);
+    }
+
+    #[test]
+    fn removed_config_alias_falls_back_and_never_reroutes_off_machine() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: d.path().to_path_buf(),
+            socket: d.path().join("s"),
+            cache_dir: d.path().join("c"),
+        };
+        let cfg: Config = serde_yaml_ng::from_str(
+            "models:\n  default: local/keep\n  aliases:\n    local/keep: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\n",
+        )
+        .unwrap();
+        let egress = vec!["openai".to_string(), "xai".to_string()];
+
+        // Legacy or config-sourced removed local alias falls back to config.yaml default.
+        set_default_with_source(&paths, Some("local/removed"), Some("config")).unwrap();
+        assert_eq!(
+            effective_default_for_egress(&paths, &cfg, &egress),
+            "local/keep"
+        );
+
+        // Even a legacy stored "local/removed" without default_source falls back.
+        set_default(&paths, Some("local/removed")).unwrap();
+        assert_eq!(
+            effective_default_for_egress(&paths, &cfg, &egress),
+            "local/keep"
+        );
+
+        // A removed config alias whose name starts with an active egress provider prefix
+        // ("openai/my-local") must NOT reroute off-machine to OpenAI.
+        set_default_with_source(&paths, Some("openai/my-local"), Some("config")).unwrap();
+        assert_eq!(
+            effective_default_for_egress(&paths, &cfg, &egress),
+            "local/keep"
+        );
+        set_conv_alias_with_source(&paths, "conv_1", Some("openai/my-local"), Some("config"))
+            .unwrap();
+        assert_eq!(conv_alias_for_egress(&paths, &cfg, "conv_1", &egress), None);
+
+        // A genuinely discovered selection ("xai/grok-4") IS preserved while xai is active.
+        set_default_with_source(&paths, Some("xai/grok-4"), Some("discovered")).unwrap();
+        assert_eq!(
+            effective_default_for_egress(&paths, &cfg, &egress),
+            "xai/grok-4"
+        );
+        // And falls back if xai is no longer active in egress.
+        assert_eq!(
+            effective_default_for_egress(&paths, &cfg, &[]),
+            "local/keep"
+        );
     }
 }

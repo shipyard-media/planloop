@@ -674,7 +674,7 @@ impl Engine {
     async fn fetch_egress_model_lists(
         &self,
         egress: &[String],
-    ) -> Vec<(String, Result<Vec<String>, String>)> {
+    ) -> Vec<(String, Result<Vec<String>, model::EgressModelsError>)> {
         let futs = egress.iter().map(|p| async move {
             let res = model::egress_models(p).await.map(|list| {
                 list["data"]
@@ -694,7 +694,7 @@ impl Engine {
     pub async fn models(&self) -> Result<Value, ApiError> {
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let egress = self.egress_providers(&cfg).await;
-        let default = settings::effective_default(&self.paths, &cfg);
+        let default = settings::effective_default_for_egress(&self.paths, &cfg, &egress);
         let mut aliases = Vec::new();
         let mut configured_pairs: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
@@ -738,8 +738,15 @@ impl Engine {
                     providers.insert(p.clone(), json!({"models": ids}));
                     Some(ids.as_slice())
                 }
+                Err(e) if e.is_denied() => {
+                    providers.insert(
+                        p.clone(),
+                        json!({"error": redact_secrets(e.message()), "denied": true}),
+                    );
+                    continue;
+                }
                 Err(e) => {
-                    providers.insert(p.clone(), json!({"error": redact_secrets(e)}));
+                    providers.insert(p.clone(), json!({"error": redact_secrets(e.message())}));
                     None
                 }
             };
@@ -805,7 +812,15 @@ impl Engine {
         let egress = self.egress_providers(cfg).await;
         let mut seen_pairs: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
-        let mut seen_aliases: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Record every configured alias BEFORE filtering out unavailable ones so discovered
+        // entries can never shadow an unavailable configured alias with the same key.
+        let mut seen_aliases: std::collections::HashSet<String> =
+            cfg.models.aliases.keys().cloned().collect();
+        for a in cfg.models.aliases.values() {
+            if let Some(p) = a.egress_provider() {
+                seen_pairs.insert((p.to_string(), a.model.clone()));
+            }
+        }
         let mut out: Vec<crate::tools::ModelChoice> = cfg
             .models
             .aliases
@@ -814,21 +829,19 @@ impl Engine {
                 Some(p) => egress.iter().any(|e| e == p),
                 None => a.is_local(),
             })
-            .map(|(name, a)| {
-                if let Some(p) = a.egress_provider() {
-                    seen_pairs.insert((p.to_string(), a.model.clone()));
-                }
-                seen_aliases.insert(name.clone());
-                crate::tools::ModelChoice {
-                    alias: name.clone(),
-                    name: settings::display_name(a),
-                    provider: settings::provider_label(a),
-                }
+            .map(|(name, a)| crate::tools::ModelChoice {
+                alias: name.clone(),
+                name: settings::display_name(a),
+                provider: settings::provider_label(a),
             })
             .collect();
         let fetched = self.fetch_egress_model_lists(&egress).await;
         for (p, res) in fetched {
-            let upstream = res.ok();
+            let upstream = match res {
+                Ok(ids) => Some(ids),
+                Err(e) if e.is_denied() => continue,
+                Err(_) => None,
+            };
             for model_id in model::curated_provider_models(&p, upstream.as_deref()) {
                 let id = format!("{p}/{model_id}");
                 if seen_aliases.contains(&id) || seen_pairs.contains(&(p.clone(), model_id.clone()))
@@ -849,7 +862,8 @@ impl Engine {
 
     /// The model choices a person may make in an app: a known config alias or an
     /// auto-discovered `{provider}/{model}` from an active exeat egress provider.
-    async fn choosable(&self, alias: &str) -> Result<(), ApiError> {
+    /// Returns the selection's source (`"config"` or `"discovered"`).
+    async fn choosable(&self, alias: &str) -> Result<&'static str, ApiError> {
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let egress = self.egress_providers(&cfg).await;
         if let Some(a) = cfg.models.aliases.get(alias) {
@@ -860,13 +874,20 @@ impl Engine {
             if !usable {
                 return Err(ApiError::new(409, config::frontier_error(alias, a)));
             }
-            return Ok(());
+            return Ok("config");
         }
         if let Some((provider, model_id)) = config::parse_discovered_alias(alias) {
-            if egress.iter().any(|e| e == provider) {
-                return Ok(());
-            }
-            if config::is_known_egress_provider(provider) {
+            let active = egress.iter().any(|e| e == provider);
+            if active || config::is_known_egress_provider(provider) {
+                if !model::is_usable_chat_model(provider, model_id) {
+                    return Err(ApiError::new(
+                        400,
+                        format!("model `{alias}` is not a usable chat model"),
+                    ));
+                }
+                if active {
+                    return Ok("discovered");
+                }
                 let synth = config::Alias::discovered(provider, model_id);
                 return Err(ApiError::new(409, config::frontier_error(alias, &synth)));
             }
@@ -921,12 +942,15 @@ impl Engine {
     }
 
     pub async fn set_default_model(&self, alias: Option<&str>) -> Result<Value, ApiError> {
-        if let Some(a) = alias {
-            self.choosable(a).await?;
-        }
-        settings::set_default(&self.paths, alias).map_err(|e| ApiError::new(500, e))?;
+        let source = match alias {
+            Some(a) => Some(self.choosable(a).await?),
+            None => None,
+        };
+        settings::set_default_with_source(&self.paths, alias, source)
+            .map_err(|e| ApiError::new(500, e))?;
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
-        let default = settings::effective_default(&self.paths, &cfg);
+        let egress = self.egress_providers(&cfg).await;
+        let default = settings::effective_default_for_egress(&self.paths, &cfg, &egress);
         self.emit(
             "",
             "",
@@ -946,10 +970,12 @@ impl Engine {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
         }
-        if let Some(a) = alias {
-            self.choosable(a).await?;
-        }
-        settings::set_conv_alias(&self.paths, conv, alias).map_err(|e| ApiError::new(500, e))?;
+        let source = match alias {
+            Some(a) => Some(self.choosable(a).await?),
+            None => None,
+        };
+        settings::set_conv_alias_with_source(&self.paths, conv, alias, source)
+            .map_err(|e| ApiError::new(500, e))?;
         self.emit(
             conv,
             "",
@@ -1566,7 +1592,7 @@ impl Engine {
         }
         let egress = self.egress_providers(&cfg).await;
         // The message's own alias, else the conversation's model, else the app-wide default.
-        let alias = settings::alias_for(&self.paths, &cfg, conv, alias);
+        let alias = settings::alias_for_egress(&self.paths, &cfg, conv, alias, &egress);
         let chain = cfg
             .resolve(Some(&alias), &egress)
             .map_err(|e| ApiError::new(400, e))?;
