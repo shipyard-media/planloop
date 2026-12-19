@@ -295,11 +295,29 @@ async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, bo
         Value::String(tz) => e.note_time_zone(&conv, tz),
         _ => return Err(ApiError(400, "`time_zone` must be a string".into())),
     }
+    let workflow = match &v["workflow"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => {
+            return Err(ApiError(
+                400,
+                "`workflow` must be a string (\"auto\", \"code\", or \"chat\")".into(),
+            ))
+        }
+    };
     Ok((
         StatusCode::ACCEPTED,
         Json(
-            e.post_message(&conv, content, alias, toolsets, attachments, voice)
-                .await?,
+            e.post_message(
+                &conv,
+                content,
+                alias,
+                toolsets,
+                attachments,
+                voice,
+                workflow,
+            )
+            .await?,
         ),
     ))
 }
@@ -452,6 +470,15 @@ fn sign_in_routes(engine: Arc<Engine>) -> Router {
 
 async fn models(State(e): State<Arc<Engine>>) -> Api {
     ok(e.models().await?)
+}
+
+async fn get_coding_workflow(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.get_coding_workflow().await?)
+}
+
+async fn put_coding_workflow(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    ok(e.put_coding_workflow(&v).await?)
 }
 
 /// `{"alias": "…"}` or `{"alias": null}`.
@@ -714,6 +741,10 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/coding-agents/{id}/update", post(update_coding_agent))
         .route("/v1/models", get(models))
         .route("/v1/models/default", axum::routing::put(set_default_model))
+        .route(
+            "/v1/workflows/coding",
+            get(get_coding_workflow).put(put_coding_workflow),
+        )
         .route("/v1/default-agent", axum::routing::put(set_default_agent))
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}/approve", post(approve))

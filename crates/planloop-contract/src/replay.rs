@@ -25,6 +25,8 @@ struct RunState {
     open_tools: BTreeSet<String>,
     open_approvals: BTreeSet<String>,
     open_stages: Vec<(String, usize)>,
+    workflow_started: Option<usize>,
+    workflow_ended: bool,
 }
 
 /// Replay a whole `trace.jsonl` and check the cross-line rules.
@@ -150,11 +152,34 @@ pub fn validate_trace_replay(jsonl: &str) -> Vec<Violation> {
                     ));
                 }
             }
+            "workflow.start" => {
+                if state.workflow_started.is_some() && !state.workflow_ended {
+                    bad(format!(
+                        "workflow.start repeated while workflow is already open in {run}"
+                    ));
+                } else {
+                    state.workflow_started = Some(line);
+                    state.workflow_ended = false;
+                }
+            }
+            "workflow.end" => {
+                state.workflow_ended = true;
+            }
             "workflow.stage" => {
                 let stage = s("stage");
                 match s("state").as_str() {
                     "started" => {
-                        state.open_stages.push((stage, line));
+                        if state
+                            .open_stages
+                            .iter()
+                            .any(|(open_stage, _)| open_stage == &stage)
+                        {
+                            bad(format!(
+                                "workflow.stage {stage} started again while still open in {run}"
+                            ));
+                        } else {
+                            state.open_stages.push((stage, line));
+                        }
                     }
                     "finished" => {
                         if let Some(pos) = state
@@ -200,18 +225,38 @@ pub fn validate_trace_replay(jsonl: &str) -> Vec<Violation> {
                     ));
                     state.open_stages.clear();
                 }
+                if state.workflow_started.is_some() && !state.workflow_ended {
+                    bad(format!(
+                        "run.end with unclosed workflow (workflow.start without workflow.end) in {run}"
+                    ));
+                    state.workflow_ended = true;
+                }
                 state.ended = true;
             }
             _ => {}
         }
     }
     for (run_id, state) in &runs {
-        if !state.ended && !state.open_stages.is_empty() {
-            for (stage, opened_line) in &state.open_stages {
-                out.push(Violation {
-                    line: *opened_line,
-                    message: format!("unclosed workflow stage {stage} in {run_id} at end of trace"),
-                });
+        if !state.ended {
+            if !state.open_stages.is_empty() {
+                for (stage, opened_line) in &state.open_stages {
+                    out.push(Violation {
+                        line: *opened_line,
+                        message: format!(
+                            "unclosed workflow stage {stage} in {run_id} at end of trace"
+                        ),
+                    });
+                }
+            }
+            if let Some(started_line) = state.workflow_started {
+                if !state.workflow_ended {
+                    out.push(Violation {
+                        line: started_line,
+                        message: format!(
+                            "unclosed workflow in {run_id} at end of trace (workflow.start without workflow.end)"
+                        ),
+                    });
+                }
             }
         }
     }
@@ -222,4 +267,66 @@ pub fn validate_trace_replay(jsonl: &str) -> Vec<Violation> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_workflow_stage_started_twice_without_finished() {
+        let trace = concat!(
+            r#"{"v":1,"ts":"2026-12-18T10:00:00Z","conv":"conv_01WF10","run":"run_wf10","seq":1,"type":"run.start","alias":"local/coder","plan":"plans/2026-12-18-x.md"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-18T10:00:01Z","conv":"conv_01WF10","run":"run_wf10","seq":2,"type":"workflow.start","roles":{"planner":"local/coder","coder":"local/coder","reviewer":"local/coder","rereviewer":"local/coder"},"cross_family":false,"base":"abc1234","verify":[]}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-18T10:00:02Z","conv":"conv_01WF10","run":"run_wf10","seq":3,"type":"workflow.stage","stage":"code","state":"started"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-18T10:00:03Z","conv":"conv_01WF10","run":"run_wf10","seq":4,"type":"workflow.stage","stage":"code","state":"started"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-18T10:00:04Z","conv":"conv_01WF10","run":"run_wf10","seq":5,"type":"workflow.stage","stage":"code","state":"finished","ok":true}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-18T10:00:05Z","conv":"conv_01WF10","run":"run_wf10","seq":6,"type":"workflow.end","status":"approved","revisions":0,"verify_fixes":0}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-18T10:00:06Z","conv":"conv_01WF10","run":"run_wf10","seq":7,"type":"run.end","status":"success"}"#,
+            "\n",
+        );
+        let errs = validate_trace_replay(trace);
+        assert!(
+            errs.iter()
+                .any(|v| v.message.contains("started again while still open")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn flags_workflow_start_without_workflow_end() {
+        let trace_run_end = concat!(
+            r#"{"v":1,"ts":"2026-12-18T10:00:00Z","conv":"conv_01WF11","run":"run_wf11","seq":1,"type":"run.start","alias":"local/coder","plan":"plans/2026-12-18-x.md"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-18T10:00:01Z","conv":"conv_01WF11","run":"run_wf11","seq":2,"type":"workflow.start","roles":{"planner":"local/coder","coder":"local/coder","reviewer":"local/coder","rereviewer":"local/coder"},"cross_family":false,"base":"abc1234","verify":[]}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-18T10:00:02Z","conv":"conv_01WF11","run":"run_wf11","seq":3,"type":"run.end","status":"error"}"#,
+            "\n",
+        );
+        let errs = validate_trace_replay(trace_run_end);
+        assert!(
+            errs.iter().any(|v| v.message.contains("unclosed workflow")),
+            "{errs:?}"
+        );
+
+        let trace_eof = concat!(
+            r#"{"v":1,"ts":"2026-12-18T10:00:00Z","conv":"conv_01WF12","run":"run_wf12","seq":1,"type":"run.start","alias":"local/coder","plan":"plans/2026-12-18-x.md"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-18T10:00:01Z","conv":"conv_01WF12","run":"run_wf12","seq":2,"type":"workflow.start","roles":{"planner":"local/coder","coder":"local/coder","reviewer":"local/coder","rereviewer":"local/coder"},"cross_family":false,"base":"abc1234","verify":[]}"#,
+            "\n",
+        );
+        let errs_eof = validate_trace_replay(trace_eof);
+        assert!(
+            errs_eof
+                .iter()
+                .any(|v| v.message.contains("unclosed workflow")),
+            "{errs_eof:?}"
+        );
+    }
 }

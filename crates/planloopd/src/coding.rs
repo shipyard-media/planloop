@@ -1,0 +1,2382 @@
+//! Built-in coding workflow orchestrator (`plan -> code -> verify -> review -> revise -> re_review`)
+//! and `GET`/`PUT /v1/workflows/coding` API handlers.
+//!
+//! All pure routing, role selection, transition, verdict parsing, structural detection, and diff
+//! packaging logic lives in [`crate::workflow`]. This module drives I/O, model calls, sandboxed
+//! verification, trace/SSE emission, and cancellation/error safety.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use planloop_contract::redact_secrets;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{
+    self, Config, CrossFamily, EscalatePolicy, PlannerCommands, Resolved, WorkflowEnabled,
+};
+use crate::engine::{lock, read_trace, ApiError, Engine, StageCallUsage, Totals, WorkflowRunInfo};
+use crate::mcp;
+use crate::model::{self, ModelError};
+use crate::plan;
+use crate::settings::{self, CodingWorkflowOverrides};
+use crate::tools::Toolbox;
+use crate::usage;
+use crate::util::{fnv_hex, new_id, now_ts};
+use crate::voice::Voice;
+use crate::workflow::{
+    self, Blocker, EscalationAction, EscalationReason, ParsedPlan, ReviewVerdict, SelectedRoles,
+    Stage, StageEvent, Transition, Verdict, WorkflowState, WorkflowStatus,
+};
+
+const VERIFY_TAIL_MAX_LINES: usize = 200;
+const VERIFY_TAIL_MAX_BYTES: usize = 16 * 1024;
+const UNTRACKED_FILE_MAX_BYTES: usize = 200 * 1024;
+
+/// Parameters passed from `Engine::start_coding_run` into `Engine::run_coding_workflow`.
+pub struct CodingRunParams {
+    pub conv: String,
+    pub run: String,
+    pub plan_rel: String,
+    pub step: String,
+    pub user_content: String,
+    pub cfg: Config,
+    pub roles: SelectedRoles,
+    pub bare_egress: Vec<String>,
+    pub avail_egress: Vec<String>,
+    pub avail_agents: Vec<String>,
+    pub project_dir: PathBuf,
+    pub voice: Voice,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone)]
+struct OpenStage {
+    stage: Stage,
+    role: Option<&'static str>,
+    alias: Option<String>,
+    attempt: u32,
+    started_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct StageUsageAccum {
+    input_tokens: u64,
+    output_tokens: u64,
+    cost_usd: f64,
+    has_api: bool,
+    has_subscription: bool,
+    has_local: bool,
+    any_estimated: bool,
+}
+
+impl StageUsageAccum {
+    fn round_usd(v: f64) -> f64 {
+        if !v.is_finite() || v <= 0.0 {
+            0.0
+        } else {
+            (v * 1_000_000.0).round() / 1_000_000.0
+        }
+    }
+
+    fn record_api_or_local(&mut self, calls: &[StageCallUsage]) -> Value {
+        let mut in_tok = 0u64;
+        let mut out_tok = 0u64;
+        let mut cost = 0.0f64;
+        let mut has_api = false;
+        let mut has_local = false;
+        let mut estimated = false;
+
+        for c in calls {
+            in_tok += c.input_tokens;
+            out_tok += c.output_tokens;
+            if c.egress.is_some() {
+                has_api = true;
+                if let Some(exact) = c.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) {
+                    cost += exact;
+                    if c.estimated {
+                        estimated = true;
+                    }
+                } else {
+                    cost += usage::estimate_cost_usd(&c.model, c.input_tokens, c.output_tokens)
+                        .unwrap_or(0.0);
+                    estimated = true;
+                }
+            } else {
+                has_local = true;
+                if c.estimated {
+                    estimated = true;
+                }
+            }
+        }
+
+        let billing = if has_api {
+            self.has_api = true;
+            "api"
+        } else {
+            self.has_local = true;
+            cost = 0.0;
+            "local"
+        };
+        if has_local {
+            self.has_local = true;
+        }
+        self.input_tokens += in_tok;
+        self.output_tokens += out_tok;
+        self.cost_usd += cost;
+        if estimated {
+            self.any_estimated = true;
+        }
+
+        json!({
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cost_usd": Self::round_usd(cost),
+            "billing": billing,
+            "estimated": estimated,
+        })
+    }
+
+    fn record_subscription(&mut self) -> Value {
+        self.has_subscription = true;
+        json!({
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+            "billing": "subscription",
+            "estimated": false,
+        })
+    }
+
+    fn record_verify(&mut self) -> Value {
+        json!({
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+            "estimated": false,
+        })
+    }
+
+    fn total_json(&self) -> Value {
+        let billing = if self.has_api {
+            "api"
+        } else if self.has_subscription {
+            "subscription"
+        } else {
+            "local"
+        };
+        json!({
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cost_usd": Self::round_usd(self.cost_usd),
+            "billing": billing,
+            "estimated": self.any_estimated,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VerifyCmdResult {
+    command: String,
+    exit_code: i32,
+    ms: u64,
+    tail: String,
+}
+
+#[derive(Debug, Clone)]
+struct DiffSnapshot {
+    diff_stat: String,
+    file_diffs: Vec<(String, String)>,
+    diff_files: Vec<String>,
+    changed_lines: usize,
+    sha256: String,
+}
+
+struct WorkflowCtx {
+    conv: String,
+    run: String,
+    plan_rel: String,
+    step: String,
+    user_content: String,
+    cfg: Config,
+    roles: SelectedRoles,
+    bare_egress: Vec<String>,
+    avail_egress: Vec<String>,
+    avail_agents: Vec<String>,
+    project_dir: PathBuf,
+    voice: Voice,
+    cancel: CancellationToken,
+
+    base: String,
+    state: WorkflowState,
+    open_stage: Option<OpenStage>,
+    workflow_started: bool,
+    workflow_ended: bool,
+    totals: Totals,
+    usage_accum: StageUsageAccum,
+
+    plan_body: String,
+    parsed_plan: ParsedPlan,
+    planned_steps: Vec<(String, String)>,
+
+    code_attempts: u32,
+    verify_attempts: u32,
+    review_attempts: u32,
+    revise_attempts: u32,
+    rereview_attempts: u32,
+
+    next_stage_reason: Option<&'static str>,
+    force_full_review: bool,
+    consecutive_no_progress: u32,
+    prev_verify_fail_hash: Option<String>,
+    last_diff_hash: String,
+    last_review_diff_stat: String,
+    last_verify_summary: String,
+    last_verify_failures: Option<String>,
+    last_blockers: Vec<Blocker>,
+    last_verdict: Option<ReviewVerdict>,
+    user_guidance: Option<String>,
+    approved_planner_cmds: BTreeMap<String, bool>,
+    limit_hit: Option<Value>,
+    final_error: Option<String>,
+}
+
+impl WorkflowCtx {
+    fn roles_map(&self) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        m.insert("planner".into(), self.roles.planner.clone());
+        m.insert("coder".into(), self.roles.coder.clone());
+        m.insert("reviewer".into(), self.roles.reviewer.clone());
+        m.insert("rereviewer".into(), self.roles.rereviewer.clone());
+        m
+    }
+
+    fn emit_trace_and_sse(&self, engine: &Engine, ty: &str, fields: Value) {
+        if let Ok(ev) = engine.append(&self.conv, &self.run, ty, fields) {
+            engine.emit(&self.conv, &self.run, ev);
+        }
+    }
+
+    fn update_run_workflow(&self, engine: &Engine, stage: Stage, attempt: u32) {
+        let info = {
+            let mut runs = lock(&engine.runs);
+            let Some(r) = runs.get_mut(&self.run) else {
+                return;
+            };
+            r.workflow = Some(WorkflowRunInfo {
+                kind: "coding".into(),
+                stage: stage.as_str().into(),
+                attempt,
+                max_revisions: self.state.max_revisions,
+                roles: self.roles_map(),
+            });
+            r.clone()
+        };
+        engine.emit(&self.conv, &self.run, json!({"type": "run", "run": info}));
+    }
+
+    fn start_stage(
+        &mut self,
+        engine: &Engine,
+        stage: Stage,
+        role: Option<&'static str>,
+        alias: Option<&str>,
+        attempt: u32,
+        reason: Option<&'static str>,
+    ) {
+        // Never double-start an open stage.
+        if self.open_stage.is_some() {
+            self.finish_stage(engine, false, None);
+        }
+        self.open_stage = Some(OpenStage {
+            stage,
+            role,
+            alias: alias.map(str::to_string),
+            attempt,
+            started_at: Instant::now(),
+        });
+        let mut ev = json!({
+            "stage": stage.as_str(),
+            "state": "started",
+            "attempt": attempt,
+        });
+        if let Some(r) = role {
+            ev["role"] = json!(r);
+        }
+        if let Some(a) = alias {
+            ev["alias"] = json!(a);
+        }
+        if let Some(rsn) = reason {
+            ev["reason"] = json!(rsn);
+        }
+        self.update_run_workflow(engine, stage, attempt);
+        self.update_plan_front_matter(engine, stage.as_str(), attempt, None);
+        self.emit_trace_and_sse(engine, "workflow.stage", ev);
+    }
+
+    fn finish_stage(&mut self, engine: &Engine, ok: bool, stage_usage: Option<Value>) {
+        let Some(open) = self.open_stage.take() else {
+            return;
+        };
+        let ms = open.started_at.elapsed().as_millis() as u64;
+        let mut ev = json!({
+            "stage": open.stage.as_str(),
+            "state": "finished",
+            "attempt": open.attempt,
+            "ok": ok,
+            "ms": ms,
+        });
+        if let Some(r) = open.role {
+            ev["role"] = json!(r);
+        }
+        if let Some(a) = open.alias {
+            ev["alias"] = json!(a);
+        }
+        if let Some(u) = stage_usage {
+            ev["stage_usage"] = u;
+        }
+        self.emit_trace_and_sse(engine, "workflow.stage", ev);
+    }
+
+    fn emit_workflow_end(&mut self, engine: &Engine, status: WorkflowStatus) {
+        if !self.workflow_started || self.workflow_ended {
+            return;
+        }
+        // Guarantee any open stage is closed before workflow.end.
+        if self.open_stage.is_some() {
+            self.finish_stage(engine, false, None);
+        }
+        self.workflow_ended = true;
+        let ev = json!({
+            "status": status,
+            "revisions": self.state.revisions,
+            "verify_fixes": self.state.verify_fixes,
+            "stage_usage_total": self.usage_accum.total_json(),
+        });
+        self.emit_trace_and_sse(engine, "workflow.end", ev);
+    }
+
+    fn update_plan_front_matter(
+        &self,
+        engine: &Engine,
+        stage: &str,
+        attempt: u32,
+        status: Option<&str>,
+    ) {
+        let base = self.base.clone();
+        let stage_s = stage.to_string();
+        let status_s = status.map(str::to_string);
+        let step = self.step.clone();
+        if let Ok(doc) = plan::update(&engine.paths, &self.plan_rel, |p| {
+            p.set("workflow", "coding");
+            p.set("stage", stage_s.as_str());
+            p.set("attempt", attempt as i64);
+            if !base.is_empty() {
+                p.set("base", base.as_str());
+            }
+            if let Some(st) = status_s.as_deref() {
+                if st == "done" {
+                    p.tick(&step);
+                }
+                p.set("status", st);
+            }
+        }) {
+            let hash = fnv_hex(doc.render().unwrap_or_default().as_bytes());
+            let _ = engine.append(
+                &self.conv,
+                &self.run,
+                "file.change",
+                json!({"path": self.plan_rel, "hash": hash}),
+            );
+        }
+    }
+}
+
+fn is_quota_overflow(err: &ModelError) -> bool {
+    match err {
+        ModelError::CapReached { .. } => true,
+        ModelError::Status(429, _) => true,
+        ModelError::Stream(msg) => {
+            let l = msg.to_ascii_lowercase();
+            l.contains("429")
+                || l.contains("quota")
+                || l.contains("rate limit")
+                || l.contains("usage limit")
+                || l.contains("too many requests")
+        }
+        _ => false,
+    }
+}
+
+fn resolve_single_alias(
+    cfg: &Config,
+    alias: &str,
+    bare_egress: &[String],
+    avail_agents: &[String],
+) -> Result<Vec<Resolved>, ModelError> {
+    let resolved = cfg
+        .resolve_with_agents(Some(alias), bare_egress, avail_agents)
+        .map_err(ModelError::Connect)?;
+    Ok(vec![resolved[0].clone()])
+}
+
+fn cap_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start_line = lines.len().saturating_sub(max_lines);
+    let mut joined = lines[start_line..].join("\n");
+    if joined.len() > max_bytes {
+        let mut start = joined.len() - max_bytes;
+        while start < joined.len() && !joined.is_char_boundary(start) {
+            start += 1;
+        }
+        joined = joined[start..].to_string();
+    }
+    joined
+}
+
+fn parse_exec_result(res: &Value) -> (i32, String) {
+    let is_error = res["isError"].as_bool() == Some(true);
+    if let Some(j) = mcp::result_json(res) {
+        let code = j["exit_code"]
+            .as_i64()
+            .map(|c| c as i32)
+            .unwrap_or(if is_error { 1 } else { 0 });
+        let mut parts = Vec::new();
+        if let Some(s) = j["stdout"].as_str().filter(|s| !s.is_empty()) {
+            parts.push(s.to_string());
+        }
+        if let Some(s) = j["stderr"].as_str().filter(|s| !s.is_empty()) {
+            parts.push(s.to_string());
+        }
+        if parts.is_empty() {
+            if let Some(s) = j["output"].as_str() {
+                parts.push(s.to_string());
+            } else {
+                parts.push(mcp::result_text(res));
+            }
+        }
+        return (code, parts.join("\n"));
+    }
+    let text = mcp::result_text(res);
+    let code = if is_error { 1 } else { 0 };
+    (code, text)
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+async fn run_git_cmd(
+    toolbox: &mut Toolbox,
+    project_dir: &Path,
+    args: &[&str],
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    if toolbox.has_session("exeat") {
+        let cmd = std::iter::once("git".to_string())
+            .chain(args.iter().map(|a| shell_quote(a)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let call_res = tokio::select! {
+            _ = cancel.cancelled() => return Err("cancelled".into()),
+            r = tokio::time::timeout(
+                Duration::from_secs(30),
+                toolbox.call_direct("exeat.exec", json!({"command": cmd, "timeout_secs": 30})),
+            ) => r,
+        };
+        if let Ok(Ok(val)) = call_res {
+            let (code, text) = parse_exec_result(&val);
+            if code == 0 {
+                return Ok(text);
+            }
+        }
+    }
+    let fut = Command::new("git")
+        .args(args)
+        .current_dir(project_dir)
+        .output();
+    let output = tokio::select! {
+        _ = cancel.cancelled() => return Err("cancelled".into()),
+        r = tokio::time::timeout(Duration::from_secs(30), fut) => {
+            r.map_err(|_| "git command timed out".to_string())?
+                .map_err(|e| format!("git failed: {e}"))?
+        }
+    };
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+fn count_diff_changed_lines(diff: &str) -> usize {
+    diff.lines()
+        .filter(|l| {
+            (l.starts_with('+') && !l.starts_with("+++"))
+                || (l.starts_with('-') && !l.starts_with("---"))
+        })
+        .count()
+}
+
+fn synthetic_untracked_diff(rel_path: &str, project_dir: &Path) -> String {
+    let full = project_dir.join(rel_path);
+    let Ok(bytes) = std::fs::read(&full) else {
+        return format!("--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +0,0 @@\n");
+    };
+    let slice = if bytes.len() > UNTRACKED_FILE_MAX_BYTES {
+        &bytes[..UNTRACKED_FILE_MAX_BYTES]
+    } else {
+        &bytes
+    };
+    let text = String::from_utf8_lossy(slice);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = format!(
+        "--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{} @@\n",
+        lines.len()
+    );
+    for l in lines {
+        out.push('+');
+        out.push_str(l);
+        out.push('\n');
+    }
+    if bytes.len() > UNTRACKED_FILE_MAX_BYTES {
+        out.push_str("[truncated]\n");
+    }
+    out
+}
+
+async fn collect_diff_snapshot(
+    toolbox: &mut Toolbox,
+    project_dir: &Path,
+    base: &str,
+    cancel: &CancellationToken,
+) -> DiffSnapshot {
+    let tracked_raw = run_git_cmd(toolbox, project_dir, &["diff", "--name-only", base], cancel)
+        .await
+        .unwrap_or_default();
+    let untracked_raw = run_git_cmd(
+        toolbox,
+        project_dir,
+        &["ls-files", "--others", "--exclude-standard"],
+        cancel,
+    )
+    .await
+    .unwrap_or_default();
+
+    let mut tracked_files: Vec<String> = tracked_raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    tracked_files.sort();
+    tracked_files.dedup();
+
+    let mut untracked_files: Vec<String> = untracked_raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    untracked_files.sort();
+    untracked_files.dedup();
+
+    let mut diff_stat = run_git_cmd(toolbox, project_dir, &["diff", "--stat", base], cancel)
+        .await
+        .unwrap_or_default();
+    if !untracked_files.is_empty() {
+        if !diff_stat.is_empty() && !diff_stat.ends_with('\n') {
+            diff_stat.push('\n');
+        }
+        for u in &untracked_files {
+            diff_stat.push_str(&format!(" {u} (untracked)\n"));
+        }
+    }
+
+    let mut file_diffs = Vec::new();
+    let mut changed_lines = 0usize;
+    let mut hasher = Sha256::new();
+
+    for path in &tracked_files {
+        let diff = run_git_cmd(toolbox, project_dir, &["diff", base, "--", path], cancel)
+            .await
+            .unwrap_or_default();
+        changed_lines += count_diff_changed_lines(&diff);
+        hasher.update(b"T:");
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(diff.as_bytes());
+        hasher.update(b"\0");
+        file_diffs.push((path.clone(), diff));
+    }
+
+    for path in &untracked_files {
+        let diff = synthetic_untracked_diff(path, project_dir);
+        changed_lines += count_diff_changed_lines(&diff);
+        hasher.update(b"U:");
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(diff.as_bytes());
+        hasher.update(b"\0");
+        file_diffs.push((path.clone(), diff));
+    }
+
+    let mut diff_files = tracked_files;
+    diff_files.extend(untracked_files);
+    diff_files.sort();
+    diff_files.dedup();
+
+    let digest = hasher.finalize();
+    let sha256 = digest.iter().map(|b| format!("{b:02x}")).collect();
+
+    DiffSnapshot {
+        diff_stat,
+        file_diffs,
+        diff_files,
+        changed_lines,
+        sha256,
+    }
+}
+
+fn format_verify_summary(results: &[VerifyCmdResult], missing_tests: &[String]) -> String {
+    let mut out = String::new();
+    for r in results {
+        let state = if r.exit_code == 0 { "PASS" } else { "FAIL" };
+        out.push_str(&format!(
+            "- `{}` -> {state} (exit {}, {}ms)\n",
+            r.command, r.exit_code, r.ms
+        ));
+        if r.exit_code != 0 && !r.tail.trim().is_empty() {
+            out.push_str("```\n");
+            out.push_str(r.tail.trim_end());
+            out.push_str("\n```\n");
+        }
+    }
+    if !missing_tests.is_empty() {
+        out.push_str("\nMissing required test files:\n");
+        for t in missing_tests {
+            out.push_str(&format!("- {t}\n"));
+        }
+    }
+    if out.is_empty() {
+        out.push_str("(no verification commands configured)\n");
+    }
+    out
+}
+
+fn format_revise_prompt(
+    plan_body: &str,
+    blockers: &[Blocker],
+    verify_failures: Option<&str>,
+    user_guidance: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("Revise the implementation to address the issues below.\n\n");
+    out.push_str("## Plan\n");
+    out.push_str(plan_body.trim());
+    out.push('\n');
+
+    if let Some(vf) = verify_failures {
+        out.push_str("\n## Verification failures\n");
+        out.push_str(vf.trim());
+        out.push('\n');
+    }
+    if !blockers.is_empty() {
+        out.push_str("\n## Review blockers to fix\n");
+        for b in blockers {
+            out.push_str(&format!("- [{}] ({:?})", b.id, b.kind));
+            if let Some(file) = &b.file {
+                out.push_str(&format!(" `{file}`"));
+                if let Some(line) = b.line {
+                    out.push_str(&format!(":{line}"));
+                }
+            }
+            out.push_str(&format!(": {}", b.issue));
+            if let Some(fix) = &b.fix {
+                out.push_str(&format!(" — Fix: {fix}"));
+            }
+            out.push('\n');
+        }
+    }
+    if let Some(g) = user_guidance {
+        out.push_str("\n## Additional user guidance\n");
+        out.push_str(g.trim());
+        out.push('\n');
+    }
+    out.push_str(
+        "\nFix every blocker above (referencing each blocker ID) and resolve any verification failures. Make the file edits directly in the project and do not reply until edits are complete.",
+    );
+    out
+}
+
+fn is_valid_role_alias(cfg: &Config, bare_egress: &[String], alias: &str) -> Result<(), String> {
+    let trimmed = alias.trim();
+    if trimmed.is_empty() {
+        return Err("role alias must not be empty".into());
+    }
+    if cfg.models.aliases.contains_key(trimmed) {
+        return Ok(());
+    }
+    if config::parse_subscription_alias(trimmed).is_some() {
+        return Ok(());
+    }
+    if let Some((provider, model_id)) = config::parse_discovered_alias(trimmed) {
+        if bare_egress.iter().any(|p| p == provider) || config::is_known_egress_provider(provider) {
+            if !model::is_usable_chat_model(provider, model_id) {
+                return Err(format!("model `{trimmed}` is not a usable chat model"));
+            }
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "unknown or invalid model alias `{trimmed}`; use a configured alias, `agent/<name>`, or `<provider>/<model>`"
+    ))
+}
+
+impl Engine {
+    /// `GET /v1/workflows/coding`: effective coding workflow settings and resolved roles with
+    /// family, source (`settings | config | default`), and live availability.
+    pub async fn get_coding_workflow(&self) -> Result<Value, ApiError> {
+        let raw_cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let overrides = settings::stored_coding_workflow(&self.paths);
+        let mut merged = raw_cfg.clone();
+        settings::apply_coding_workflow(&mut merged, &overrides);
+
+        let (_bare, avail_egress) = self.available_workflow_egress().await;
+        let avail_agents: Vec<String> = self
+            .subscription_agents()
+            .await
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+
+        Ok(build_coding_workflow_response(
+            &raw_cfg,
+            &merged,
+            &overrides,
+            &avail_egress,
+            &avail_agents,
+        ))
+    }
+
+    /// `PUT /v1/workflows/coding`: persist partial coding workflow overrides in `settings.json`,
+    /// emit `{"type": "workflows.coding", ...}` on SSE, and return the updated view.
+    pub async fn put_coding_workflow(&self, body: &Value) -> Result<Value, ApiError> {
+        let raw_cfg = config::load(&self.paths.config()).map_err(|e| ApiError::new(400, e))?;
+        let (bare_egress, avail_egress) = self.available_workflow_egress().await;
+        let avail_agents: Vec<String> = self
+            .subscription_agents()
+            .await
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+
+        let obj = body
+            .as_object()
+            .ok_or_else(|| ApiError::new(400, "body must be a JSON object"))?;
+        let mut overrides = settings::stored_coding_workflow(&self.paths);
+
+        for (k, v) in obj {
+            match k.as_str() {
+                "enabled" => match v {
+                    Value::Null => overrides.enabled = None,
+                    Value::String(s) => {
+                        overrides.enabled = Some(match s.as_str() {
+                            "auto" => WorkflowEnabled::Auto,
+                            "always" => WorkflowEnabled::Always,
+                            "never" => WorkflowEnabled::Never,
+                            other => {
+                                return Err(ApiError::new(
+                                    400,
+                                    format!(
+                                        "invalid `enabled` value `{other}`; expected auto, always, or never"
+                                    ),
+                                ))
+                            }
+                        });
+                    }
+                    _ => return Err(ApiError::new(400, "`enabled` must be a string or null")),
+                },
+                "cross_family" => match v {
+                    Value::Null => overrides.cross_family = None,
+                    Value::String(s) => {
+                        overrides.cross_family = Some(match s.as_str() {
+                            "prefer" => CrossFamily::Prefer,
+                            "require" => CrossFamily::Require,
+                            "off" => CrossFamily::Off,
+                            other => {
+                                return Err(ApiError::new(
+                                    400,
+                                    format!(
+                                        "invalid `cross_family` value `{other}`; expected prefer, require, or off"
+                                    ),
+                                ))
+                            }
+                        });
+                    }
+                    _ => {
+                        return Err(ApiError::new(
+                            400,
+                            "`cross_family` must be a string or null",
+                        ))
+                    }
+                },
+                "escalate" => match v {
+                    Value::Null => overrides.escalate = None,
+                    Value::String(s) => {
+                        overrides.escalate = Some(match s.as_str() {
+                            "model_then_ask" => EscalatePolicy::ModelThenAsk,
+                            "ask" => EscalatePolicy::Ask,
+                            "stop" => EscalatePolicy::Stop,
+                            other => {
+                                return Err(ApiError::new(
+                                    400,
+                                    format!(
+                                        "invalid `escalate` value `{other}`; expected model_then_ask, ask, or stop"
+                                    ),
+                                ))
+                            }
+                        });
+                    }
+                    _ => return Err(ApiError::new(400, "`escalate` must be a string or null")),
+                },
+                "max_revisions" => match v {
+                    Value::Null => overrides.max_revisions = None,
+                    Value::Number(n) => {
+                        let val =
+                            n.as_u64()
+                                .filter(|&x| (1..=5).contains(&x))
+                                .ok_or_else(|| {
+                                    ApiError::new(
+                                        400,
+                                        "`max_revisions` must be an integer between 1 and 5",
+                                    )
+                                })?;
+                        overrides.max_revisions = Some(val as u32);
+                    }
+                    _ => {
+                        return Err(ApiError::new(
+                            400,
+                            "`max_revisions` must be an integer (1..=5) or null",
+                        ))
+                    }
+                },
+                "max_verify_fixes" => match v {
+                    Value::Null => overrides.max_verify_fixes = None,
+                    Value::Number(n) => {
+                        let val =
+                            n.as_u64()
+                                .filter(|&x| (1..=5).contains(&x))
+                                .ok_or_else(|| {
+                                    ApiError::new(
+                                        400,
+                                        "`max_verify_fixes` must be an integer between 1 and 5",
+                                    )
+                                })?;
+                        overrides.max_verify_fixes = Some(val as u32);
+                    }
+                    _ => {
+                        return Err(ApiError::new(
+                            400,
+                            "`max_verify_fixes` must be an integer (1..=5) or null",
+                        ))
+                    }
+                },
+                "roles" => match v {
+                    Value::Null => overrides.roles.clear(),
+                    Value::Object(map) => {
+                        for (role, rv) in map {
+                            if !matches!(
+                                role.as_str(),
+                                "planner" | "coder" | "reviewer" | "rereviewer"
+                            ) {
+                                return Err(ApiError::new(
+                                    400,
+                                    format!(
+                                        "unknown workflow role `{role}`; expected planner, coder, reviewer, or rereviewer"
+                                    ),
+                                ));
+                            }
+                            match rv {
+                                Value::Null => {
+                                    overrides.roles.remove(role);
+                                }
+                                Value::String(s) => {
+                                    is_valid_role_alias(&raw_cfg, &bare_egress, s)
+                                        .map_err(|e| ApiError::new(400, e))?;
+                                    overrides.roles.insert(role.clone(), vec![s.trim().into()]);
+                                }
+                                Value::Array(arr) => {
+                                    if arr.is_empty() {
+                                        overrides.roles.remove(role);
+                                    } else {
+                                        let mut list = Vec::with_capacity(arr.len());
+                                        for item in arr {
+                                            let s = item.as_str().ok_or_else(|| {
+                                                ApiError::new(
+                                                    400,
+                                                    format!("role `{role}` entries must be strings"),
+                                                )
+                                            })?;
+                                            is_valid_role_alias(&raw_cfg, &bare_egress, s)
+                                                .map_err(|e| ApiError::new(400, e))?;
+                                            list.push(s.trim().to_string());
+                                        }
+                                        overrides.roles.insert(role.clone(), list);
+                                    }
+                                }
+                                _ => {
+                                    return Err(ApiError::new(
+                                        400,
+                                        format!(
+                                            "role `{role}` must be a model alias string, array of strings, or null"
+                                        ),
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    _ => return Err(ApiError::new(400, "`roles` must be an object or null")),
+                },
+                other => {
+                    return Err(ApiError::new(
+                        400,
+                        format!("unknown field `{other}` in coding workflow settings"),
+                    ))
+                }
+            }
+        }
+
+        settings::save_coding_workflow(&self.paths, &overrides)
+            .map_err(|e| ApiError::new(500, e))?;
+
+        let mut merged = raw_cfg.clone();
+        settings::apply_coding_workflow(&mut merged, &overrides);
+        let resp = build_coding_workflow_response(
+            &raw_cfg,
+            &merged,
+            &overrides,
+            &avail_egress,
+            &avail_agents,
+        );
+
+        let mut ev = resp.clone();
+        if let Some(o) = ev.as_object_mut() {
+            o.insert("type".into(), json!("workflows.coding"));
+        }
+        self.emit("", "", ev);
+        Ok(resp)
+    }
+
+    /// Execute the built-in multi-stage coding workflow for a run.
+    pub(crate) async fn run_coding_workflow(self: Arc<Self>, params: CodingRunParams) {
+        let t0 = Instant::now();
+        let state = WorkflowState::new(&params.cfg.workflows.coding);
+        let mut ctx = WorkflowCtx {
+            conv: params.conv,
+            run: params.run,
+            plan_rel: params.plan_rel,
+            step: params.step,
+            user_content: params.user_content,
+            cfg: params.cfg,
+            roles: params.roles,
+            bare_egress: params.bare_egress,
+            avail_egress: params.avail_egress,
+            avail_agents: params.avail_agents,
+            project_dir: params.project_dir,
+            voice: params.voice,
+            cancel: params.cancel,
+            base: String::new(),
+            state,
+            open_stage: None,
+            workflow_started: false,
+            workflow_ended: false,
+            totals: Totals::default(),
+            usage_accum: StageUsageAccum::default(),
+            plan_body: String::new(),
+            parsed_plan: ParsedPlan::default(),
+            planned_steps: Vec::new(),
+            code_attempts: 0,
+            verify_attempts: 0,
+            review_attempts: 0,
+            revise_attempts: 0,
+            rereview_attempts: 0,
+            next_stage_reason: None,
+            force_full_review: false,
+            consecutive_no_progress: 0,
+            prev_verify_fail_hash: None,
+            last_diff_hash: String::new(),
+            last_review_diff_stat: String::new(),
+            last_verify_summary: String::new(),
+            last_verify_failures: None,
+            last_blockers: Vec::new(),
+            last_verdict: None,
+            user_guidance: None,
+            approved_planner_cmds: BTreeMap::new(),
+            limit_hit: None,
+            final_error: None,
+        };
+
+        // Open toolbox once for exeat MCP tools (git, coding tools, verification).
+        let mut toolbox = tokio::select! {
+            tb = Toolbox::open(&ctx.cfg) => tb,
+            _ = ctx.cancel.cancelled() => Toolbox::empty(),
+        };
+
+        let result = self.run_coding_body(&mut ctx, &mut toolbox).await;
+        toolbox.stop().await;
+
+        let workflow_status = match result {
+            Ok(st) => st,
+            Err(ModelError::Cancelled) => WorkflowStatus::Cancelled,
+            Err(e) => {
+                if let ModelError::CapReached {
+                    code,
+                    limit,
+                    used,
+                    resets_at,
+                    ..
+                } = &e
+                {
+                    ctx.limit_hit = Some(usage::limit_hit(code, limit, used, resets_at));
+                    ctx.final_error = Some(redact_secrets(&e.to_string()));
+                    WorkflowStatus::Stopped
+                } else {
+                    ctx.final_error = Some(redact_secrets(&e.to_string()));
+                    WorkflowStatus::Failed
+                }
+            }
+        };
+
+        // Guaranteed balanced stage + workflow closing before run.end.
+        if ctx.open_stage.is_some() {
+            ctx.finish_stage(&self, false, None);
+        }
+        ctx.emit_workflow_end(&self, workflow_status);
+
+        let plan_status = match workflow_status {
+            WorkflowStatus::Approved => "done",
+            WorkflowStatus::Cancelled => "cancelled",
+            _ => "active",
+        };
+        ctx.update_plan_front_matter(
+            &self,
+            ctx.state.stage.as_str(),
+            ctx.code_attempts.max(1),
+            Some(plan_status),
+        );
+
+        let ms = t0.elapsed().as_millis() as u64;
+        let (run_status, run_error, final_reply) = match workflow_status {
+            WorkflowStatus::Approved | WorkflowStatus::Escalated | WorkflowStatus::Stopped => {
+                let summary = build_final_assistant_summary(&ctx, workflow_status);
+                let _ = self.append(
+                    &ctx.conv,
+                    &ctx.run,
+                    "message",
+                    json!({"role": "assistant", "content": summary}),
+                );
+                self.emit(
+                    &ctx.conv,
+                    &ctx.run,
+                    json!({
+                        "type": "message",
+                        "conv": ctx.conv,
+                        "run": ctx.run,
+                        "role": "assistant",
+                        "content": summary,
+                    }),
+                );
+                if let Some(err) = &ctx.final_error {
+                    let mut note = json!({"role": "system", "content": err});
+                    if let Some(lim) = &ctx.limit_hit {
+                        note["limit"] = lim.clone();
+                    }
+                    let _ = self.append(&ctx.conv, &ctx.run, "message", note);
+                }
+                let mut end = json!({
+                    "status": if ctx.limit_hit.is_some() { "error" } else { "success" },
+                    "totals": ctx.totals.json(ms),
+                });
+                if let Some(lim) = &ctx.limit_hit {
+                    end["limit"] = lim.clone();
+                }
+                let _ = self.append(&ctx.conv, &ctx.run, "run.end", end);
+                let st = if ctx.limit_hit.is_some() {
+                    "error"
+                } else {
+                    "success"
+                };
+                self.write_summary(
+                    &ctx.conv,
+                    &ctx.run,
+                    st,
+                    &ctx.roles.coder,
+                    &ctx.plan_rel,
+                    &ctx.totals,
+                    &summary,
+                );
+                (st, ctx.final_error.clone(), Some(summary))
+            }
+            WorkflowStatus::Cancelled => {
+                let why = if self.shutdown.is_cancelled() {
+                    "planloopd is shutting down"
+                } else {
+                    "cancelled by you"
+                };
+                let _ = self.append(
+                    &ctx.conv,
+                    &ctx.run,
+                    "message",
+                    json!({"role": "system", "content": format!("Run cancelled: {why}.")}),
+                );
+                let _ = self.append(
+                    &ctx.conv,
+                    &ctx.run,
+                    "run.end",
+                    json!({"status": "cancelled", "totals": ctx.totals.json(ms)}),
+                );
+                ("cancelled", None, None)
+            }
+            WorkflowStatus::Failed => {
+                let err = ctx
+                    .final_error
+                    .clone()
+                    .unwrap_or_else(|| "coding workflow failed".into());
+                let _ = self.append(
+                    &ctx.conv,
+                    &ctx.run,
+                    "message",
+                    json!({"role": "system", "content": format!("Workflow error: {err}")}),
+                );
+                let _ = self.append(
+                    &ctx.conv,
+                    &ctx.run,
+                    "run.end",
+                    json!({"status": "error", "totals": ctx.totals.json(ms)}),
+                );
+                ("error", Some(err), None)
+            }
+        };
+
+        let info = {
+            let mut runs = lock(&self.runs);
+            let r = runs.get_mut(&ctx.run).expect("run registered");
+            r.state = run_status.into();
+            r.ended = Some(now_ts());
+            r.error = run_error.map(|e| r.voice.words(&e));
+            r.limit = ctx.limit_hit.clone();
+            r.clone()
+        };
+        lock(&self.active).remove(&ctx.conv);
+        {
+            let mut idx = lock(&self.index);
+            if let Err(e) =
+                idx.reindex_conv(&ctx.conv, &self.paths.trace(&ctx.conv), &self.paths.home)
+            {
+                eprintln!("planloopd: index {}: {e}", ctx.conv);
+            }
+        }
+        self.emit(&ctx.conv, &ctx.run, json!({"type": "run", "run": info}));
+        self.emit_plan(&ctx.conv, &ctx.run, &info.plan);
+
+        if let Some(reply) = final_reply {
+            if ctx.cfg.conversations.auto_title() {
+                if let Ok(chain) = resolve_single_alias(
+                    &ctx.cfg,
+                    &ctx.roles.planner,
+                    &ctx.bare_egress,
+                    &ctx.avail_agents,
+                ) {
+                    if chain[0].subscription_agent.is_none() {
+                        self.maybe_auto_title(&ctx.conv, &chain, &ctx.roles.planner, &reply);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_coding_body(
+        &self,
+        ctx: &mut WorkflowCtx,
+        toolbox: &mut Toolbox,
+    ) -> Result<WorkflowStatus, ModelError> {
+        if ctx.cancel.is_cancelled() {
+            return Ok(WorkflowStatus::Cancelled);
+        }
+
+        // Record base commit via exeat.exec (falling back to host git).
+        let base = run_git_cmd(
+            toolbox,
+            &ctx.project_dir,
+            &["rev-parse", "HEAD"],
+            &ctx.cancel,
+        )
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "HEAD".to_string());
+        ctx.base = base.clone();
+
+        let base_verify_commands = if !ctx.cfg.workflows.coding.verify.commands.is_empty() {
+            ctx.cfg.workflows.coding.verify.commands.clone()
+        } else {
+            workflow::detect_verify_commands(&ctx.project_dir)
+        };
+
+        // Update plan front matter with workflow metadata before emitting workflow.start.
+        ctx.update_plan_front_matter(self, "plan", 1, None);
+
+        // Emit workflow.start (trace + SSE).
+        ctx.workflow_started = true;
+        ctx.emit_trace_and_sse(
+            self,
+            "workflow.start",
+            json!({
+                "roles": ctx.roles_map(),
+                "cross_family": ctx.roles.cross_family_satisfied,
+                "base": ctx.base,
+                "verify": base_verify_commands,
+            }),
+        );
+
+        // Stage loop driven by workflow::next_stage.
+        loop {
+            if ctx.cancel.is_cancelled() {
+                return Ok(WorkflowStatus::Cancelled);
+            }
+
+            let transition = match ctx.state.stage {
+                Stage::Plan => self.stage_plan(ctx).await?,
+                Stage::Code => self.stage_code_or_revise(ctx, toolbox, false).await?,
+                Stage::Revise => self.stage_code_or_revise(ctx, toolbox, true).await?,
+                Stage::Verify => {
+                    self.stage_verify(ctx, toolbox, &base_verify_commands)
+                        .await?
+                }
+                Stage::Review => self.stage_review(ctx, toolbox, false).await?,
+                Stage::ReReview => {
+                    let is_rereview = !ctx.force_full_review;
+                    self.stage_review(ctx, toolbox, is_rereview).await?
+                }
+            };
+
+            match transition {
+                Transition::Next { state, .. } => {
+                    ctx.state = state;
+                }
+                Transition::FallbackCoder { state, .. } => {
+                    ctx.state = state;
+                    // Advance coder chain and re-check cross-family reviewer (Bosun follow-up #1).
+                    if ctx.roles.coder_fallbacks.is_empty() {
+                        if let Some(status) = self
+                            .handle_escalation(
+                                ctx,
+                                EscalationReason::QuotaExhausted,
+                                EscalationAction::AskUser,
+                                ctx.state.stage,
+                            )
+                            .await?
+                        {
+                            return Ok(status);
+                        }
+                        continue;
+                    }
+                    let next_coder = ctx.roles.coder_fallbacks.remove(0);
+                    match workflow::select_reviewer_for_coder(
+                        &ctx.cfg,
+                        &next_coder,
+                        &ctx.roles.planner,
+                        &ctx.avail_egress,
+                        &ctx.avail_agents,
+                    ) {
+                        Ok(rev) => {
+                            ctx.roles.coder = next_coder;
+                            ctx.roles.reviewer = rev.reviewer;
+                            ctx.roles.rereviewer = rev.rereviewer;
+                            ctx.roles.reviewer_fallbacks = rev.reviewer_fallbacks;
+                            ctx.roles.cross_family_satisfied = rev.cross_family_satisfied;
+                            ctx.next_stage_reason = Some("overflow");
+                        }
+                        Err(e) => {
+                            ctx.final_error = Some(e.to_string());
+                            return Ok(WorkflowStatus::Failed);
+                        }
+                    }
+                }
+                Transition::Escalate {
+                    reason,
+                    action,
+                    state,
+                } => {
+                    ctx.state = state;
+                    let retry_stage = match action {
+                        EscalationAction::EscalateModel { retry_stage } => retry_stage,
+                        _ => Stage::Revise,
+                    };
+                    if let Some(status) = self
+                        .handle_escalation(ctx, reason, action, retry_stage)
+                        .await?
+                    {
+                        return Ok(status);
+                    }
+                }
+                Transition::End {
+                    status,
+                    reason,
+                    state,
+                } => {
+                    ctx.state = state;
+                    if let Some(r) = reason {
+                        ctx.final_error = Some(r);
+                    }
+                    return Ok(status);
+                }
+            }
+        }
+    }
+
+    async fn stage_plan(&self, ctx: &mut WorkflowCtx) -> Result<Transition, ModelError> {
+        let planner_alias = ctx.roles.planner.clone();
+        ctx.start_stage(
+            self,
+            Stage::Plan,
+            Some("planner"),
+            Some(&planner_alias),
+            1,
+            None,
+        );
+
+        let chain = resolve_single_alias(
+            &ctx.cfg,
+            &planner_alias,
+            &ctx.bare_egress,
+            &ctx.avail_agents,
+        )?;
+        let msgs = vec![
+            json!({"role": "system", "content": workflow::planner_prompt()}),
+            json!({"role": "user", "content": ctx.user_content}),
+        ];
+
+        let (plan_text, stage_usage) = if let Some(agent) = chain[0].subscription_agent.clone() {
+            let (reply, _) = self
+                .run_subscription_agent_turn(
+                    &ctx.conv,
+                    &ctx.run,
+                    &agent,
+                    &planner_alias,
+                    &msgs[1..],
+                    Some(&ctx.cfg),
+                    &ctx.cancel,
+                )
+                .await?;
+            (
+                redact_secrets(&reply),
+                ctx.usage_accum.record_subscription(),
+            )
+        } else {
+            let (out, target) = self
+                .call_model(&ctx.conv, &ctx.run, &chain, &msgs, &[], &ctx.cancel, false)
+                .await?;
+            ctx.totals.input_tokens += out.input_tokens;
+            ctx.totals.output_tokens += out.output_tokens;
+            let call = StageCallUsage {
+                model: target.model,
+                egress: target.egress,
+                input_tokens: out.input_tokens,
+                output_tokens: out.output_tokens,
+                cost_usd: out.cost_usd,
+                estimated: out.estimated,
+            };
+            (
+                redact_secrets(&out.content),
+                ctx.usage_accum.record_api_or_local(&[call]),
+            )
+        };
+
+        ctx.plan_body = plan_text.clone();
+        ctx.parsed_plan = workflow::parse_plan_sections(&plan_text);
+
+        // Write plan body into the conversation's plan file, then add structured steps.
+        let body_section = plan_text.trim().to_string();
+        if !body_section.is_empty() {
+            let _ = plan::update(&self.paths, &ctx.plan_rel, |p| {
+                if !p.body.ends_with('\n') {
+                    p.body.push('\n');
+                }
+                p.body.push('\n');
+                p.body.push_str(&body_section);
+                p.body.push('\n');
+            });
+        }
+        if !ctx.parsed_plan.steps.is_empty() {
+            ctx.planned_steps = self.add_run_steps(
+                &ctx.conv,
+                &ctx.run,
+                &ctx.plan_rel,
+                &ctx.step,
+                &ctx.parsed_plan.steps,
+            );
+        }
+
+        ctx.finish_stage(self, true, Some(stage_usage));
+        Ok(workflow::next_stage(&ctx.state, StageEvent::PlanComplete))
+    }
+
+    async fn stage_code_or_revise(
+        &self,
+        ctx: &mut WorkflowCtx,
+        toolbox: &mut Toolbox,
+        explicit_revise: bool,
+    ) -> Result<Transition, ModelError> {
+        let is_revise = explicit_revise || ctx.last_verify_failures.is_some();
+        let display_stage = if is_revise {
+            Stage::Revise
+        } else {
+            Stage::Code
+        };
+        let attempt = if is_revise {
+            ctx.revise_attempts += 1;
+            ctx.revise_attempts
+        } else {
+            ctx.code_attempts += 1;
+            ctx.code_attempts
+        };
+        let coder_alias = ctx.roles.coder.clone();
+        let reason = ctx.next_stage_reason.take();
+
+        ctx.start_stage(
+            self,
+            display_stage,
+            Some("coder"),
+            Some(&coder_alias),
+            attempt,
+            reason,
+        );
+
+        let before_hash = if is_revise {
+            let snap =
+                collect_diff_snapshot(toolbox, &ctx.project_dir, &ctx.base, &ctx.cancel).await;
+            Some(snap.sha256)
+        } else {
+            None
+        };
+
+        let prompt = if is_revise {
+            format_revise_prompt(
+                &ctx.plan_body,
+                &ctx.last_blockers,
+                ctx.last_verify_failures.as_deref(),
+                ctx.user_guidance.as_deref(),
+            )
+        } else {
+            format!(
+                "Implement the following plan in the project repository and write all required tests. Make the edits directly and do not stop early.\n\n## Request\n{}\n\n## Plan\n{}",
+                ctx.user_content,
+                ctx.plan_body.trim()
+            )
+        };
+        ctx.user_guidance = None;
+
+        let chain =
+            resolve_single_alias(&ctx.cfg, &coder_alias, &ctx.bare_egress, &ctx.avail_agents)?;
+
+        let run_result: Result<Value, ModelError> =
+            if let Some(agent) = chain[0].subscription_agent.clone() {
+                let synthetic_history = vec![json!({"role": "user", "content": prompt})];
+                match self
+                    .run_subscription_agent_turn(
+                        &ctx.conv,
+                        &ctx.run,
+                        &agent,
+                        &coder_alias,
+                        &synthetic_history,
+                        Some(&ctx.cfg),
+                        &ctx.cancel,
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(ctx.usage_accum.record_subscription()),
+                    Err(e) => Err(e),
+                }
+            } else {
+                // Open a coder toolbox filtered to files, exec, plan toolsets.
+                let mut coder_tb = tokio::select! {
+                    tb = Toolbox::open(&ctx.cfg) => tb,
+                    _ = ctx.cancel.cancelled() => return Err(ModelError::Cancelled),
+                };
+                if let Ok(patterns) =
+                    ctx.cfg
+                        .tools
+                        .toolset_patterns(&["files".into(), "exec".into(), "plan".into()])
+                {
+                    coder_tb.keep_only(&patterns);
+                }
+                let synthetic_history = vec![json!({"role": "user", "content": prompt})];
+                let initial_steps = if !is_revise {
+                    Some(ctx.planned_steps.clone())
+                } else {
+                    Some(Vec::new())
+                };
+                let res = self
+                    .run_tool_steps(
+                        &ctx.conv,
+                        &ctx.run,
+                        &ctx.plan_rel,
+                        &ctx.step,
+                        &chain,
+                        &mut coder_tb,
+                        Some(&ctx.cfg),
+                        &synthetic_history,
+                        true,
+                        initial_steps,
+                        ctx.cfg.tools.max_steps(),
+                        ctx.voice,
+                        false,
+                        &ctx.cancel,
+                    )
+                    .await;
+                coder_tb.stop().await;
+
+                ctx.totals.input_tokens += res.totals.input_tokens;
+                ctx.totals.output_tokens += res.totals.output_tokens;
+                ctx.totals.tool_calls += res.totals.tool_calls;
+                let stage_usage = ctx.usage_accum.record_api_or_local(&res.calls);
+                match res.outcome {
+                    Ok(_) => Ok(stage_usage),
+                    Err(e) => {
+                        // Still record stage usage if partial calls ran before error.
+                        if is_quota_overflow(&e) {
+                            ctx.finish_stage(self, false, Some(stage_usage));
+                            let has_fallback = !ctx.roles.coder_fallbacks.is_empty();
+                            return Ok(workflow::next_stage(
+                                &ctx.state,
+                                StageEvent::CoderOverflow { has_fallback },
+                            ));
+                        }
+                        ctx.finish_stage(self, false, Some(stage_usage));
+                        return Err(e);
+                    }
+                }
+            };
+
+        let stage_usage = match run_result {
+            Ok(u) => u,
+            Err(e) if is_quota_overflow(&e) => {
+                ctx.finish_stage(self, false, None);
+                let has_fallback = !ctx.roles.coder_fallbacks.is_empty();
+                return Ok(workflow::next_stage(
+                    &ctx.state,
+                    StageEvent::CoderOverflow { has_fallback },
+                ));
+            }
+            Err(e) => {
+                ctx.finish_stage(self, false, None);
+                return Err(e);
+            }
+        };
+
+        let after_snap =
+            collect_diff_snapshot(toolbox, &ctx.project_dir, &ctx.base, &ctx.cancel).await;
+        ctx.last_diff_hash = after_snap.sha256.clone();
+
+        if let Some(before) = before_hash {
+            if after_snap.sha256 == before {
+                ctx.consecutive_no_progress += 1;
+                ctx.finish_stage(self, true, Some(stage_usage));
+                if ctx.consecutive_no_progress >= 2 {
+                    let reason = if ctx.last_verify_failures.is_some() {
+                        EscalationReason::VerifyNoProgress
+                    } else {
+                        EscalationReason::ReviewNoProgress
+                    };
+                    let action = match ctx.state.escalate {
+                        EscalatePolicy::ModelThenAsk if !ctx.state.model_escalated => {
+                            ctx.state.model_escalated = true;
+                            EscalationAction::EscalateModel {
+                                retry_stage: Stage::Revise,
+                            }
+                        }
+                        EscalatePolicy::ModelThenAsk | EscalatePolicy::Ask => {
+                            EscalationAction::AskUser
+                        }
+                        EscalatePolicy::Stop => EscalationAction::Stop,
+                    };
+                    return Ok(Transition::Escalate {
+                        reason,
+                        action,
+                        state: ctx.state.clone(),
+                    });
+                }
+                return Ok(workflow::next_stage(&ctx.state, StageEvent::CodeComplete));
+            } else {
+                ctx.consecutive_no_progress = 0;
+            }
+        }
+
+        ctx.finish_stage(self, true, Some(stage_usage));
+        Ok(workflow::next_stage(&ctx.state, StageEvent::CodeComplete))
+    }
+
+    async fn stage_verify(
+        &self,
+        ctx: &mut WorkflowCtx,
+        toolbox: &mut Toolbox,
+        base_commands: &[String],
+    ) -> Result<Transition, ModelError> {
+        ctx.verify_attempts += 1;
+        let attempt = ctx.verify_attempts;
+
+        // Build command list: config/detected commands + user-approved planner commands.
+        let mut commands: Vec<String> = base_commands.to_vec();
+        if ctx.cfg.workflows.coding.verify.planner_commands == PlannerCommands::Ask {
+            let proposed = ctx.parsed_plan.verify_commands.clone();
+            for cmd in proposed {
+                if commands.iter().any(|c| c == &cmd) {
+                    continue;
+                }
+                let approved = if let Some(&decided) = ctx.approved_planner_cmds.get(&cmd) {
+                    decided
+                } else {
+                    let tc = new_id("tc_");
+                    let (ok, _) = self
+                        .ask_person(
+                            &ctx.conv,
+                            &ctx.run,
+                            &tc,
+                            "workflow.verify",
+                            &cmd,
+                            &json!({"command": cmd}),
+                            ctx.cfg.tools.approval_timeout(),
+                            &ctx.cancel,
+                        )
+                        .await;
+                    if ctx.cancel.is_cancelled() {
+                        return Err(ModelError::Cancelled);
+                    }
+                    ctx.approved_planner_cmds.insert(cmd.clone(), ok);
+                    ok
+                };
+                if approved {
+                    commands.push(cmd);
+                }
+            }
+        }
+
+        if commands.is_empty() && ctx.parsed_plan.required_tests.is_empty() {
+            ctx.last_verify_summary = "(verification skipped — no commands configured)".into();
+            ctx.last_verify_failures = None;
+            ctx.emit_trace_and_sse(
+                self,
+                "workflow.stage",
+                json!({
+                    "stage": "verify",
+                    "state": "skipped",
+                    "attempt": attempt,
+                }),
+            );
+            return Ok(workflow::next_stage(&ctx.state, StageEvent::VerifySkipped));
+        }
+
+        ctx.start_stage(self, Stage::Verify, None, None, attempt, None);
+
+        // If verify.profile is set and differs from exeat.tools.profile, open a dedicated MCP session.
+        let mut dedicated_verify_session: Option<mcp::Session> = None;
+        if let Some(verify_profile) = ctx.cfg.workflows.coding.verify.profile.as_deref() {
+            let current_profile = ctx
+                .cfg
+                .exeat
+                .tools
+                .as_ref()
+                .and_then(|t| t.profile.as_deref());
+            if current_profile != Some(verify_profile) {
+                let mut srv_cfg = ctx.cfg.exeat.tools.clone().unwrap_or(config::ExeatTools {
+                    project: ctx.project_dir.display().to_string(),
+                    command: None,
+                    profile: None,
+                });
+                srv_cfg.profile = Some(verify_profile.to_string());
+                if let Ok(sess) = mcp::Session::start("exeat", &srv_cfg.server()).await {
+                    dedicated_verify_session = Some(sess);
+                }
+            }
+        } else if !toolbox.has_session("exeat") {
+            let srv_cfg = config::ExeatTools {
+                project: ctx.project_dir.display().to_string(),
+                command: None,
+                profile: None,
+            };
+            if let Ok(sess) = mcp::Session::start("exeat", &srv_cfg.server()).await {
+                dedicated_verify_session = Some(sess);
+            }
+        }
+
+        let timeout = Duration::from_secs(ctx.cfg.workflows.coding.timeout_minutes() as u64 * 60);
+        let cwd = ctx.cfg.workflows.coding.verify.cwd.as_deref();
+        let mut results = Vec::with_capacity(commands.len());
+        let mut all_cmds_ok = true;
+
+        for cmd in &commands {
+            if ctx.cancel.is_cancelled() {
+                if let Some(sess) = dedicated_verify_session {
+                    sess.stop().await;
+                }
+                return Err(ModelError::Cancelled);
+            }
+            let effective_cmd = match cwd {
+                Some(dir) if !dir.trim().is_empty() => {
+                    format!("cd {} && {cmd}", shell_quote(dir.trim()))
+                }
+                _ => cmd.clone(),
+            };
+            let args = json!({
+                "command": effective_cmd,
+                "timeout_secs": timeout.as_secs(),
+            });
+            let cmd_t0 = Instant::now();
+            let exec_out = if let Some(sess) = dedicated_verify_session.as_mut() {
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => Err(ModelError::Cancelled),
+                    r = tokio::time::timeout(timeout, sess.call_unbounded("exec", args)) => {
+                        match r {
+                            Ok(Ok(v)) => Ok(parse_exec_result(&v)),
+                            Ok(Err(e)) => Ok((1, format!("exeat.exec failed: {e}"))),
+                            Err(_) => Ok((124, format!("verification command timed out after {}m", ctx.cfg.workflows.coding.timeout_minutes()))),
+                        }
+                    }
+                }
+            } else if toolbox.has_session("exeat") {
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => Err(ModelError::Cancelled),
+                    r = tokio::time::timeout(timeout, toolbox.call_direct("exeat.exec", args)) => {
+                        match r {
+                            Ok(Ok(v)) => Ok(parse_exec_result(&v)),
+                            Ok(Err(e)) => Ok((1, format!("exeat.exec failed: {e}"))),
+                            Err(_) => Ok((124, format!("verification command timed out after {}m", ctx.cfg.workflows.coding.timeout_minutes()))),
+                        }
+                    }
+                }
+            } else {
+                Ok((
+                    1,
+                    "exeat.exec sandbox tool is not available to run verification commands".into(),
+                ))
+            };
+
+            let (exit_code, raw_output) = match exec_out {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if let Some(sess) = dedicated_verify_session {
+                        sess.stop().await;
+                    }
+                    return Err(e);
+                }
+            };
+            let cmd_ms = cmd_t0.elapsed().as_millis() as u64;
+            if exit_code != 0 {
+                all_cmds_ok = false;
+            }
+            let redacted_cmd = redact_secrets(cmd);
+            let redacted_tail = redact_secrets(&cap_tail(
+                &raw_output,
+                VERIFY_TAIL_MAX_LINES,
+                VERIFY_TAIL_MAX_BYTES,
+            ));
+            results.push(VerifyCmdResult {
+                command: redacted_cmd,
+                exit_code,
+                ms: cmd_ms,
+                tail: redacted_tail,
+            });
+        }
+
+        if let Some(sess) = dedicated_verify_session {
+            sess.stop().await;
+        }
+
+        // Check missing_tests: planned ## Required tests paths absent from diff + untracked files.
+        let snap = collect_diff_snapshot(toolbox, &ctx.project_dir, &ctx.base, &ctx.cancel).await;
+        let touched: BTreeSet<String> = snap
+            .diff_files
+            .iter()
+            .map(|p| p.trim().trim_start_matches("./").to_string())
+            .collect();
+        let mut missing_tests = Vec::new();
+        for req in &ctx.parsed_plan.required_tests {
+            let norm = req.trim().trim_start_matches("./");
+            if !norm.is_empty() && !touched.contains(norm) {
+                missing_tests.push(norm.to_string());
+            }
+        }
+
+        let verify_ok = all_cmds_ok && missing_tests.is_empty();
+        let results_json: Vec<Value> = results
+            .iter()
+            .map(|r| {
+                json!({
+                    "command": r.command,
+                    "exit_code": r.exit_code,
+                    "ms": r.ms,
+                    "tail": r.tail,
+                })
+            })
+            .collect();
+
+        ctx.emit_trace_and_sse(
+            self,
+            "workflow.verify",
+            json!({
+                "attempt": attempt,
+                "ok": verify_ok,
+                "results": results_json,
+                "missing_tests": missing_tests,
+            }),
+        );
+
+        let verify_usage = ctx.usage_accum.record_verify();
+        ctx.finish_stage(self, verify_ok, Some(verify_usage));
+
+        let summary = format_verify_summary(&results, &missing_tests);
+        ctx.last_verify_summary = summary.clone();
+
+        if verify_ok {
+            ctx.last_verify_failures = None;
+            ctx.prev_verify_fail_hash = None;
+            Ok(workflow::next_stage(
+                &ctx.state,
+                StageEvent::VerifyComplete {
+                    ok: true,
+                    made_progress: true,
+                },
+            ))
+        } else {
+            ctx.last_verify_failures = Some(summary);
+            let made_progress = match &ctx.prev_verify_fail_hash {
+                None => true,
+                Some(prev) => prev != &snap.sha256,
+            };
+            ctx.prev_verify_fail_hash = Some(snap.sha256);
+            Ok(workflow::next_stage(
+                &ctx.state,
+                StageEvent::VerifyComplete {
+                    ok: false,
+                    made_progress,
+                },
+            ))
+        }
+    }
+
+    async fn stage_review(
+        &self,
+        ctx: &mut WorkflowCtx,
+        toolbox: &mut Toolbox,
+        is_rereview: bool,
+    ) -> Result<Transition, ModelError> {
+        let stage = if is_rereview {
+            Stage::ReReview
+        } else {
+            Stage::Review
+        };
+        let role = if is_rereview {
+            "rereviewer"
+        } else {
+            "reviewer"
+        };
+
+        // Build candidate list for this review stage.
+        let mut candidates = Vec::new();
+        if is_rereview {
+            candidates.push(ctx.roles.rereviewer.clone());
+            if ctx.roles.reviewer != ctx.roles.rereviewer {
+                candidates.push(ctx.roles.reviewer.clone());
+            }
+        } else {
+            candidates.push(ctx.roles.reviewer.clone());
+        }
+        for fb in &ctx.roles.reviewer_fallbacks {
+            if !candidates.contains(fb) {
+                candidates.push(fb.clone());
+            }
+        }
+
+        // Collect fresh diff snapshot (NO coder prose!).
+        let snap = collect_diff_snapshot(toolbox, &ctx.project_dir, &ctx.base, &ctx.cancel).await;
+        let redacted_plan = redact_secrets(&ctx.plan_body);
+        let redacted_verify = redact_secrets(&ctx.last_verify_summary);
+        let redacted_stat = redact_secrets(&snap.diff_stat);
+        let redacted_diffs: Vec<(String, String)> = snap
+            .file_diffs
+            .iter()
+            .map(|(p, d)| (p.clone(), redact_secrets(d)))
+            .collect();
+
+        let mut payload = workflow::package_diff(
+            &redacted_plan,
+            &redacted_verify,
+            &redacted_stat,
+            &redacted_diffs,
+            &ctx.parsed_plan.deliverables,
+            workflow::DEFAULT_DIFF_MAX_BYTES,
+        );
+        if is_rereview && !ctx.last_blockers.is_empty() {
+            let prior_json =
+                serde_json::to_string_pretty(&ctx.last_blockers).unwrap_or_else(|_| "[]".into());
+            let prior_section = format!(
+                "## Prior blockers\n```json\n{prior_json}\n```\n\n## Prior diff stat\n{}\n\n",
+                redact_secrets(&ctx.last_review_diff_stat)
+            );
+            payload = format!("{prior_section}{payload}");
+        }
+        ctx.last_review_diff_stat = snap.diff_stat.clone();
+
+        let system_prompt = if is_rereview {
+            workflow::rereviewer_prompt()
+        } else {
+            workflow::reviewer_prompt()
+        };
+
+        let mut parsed_verdict: Option<(ReviewVerdict, String)> = None;
+        let mut last_err = String::new();
+
+        for (cand_idx, cand_alias) in candidates.iter().enumerate() {
+            if ctx.cancel.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+            let attempt = if is_rereview {
+                ctx.rereview_attempts += 1;
+                ctx.rereview_attempts
+            } else {
+                ctx.review_attempts += 1;
+                ctx.review_attempts
+            };
+            let reason = if cand_idx > 0 { Some("fallback") } else { None };
+            ctx.start_stage(self, stage, Some(role), Some(cand_alias), attempt, reason);
+
+            let Ok(chain) =
+                resolve_single_alias(&ctx.cfg, cand_alias, &ctx.bare_egress, &ctx.avail_agents)
+            else {
+                ctx.finish_stage(self, false, None);
+                last_err = format!("reviewer alias `{cand_alias}` is unavailable");
+                continue;
+            };
+
+            let mut msgs = vec![
+                json!({"role": "system", "content": system_prompt}),
+                json!({"role": "user", "content": payload}),
+            ];
+            let mut stage_calls = Vec::new();
+            let mut verdict_ok: Option<ReviewVerdict> = None;
+
+            for try_idx in 0..2 {
+                if ctx.cancel.is_cancelled() {
+                    return Err(ModelError::Cancelled);
+                }
+                let call_res = if let Some(agent) = chain[0].subscription_agent.clone() {
+                    self.run_subscription_agent_turn(
+                        &ctx.conv,
+                        &ctx.run,
+                        &agent,
+                        cand_alias,
+                        &msgs[1..],
+                        Some(&ctx.cfg),
+                        &ctx.cancel,
+                    )
+                    .await
+                    .map(|(text, _)| (text, None))
+                } else {
+                    self.call_model(&ctx.conv, &ctx.run, &chain, &msgs, &[], &ctx.cancel, false)
+                        .await
+                        .map(|(out, target)| {
+                            ctx.totals.input_tokens += out.input_tokens;
+                            ctx.totals.output_tokens += out.output_tokens;
+                            let call = StageCallUsage {
+                                model: target.model,
+                                egress: target.egress,
+                                input_tokens: out.input_tokens,
+                                output_tokens: out.output_tokens,
+                                cost_usd: out.cost_usd,
+                                estimated: out.estimated,
+                            };
+                            (out.content, Some(call))
+                        })
+                };
+
+                let (reply_text, maybe_call) = match call_res {
+                    Ok(pair) => pair,
+                    Err(ModelError::Cancelled) => return Err(ModelError::Cancelled),
+                    Err(e) => {
+                        last_err = e.to_string();
+                        break;
+                    }
+                };
+                if let Some(c) = maybe_call {
+                    stage_calls.push(c);
+                }
+                match workflow::parse_verdict(&reply_text) {
+                    Ok(v) => {
+                        verdict_ok = Some(v);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                        if try_idx == 0 {
+                            msgs.push(json!({"role": "assistant", "content": redact_secrets(&reply_text)}));
+                            msgs.push(json!({
+                                "role": "user",
+                                "content": "Return only the JSON object matching the review verdict schema"
+                            }));
+                        }
+                    }
+                }
+            }
+
+            let stage_usage = if chain[0].subscription_agent.is_some() {
+                ctx.usage_accum.record_subscription()
+            } else {
+                ctx.usage_accum.record_api_or_local(&stage_calls)
+            };
+
+            if let Some(verdict) = verdict_ok {
+                let verdict_json = serde_json::to_value(&verdict).unwrap_or_else(|_| json!({}));
+                ctx.emit_trace_and_sse(
+                    self,
+                    "workflow.review",
+                    json!({
+                        "stage": stage.as_str(),
+                        "alias": cand_alias,
+                        "review": verdict_json,
+                    }),
+                );
+                ctx.finish_stage(self, true, Some(stage_usage));
+                parsed_verdict = Some((verdict, cand_alias.clone()));
+                break;
+            } else {
+                ctx.finish_stage(self, false, Some(stage_usage));
+            }
+        }
+
+        let Some((verdict, _used_alias)) = parsed_verdict else {
+            // Never auto-approve on invalid JSON: escalate cleanly.
+            ctx.final_error = Some(format!(
+                "reviewer did not produce a valid verdict JSON: {last_err}"
+            ));
+            let action = match ctx.state.escalate {
+                EscalatePolicy::Stop => EscalationAction::Stop,
+                EscalatePolicy::Ask | EscalatePolicy::ModelThenAsk => EscalationAction::AskUser,
+            };
+            return Ok(Transition::Escalate {
+                reason: EscalationReason::Structural,
+                action,
+                state: ctx.state.clone(),
+            });
+        };
+
+        let structural = workflow::is_structural(
+            &snap.diff_files,
+            snap.changed_lines,
+            &ctx.parsed_plan.deliverables,
+            &verdict,
+            &ctx.state.prior_blocker_ids,
+        );
+        let any_unfixed = is_rereview && verdict.checks.iter().any(|c| !c.fixed);
+        if is_rereview && (structural || any_unfixed) {
+            ctx.force_full_review = true;
+        }
+
+        let approved = verdict.verdict == Verdict::Approve;
+        let blocker_ids: Vec<String> = verdict.blockers.iter().map(|b| b.id.clone()).collect();
+        ctx.last_blockers = verdict.blockers.clone();
+        ctx.last_verdict = Some(verdict);
+
+        Ok(workflow::next_stage(
+            &ctx.state,
+            StageEvent::ReviewComplete {
+                approved,
+                structural,
+                blocker_ids,
+                no_progress: false,
+            },
+        ))
+    }
+
+    async fn handle_escalation(
+        &self,
+        ctx: &mut WorkflowCtx,
+        reason: EscalationReason,
+        action: EscalationAction,
+        retry_stage: Stage,
+    ) -> Result<Option<WorkflowStatus>, ModelError> {
+        let stronger_candidate = || -> Option<String> {
+            let rev = &ctx.roles.reviewer;
+            if config::parse_subscription_alias(rev).is_none() && rev != &ctx.roles.coder {
+                return Some(rev.clone());
+            }
+            let plan = &ctx.roles.planner;
+            if plan != &ctx.roles.coder {
+                return Some(plan.clone());
+            }
+            ctx.roles.coder_fallbacks.first().cloned()
+        };
+
+        match action {
+            EscalationAction::Stop => Ok(Some(WorkflowStatus::Escalated)),
+            EscalationAction::EscalateModel { .. } => {
+                if let Some(cand) = stronger_candidate() {
+                    if let Ok(rev) = workflow::select_reviewer_for_coder(
+                        &ctx.cfg,
+                        &cand,
+                        &ctx.roles.planner,
+                        &ctx.avail_egress,
+                        &ctx.avail_agents,
+                    ) {
+                        ctx.roles.coder = cand;
+                        ctx.roles.reviewer = rev.reviewer;
+                        ctx.roles.rereviewer = rev.rereviewer;
+                        ctx.roles.reviewer_fallbacks = rev.reviewer_fallbacks;
+                        ctx.roles.cross_family_satisfied = rev.cross_family_satisfied;
+                        ctx.state.revisions = 0;
+                        ctx.state.verify_fixes = 0;
+                        ctx.state.stage = retry_stage;
+                        ctx.consecutive_no_progress = 0;
+                        ctx.next_stage_reason = Some("escalated");
+                        return Ok(None);
+                    }
+                }
+                // No stronger candidate available -> fall through to AskUser.
+                self.ask_user_escalation(ctx, reason, retry_stage, stronger_candidate())
+                    .await
+            }
+            EscalationAction::AskUser => {
+                self.ask_user_escalation(ctx, reason, retry_stage, stronger_candidate())
+                    .await
+            }
+        }
+    }
+
+    async fn ask_user_escalation(
+        &self,
+        ctx: &mut WorkflowCtx,
+        reason: EscalationReason,
+        retry_stage: Stage,
+        candidate: Option<String>,
+    ) -> Result<Option<WorkflowStatus>, ModelError> {
+        let why = match reason {
+            EscalationReason::MaxVerifyFixes => "verification still fails after max fix attempts",
+            EscalationReason::VerifyNoProgress => {
+                "verification failed twice with no code changes between attempts"
+            }
+            EscalationReason::MaxRevisions => "review still requests changes after max revisions",
+            EscalationReason::ReviewNoProgress => "revision made no code changes twice in a row",
+            EscalationReason::Structural => "review flagged a structural or out-of-scope change",
+            EscalationReason::QuotaExhausted => "all configured coding models hit quota limits",
+        };
+        let mut options = vec!["Keep trying".to_string(), "Stop here".to_string()];
+        if let Some(c) = &candidate {
+            options.push(format!("Switch model to {c}"));
+        }
+        let question = format!(
+            "Coding workflow paused ({why}). Choose an option: {}",
+            options.join(" | ")
+        );
+        let tc = new_id("tc_");
+        let (answered, answer) = self
+            .ask_user(
+                &ctx.conv,
+                &ctx.run,
+                &tc,
+                &question,
+                ctx.cfg.tools.approval_timeout(),
+                &ctx.cancel,
+            )
+            .await;
+        if ctx.cancel.is_cancelled() {
+            return Ok(Some(WorkflowStatus::Cancelled));
+        }
+        if !answered {
+            return Ok(Some(WorkflowStatus::Stopped));
+        }
+        let lower = answer.to_ascii_lowercase();
+        if lower.contains("stop") {
+            return Ok(Some(WorkflowStatus::Stopped));
+        }
+        if lower.contains("switch") {
+            if let Some(cand) = candidate {
+                if let Ok(rev) = workflow::select_reviewer_for_coder(
+                    &ctx.cfg,
+                    &cand,
+                    &ctx.roles.planner,
+                    &ctx.avail_egress,
+                    &ctx.avail_agents,
+                ) {
+                    ctx.roles.coder = cand;
+                    ctx.roles.reviewer = rev.reviewer;
+                    ctx.roles.rereviewer = rev.rereviewer;
+                    ctx.roles.reviewer_fallbacks = rev.reviewer_fallbacks;
+                    ctx.roles.cross_family_satisfied = rev.cross_family_satisfied;
+                    ctx.state.revisions = 0;
+                    ctx.state.verify_fixes = 0;
+                    ctx.consecutive_no_progress = 0;
+                    ctx.state.stage = retry_stage;
+                    ctx.next_stage_reason = Some("escalated");
+                    return Ok(None);
+                }
+            }
+        }
+        // Keep trying (or custom user instructions).
+        if !lower.contains("keep trying") {
+            ctx.user_guidance = Some(answer);
+        }
+        ctx.state.max_revisions = ctx.state.max_revisions.saturating_add(1);
+        ctx.state.max_verify_fixes = ctx.state.max_verify_fixes.saturating_add(1);
+        ctx.consecutive_no_progress = 0;
+        ctx.state.stage = retry_stage;
+        Ok(None)
+    }
+}
+
+fn build_final_assistant_summary(ctx: &WorkflowCtx, status: WorkflowStatus) -> String {
+    let mut out = String::new();
+    match status {
+        WorkflowStatus::Approved => out.push_str("Coding workflow completed and approved.\n"),
+        WorkflowStatus::Escalated => out.push_str("Coding workflow escalated for your review.\n"),
+        WorkflowStatus::Stopped => out.push_str("Coding workflow stopped.\n"),
+        WorkflowStatus::Failed => out.push_str("Coding workflow failed.\n"),
+        WorkflowStatus::Cancelled => out.push_str("Coding workflow cancelled.\n"),
+    }
+    if let Some(v) = &ctx.last_verdict {
+        out.push_str(&format!(
+            "\n**Review verdict ({:?}):** {}\n",
+            v.verdict, v.summary
+        ));
+        if !v.blockers.is_empty() {
+            out.push_str("\n**Remaining blockers:**\n");
+            for b in &v.blockers {
+                out.push_str(&format!("- [{}] {}\n", b.id, b.issue));
+            }
+        }
+    }
+    if !ctx.last_review_diff_stat.trim().is_empty() {
+        out.push_str(&format!(
+            "\n**Files changed:**\n```\n{}\n```\n",
+            ctx.last_review_diff_stat.trim()
+        ));
+    }
+    if !ctx.last_verify_summary.trim().is_empty() {
+        out.push_str(&format!(
+            "\n**Verification:**\n{}\n",
+            ctx.last_verify_summary.trim()
+        ));
+    }
+    redact_secrets(out.trim())
+}
+
+fn role_source(raw_cfg: &Config, overrides: &CodingWorkflowOverrides, role: &str) -> &'static str {
+    if overrides.roles.get(role).is_some_and(|l| !l.is_empty()) {
+        return "settings";
+    }
+    let cfg_list = match role {
+        "planner" => &raw_cfg.workflows.coding.roles.planner,
+        "coder" => &raw_cfg.workflows.coding.roles.coder,
+        "reviewer" => &raw_cfg.workflows.coding.roles.reviewer,
+        "rereviewer" => &raw_cfg.workflows.coding.roles.rereviewer,
+        _ => return "default",
+    };
+    if !cfg_list.is_empty() {
+        "config"
+    } else {
+        "default"
+    }
+}
+
+fn build_coding_workflow_response(
+    raw_cfg: &Config,
+    merged: &Config,
+    overrides: &CodingWorkflowOverrides,
+    avail_egress: &[String],
+    avail_agents: &[String],
+) -> Value {
+    let selected = workflow::select_roles(merged, avail_egress, avail_agents).ok();
+    let role_entry = |role: &str, chosen: Option<&str>| -> Value {
+        let source = role_source(raw_cfg, overrides, role);
+        let configured_first = match role {
+            "planner" => merged
+                .workflows
+                .coding
+                .roles
+                .planner
+                .first()
+                .map(String::as_str),
+            "coder" => merged
+                .workflows
+                .coding
+                .roles
+                .coder
+                .first()
+                .map(String::as_str),
+            "reviewer" => merged
+                .workflows
+                .coding
+                .roles
+                .reviewer
+                .first()
+                .map(String::as_str),
+            "rereviewer" => merged
+                .workflows
+                .coding
+                .roles
+                .rereviewer
+                .first()
+                .map(String::as_str),
+            _ => None,
+        };
+        let alias = chosen.or(configured_first);
+        match alias {
+            Some(a) => {
+                let family = workflow::family_for_alias(merged, a).as_str().to_string();
+                let available = chosen.is_some()
+                    || workflow::is_candidate_available(merged, a, avail_egress, avail_agents);
+                json!({
+                    "alias": a,
+                    "family": family,
+                    "source": source,
+                    "available": available,
+                })
+            }
+            None => json!({
+                "alias": Value::Null,
+                "family": "unknown",
+                "source": source,
+                "available": false,
+            }),
+        }
+    };
+
+    let roles_json = json!({
+        "planner": role_entry("planner", selected.as_ref().map(|s| s.planner.as_str())),
+        "coder": role_entry("coder", selected.as_ref().map(|s| s.coder.as_str())),
+        "reviewer": role_entry("reviewer", selected.as_ref().map(|s| s.reviewer.as_str())),
+        "rereviewer": role_entry("rereviewer", selected.as_ref().map(|s| s.rereviewer.as_str())),
+    });
+
+    json!({
+        "enabled": merged.workflows.coding.enabled,
+        "cross_family": merged.workflows.coding.cross_family,
+        "max_revisions": merged.workflows.coding.max_revisions(),
+        "max_verify_fixes": merged.workflows.coding.max_verify_fixes(),
+        "escalate": merged.workflows.coding.escalate,
+        "roles": roles_json,
+    })
+}
+
+/// Helper kept for trace inspection tests.
+#[allow(dead_code)]
+pub(crate) fn conversation_has_workflow(paths: &crate::paths::Paths, conv: &str) -> bool {
+    read_trace(paths, conv)
+        .iter()
+        .any(|e| e["type"] == "workflow.start")
+}
