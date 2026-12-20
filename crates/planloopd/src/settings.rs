@@ -446,7 +446,7 @@ pub fn display_name(a: &Alias) -> String {
     out
 }
 
-/// Who serves a model, in plain words: "Anthropic", or "On this Mac" for a local model.
+/// Who serves a model, in plain words: "Anthropic", or "On This Mac" for a local model.
 pub fn provider_label(a: &Alias) -> String {
     match a.egress_provider() {
         Some("anthropic") => "Anthropic".into(),

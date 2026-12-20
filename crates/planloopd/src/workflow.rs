@@ -609,6 +609,21 @@ pub fn model_family(alias: &str, resolved_model: Option<&str>) -> Family {
     if lower == "agent/agy" || lower.starts_with("gemini/") || lower == "frontier/gemini" {
         return Family::Google;
     }
+    // `agent/<cli>/<model_id>`: the family of the model it names when that is clear (Antigravity
+    // can run Claude models too), else the CLI's own family.
+    if let Some((cli, Some(model))) = config::parse_subscription_model_alias(&lower) {
+        let by_model = family_from_model_id(model);
+        if !matches!(by_model, Family::Unknown) {
+            return by_model;
+        }
+        return match cli {
+            "claude" => Family::Anthropic,
+            "codex" => Family::OpenAi,
+            "grok" => Family::Xai,
+            "agy" => Family::Google,
+            _ => Family::Unknown,
+        };
+    }
     if let Some(rest) = lower.strip_prefix("openrouter/") {
         if let Some((vendor, _)) = rest.split_once('/') {
             return family_from_vendor_slug(vendor);
@@ -735,7 +750,22 @@ impl Availability {
 
     fn is_available(&self, cfg: &Config, alias: &str) -> bool {
         if alias.starts_with("agent/") {
-            return self.agents.contains(alias);
+            // An explicit config.yaml alias named `agent/...` keeps its own availability.
+            if !cfg.models.aliases.contains_key(alias) {
+                // `agent/<cli>/<model_id>` is available whenever its CLI is signed in.
+                if let Some((cli, _)) = config::parse_subscription_model_alias(alias) {
+                    return self.agents.contains(&format!("agent/{cli}"));
+                }
+            }
+            return self.agents.contains(alias)
+                || cfg
+                    .models
+                    .aliases
+                    .get(alias)
+                    .is_some_and(|a| match a.egress_provider() {
+                        Some(p) => self.active_providers.contains(p),
+                        None => a.is_local(),
+                    });
         }
         if let Some(a) = cfg.models.aliases.get(alias) {
             return match a.egress_provider() {
@@ -2927,6 +2957,120 @@ Fix parser panic.
         assert!(planner_prompt().contains("Deliverables"));
         assert!(reviewer_prompt().contains("urn:planloop:schema:1:review-verdict"));
         assert!(rereviewer_prompt().contains("urn:planloop:schema:1:review-verdict"));
+    }
+
+    #[test]
+    fn per_model_subscription_aliases_availability_and_family() {
+        let cfg: Config = serde_yaml_ng::from_str(
+            "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: { base_url: \"http://127.0.0.1:11434/v1\", model: qwen2.5-coder:7b }\n",
+        )
+        .unwrap();
+        let agents = vec!["claude".to_string(), "agy".to_string()];
+        // Available whenever the CLI is signed in, in either agents spelling.
+        assert!(is_candidate_available(
+            &cfg,
+            "agent/claude/claude-sonnet-5-5",
+            &[],
+            &agents
+        ));
+        assert!(is_candidate_available(
+            &cfg,
+            "agent/claude",
+            &[],
+            &["agent/claude".to_string()]
+        ));
+        assert!(is_candidate_available(
+            &cfg,
+            "agent/agy/gemini-4-neon-high",
+            &[],
+            &agents
+        ));
+        // Not signed in.
+        assert!(!is_candidate_available(
+            &cfg,
+            "agent/codex/gpt-6.2-astra",
+            &[],
+            &agents
+        ));
+        assert!(!is_candidate_available(
+            &cfg,
+            "agent/grok/grok-4.7",
+            &[],
+            &agents
+        ));
+        // Malformed per-model alias is not a subscription alias.
+        assert!(!is_candidate_available(
+            &cfg,
+            "agent/claude/-x",
+            &[],
+            &agents
+        ));
+
+        assert_eq!(
+            model_family("agent/claude/claude-sonnet-5-5", None),
+            Family::Anthropic
+        );
+        assert_eq!(
+            model_family("agent/codex/gpt-6.2-astra", None),
+            Family::OpenAi
+        );
+        assert_eq!(model_family("agent/grok/grok-4.7", None), Family::Xai);
+        assert_eq!(
+            model_family("agent/agy/gemini-4-neon-high", None),
+            Family::Google
+        );
+        // Antigravity running a Claude model is Anthropic's family.
+        assert_eq!(
+            model_family("agent/agy/claude-opus-5-5-high", None),
+            Family::Anthropic
+        );
+        // A model id that names no family falls back to the CLI's family.
+        assert_eq!(
+            model_family("agent/codex/custom-model", None),
+            Family::OpenAi
+        );
+        assert_eq!(
+            family_for_alias(&cfg, "agent/claude/claude-opus-5-5"),
+            Family::Anthropic
+        );
+    }
+
+    #[test]
+    fn select_roles_uses_per_model_subscription_coder_and_cross_family_reviewer() {
+        let cfg: Config = serde_yaml_ng::from_str(
+            r#"
+schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: { base_url: "http://127.0.0.1:11434/v1", model: qwen2.5-coder:7b }
+workflows:
+  coding:
+    cross_family: prefer
+    roles:
+      planner: [local/m]
+      coder: [agent/claude/claude-sonnet-5-5, agent/codex/gpt-6.2-astra]
+      reviewer: [anthropic/claude-opus-5-5, openai/gpt-5.2]
+"#,
+        )
+        .unwrap();
+        let egress = vec!["anthropic".to_string(), "openai".to_string()];
+        let agents = vec!["claude".to_string()];
+        let roles = select_roles(&cfg, &egress, &agents).unwrap();
+        assert_eq!(roles.planner, "local/m");
+        // Codex isn't signed in, so the per-model Claude coder is picked.
+        assert_eq!(roles.coder, "agent/claude/claude-sonnet-5-5");
+        // Cross-family: the reviewer comes from a different family than the coder.
+        assert_eq!(roles.reviewer, "openai/gpt-5.2");
+
+        // With Codex signed in and Claude not, the per-model Codex coder is used.
+        let roles = select_roles(&cfg, &egress, &["codex".to_string()]).unwrap();
+        assert_eq!(roles.coder, "agent/codex/gpt-6.2-astra");
+        assert_eq!(roles.reviewer, "anthropic/claude-opus-5-5");
+
+        // No signed-in CLI at all: the configured per-model roles are not usable.
+        let err = select_roles(&cfg, &egress, &[]).unwrap_err();
+        assert_eq!(err, RoleSelectError::NoAvailableCandidate { role: "coder" });
     }
 
     #[test]

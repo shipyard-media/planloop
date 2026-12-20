@@ -7394,7 +7394,7 @@ async fn kip_looks_up_its_guide_and_offers_a_switch_button() {
     let system = system_of(first);
     assert!(system.contains("look it up with kip__guide"), "{system}");
     assert!(
-        system.contains("mock-coder (On this Mac, answering now; alias \"local/coder\")"),
+        system.contains("mock-coder (On This Mac, answering now; alias \"local/coder\")"),
         "{system}"
     );
     assert!(system.contains("kip__switch_model"), "{system}");
