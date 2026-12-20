@@ -941,6 +941,11 @@ pub const NOTES: &str = "You can set reminders and schedule tasks for later with
 /// Max active items listed inline in a subscription turn's `[Session context]` preamble,
 /// keeping the preamble well within `MAX_TASK_BYTES`.
 const MAX_INLINE_ACTIVE_ITEMS: usize = 15;
+/// Longest preview of one active item's words in the preamble.
+const MAX_ITEM_PREVIEW_CHARS: usize = 100;
+/// The whole preamble stays within this many bytes, so the conversation (and always the
+/// latest user message) keeps most of exeat's `MAX_TASK_BYTES` prompt budget.
+pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 2000;
 
 /// Format `now` in `tz_name` as an unambiguous local timestamp for prompts, e.g.
 /// `Saturday, Dec 19, 2026, 7:38 PM PST (America/Los_Angeles, UTC-08:00)`.
@@ -955,25 +960,46 @@ pub fn format_local_clock(tz_name: &str, now: &Zoned) -> String {
     }
 }
 
-/// Which persistent-scheduler directives a subscription agent turn is allowed to invoke.
+/// Whether a persistent-scheduler directive may run on a subscription agent turn.
+/// `Ask` is advertised to the CLI but only runs after the person approves it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DirectiveAccess {
+    /// Never offered or run (denied by config, config unreadable, or a coding-workflow stage).
+    #[default]
+    Off,
+    /// Runs only after the person approves it.
+    Ask,
+    /// Runs without asking.
+    Allow,
+}
+
+impl DirectiveAccess {
+    /// Offered to the CLI in the prompt (and its directives are parsed).
+    pub fn offered(self) -> bool {
+        self != DirectiveAccess::Off
+    }
+}
+
+/// Which persistent-scheduler directives a subscription agent turn may use, from config.yaml's
+/// `tools.approvals`. The default is all `Off`, which fails closed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SubscriptionScheduleCaps {
-    pub allow_add: bool,
-    pub allow_list: bool,
-    pub allow_cancel: bool,
+    pub add: DirectiveAccess,
+    pub list: DirectiveAccess,
+    pub cancel: DirectiveAccess,
 }
 
 impl SubscriptionScheduleCaps {
     pub fn any(&self) -> bool {
-        self.allow_add || self.allow_list || self.allow_cancel
+        self.add.offered() || self.list.offered() || self.cancel.offered()
     }
 
-    pub fn allows(&self, tool: &str) -> bool {
+    pub fn access(&self, tool: &str) -> DirectiveAccess {
         match tool {
-            SCHEDULE_ADD => self.allow_add,
-            SCHEDULE_LIST => self.allow_list,
-            SCHEDULE_CANCEL => self.allow_cancel,
-            _ => false,
+            SCHEDULE_ADD => self.add,
+            SCHEDULE_LIST => self.list,
+            SCHEDULE_CANCEL => self.cancel,
+            _ => DirectiveAccess::Off,
         }
     }
 }
@@ -1002,7 +1028,7 @@ Always interpret, compute, and report all dates and times in {tz_name}, NEVER UT
 - Reminders and tasks scheduled via planloopd persist outside this turn, fire on time even when the app is closed, and notify the user's Mac and iPhone.",
         );
 
-        if caps.allow_list || caps.allow_cancel {
+        if caps.list.offered() || caps.cancel.offered() {
             if active_items.is_empty() {
                 out.push_str("\n- Active reminders/tasks: none.");
             } else {
@@ -1010,7 +1036,7 @@ Always interpret, compute, and report all dates and times in {tz_name}, NEVER UT
                 for item in active_items.iter().take(MAX_INLINE_ACTIVE_ITEMS) {
                     out.push('\n');
                     out.push_str("  ");
-                    out.push_str(&item.line());
+                    out.push_str(&short_item_line(item));
                 }
                 if active_items.len() > MAX_INLINE_ACTIVE_ITEMS {
                     let more = active_items.len() - MAX_INLINE_ACTIVE_ITEMS;
@@ -1019,23 +1045,28 @@ Always interpret, compute, and report all dates and times in {tz_name}, NEVER UT
             }
         }
 
-        if caps.allow_add {
+        if caps.add.offered() {
             out.push_str(&format!(
                 "\n- To set a reminder or scheduled task, output this directive on its own line:\n\
   [[planloop:schedule.add {{\"kind\":\"reminder\",\"text\":\"Take the pizza out of the oven\",\"in_minutes\":2}}]]\n\
   Fields: \"kind\" (\"reminder\"|\"task\"), \"text\", and either \"in_minutes\" (number) or \"at\" (local \"YYYY-MM-DDTHH:MM\" or \"HH:MM\" in {tz_name}). Optional \"repeat\": {{\"every\":\"hour\"|\"day\"|\"weekday\"|\"week\"|\"month\"|\"year\",\"interval\":1,\"days\":[\"mon\",...]}}."
             ));
         }
-        if caps.allow_cancel {
+        if caps.cancel.offered() {
             out.push_str(
                 "\n- To cancel an active reminder/task by id, output on its own line:\n\
   [[planloop:schedule.cancel {\"id\":\"sch_...\"}]]",
             );
         }
-        if caps.allow_list {
+        if caps.list.offered() {
             out.push_str(
                 "\n- To list active reminders/tasks, answer from the list above or output on its own line:\n\
   [[planloop:schedule.list {}]]",
+            );
+        }
+        if [caps.add, caps.list, caps.cancel].contains(&DirectiveAccess::Ask) {
+            out.push_str(
+                "\n- Some schedule changes need the user's approval; planloopd asks them and reports the result.",
             );
         }
         out.push_str(
@@ -1044,7 +1075,49 @@ Always interpret, compute, and report all dates and times in {tz_name}, NEVER UT
     }
 
     out.push_str("\n[/Session context]");
-    out
+    cap_preamble(out)
+}
+
+/// One active item as a short line: its words clipped to MAX_ITEM_PREVIEW_CHARS.
+fn short_item_line(item: &Item) -> String {
+    let line = item.line();
+    let Some(open) = line.find('"') else {
+        return clip_chars(&line, MAX_ITEM_PREVIEW_CHARS + 60);
+    };
+    let rest = &line[open + 1..];
+    let Some(close) = rest.rfind("\": ") else {
+        return clip_chars(&line, MAX_ITEM_PREVIEW_CHARS + 60);
+    };
+    let text = &rest[..close];
+    format!(
+        "{}\"{}\"{}",
+        &line[..open],
+        clip_chars(text, MAX_ITEM_PREVIEW_CHARS),
+        &rest[close + 1..]
+    )
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+    t.push('…');
+    t
+}
+
+/// Keep the preamble within MAX_SUBSCRIPTION_PREAMBLE_BYTES, cutting on a char boundary
+/// and keeping the closing tag.
+fn cap_preamble(out: String) -> String {
+    if out.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES {
+        return out;
+    }
+    let close = "\n[/Session context]";
+    let mut end = MAX_SUBSCRIPTION_PREAMBLE_BYTES - close.len();
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{close}", &out[..end])
 }
 
 /// A parsed `[[planloop:schedule.<op> <json>]]` directive emitted by a subscription CLI.
@@ -1064,8 +1137,69 @@ pub struct ParsedDirectives {
 
 const DIRECTIVE_PREFIX: &str = "[[planloop:schedule.";
 
-/// Parse and strip `[[planloop:schedule.(add|list|cancel) {...}]]` directive lines from a
-/// subscription CLI's reply. Leaves all non-directive prose intact.
+/// If LINE (already trimmed, optionally wrapped in single backticks) is a schedule directive,
+/// return (directive text without the wrapping `]]`, whether it was backtick-wrapped).
+/// The closing `]]` is found only outside JSON strings and after the JSON value ends, so
+/// a `]]` inside the reminder text does not end it early.
+fn directive_body(line: &str) -> Option<(&str, bool)> {
+    let (body, quoted) = match line
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .map(str::trim)
+    {
+        Some(inner) if inner.starts_with("[[planloop:") => (inner, true),
+        _ => (line, false),
+    };
+    let rest = body.strip_prefix("[[planloop:")?;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut depth = 0usize;
+    let mut json_done = false;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if c == b'\\' {
+                escape = true;
+            } else if c == b'"' {
+                in_string = false;
+            }
+        } else if depth > 0 {
+            match c {
+                b'"' => in_string = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        json_done = true;
+                    }
+                }
+                _ => {}
+            }
+        } else if !json_done && (c == b'{' || c == b'[') {
+            depth = 1;
+        } else if json_done && c == b']' && bytes.get(i + 1) == Some(&b']') {
+            if rest[i + 2..].trim().is_empty() {
+                return Some((&rest[..i], quoted));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    // No JSON (e.g. schedule.list): a trailing `]]` closes it.
+    if !json_done {
+        if let Some(inner) = rest.strip_suffix("]]") {
+            return Some((inner, quoted));
+        }
+    }
+    None
+}
+
+/// Parse and strip `[[planloop:schedule.(add|list|cancel) {...}]]` directive lines from a subscription CLI's reply. Leaves all
+/// non-directive prose intact.
 pub fn parse_subscription_directives(output: &str) -> ParsedDirectives {
     let mut directives = Vec::new();
     let mut errors = Vec::new();
@@ -1073,17 +1207,7 @@ pub fn parse_subscription_directives(output: &str) -> ParsedDirectives {
     let mut stripped_any = false;
 
     for raw_line in output.lines() {
-        let trimmed = raw_line.trim();
-        let candidate = trimmed
-            .strip_prefix('`')
-            .and_then(|s| s.strip_suffix('`'))
-            .map(str::trim)
-            .unwrap_or(trimmed);
-
-        if let Some(inner) = candidate
-            .strip_prefix("[[planloop:")
-            .and_then(|s| s.strip_suffix("]]"))
-        {
+        if let Some((inner, _)) = directive_body(raw_line.trim()) {
             let inner = inner.trim();
             let (op, rest) = match inner.find(char::is_whitespace) {
                 Some(idx) => (&inner[..idx], inner[idx..].trim()),
@@ -1167,73 +1291,164 @@ fn strip_empty_code_fences<'a>(lines: &[&'a str]) -> Vec<&'a str> {
     out
 }
 
-/// Streaming filter that suppresses `[[planloop:schedule....]]` directives from live SSE
-/// assistant deltas so raw directive tags never flash in the UI while a CLI streams.
-#[derive(Default)]
+/// Streaming filter that suppresses `[[planloop:schedule....]]` directives from live SSE assistant deltas so
+/// raw directive tags never flash in the UI while a CLI streams. It only treats a directive
+/// as starting at the beginning of a line (after optional spaces and one backtick), matching
+/// `parse_subscription_directives`, and finds the end by tracking JSON string/escape state and bracket depth, so
+/// a `]]` inside the reminder text never ends it early.
 pub struct SubscriptionDirectiveStreamFilter {
+    /// Text at the start of the current line not yet decided on (spaces, backtick, prefix).
     pending: String,
+    /// The current line can still turn out to be a directive.
+    at_line_start: bool,
     in_directive: bool,
-    eat_trailing_newline: bool,
+    in_string: bool,
+    escape: bool,
+    depth: usize,
+    json_started: bool,
+    json_done: bool,
+    /// Saw one closing `]` outside JSON; waiting for the second.
+    saw_close: bool,
+    /// Directive closed; swallow the rest of the line (closing backtick, spaces, newline).
+    eat_rest_of_line: bool,
+}
+
+impl Default for SubscriptionDirectiveStreamFilter {
+    fn default() -> Self {
+        Self {
+            pending: String::new(),
+            at_line_start: true,
+            in_directive: false,
+            in_string: false,
+            escape: false,
+            depth: 0,
+            json_started: false,
+            json_done: false,
+            saw_close: false,
+            eat_rest_of_line: false,
+        }
+    }
 }
 
 impl SubscriptionDirectiveStreamFilter {
+    fn reset_directive(&mut self) {
+        self.in_directive = false;
+        self.in_string = false;
+        self.escape = false;
+        self.depth = 0;
+        self.json_done = false;
+        self.json_started = false;
+        self.saw_close = false;
+    }
+
     pub fn push(&mut self, chunk: &str) -> String {
         let mut out = String::new();
         for ch in chunk.chars() {
-            if self.eat_trailing_newline {
-                self.eat_trailing_newline = false;
-                if ch == '`' || ch == '\r' {
-                    self.eat_trailing_newline = true;
-                    continue;
-                }
+            if self.eat_rest_of_line {
                 if ch == '\n' {
-                    continue;
-                }
-            }
-
-            if self.in_directive {
-                self.pending.push(ch);
-                if self.pending.ends_with("]]") {
-                    self.pending.clear();
-                    self.in_directive = false;
-                    self.eat_trailing_newline = true;
-                } else if ch == '\n' {
-                    out.push_str(&self.pending);
-                    self.pending.clear();
-                    self.in_directive = false;
+                    self.eat_rest_of_line = false;
+                    self.at_line_start = true;
                 }
                 continue;
             }
 
-            if self.pending.is_empty() {
-                if ch == '[' {
-                    self.pending.push(ch);
-                } else {
-                    out.push(ch);
-                }
-            } else {
+            if self.in_directive {
                 self.pending.push(ch);
-                if self.pending == DIRECTIVE_PREFIX {
-                    self.in_directive = true;
-                } else if !DIRECTIVE_PREFIX.starts_with(&self.pending) {
-                    if ch == '[' {
-                        let flush_len = self.pending.len() - 1;
-                        out.push_str(&self.pending[..flush_len]);
-                        self.pending.drain(..flush_len);
-                    } else {
-                        out.push_str(&self.pending);
-                        self.pending.clear();
-                    }
+                if ch == '\n' {
+                    // Directives are one line: an unclosed one is plain text.
+                    out.push_str(&self.pending);
+                    self.pending.clear();
+                    self.reset_directive();
+                    self.at_line_start = true;
+                    continue;
                 }
+                if self.advance(ch) {
+                    self.pending.clear();
+                    self.reset_directive();
+                    self.eat_rest_of_line = true;
+                }
+                continue;
+            }
+
+            if self.at_line_start {
+                self.pending.push(ch);
+                if ch == '\n' {
+                    out.push_str(&self.pending);
+                    self.pending.clear();
+                    continue;
+                }
+                let t = self.pending.trim_start_matches([' ', '\t']);
+                let t = t.strip_prefix('`').unwrap_or(t);
+                if t == DIRECTIVE_PREFIX {
+                    self.in_directive = true;
+                    self.at_line_start = false;
+                } else if !DIRECTIVE_PREFIX.starts_with(t) {
+                    out.push_str(&self.pending);
+                    self.pending.clear();
+                    self.at_line_start = false;
+                }
+                continue;
+            }
+
+            out.push(ch);
+            if ch == '\n' {
+                self.at_line_start = true;
             }
         }
         out
     }
 
+    /// Feed one char of a directive body; true when the closing `]]` is complete.
+    fn advance(&mut self, ch: char) -> bool {
+        if self.in_string {
+            if self.escape {
+                self.escape = false;
+            } else if ch == '\\' {
+                self.escape = true;
+            } else if ch == '"' {
+                self.in_string = false;
+            }
+            self.saw_close = false;
+            return false;
+        }
+        if self.depth > 0 {
+            match ch {
+                '"' => self.in_string = true,
+                '{' | '[' => self.depth += 1,
+                '}' | ']' => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        self.json_done = true;
+                    }
+                }
+                _ => {}
+            }
+            self.saw_close = false;
+            return false;
+        }
+        if !self.json_done && (ch == '{' || ch == '[') {
+            self.depth = 1;
+            self.json_started = true;
+            self.saw_close = false;
+            return false;
+        }
+        if ch == ']' {
+            if self.saw_close {
+                // Close when there was no JSON, or the JSON value has ended.
+                return self.json_done || !self.json_started;
+            }
+            self.saw_close = true;
+            return false;
+        }
+        self.saw_close = false;
+        false
+    }
+
     pub fn finish(&mut self) -> String {
-        if self.in_directive {
+        if self.in_directive || self.eat_rest_of_line {
             self.pending.clear();
-            self.in_directive = false;
+            self.reset_directive();
+            self.eat_rest_of_line = false;
             String::new()
         } else {
             std::mem::take(&mut self.pending)
@@ -1800,9 +2015,9 @@ mod tests {
             .unwrap();
 
         let caps = SubscriptionScheduleCaps {
-            allow_add: true,
-            allow_list: true,
-            allow_cancel: true,
+            add: DirectiveAccess::Allow,
+            list: DirectiveAccess::Allow,
+            cancel: DirectiveAccess::Allow,
         };
         let p = subscription_preamble(
             "America/Los_Angeles",
@@ -1872,5 +2087,59 @@ mod tests {
         }
         out.push_str(&f.finish());
         assert_eq!(out, "Set for 7:40 PM.\nAlso [1] and [[ok]].");
+    }
+
+    #[test]
+    fn stream_filter_tracks_json_strings_when_text_contains_closing_brackets() {
+        let directive = "[[planloop:schedule.add {\"kind\":\"reminder\",\"text\":\"check [[foo]] later\",\"in_minutes\":2}]]";
+        let full = format!("Sure.\n`{directive}`\n{directive}\nDone [x] [[y]].");
+        let expected = "Sure.\nDone [x] [[y]].";
+        for size in 1..=7 {
+            let mut f = SubscriptionDirectiveStreamFilter::default();
+            let mut out = String::new();
+            let chars: Vec<char> = full.chars().collect();
+            for part in chars.chunks(size) {
+                let piece: String = part.iter().collect();
+                out.push_str(&f.push(&piece));
+            }
+            out.push_str(&f.finish());
+            assert_eq!(out, expected, "chunk size {size}");
+            assert!(!out.contains("in_minutes"), "{out}");
+        }
+        let parsed = parse_subscription_directives(&full);
+        assert_eq!(parsed.directives.len(), 2, "{parsed:?}");
+        assert_eq!(parsed.directives[0].args["text"], "check [[foo]] later");
+        assert_eq!(parsed.visible_reply, expected);
+    }
+
+    #[test]
+    fn preamble_with_many_long_items_stays_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let sched = Schedule::open(dir.path().join("schedule.json"));
+        let now = Zoned::now().with_time_zone(la());
+        let mut items = Vec::new();
+        for i in 0..15 {
+            let text = format!("item {i} {}", "x".repeat(3900));
+            let req = parse_request(
+                &json!({"kind": "task", "text": text, "in_minutes": 600}),
+                &now,
+            )
+            .unwrap();
+            items.push(
+                sched
+                    .add("conv_1", req, "America/Los_Angeles", None)
+                    .unwrap(),
+            );
+        }
+        let caps = SubscriptionScheduleCaps {
+            add: DirectiveAccess::Allow,
+            list: DirectiveAccess::Allow,
+            cancel: DirectiveAccess::Allow,
+        };
+        let p = subscription_preamble("America/Los_Angeles", &now, &items, caps);
+        assert!(p.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES, "{}", p.len());
+        assert!(p.starts_with("[Session context]"), "{p}");
+        assert!(p.ends_with("[/Session context]"), "{p}");
+        assert!(!p.contains(&"x".repeat(200)), "item text not clipped");
     }
 }

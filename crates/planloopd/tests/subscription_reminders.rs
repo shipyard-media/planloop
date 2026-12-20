@@ -539,3 +539,230 @@ async fn subscription_agent_respects_denied_schedule_policy() {
     let _ = stop.send(());
     std::env::remove_var("EXEAT_SOCKET");
 }
+
+fn approver(sock: PathBuf, decisions: Vec<bool>) -> std::thread::JoinHandle<Vec<Value>> {
+    std::thread::spawn(move || {
+        let c = Client::new(sock);
+        let mut seen = Vec::new();
+        for d in decisions {
+            let pending = loop {
+                let v = c.call("GET", "/v1/approvals", None).unwrap();
+                if let Some(p) = v["approvals"].as_array().and_then(|a| a.first()).cloned() {
+                    break p;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            };
+            let id = pending["id"].as_str().unwrap().to_string();
+            let verb = if d { "approve" } else { "deny" };
+            c.call("POST", &format!("/v1/approvals/{id}/{verb}"), None)
+                .unwrap();
+            seen.push(pending);
+        }
+        seen
+    })
+}
+
+async fn schedule_items(sock: &Path) -> Vec<Value> {
+    let c = Client::new(sock.to_path_buf());
+    tokio::task::spawn_blocking(move || c.call("GET", "/v1/schedule", None).unwrap())
+        .await
+        .unwrap()["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn subscription_ask_policy_runs_directive_only_after_approval() {
+    let _g = ENV_LOCK.lock().await;
+    let replies = vec![
+        vec!["Setting it.\n[[planloop:schedule.add {\"kind\":\"reminder\",\"text\":\"Denied one\",\"in_minutes\":60}]]\n".to_string()],
+        vec!["Setting it.\n[[planloop:schedule.add {\"kind\":\"reminder\",\"text\":\"Approved one\",\"in_minutes\":60}]]\n".to_string()],
+    ];
+    let ex = ExeatHarness::start(replies).await;
+    std::env::set_var("EXEAT_SOCKET", &ex.sock);
+
+    let home = tempfile::tempdir().unwrap();
+    let proj = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        proj.path(),
+        "tools:\n  approvals:\n    schedule.add: ask\n",
+    );
+    let (sock, stop) = start_daemon(home.path()).await;
+
+    // Denied: the person says no, so nothing is scheduled.
+    let person = approver(sock.clone(), vec![false]);
+    let c1 = Client::new(sock.clone());
+    let r1 = tokio::task::spawn_blocking(move || {
+        c1.chat(None, Some("agent/claude"), "Remind me in an hour", |_| {})
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let seen = person.join().unwrap();
+    assert_eq!(seen[0]["tool"], "schedule.add", "{:?}", seen[0]);
+    assert_eq!(r1.state, "success");
+    assert!(r1.content.contains("Not approved"), "{}", r1.content);
+    assert!(schedule_items(&sock).await.is_empty());
+
+    // Approved: the reminder is scheduled.
+    let person = approver(sock.clone(), vec![true]);
+    let c2 = Client::new(sock.clone());
+    let r2 = tokio::task::spawn_blocking(move || {
+        c2.chat(None, Some("agent/claude"), "Remind me in an hour", |_| {})
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    person.join().unwrap();
+    assert_eq!(r2.state, "success");
+    let items = schedule_items(&sock).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["text"], "Approved one");
+
+    let _ = stop.send(());
+    std::env::remove_var("EXEAT_SOCKET");
+}
+
+#[tokio::test]
+async fn subscription_ask_wildcard_policy_also_requires_approval() {
+    let _g = ENV_LOCK.lock().await;
+    let replies = vec![vec![
+        "Cancelling.\n[[planloop:schedule.cancel {\"id\":\"sch_NOPE\"}]]\n[[planloop:schedule.add {\"kind\":\"reminder\",\"text\":\"Star ask\",\"in_minutes\":60}]]\n".to_string(),
+    ]];
+    let ex = ExeatHarness::start(replies).await;
+    std::env::set_var("EXEAT_SOCKET", &ex.sock);
+    let home = tempfile::tempdir().unwrap();
+    let proj = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        proj.path(),
+        "tools:\n  approvals:\n    \"schedule.*\": ask\n",
+    );
+    let (sock, stop) = start_daemon(home.path()).await;
+
+    let person = approver(sock.clone(), vec![false, false]);
+    let c1 = Client::new(sock.clone());
+    let r = tokio::task::spawn_blocking(move || {
+        c1.chat(None, Some("agent/codex"), "Remind me in an hour", |_| {})
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let seen = person.join().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(r.state, "success");
+    assert!(schedule_items(&sock).await.is_empty());
+
+    let _ = stop.send(());
+    std::env::remove_var("EXEAT_SOCKET");
+}
+
+#[tokio::test]
+async fn subscription_unreadable_config_fails_closed() {
+    let _g = ENV_LOCK.lock().await;
+    let replies = vec![vec![
+        "Setting it.\n[[planloop:schedule.add {\"kind\":\"reminder\",\"text\":\"No config\",\"in_minutes\":60}]]\n".to_string(),
+    ]];
+    let ex = ExeatHarness::start(replies).await;
+    std::env::set_var("EXEAT_SOCKET", &ex.sock);
+    let home = tempfile::tempdir().unwrap();
+    let proj = tempfile::tempdir().unwrap();
+    write_config(home.path(), proj.path(), "");
+    let (sock, stop) = start_daemon(home.path()).await;
+
+    let c0 = Client::new(sock.clone());
+    let conv: String = tokio::task::spawn_blocking(move || {
+        let c = c0
+            .call("POST", "/v1/conversations", Some(&json!({"title": "cfg"})))
+            .unwrap();
+        c["id"].as_str().unwrap().to_string()
+    })
+    .await
+    .unwrap();
+
+    // config.yaml becomes unreadable after the conversation exists.
+    std::fs::write(home.path().join("config.yaml"), "schema: [broken\n").unwrap();
+
+    let c1 = Client::new(sock.clone());
+    let conv1 = conv.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        c1.call(
+            "POST",
+            &format!("/v1/conversations/{conv1}/messages"),
+            Some(&json!({"content": "Remind me in an hour", "model": "agent/claude"})),
+        )
+    })
+    .await
+    .unwrap();
+    // Either the request is refused outright, or the turn runs with no schedule directives.
+    if res.is_ok() {
+        for _ in 0..100 {
+            if !ex.state.run_requests.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(schedule_items(&sock).await.is_empty());
+
+    let _ = stop.send(());
+    std::env::remove_var("EXEAT_SOCKET");
+}
+
+#[tokio::test]
+async fn subscription_directive_with_closing_brackets_in_text_never_leaks_live() {
+    let _g = ENV_LOCK.lock().await;
+    let directive = "[[planloop:schedule.add {\"kind\":\"reminder\",\"text\":\"check [[foo]] later\",\"in_minutes\":60}]]";
+    // Stream one byte at a time.
+    let full = format!("Will do.\n{directive}\n");
+    let replies = vec![full.chars().map(|c| c.to_string()).collect::<Vec<String>>()];
+    let ex = ExeatHarness::start(replies).await;
+    std::env::set_var("EXEAT_SOCKET", &ex.sock);
+    let home = tempfile::tempdir().unwrap();
+    let proj = tempfile::tempdir().unwrap();
+    write_config(home.path(), proj.path(), "");
+    let (sock, stop) = start_daemon(home.path()).await;
+
+    let events: Arc<Mutex<Vec<Value>>> = Default::default();
+    let sink = events.clone();
+    let sock_ev = sock.clone();
+    std::thread::spawn(move || {
+        let c = Client::new(sock_ev);
+        if let Ok(stream) = c.events("") {
+            for ev in stream.flatten() {
+                sink.lock().unwrap().push(ev);
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let c1 = Client::new(sock.clone());
+    let r = tokio::task::spawn_blocking(move || {
+        c1.chat(None, Some("agent/claude"), "Remind me to check foo", |_| {})
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(r.state, "success");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let live: String = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "message")
+        .filter_map(|e| e["delta"].as_str().map(str::to_string))
+        .collect();
+    assert!(!live.contains("planloop"), "leaked live: {live}");
+    assert!(!live.contains("in_minutes"), "leaked live: {live}");
+    assert!(!live.contains("later"), "leaked live: {live}");
+    assert!(!r.content.contains("[[planloop:"), "{}", r.content);
+    let items = schedule_items(&sock).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["text"], "check [[foo]] later");
+
+    let _ = stop.send(());
+    std::env::remove_var("EXEAT_SOCKET");
+}
