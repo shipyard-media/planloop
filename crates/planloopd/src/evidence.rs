@@ -2895,7 +2895,7 @@ const COMPOSE_VERBS: &[&str] = &["write", "compose", "draft", "create", "generat
 /// "Write a summary of README.md", "compose an explanation about docs/api.md": the clause asks
 /// for prose about the files it names, not for a write to them, unless it also names where to
 /// put the prose ("write a summary of README.md to out/s.md").
-fn composes_prose(clause: &str) -> bool {
+fn composes_prose(clause: &str, targets: &[Target]) -> bool {
     let ws = clause_words(clause);
     for (i, w) in ws.iter().enumerate() {
         if !COMPOSE_VERBS.contains(&w.as_str()) || verb_negated(&ws, i) {
@@ -2934,13 +2934,140 @@ fn composes_prose(clause: &str) -> bool {
                 .get(k + 1)
                 .is_some_and(|n| matches!(n.as_str(), "of" | "about" | "for" | "on" | "from"))
         {
-            let destination = ws[k + 2..]
-                .iter()
-                .any(|n| matches!(n.as_str(), "to" | "into"));
-            return !destination;
+            // "to the user" or "to me" names no file, so it is not a destination.
+            return destination_cut(clause, targets).is_none();
         }
     }
     false
+}
+
+/// Byte offset just past the last " to " or " into " that is followed by one of the clause's
+/// targets ("... to out/a.txt"), or None when "to"/"into" is followed by no target ("to the
+/// user", "to me").
+fn destination_cut(clause: &str, targets: &[Target]) -> Option<usize> {
+    let lower = clause.to_lowercase();
+    let positions = target_positions(clause, targets);
+    [" to ", " into "]
+        .iter()
+        .filter_map(|sep| lower.rfind(sep).map(|p| p + sep.len()))
+        .filter(|cut| positions.iter().any(|(p, _)| p >= cut))
+        .max()
+}
+
+/// Markers that start a negated part inside a clause: "but do not delete notes.txt", "and
+/// don't touch old.txt", "without deleting logs.txt".
+const NEGATED_PART_MARKERS: &[&str] = &[
+    " but do not ",
+    " but don't ",
+    " but dont ",
+    " but never ",
+    " and do not ",
+    " and don't ",
+    " and dont ",
+    " and never ",
+    ", do not ",
+    ", don't ",
+    ", never ",
+    " without ",
+    " but avoid ",
+    " and avoid ",
+];
+
+/// Cut off a negated part that follows an earlier positive write verb, so "Write out/a.txt but
+/// do not delete notes.txt" keeps only "Write out/a.txt". A clause that starts negated keeps
+/// its text; it is dropped whole when every write verb in it is negated.
+fn strip_negated_tail(clause: &str) -> &str {
+    let lower = clause.to_lowercase().replace('\u{2019}', "'");
+    if lower.len() != clause.len() {
+        return clause;
+    }
+    let Some(cut) = NEGATED_PART_MARKERS
+        .iter()
+        .filter_map(|m| lower.find(m))
+        .min()
+    else {
+        return clause;
+    };
+    let head = &clause[..cut];
+    let ws = clause_words(head);
+    let positive_write = ws
+        .iter()
+        .enumerate()
+        .any(|(i, w)| WRITE_VERBS.contains(&w.as_str()) && !verb_negated(&ws, i));
+    if positive_write {
+        head.trim()
+    } else {
+        clause
+    }
+}
+
+/// Does the clause begin with a prohibition ("Don't touch old.txt", "Please do not modify
+/// config.json", "Never touch old.txt", "Avoid editing config.json")?
+fn starts_with_prohibition(clause: &str) -> bool {
+    let ws = clause_words(clause);
+    let mut i = 0;
+    while ws
+        .get(i)
+        .is_some_and(|w| matches!(w.as_str(), "please" | "just"))
+    {
+        i += 1;
+    }
+    let Some(first) = ws.get(i) else {
+        return false;
+    };
+    if matches!(
+        first.as_str(),
+        "don't" | "dont" | "never" | "avoid" | "without"
+    ) {
+        return true;
+    }
+    ws.get(i + 1).is_some_and(|n| n == "not") && AUXILIARIES.contains(&first.as_str())
+}
+
+/// Does the clause contain a write verb that is not negated?
+fn has_positive_write_verb(clause: &str) -> bool {
+    let ws = clause_words(clause);
+    ws.iter()
+        .enumerate()
+        .any(|(i, w)| WRITE_VERBS.contains(&w.as_str()) && !verb_negated(&ws, i))
+}
+
+/// Byte offset just past the last " in " that is followed by one of the clause's targets.
+fn destination_in_cut(clause: &str, targets: &[Target]) -> Option<usize> {
+    let lower = clause.to_lowercase();
+    let positions = target_positions(clause, targets);
+    let cut = lower.rfind(" in ").map(|p| p + 4)?;
+    positions.iter().any(|(p, _)| *p >= cut).then_some(cut)
+}
+
+/// Targets after the last " in " that is followed by a target.
+fn in_destinations(clause: &str, targets: &[Target]) -> Vec<Target> {
+    let Some(cut) = destination_in_cut(clause, targets) else {
+        return Vec::new();
+    };
+    target_positions(clause, targets)
+        .into_iter()
+        .filter(|(p, _)| *p >= cut)
+        .map(|(_, t)| t)
+        .collect()
+}
+
+/// Targets of the clause that are named as a source right after "of" ("the contents of
+/// notes.txt", "a copy of config.json") and before any destination.
+fn of_sources(clause: &str, targets: &[Target]) -> Vec<Target> {
+    let lower = clause.to_lowercase();
+    let dest = destination_cut(clause, targets).unwrap_or(lower.len());
+    target_positions(clause, targets)
+        .into_iter()
+        .filter(|(p, _)| {
+            if *p >= dest {
+                return false;
+            }
+            let before = lower[..*p].trim_end();
+            before.ends_with(" of") || before == "of"
+        })
+        .map(|(_, t)| t)
+        .collect()
 }
 
 /// Verbs that copy, move or rename one target to another.
@@ -3016,9 +3143,13 @@ fn prose_destinations(clause: &str, targets: &[Target]) -> Option<Vec<Target>> {
 
 /// Concrete target clauses named in the user's request and whether each clause asks for a write.
 /// Uses the structural target extractor ([branch_targets]) and the existing step-write rule
-/// ([is_write_step]) per clause; untargeted goals return an empty list. A negated write verb, or
-/// a verb that composes prose about a file, asks for no write; a copy, move or rename asks for a
-/// write only to its destination.
+/// ([is_write_step]) per clause; untargeted goals return an empty list. A clause that begins
+/// with a prohibition, or whose write verbs are all negated, is dropped; a negated part after a
+/// positive write ("but do not delete notes.txt", "without deleting logs.txt") is cut off. A
+/// verb that composes prose about a file asks for no write unless a file destination follows
+/// "to"/"into". A copy, move or rename asks for a write only to its destination, and a source
+/// named after "of" before a destination ("write the contents of notes.txt to out/a.txt") is not
+/// a write target.
 pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
     let all_targets = branch_targets(goal);
     if all_targets.is_empty() {
@@ -3028,13 +3159,37 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
     let keep = |t: &Target| t.kind != TargetKind::Table || sql;
     let mut out = Vec::new();
     for clause in goal_clauses(goal) {
+        if starts_with_prohibition(clause) && !has_positive_write_verb(clause) {
+            // "Don't touch old.txt, write out/new.txt": the prohibited part asks for nothing,
+            // so it is dropped whole, read requirement included. "Do not forget to write
+            // out/a.txt" still has a positive write verb and is kept.
+            continue;
+        }
+        let clause = strip_negated_tail(clause);
         let targets: Vec<Target> = branch_targets(clause).into_iter().filter(keep).collect();
         if targets.is_empty() {
             continue;
         }
-        if let Some(dests) = transfer_destinations(clause, &targets) {
-            // Only the destination is written; the source is read or left alone, so it is not
-            // required. With no destination target named, nothing is required.
+        let ws = clause_words(clause);
+        let noun_copy = ws.iter().enumerate().any(|(i, w)| {
+            w == "copy" && i > 0 && matches!(ws[i - 1].as_str(), "a" | "the" | "another" | "one")
+        });
+        if !noun_copy {
+            if let Some(dests) = transfer_destinations(clause, &targets) {
+                // Only the destination is written; the source is read or left alone, so it is not
+                // required. With no destination target named, nothing is required.
+                out.push(GoalClause {
+                    targets: dests.clone(),
+                    write_targets: dests.clone(),
+                    needs_write: !dests.is_empty(),
+                });
+                continue;
+            }
+        }
+        if noun_copy && destination_in_cut(clause, &targets).is_some() {
+            // "Generate a copy of config.json in out/config.json": the copy goes to the target
+            // after "in", and the source named after "of" is not written.
+            let dests = in_destinations(clause, &targets);
             out.push(GoalClause {
                 targets: dests.clone(),
                 write_targets: dests.clone(),
@@ -3047,7 +3202,7 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
             // nothing to be changed, so the named target is not required.
             continue;
         }
-        if composes_prose(clause) {
+        if composes_prose(clause, &targets) {
             // Prose about a file: the file is read, not written.
             out.push(GoalClause {
                 targets,
@@ -3061,8 +3216,36 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
             Vec::new()
         } else if let Some(dests) = prose_destinations(clause, &targets) {
             dests
+        } else if destination_cut(clause, &targets).is_some() {
+            let sources = of_sources(clause, &targets);
+            let kept: Vec<Target> = targets
+                .iter()
+                .filter(|t| !sources.contains(t))
+                .cloned()
+                .collect();
+            if kept.is_empty() {
+                targets.clone()
+            } else {
+                kept
+            }
         } else {
             targets.clone()
+        };
+        let targets = if needs_write {
+            // Sources named after "of" need not be touched once a destination is named.
+            let sources = of_sources(clause, &targets);
+            let kept: Vec<Target> = targets
+                .iter()
+                .filter(|t| !sources.contains(t) || write_targets.contains(t))
+                .cloned()
+                .collect();
+            if kept.is_empty() {
+                targets
+            } else {
+                kept
+            }
+        } else {
+            targets
         };
         out.push(GoalClause {
             targets,
@@ -7405,5 +7588,125 @@ mod declared_kinds {
         assert!(!uncovered_goal_targets(&reqs, &Ledger::default(), &[], &[])
             .missing_writes
             .is_empty());
+    }
+
+    #[test]
+    fn goal_coverage_review_6430932864_negation_parts_destinations_and_sources() {
+        let vals = |g: &str| -> Vec<(Vec<String>, Vec<String>, bool)> {
+            goal_target_requirements(g)
+                .iter()
+                .map(|c| {
+                    (
+                        c.targets.iter().map(|t| t.value.clone()).collect(),
+                        c.write_targets.iter().map(|t| t.value.clone()).collect(),
+                        c.needs_write,
+                    )
+                })
+                .collect()
+        };
+        let writes = |g: &str| -> Vec<String> {
+            let mut w: Vec<String> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.write_targets.iter().map(|t| t.value.clone()))
+                .collect();
+            w.sort();
+            w.dedup();
+            w
+        };
+        let names = |g: &str| -> Vec<String> {
+            let mut t: Vec<String> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.targets.iter().map(|t| t.value.clone()))
+                .collect();
+            t.sort();
+            t.dedup();
+            t
+        };
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // 1. A fully negated clause is dropped whole, not kept as a read requirement.
+        assert_eq!(
+            writes("Don't touch old.txt, write out/new.txt"),
+            v(&["out/new.txt"])
+        );
+        assert_eq!(
+            names("Don't touch old.txt, write out/new.txt"),
+            v(&["out/new.txt"])
+        );
+        assert_eq!(
+            names("Please do not touch old.txt, then write out/new.txt"),
+            v(&["out/new.txt"])
+        );
+        assert_eq!(
+            names("Never touch old.txt and write out/new.txt"),
+            v(&["out/new.txt"])
+        );
+        // ...while a negated read request still succeeds after reading (no write needed).
+        assert!(writes("Don't modify config.json, just tell me what is in it").is_empty());
+        // "Do not forget to write" keeps its positive write.
+        assert_eq!(
+            writes("Do not forget to write out/a.txt"),
+            v(&["out/a.txt"])
+        );
+
+        // 2. A negated verb after a real write in the same clause is ignored with its target.
+        for g in [
+            "Write out/a.txt but do not delete notes.txt",
+            "Write out/a.txt and don't touch notes.txt",
+            "Write out/a.txt, do not delete notes.txt",
+            "Write out/a.txt but never modify notes.txt",
+        ] {
+            assert_eq!(writes(g), v(&["out/a.txt"]), "{g:?}");
+            assert_eq!(names(g), v(&["out/a.txt"]), "{g:?}");
+        }
+
+        // 3. A negated gerund drops only its own part; the positive write stays required.
+        for g in [
+            "Update config.json without deleting logs.txt",
+            "Update config.json but do not delete logs.txt",
+        ] {
+            assert_eq!(writes(g), v(&["config.json"]), "{g:?}");
+            assert!(!names(g).contains(&"logs.txt".to_string()), "{g:?}");
+        }
+        assert!(writes("Summarize config.json without changing config.json").is_empty());
+
+        // 4. "to"/"into" is a destination only when a file target follows it.
+        for g in [
+            "Write a summary of README.md to the user",
+            "Write a summary of README.md to me",
+            "Write a summary of README.md",
+        ] {
+            let r = vals(g);
+            assert_eq!(r.len(), 1, "{g:?}");
+            assert!(!r[0].2, "{g:?}");
+            assert!(r[0].1.is_empty(), "{g:?}");
+            assert_eq!(r[0].0, v(&["README.md"]), "{g:?}");
+        }
+        assert_eq!(
+            writes("Write a summary of README.md to out/summary.md"),
+            v(&["out/summary.md"])
+        );
+
+        // 5. Sources named after "of" before a destination are not write targets.
+        assert_eq!(
+            writes("Write the contents of notes.txt to out/a.txt"),
+            v(&["out/a.txt"])
+        );
+        assert_eq!(
+            writes("Append the summary of notes.txt to out/log.txt"),
+            v(&["out/log.txt"])
+        );
+        assert_eq!(
+            names("Write the contents of notes.txt to out/a.txt"),
+            v(&["out/a.txt"])
+        );
+
+        // Non-blocking note: a noun "copy" with an "in" destination writes only the destination.
+        assert_eq!(
+            writes("Generate a copy of config.json in out/config.json"),
+            v(&["out/config.json"])
+        );
+        // Earlier transfer behavior is unchanged.
+        assert_eq!(writes("Copy notes.txt to out/a.txt"), v(&["out/a.txt"]));
     }
 }

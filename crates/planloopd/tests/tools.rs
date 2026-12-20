@@ -8093,3 +8093,269 @@ async fn review71_content_free_plan_does_not_fail_plain_or_no_tools_questions() 
     assert_eq!(r.state, "error");
     assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
 }
+
+// ---------- Bosun review 6430932864 on PR #71 ----------
+
+/// Cases 1 and 2: a prohibited clause, or a negated verb after a real write in the same clause,
+/// names a file that is neither written nor checked. Writing the real destination succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71b_negated_clauses_and_later_negated_verbs_require_nothing() {
+    for (goal, plan, dst) in [
+        (
+            "Don't touch old.txt, write out/new.txt",
+            "- Write out/new.txt",
+            "out/new.txt",
+        ),
+        (
+            "Don't touch old.txt, write out/new.txt",
+            "- Write out/new.txt\n- Reply with the result",
+            "out/new.txt",
+        ),
+        (
+            "Write out/a.txt but do not delete notes.txt",
+            "- Write out/a.txt",
+            "out/a.txt",
+        ),
+        (
+            "Write out/a.txt but do not delete notes.txt",
+            "- Write out/a.txt\n- Reply with the result",
+            "out/a.txt",
+        ),
+        (
+            "Write out/a.txt and don't touch notes.txt",
+            "- Write out/a.txt",
+            "out/a.txt",
+        ),
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            plan,
+            "",
+            vec![
+                call("task__fs_write", json!({"path": dst, "content": "hello"})),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?} / {plan:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{goal:?} / {plan:?}");
+    }
+
+    // Negative: the real destination still has to be written.
+    for goal in [
+        "Don't touch old.txt, write out/new.txt",
+        "Write out/a.txt but do not delete notes.txt",
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![Turn::Text("Done.")],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+
+    // A negated request that asks what is in a file still succeeds after reading it.
+    let (dir, r) = run_task(
+        "Don't modify config.json, just tell me what is in it",
+        "- Read config.json",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "config.json"})),
+            Turn::Text("It sets port 80."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+}
+
+/// Case 3: "without deleting" drops only the negated part, so the positive write is still
+/// required (#20 stays closed), while the negated file needs no write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71b_negated_gerund_keeps_the_positive_write() {
+    for plan in ["- Reply with the result", "## Plan"] {
+        let (dir, r) = run_task(
+            "Update config.json without deleting logs.txt",
+            plan,
+            "",
+            vec![Turn::Text("Done.")],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{plan:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{plan:?}");
+    }
+
+    // An unproven write step that never writes also fails closed.
+    let (_dir, r) = run_task(
+        "Update config.json without deleting logs.txt",
+        "- Update config.json",
+        "",
+        vec![Turn::Text("Done.")],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+
+    let (dir, r) = run_task(
+        "Update config.json without deleting logs.txt",
+        "- Update config.json",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "port = 80"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+}
+
+/// Case 4: prose addressed "to the user" is a reply, not a file write; prose "to" a file still
+/// needs that file written, and not the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71b_prose_to_a_person_is_not_a_file_write() {
+    for goal in [
+        "Write a summary of README.md to the user",
+        "Write a summary of README.md to me",
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            "- Read README.md\n- Reply with a summary",
+            "",
+            vec![
+                call("task__fs_read", json!({"path": "README.md"})),
+                Turn::Text("Summary: a small demo project."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{goal:?}");
+    }
+
+    // Negative: a file destination still requires writing that file.
+    let (dir, r) = run_task(
+        "Write a summary of README.md to out/summary.md",
+        "- Read README.md\n- Reply with a summary",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "README.md"})),
+            Turn::Text("Summary: a small demo project."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+
+    // Writing the destination (not README.md) satisfies it.
+    let (dir, r) = run_task(
+        "Write a summary of README.md to out/summary.md",
+        "- Read README.md\n- Write out/summary.md",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "README.md"})),
+            call(
+                "task__fs_write",
+                json!({"path": "out/summary.md", "content": "Summary"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+}
+
+/// Case 5: a source named after "of" before a destination is not a write target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71b_of_named_sources_are_not_write_targets() {
+    for (goal, plan, dst) in [
+        (
+            "Write the contents of notes.txt to out/a.txt",
+            "- Write out/a.txt",
+            "out/a.txt",
+        ),
+        (
+            "Append the summary of notes.txt to out/log.txt",
+            "- Append to out/log.txt",
+            "out/log.txt",
+        ),
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            plan,
+            "",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                call("task__fs_write", json!({"path": dst, "content": "notes"})),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{goal:?}");
+
+        // Negative: without the destination write the run fails closed.
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+}
