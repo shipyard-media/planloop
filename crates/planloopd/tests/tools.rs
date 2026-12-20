@@ -8811,3 +8811,129 @@ async fn review71e_file_extension_is_not_a_table_write_target() {
         assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
     }
 }
+
+// ---------- Follow-up on #20: a table that shares a file's stem ----------
+
+/// A table is dropped only when it is the extension misread of a file name. A separate file
+/// that shares the table's stem ("out/logs.txt" next to "the logs table") does not drop it,
+/// so writing only the file fails closed until the table is written too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followup20_table_sharing_a_file_stem_is_still_required() {
+    const GOAL: &str = "Delete old rows from the logs table and write out/logs.txt";
+    const PLAN: &str = "- Delete old rows from the logs table\n- Write out/logs.txt";
+
+    // Both the table and the file written: succeeds.
+    let (dir, r) = run_task(
+        GOAL,
+        PLAN,
+        "",
+        vec![
+            call(
+                "task__sql_query",
+                json!({"sql": "DELETE FROM logs WHERE old = 1"}),
+            ),
+            call(
+                "task__fs_write",
+                json!({"path": "out/logs.txt", "content": "done"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    // Only the file written: the logs table is still required.
+    let (dir, r) = run_task(
+        GOAL,
+        "- Write out/logs.txt\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "out/logs.txt", "content": "done"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+
+    // Only the table written: the file is still required.
+    let (dir, r) = run_task(
+        GOAL,
+        "- Delete old rows from the logs table\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__sql_query",
+                json!({"sql": "DELETE FROM logs WHERE old = 1"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+/// A table named in its own right ("the json table") is kept even though a file in the same
+/// goal has that extension ("config.json"): writing only the file fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followup20_explicit_table_named_like_an_extension_is_kept() {
+    const GOAL: &str = "Delete rows from the json table and write config.json";
+
+    let (dir, r) = run_task(
+        GOAL,
+        "- Delete rows from the json table\n- Write config.json",
+        "",
+        vec![
+            call(
+                "task__sql_query",
+                json!({"sql": "DELETE FROM json WHERE stale = 1"}),
+            ),
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "{}"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    let (dir, r) = run_task(
+        GOAL,
+        "- Write config.json\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "{}"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
