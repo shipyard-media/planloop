@@ -3499,8 +3499,14 @@ async fn coding_workflow_explicit_new_folder_overrides_sticky_follow_up_scope() 
         r#"{"verdict":"approve","summary":"ok","blockers":[]}"#,
     ));
     // Turn 4 asks for a brand-new project without naming a folder
-    model.script.push(MockReply::text(plan("fresh.js")));
-    model.script.push(MockReply::text("Nothing to add."));
+    model.script.push(MockReply::text(
+        "## Goal\nCountdown timer.\n\n## Deliverables\n- `timer.js`\n\n## Required tests\n- none\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write timer.js\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "timer.js", "content": "export const timer = 0;\n"}),
+    ));
+    model.script.push(MockReply::text("Done 4."));
     model.script.push(MockReply::text(
         r#"{"verdict":"approve","summary":"ok","blockers":[]}"#,
     ));
@@ -3559,6 +3565,14 @@ workflows:
     .await;
     let r3 = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
     assert_eq!(r3["state"], "success", "{r3}");
+    let posted = post_code(
+        daemon.socket.clone(),
+        conv.clone(),
+        "Start a new project for a countdown timer",
+    )
+    .await;
+    let r4 = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(r4["state"], "success", "{r4}");
 
     let trace = validate_and_read_trace(&root, &conv);
     let scopes: Vec<Option<&str>> = trace
@@ -3568,8 +3582,17 @@ workflows:
         .collect();
     assert_eq!(
         scopes,
-        vec![Some("split"), Some("split"), Some("other-app")],
+        vec![Some("split"), Some("split"), Some("other-app"), scopes[3]],
         "follow-up keeps split, explicit other-app switches"
+    );
+    let fresh_scope = scopes[3].expect("new project gets its own task folder");
+    assert!(
+        fresh_scope != "other-app" && fresh_scope != "split",
+        "new-project request must not reuse the old scope: {scopes:?}"
+    );
+    assert_eq!(
+        fresh_scope, "start-a-new-project-for-a-countdown-timer",
+        "new project gets a folder named after the new request, not the conversation's first plan"
     );
     assert!(
         ws.join("other-app").join("todo.js").exists() || ws.join("other-app").join(".git").exists()

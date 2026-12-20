@@ -1049,22 +1049,119 @@ fn cap_context_text(s: &str, max_chars: usize) -> String {
     out
 }
 
-const NEW_PROJECT_PHRASES: &[&str] = &[
-    "new project",
-    "new app",
-    "new folder",
-    "new directory",
-    "separate project",
-    "different project",
-    "another project",
-    "start over",
-    "from scratch",
+const NEW_PROJECT_NOUNS: &[&str] = &["project", "app", "application", "folder", "directory"];
+const CREATION_VERBS: &[&str] = &[
+    "start", "starts", "create", "creates", "build", "builds", "make", "begin", "begins", "open",
+    "launch", "scaffold",
+];
+/// Words that may sit between a creation verb and "new <noun>".
+const NEW_PROJECT_FILLERS: &[&str] = &["a", "an", "the", "me", "us", "up", "another", "brand"];
+/// Nouns that turn "new app"/"new project" into a modifier ("new app icon").
+const MODIFIER_FOLLOWERS_SKIP: &[&str] = &[
+    "for", "from", "in", "inside", "into", "under", "with", "called", "named", "to", "and", "that",
+    "which", "please", "instead", "on", "at", "about", "of",
+];
+const NEGATIONS: &[&str] = &[
+    "don't",
+    "dont",
+    "do not",
+    "not",
+    "never",
+    "instead of",
+    "without",
+    "no need to",
 ];
 
-/// True when the message explicitly asks to start a new, separate project.
+fn words_lower(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-' && c != '_')
+                .to_string()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// True when a negation appears within the three words before `at`.
+fn negated_before(words: &[String], at: usize) -> bool {
+    let start = at.saturating_sub(3);
+    let window = words[start..at].join(" ");
+    NEGATIONS.iter().any(|n| {
+        window == *n
+            || window.starts_with(&format!("{n} "))
+            || window.ends_with(&format!(" {n}"))
+            || window.contains(&format!(" {n} "))
+    })
+}
+
+/// True when the message explicitly asks to start a new, separate project. Requires a
+/// creation/start verb (or a message that opens with the phrase), ignores "new app" used as
+/// a modifier ("the new app icon"), and ignores negated phrases ("don't start from scratch").
 fn asks_for_new_project(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    NEW_PROJECT_PHRASES.iter().any(|p| lower.contains(p))
+    let words = words_lower(text);
+    let n = words.len();
+    let verb_before = |at: usize| -> bool {
+        let start = at.saturating_sub(4);
+        words[start..at]
+            .iter()
+            .any(|w| CREATION_VERBS.contains(&w.as_str()))
+            || (at > 0
+                && at <= 2
+                && words[..at]
+                    .iter()
+                    .all(|w| NEW_PROJECT_FILLERS.contains(&w.as_str()) || w == "please"))
+    };
+    for i in 0..n {
+        let w = words[i].as_str();
+        // "new project", "new app", ...
+        if w == "new" && i + 1 < n && NEW_PROJECT_NOUNS.contains(&words[i + 1].as_str()) {
+            let follower = words.get(i + 2).map(String::as_str);
+            let modifier =
+                follower.is_some_and(|f| !MODIFIER_FOLLOWERS_SKIP.contains(&f) && !f.is_empty());
+            if modifier || negated_before(&words, i) {
+                continue;
+            }
+            // A creation verb must precede it (allowing fillers like "a", "me").
+            let mut j = i;
+            while j > 0 && NEW_PROJECT_FILLERS.contains(&words[j - 1].as_str()) {
+                j -= 1;
+            }
+            if verb_before(j) || j == 0 {
+                return true;
+            }
+            continue;
+        }
+        // "separate/different/another project"
+        if matches!(w, "separate" | "different" | "another")
+            && i + 1 < n
+            && words[i + 1] == "project"
+            && !negated_before(&words, i)
+        {
+            return true;
+        }
+        // "start over"
+        if w == "start"
+            && words.get(i + 1).is_some_and(|x| x == "over")
+            && !negated_before(&words, i)
+        {
+            return true;
+        }
+        // "from scratch" after a start/build/create verb
+        if w == "from"
+            && words.get(i + 1).is_some_and(|x| x == "scratch")
+            && !negated_before(&words, i)
+        {
+            let start = i.saturating_sub(6);
+            if words[start..i]
+                .iter()
+                .any(|x| CREATION_VERBS.contains(&x.as_str()))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_folder_stopword(word: &str) -> bool {
@@ -1099,19 +1196,97 @@ fn is_folder_stopword(word: &str) -> bool {
             | "sequence"
             | "english"
             | "code"
+            | "called"
+            | "named"
+            | "new"
+            // Connectors that follow a folder keyword without naming one:
+            // "start a new project for a countdown timer".
+            | "for"
+            | "with"
+            | "to"
+            | "of"
+            | "on"
+            | "at"
+            | "by"
+            | "as"
+            | "about"
+            | "and"
+            | "or"
+            | "which"
+            | "where"
+            | "when"
+            | "in"
+            | "inside"
+            | "into"
+            | "under"
+            | "from"
+            | "within"
     )
 }
 
-/// Folder names the message names explicitly: an existing top-level project folder, a
-/// backticked/quoted name, a name after "folder"/"directory"/"project", or a hyphenated or
-/// underscored name after "in"/"inside"/"into"/"under". Ordinary words ("inside your
-/// container") never count.
+fn is_folder_keyword(w: &str) -> bool {
+    matches!(
+        w,
+        "folder" | "directory" | "dir" | "repo" | "project" | "subfolder" | "subdirectory"
+    )
+}
+
+fn is_location_preposition(w: &str) -> bool {
+    matches!(w, "in" | "inside" | "into" | "under" | "from" | "within")
+}
+
+#[derive(Debug, Clone)]
+struct FolderTok {
+    word: String,
+    quoted: bool,
+    trailing_slash: bool,
+}
+
+fn folder_tokens(text: &str) -> Vec<FolderTok> {
+    text.split_whitespace()
+        .map(|raw| {
+            let quoted = raw.contains('`') || raw.starts_with('"') || raw.starts_with('\'');
+            let core = raw.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '`' | '"' | '\'' | ',' | ';' | ':' | '!' | '?' | '(' | ')'
+                )
+            });
+            let trailing_slash = core.ends_with('/') && core.len() > 1;
+            let mut word = core.trim_end_matches('/').to_string();
+            // Sentence-ending period, but keep dots inside names like "en-US" is fine anyway.
+            while word.ends_with('.') {
+                word.pop();
+            }
+            FolderTok {
+                word: word.to_lowercase(),
+                quoted,
+                trailing_slash,
+            }
+        })
+        .filter(|t| !t.word.is_empty())
+        .collect()
+}
+
+/// Folder names the message names explicitly as a location:
+/// - `in|inside|into|under|from <name>` when `<name>` is an existing workspace folder, ends
+///   with `/`, is a path with `/`, or is backticked/quoted;
+/// - `<name> folder|directory|dir`;
+/// - `folder|directory|dir|subfolder [called|named] <name>`;
+/// - a backticked path ending in `/`.
+///
+/// Arbitrary hyphenated words ("in real-time", "in UTF-8") and bare mentions of existing
+/// folders in prose ("make the app faster") never count.
 fn explicit_folder_names(root: &Path, text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
+    let toks = folder_tokens(text);
+    let is_dir = |name: &str| root.join(name).is_dir();
     let mut push = |name: &str| {
-        let name = name.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '.' | ',' | '/'));
-        if let Some(safe) = safe_scope_path(name) {
-            if !safe.contains('/')
+        let name = name.trim_matches('/');
+        // A nested path names its top-level folder as the project.
+        let top = name.split('/').next().unwrap_or(name);
+        if let Some(safe) = safe_scope_path(top) {
+            if !safe.starts_with('.')
                 && !is_folder_stopword(&safe.to_lowercase())
                 && !NON_PROJECT_DIRS.contains(&safe.as_str())
                 && !found.contains(&safe)
@@ -1120,49 +1295,59 @@ fn explicit_folder_names(root: &Path, text: &str) -> Vec<String> {
             }
         }
     };
-    if let Ok(rd) = std::fs::read_dir(root) {
-        let mut existing: Vec<String> = rd
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| !n.starts_with('.') && !NON_PROJECT_DIRS.contains(&n.as_str()))
-            .collect();
-        existing.sort();
-        for name in existing {
-            if mentions_name(text, &name) {
-                push(&name);
-            }
-        }
-    }
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let clean = |w: &str| -> String {
-        w.trim_matches(|c: char| !is_name_char(c) && c != '.' && c != '/')
-            .trim_end_matches('/')
-            .to_string()
-    };
-    for (i, raw) in words.iter().enumerate() {
-        let quoted = raw.starts_with('`') || raw.starts_with('"') || raw.starts_with('\'');
-        let word = clean(raw);
-        if word.is_empty() {
+    let n = toks.len();
+    for i in 0..n {
+        let t = &toks[i];
+        let w = t.word.as_str();
+        let next = toks.get(i + 1);
+
+        // "<name> folder"
+        if next.is_some_and(|x| matches!(x.word.as_str(), "folder" | "directory" | "dir"))
+            && !is_folder_stopword(w)
+            && !is_location_preposition(w)
+        {
+            push(w);
             continue;
         }
-        let prev = i
-            .checked_sub(1)
-            .map(|j| clean(words[j]).to_lowercase())
-            .unwrap_or_default();
-        let prev2 = i
-            .checked_sub(2)
-            .map(|j| clean(words[j]).to_lowercase())
-            .unwrap_or_default();
-        let named_by_keyword =
-            matches!(prev.as_str(), "folder" | "directory" | "dir" | "subfolder")
-                || (prev == "project" && matches!(prev2.as_str(), "in" | "inside" | "into"));
-        let after_in = matches!(prev.as_str(), "in" | "inside" | "into" | "under")
-            || (matches!(prev.as_str(), "folder" | "directory" | "project")
-                && matches!(prev2.as_str(), "in" | "inside" | "into" | "under"));
-        let folder_like = word.contains('-') || word.contains('_') || quoted;
-        if named_by_keyword || (after_in && folder_like) || (quoted && word.contains('/')) {
-            push(&word);
+
+        // "folder [called|named] <name>"
+        if is_folder_keyword(w) {
+            let mut j = i + 1;
+            while j < n && matches!(toks[j].word.as_str(), "called" | "named") {
+                j += 1;
+            }
+            if let Some(name) = toks.get(j) {
+                if !is_folder_stopword(&name.word) || name.quoted {
+                    push(&name.word);
+                }
+            }
+            continue;
+        }
+
+        // "<prep> [a|an|the] <name>"
+        if is_location_preposition(w) {
+            let mut j = i + 1;
+            while j < n && matches!(toks[j].word.as_str(), "a" | "an" | "the") {
+                j += 1;
+            }
+            let Some(name) = toks.get(j) else { continue };
+            if is_folder_keyword(&name.word) {
+                continue; // handled by the keyword branch
+            }
+            let marked = name.quoted || name.trailing_slash || name.word.contains('/');
+            let path_like = name
+                .word
+                .chars()
+                .all(|c| is_name_char(c) || c == '.' || c == '/');
+            if path_like && (marked || is_dir(&name.word)) {
+                push(&name.word);
+            }
+            continue;
+        }
+
+        // Backticked path ending in "/" or containing "/".
+        if t.quoted && (t.trailing_slash || w.contains('/')) {
+            push(w);
         }
     }
     found
@@ -1430,7 +1615,22 @@ fn select_run_scope(ctx: &WorkflowCtx) -> Option<String> {
     if cc.is_follow_up {
         return cc.prior_scope.clone();
     }
-    fresh()
+    let scope = fresh();
+    // A new-project request names no folder, so the plan-derived task folder would be the
+    // conversation's first plan (the old project). Name it after the new request instead.
+    if let Some(s) = scope.as_deref() {
+        if s == task_folder_name(&ctx.plan_rel) {
+            let mut folder = task_folder_name(&ctx.user_content.replace('/', "-"));
+            if ctx.project_dir.join(&folder).is_file() {
+                folder = format!("{folder}-project");
+            }
+            if cc.prior_scope.as_deref() == Some(folder.as_str()) {
+                folder = format!("{folder}-new");
+            }
+            return Some(folder);
+        }
+    }
+    scope
 }
 
 /// Resolve and prepare the git scope for this run. Returns the subfolder git runs in.
@@ -4800,10 +5000,8 @@ mod project_git_scope_tests {
             explicit_folder_names(t.path(), "create it in `brand-new`"),
             vec!["brand-new".to_string()]
         );
-        assert_eq!(
-            explicit_folder_names(t.path(), "update split to add sliders"),
-            vec!["split".to_string()]
-        );
+        // A bare mention of an existing folder is not a location.
+        assert!(explicit_folder_names(t.path(), "update split to add sliders").is_empty());
         assert!(explicit_folder_names(
             t.path(),
             "Lame. Write the file inside your container or at least ask me for permission"
@@ -4868,5 +5066,88 @@ mod project_git_scope_tests {
         );
         assert!(!ctx.is_follow_up);
         assert!(ctx.had_prior_coding_run);
+    }
+
+    #[test]
+    fn folder_detection_ignores_hyphenated_prose_and_bare_existing_folder_mentions() {
+        let t = tempfile::tempdir().unwrap();
+        for d in ["split", "other-app", "app", "test", "docs", "src"] {
+            std::fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        for phrase in [
+            "make the sliders update in real-time",
+            "write it in UTF-8",
+            "render amounts in en-US format",
+            "save results in JSON-lines",
+            "make the app faster",
+            "fix the test",
+            "update the docs",
+            "add tests for the src files",
+            "update split to add sliders",
+            "Start a new project for a countdown timer",
+            "start a new project with tests",
+        ] {
+            assert!(
+                explicit_folder_names(t.path(), phrase).is_empty(),
+                "{phrase:?} should not name a folder"
+            );
+        }
+        assert_eq!(
+            explicit_folder_names(t.path(), "Build a todo list in other-app"),
+            vec!["other-app".to_string()]
+        );
+        assert_eq!(
+            explicit_folder_names(t.path(), "put it in new-thing/"),
+            vec!["new-thing".to_string()]
+        );
+        assert_eq!(
+            explicit_folder_names(t.path(), "put it in apps/other-app"),
+            vec!["apps".to_string()]
+        );
+        assert_eq!(
+            explicit_folder_names(t.path(), "work in the docs folder"),
+            vec!["docs".to_string()]
+        );
+    }
+
+    #[test]
+    fn folder_detection_skips_called_and_named_after_folder_keywords() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("app")).unwrap();
+        assert_eq!(
+            explicit_folder_names(
+                t.path(),
+                "now build a todo app in a new folder called todo-app"
+            ),
+            vec!["todo-app".to_string()]
+        );
+        assert_eq!(
+            explicit_folder_names(t.path(), "put it in folder named todo-app"),
+            vec!["todo-app".to_string()]
+        );
+    }
+
+    #[test]
+    fn new_project_detection_requires_intent_and_respects_negation() {
+        for keep in [
+            "use the new app icon",
+            "don't start from scratch, keep going",
+            "do not start a new project",
+            "update the new app logo",
+            "Also add percentage sliders",
+        ] {
+            assert!(
+                !asks_for_new_project(keep),
+                "{keep:?} should stay a follow-up"
+            );
+        }
+        for reset in [
+            "start a new project",
+            "build a new app from scratch",
+            "start from scratch",
+            "Start a new project for a todo list",
+        ] {
+            assert!(asks_for_new_project(reset), "{reset:?} should start fresh");
+        }
     }
 }
