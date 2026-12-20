@@ -980,7 +980,7 @@ fn select_reviewer_with_availability(
     // Subscription coding agents (agent/*) run with write access to the repo, so they are
     // never eligible as reviewers or re-reviewers.
     let is_review_eligible =
-        |c: &str| config::parse_subscription_alias(c).is_none() && avail.is_available(cfg, c);
+        |c: &str| config::parse_subscription_model_alias(c).is_none() && avail.is_available(cfg, c);
     let reviewer_pool: Vec<String> = if !wf.roles.reviewer.is_empty() {
         let pool: Vec<String> = wf
             .roles

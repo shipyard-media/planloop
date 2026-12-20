@@ -1309,7 +1309,7 @@ fn is_valid_role_alias(cfg: &Config, bare_egress: &[String], alias: &str) -> Res
     if cfg.models.aliases.contains_key(trimmed) {
         return Ok(());
     }
-    if config::parse_subscription_alias(trimmed).is_some() {
+    if config::parse_subscription_model_alias(trimmed).is_some() {
         return Ok(());
     }
     if let Some((provider, model_id)) = config::parse_discovered_alias(trimmed) {
@@ -1980,6 +1980,7 @@ Do not modify any files in the repository during planning; output only the markd
                     &ctx.run,
                     &agent,
                     &planner_alias,
+                    chain[0].subscription_model.as_deref(),
                     &sub_msgs,
                     Some(&ctx.cfg),
                     &ctx.cancel,
@@ -2107,6 +2108,7 @@ Do not modify any files in the repository during planning; output only the markd
                         &ctx.run,
                         &agent,
                         &coder_alias,
+                        chain[0].subscription_model.as_deref(),
                         &synthetic_history,
                         Some(&ctx.cfg),
                         &ctx.cancel,
@@ -2725,7 +2727,7 @@ Do not modify any files in the repository during planning; output only the markd
     ) -> Result<Option<WorkflowStatus>, ModelError> {
         let stronger_candidate = || -> Option<String> {
             let rev = &ctx.roles.reviewer;
-            if config::parse_subscription_alias(rev).is_none() && rev != &ctx.roles.coder {
+            if config::parse_subscription_model_alias(rev).is_none() && rev != &ctx.roles.coder {
                 return Some(rev.clone());
             }
             let plan = &ctx.roles.planner;

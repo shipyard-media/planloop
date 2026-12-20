@@ -26,6 +26,18 @@ pub struct SubscriptionAgentInfo {
     pub provider_name: String,
     pub auth: String,
     pub description: String,
+    /// Models this CLI can run, when exeat's `/v1/setup` or `/v1/addons` lists them
+    /// (`models: [...]`). Empty when exeat doesn't say; planloop then uses its curated list.
+    pub models: Vec<SubscriptionModelInfo>,
+}
+
+/// One model a subscription CLI can run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionModelInfo {
+    pub id: String,
+    pub name: Option<String>,
+    /// The CLI's own default model, when exeat says so.
+    pub default: bool,
 }
 
 /// exeat's cap for `tail_bytes`.
@@ -577,6 +589,38 @@ impl Client {
     }
 }
 
+/// Models listed on an exeat agent row, if it has a non-empty `models` array. Entries may be
+/// plain ids (`"gpt-6.2-astra"`) or objects (`{"id": ..., "name": ..., "default": true}`;
+/// `model` is accepted in place of `id`).
+fn parse_agent_models(row: Option<&Value>) -> Option<Vec<SubscriptionModelInfo>> {
+    let arr = row?.get("models")?.as_array()?;
+    let mut out: Vec<SubscriptionModelInfo> = Vec::new();
+    for m in arr {
+        let (id, name, default) = if let Some(id) = m.as_str() {
+            (id, None, false)
+        } else {
+            let Some(id) = m["id"].as_str().or_else(|| m["model"].as_str()) else {
+                continue;
+            };
+            (
+                id,
+                m["name"].as_str().filter(|n| !n.trim().is_empty()),
+                m["default"].as_bool() == Some(true),
+            )
+        };
+        let id = id.trim();
+        if !crate::config::valid_subscription_model_id(id) || out.iter().any(|x| x.id == id) {
+            continue;
+        }
+        out.push(SubscriptionModelInfo {
+            id: id.to_string(),
+            name: name.map(str::to_string),
+            default,
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Pure parser for signed-in subscription coding agents from exeat's `/v1/setup` and `/v1/addons`.
 pub fn parse_subscription_agents(
     setup: Option<&Value>,
@@ -623,12 +667,15 @@ pub fn parse_subscription_agents(
             .or_else(|| a_row.and_then(|r| r["description"].as_str()))
             .unwrap_or("")
             .to_string();
+        let models = parse_agent_models(s_row)
+            .unwrap_or_else(|| parse_agent_models(a_row).unwrap_or_default());
         out.push(SubscriptionAgentInfo {
             id: id.to_string(),
             name,
             provider_name: crate::config::subscription_provider_label(id).to_string(),
             auth,
             description,
+            models,
         });
     }
     out
@@ -751,7 +798,32 @@ mod subscription_agent_tests {
         let ids: Vec<&str> = got.iter().map(|a| a.id.as_str()).collect();
         // claude from setup, agy from addons fallback (not listed in setup); codex has auth=none, grok available=false, ollama excluded.
         assert_eq!(ids, vec!["claude", "agy"]);
-        assert_eq!(got[0].provider_name, "Claude Subscription");
-        assert_eq!(got[1].provider_name, "Google Subscription");
+        assert_eq!(got[0].provider_name, "Claude Code");
+        assert_eq!(got[1].provider_name, "Antigravity");
+    }
+
+    #[test]
+    fn parses_per_agent_models_when_exeat_lists_them() {
+        let setup = json!({
+            "agents": [
+                {"name": "claude", "available": true, "auth": "subscription",
+                 "models": ["claude-opus-5-5", {"id": "claude-sonnet-5-5", "name": "Sonnet 5.5"}, "-bad", "claude-opus-5-5"]},
+                {"name": "codex", "available": true, "auth": "subscription"}
+            ]
+        });
+        let addons = json!({
+            "agents": [
+                {"name": "codex", "title": "Codex", "installed": true, "signed_in": true,
+                 "models": [{"model": "gpt-6.2-astra", "default": true}]}
+            ]
+        });
+        let got = parse_subscription_agents(Some(&setup), Some(&addons));
+        assert_eq!(got.len(), 2);
+        let ids: Vec<&str> = got[0].models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["claude-opus-5-5", "claude-sonnet-5-5"]);
+        assert_eq!(got[0].models[1].name.as_deref(), Some("Sonnet 5.5"));
+        assert!(!got[1].models.is_empty());
+        assert_eq!(got[1].models[0].id, "gpt-6.2-astra");
+        assert!(got[1].models[0].default);
     }
 }

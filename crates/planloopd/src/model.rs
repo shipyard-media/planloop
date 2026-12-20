@@ -756,6 +756,68 @@ pub fn is_usable_chat_model(_provider: &str, id: &str) -> bool {
     true
 }
 
+/// Raw non-chat variants some providers list beside the chat model, such as
+/// `claude-sonnet-5.5:batch`, `deepseek-v4.1-flash-1214:tee` or `grok-4.7:batch`.
+pub fn is_non_chat_variant(id: &str) -> bool {
+    id.split(':')
+        .skip(1)
+        .any(|seg| matches!(seg.trim().to_ascii_lowercase().as_str(), "batch" | "tee"))
+}
+
+/// Whether a model id names an older version or a dated snapshot, so apps can tuck it behind
+/// search or an "Older models" group. Dated: an 8-digit `YYYYMMDD` or 4-digit `MMDD` segment.
+/// Older: a version family before the current flagship line of its maker.
+pub fn is_legacy_model(id: &str) -> bool {
+    let m = id.trim().to_ascii_lowercase();
+    let m = m.rsplit('/').next().unwrap_or(&m).to_string();
+    let parts: Vec<&str> = m.split(['-', '_', '@', '.']).collect();
+    if parts.iter().any(|p| {
+        (p.len() == 8 || p.len() == 4)
+            && p.chars().all(|c| c.is_ascii_digit())
+            && !p.starts_with('0')
+    }) {
+        return true;
+    }
+    // Version right after the family name, e.g. `claude-opus-4-8` -> 4.8, `gpt-5.2` -> 5.2.
+    let version_after = |family_idx: usize| -> Option<f64> {
+        let mut nums: Vec<&str> = Vec::new();
+        for p in parts.iter().skip(family_idx + 1) {
+            if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+                nums.push(p);
+            } else {
+                break;
+            }
+        }
+        if nums.is_empty() {
+            return None;
+        }
+        let joined = if nums.len() > 1 && nums[0].len() == 1 {
+            format!("{}.{}", nums[0], nums[1])
+        } else {
+            nums[0].to_string()
+        };
+        joined.parse().ok()
+    };
+    if m.starts_with("claude-") {
+        for (i, p) in parts.iter().enumerate() {
+            if matches!(*p, "opus" | "sonnet" | "haiku" | "fable") {
+                return version_after(i).is_some_and(|v| v < 5.0);
+            }
+        }
+        return false;
+    }
+    if m.starts_with("gpt-") {
+        return version_after(0).is_some_and(|v| v < 5.0);
+    }
+    if m.starts_with("grok-") {
+        return version_after(0).is_some_and(|v| v < 4.5);
+    }
+    if m.starts_with("gemini-") {
+        return version_after(0).is_some_and(|v| v < 3.0);
+    }
+    false
+}
+
 fn is_preferred_curated_model(provider: &str, id: &str) -> bool {
     let m = id.to_ascii_lowercase();
     match provider {
@@ -807,7 +869,10 @@ pub fn curated_provider_models(provider: &str, upstream_ids: Option<&[String]>) 
     if let Some(ids) = upstream_ids {
         for raw in ids {
             let id = raw.trim();
-            if is_usable_chat_model(provider, id) && !usable.iter().any(|x| x == id) {
+            if is_usable_chat_model(provider, id)
+                && !is_non_chat_variant(id)
+                && !usable.iter().any(|x| x == id)
+            {
                 usable.push(id.to_string());
             }
         }
@@ -1123,6 +1188,52 @@ mod hardening_tests {
                 out.tool_calls.is_empty(),
                 "nothing was allocated for {huge}"
             );
+        }
+    }
+
+    #[test]
+    fn non_chat_variants_and_legacy_models_are_recognized() {
+        assert!(is_non_chat_variant("claude-sonnet-5.5:batch"));
+        assert!(is_non_chat_variant("deepseek/deepseek-v4.1-flash-1214:tee"));
+        assert!(is_non_chat_variant("grok-4.7:batch"));
+        assert!(!is_non_chat_variant("qwen3:14b"));
+        assert!(!is_non_chat_variant("gpt-5.2"));
+        // Listing hides them, but an explicit choice of one is still a usable selection.
+        let ids: Vec<String> = vec![
+            "claude-sonnet-5.5".into(),
+            "claude-sonnet-5.5:batch".into(),
+            "claude-opus-5-5:tee".into(),
+        ];
+        assert_eq!(
+            curated_provider_models("anthropic", Some(&ids)),
+            vec!["claude-sonnet-5.5".to_string()]
+        );
+        assert!(is_usable_chat_model("anthropic", "claude-sonnet-5.5:batch"));
+
+        for old in [
+            "claude-opus-4-5-20251101",
+            "claude-sonnet-4.5",
+            "anthropic/claude-haiku-4.5",
+            "gpt-4.1",
+            "grok-4",
+            "grok-3-mini",
+            "gemini-2.5-pro",
+            "google/gemini-2.0-flash",
+        ] {
+            assert!(is_legacy_model(old), "{old}");
+        }
+        for current in [
+            "claude-opus-5-5",
+            "claude-sonnet-5.5",
+            "claude-fable-5-2",
+            "gpt-5.2",
+            "gpt-6.2-astra",
+            "grok-4.7",
+            "grok-4.5",
+            "gemini-4-neon-high",
+            "qwen3-coder",
+        ] {
+            assert!(!is_legacy_model(current), "{current}");
         }
     }
 }
