@@ -1028,21 +1028,11 @@ Always interpret, compute, and report all dates and times in {tz_name}, NEVER UT
 - Reminders and tasks scheduled via planloopd persist outside this turn, fire on time even when the app is closed, and notify the user's Mac and iPhone.",
         );
 
-        if caps.list.offered() || caps.cancel.offered() {
-            if active_items.is_empty() {
-                out.push_str("\n- Active reminders/tasks: none.");
-            } else {
-                out.push_str("\n- Active reminders/tasks:");
-                for item in active_items.iter().take(MAX_INLINE_ACTIVE_ITEMS) {
-                    out.push('\n');
-                    out.push_str("  ");
-                    out.push_str(&short_item_line(item));
-                }
-                if active_items.len() > MAX_INLINE_ACTIVE_ITEMS {
-                    let more = active_items.len() - MAX_INLINE_ACTIVE_ITEMS;
-                    out.push_str(&format!("\n  ... and {more} more."));
-                }
-            }
+        // The active-items list is filled in last, within whatever budget is left.
+        const ACTIVE_SLOT: &str = "\u{0}ACTIVE_ITEMS\u{0}";
+        let show_active = caps.list.offered() || caps.cancel.offered();
+        if show_active {
+            out.push_str(ACTIVE_SLOT);
         }
 
         if caps.add.offered() {
@@ -1075,7 +1065,53 @@ Always interpret, compute, and report all dates and times in {tz_name}, NEVER UT
     }
 
     out.push_str("\n[/Session context]");
+    if show_active_slot(&out) {
+        let slot = "\u{0}ACTIVE_ITEMS\u{0}";
+        let budget = MAX_SUBSCRIPTION_PREAMBLE_BYTES.saturating_sub(out.len() - slot.len());
+        let block = active_items_block(active_items, budget);
+        out = out.replacen(slot, &block, 1);
+    }
     cap_preamble(out)
+}
+
+fn show_active_slot(out: &str) -> bool {
+    out.contains("\u{0}ACTIVE_ITEMS\u{0}")
+}
+
+/// The active reminders/tasks list, at most BUDGET bytes. Items are listed in order; when
+/// they do not all fit, the rest are summarized as "... (+N more active)".
+fn active_items_block(active_items: &[Item], budget: usize) -> String {
+    if active_items.is_empty() {
+        let none = "\n- Active reminders/tasks: none.";
+        return if none.len() <= budget {
+            none.to_string()
+        } else {
+            String::new()
+        };
+    }
+    let head = "\n- Active reminders/tasks:";
+    let shown_cap = active_items.len().min(MAX_INLINE_ACTIVE_ITEMS);
+    let lines: Vec<String> = active_items
+        .iter()
+        .take(shown_cap)
+        .map(|i| format!("\n  {}", short_item_line(i)))
+        .collect();
+    let more_note = |n: usize| format!("\n  ... (+{n} more active)");
+    // Try to show as many as fit, leaving room for the "more" note when some are left out.
+    for shown in (0..=lines.len()).rev() {
+        let hidden = active_items.len() - shown;
+        let mut block = String::from(head);
+        for l in &lines[..shown] {
+            block.push_str(l);
+        }
+        if hidden > 0 {
+            block.push_str(&more_note(hidden));
+        }
+        if block.len() <= budget {
+            return block;
+        }
+    }
+    String::new()
 }
 
 /// One active item as a short line: its words clipped to MAX_ITEM_PREVIEW_CHARS.
@@ -2141,5 +2177,56 @@ mod tests {
         assert!(p.starts_with("[Session context]"), "{p}");
         assert!(p.ends_with("[/Session context]"), "{p}");
         assert!(!p.contains(&"x".repeat(200)), "item text not clipped");
+    }
+
+    #[test]
+    fn preamble_keeps_all_directive_syntaxes_with_many_long_emoji_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let sched = Schedule::open(dir.path().join("schedule.json"));
+        let now = Zoned::now().with_time_zone(la());
+        let mut items = Vec::new();
+        for i in 0..15 {
+            let text = if i % 2 == 0 {
+                format!("pizza \u{1F355} {i} {}", "\u{1F355}".repeat(900))
+            } else {
+                format!("task {i} {}", "y".repeat(3900))
+            };
+            let req = parse_request(
+                &json!({"kind": "task", "text": text, "in_minutes": 600}),
+                &now,
+            )
+            .unwrap();
+            items.push(
+                sched
+                    .add("conv_1", req, "America/Los_Angeles", None)
+                    .unwrap(),
+            );
+        }
+        for ask in [false, true] {
+            let access = if ask {
+                DirectiveAccess::Ask
+            } else {
+                DirectiveAccess::Allow
+            };
+            let caps = SubscriptionScheduleCaps {
+                add: access,
+                list: access,
+                cancel: access,
+            };
+            let p = subscription_preamble("America/Los_Angeles", &now, &items, caps);
+            assert!(p.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES, "{}", p.len());
+            assert!(std::str::from_utf8(p.as_bytes()).is_ok());
+            assert!(!p.contains('\u{0}'), "placeholder leaked: {p}");
+            for syntax in [
+                "[[planloop:schedule.add {\"kind\":\"reminder\",\"text\":\"Take the pizza out of the oven\",\"in_minutes\":2}]]",
+                "[[planloop:schedule.cancel {\"id\":\"sch_...\"}]]",
+                "[[planloop:schedule.list {}]]",
+            ] {
+                assert!(p.contains(syntax), "missing {syntax} (ask={ask}):\n{p}");
+            }
+            assert!(p.contains("Include a short natural confirmation"), "{p}");
+            assert!(p.ends_with("[/Session context]"), "{p}");
+            assert!(p.contains("Active reminders/tasks:"), "{p}");
+        }
     }
 }
