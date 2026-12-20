@@ -663,6 +663,9 @@ const DEFAULT_GITIGNORE_PATTERNS: &[&str] = &[
     ".venv/",
     "venv/",
     ".DS_Store",
+    ".env",
+    ".env.*",
+    "!.env.example",
 ];
 
 const DEFAULT_GITIGNORE_HEADER: &str =
@@ -828,7 +831,7 @@ fn resolve_git_scope(
     plan_rel: &str,
 ) -> Option<String> {
     let shared = is_shared_workspace(root);
-    if let Some(c) = verify_cwd.and_then(safe_scope_path) {
+    if let Some(c) = verify_cwd.and_then(|c| verify_cwd_scope(root, c)) {
         if shared || root.join(&c).join(".git").exists() {
             return Some(c);
         }
@@ -864,11 +867,87 @@ fn resolve_git_scope(
     Some(folder)
 }
 
+/// Turn workflows.coding.verify.cwd into a scope relative to the project folder. The config
+/// schema requires an absolute path; a relative one is accepted too. Returns None when the
+/// path is the project folder itself, lies outside it, or is not a safe relative path.
+fn verify_cwd_scope(root: &Path, cwd: &str) -> Option<String> {
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    let p = Path::new(cwd);
+    if !p.is_absolute() {
+        return safe_scope_path(cwd);
+    }
+    // Resolve symlinks on the longest existing prefix so /var vs /private/var and
+    // not-yet-created folders both compare correctly.
+    let norm = |path: &Path| -> PathBuf {
+        let mut existing = path.to_path_buf();
+        let mut rest: Vec<std::ffi::OsString> = Vec::new();
+        while !existing.exists() {
+            match (
+                existing.file_name().map(|n| n.to_os_string()),
+                existing.parent().map(|p| p.to_path_buf()),
+            ) {
+                (Some(n), Some(par)) => {
+                    rest.push(n);
+                    existing = par;
+                }
+                _ => break,
+            }
+        }
+        let mut out = existing.canonicalize().unwrap_or(existing);
+        for n in rest.into_iter().rev() {
+            out.push(n);
+        }
+        out
+    };
+    let rel = norm(p).strip_prefix(norm(root)).ok()?.to_path_buf();
+    safe_scope_path(rel.to_str()?)
+}
+
+/// Drop a leading scope prefix from a plan path, so paths the planner wrote relative to
+/// the workspace (scope/tests/a.js) match git paths relative to the scope (tests/a.js).
+fn strip_scope_prefix(path: &str, scope: &str) -> String {
+    let t = path.trim();
+    let (body, tick) = if t.len() >= 2 && t.starts_with('\u{60}') && t.ends_with('\u{60}') {
+        (&t[1..t.len() - 1], true)
+    } else {
+        (t, false)
+    };
+    let b = body.trim().trim_start_matches("./");
+    let scope = scope.trim_matches('/');
+    let stripped = b
+        .strip_prefix(scope)
+        .and_then(|r| r.strip_prefix('/'))
+        .map(|r| r.trim_start_matches("./"))
+        .filter(|r| !r.is_empty());
+    match stripped {
+        Some(r) if tick => format!("\u{60}{r}\u{60}"),
+        Some(r) => r.to_string(),
+        None => path.to_string(),
+    }
+}
+
+/// Make plan deliverables and required tests relative to the git scope.
+fn normalize_plan_paths_for_scope(plan: &mut workflow::ParsedPlan, scope: Option<&str>) {
+    let Some(scope) = scope.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    for p in plan
+        .deliverables
+        .iter_mut()
+        .chain(plan.required_tests.iter_mut())
+    {
+        *p = strip_scope_prefix(p, scope);
+    }
+}
+
 fn planner_scope_note(scope: &str) -> String {
     format!(
         "\nThis workspace holds several separate projects. This task's project folder is {q}{scope}/{q}. \
-Plan every file inside {q}{scope}/{q} and write deliverable and test paths relative to {q}{scope}/{q} \
-(for example {q}{scope}/index.html{q}). Do not plan files at the workspace root or in other project folders.",
+Plan every file inside {q}{scope}/{q} and write deliverable and test paths relative to that folder \
+(for example {q}index.html{q}, not {q}{scope}/index.html{q}). Do not plan files at the workspace root or in other project folders.",
         q = "\u{60}"
     )
 }
@@ -894,9 +973,12 @@ fn ensure_ignore_rules_script() -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "if [ ! -e .gitignore ]; then printf '%s\\n' {header} {patterns} > .gitignore; \
+        "if [ -L .gitignore ]; then echo 'refusing symlinked .gitignore' >&2; exit 1; fi; \
+if [ ! -e .gitignore ]; then printf '%s\\n' {header} {patterns} > .gitignore; \
 else gd=$(git rev-parse --git-dir 2>/dev/null); \
-if [ -n \"$gd\" ]; then mkdir -p \"$gd/info\"; for pat in {patterns}; do \
+if [ -n \"$gd\" ]; then \
+if [ -L \"$gd\" ] || [ -L \"$gd/info\" ] || [ -L \"$gd/info/exclude\" ]; then echo 'refusing symlinked git exclude' >&2; exit 1; fi; \
+mkdir -p \"$gd/info\"; for pat in {patterns}; do \
 if ! grep -qxF -- \"$pat\" .gitignore 2>/dev/null && ! grep -qxF -- \"$pat\" \"$gd/info/exclude\" 2>/dev/null; then printf '%s\\n' \"$pat\" >> \"$gd/info/exclude\"; fi; \
 done; fi; fi",
         header = shell_quote(DEFAULT_GITIGNORE_HEADER),
@@ -909,8 +991,23 @@ done; fi; fi",
 fn prepare_scope_script(scope: &str) -> String {
     let ignore = ensure_ignore_rules_script();
     let q = shell_quote(scope);
+    // Refuse a symlinked scope folder or any symlinked parent component of it.
+    let mut checks = Vec::new();
+    let mut prefix = String::new();
+    for comp in scope.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(comp);
+        checks.push(format!(
+            "if [ -L {c} ]; then echo 'refusing symlinked project folder' >&2; exit 1; fi",
+            c = shell_quote(&prefix)
+        ));
+    }
+    let guard = checks.join("; ");
     format!(
-        "mkdir -p {q} && cd {q} && \
+        "{guard}; mkdir -p {q} && cd {q} && \
+if [ -L .git ]; then echo 'refusing symlinked .git' >&2; exit 1; fi; \
 if [ \"$(git rev-parse --show-toplevel 2>/dev/null)\" != \"$(pwd -P)\" ]; then git -c init.defaultBranch=main init -q .; fi && \
 {{ {ignore}; }} && \
 if ! git rev-parse --verify -q HEAD >/dev/null 2>&1; then \
@@ -2405,6 +2502,7 @@ Do not modify any files in the repository during planning; output only the markd
 
         ctx.plan_body = plan_text.clone();
         ctx.parsed_plan = workflow::parse_plan_sections(&plan_text);
+        normalize_plan_paths_for_scope(&mut ctx.parsed_plan, ctx.git_scope.as_deref());
 
         // Write plan body into the conversation's plan file, then add structured steps.
         let body_section = plan_text.trim().to_string();
@@ -3882,5 +3980,102 @@ mod project_git_scope_tests {
         let cmd = in_git_scope(Some("a b"), &build_safe_git_command(&["status"]));
         assert!(cmd.starts_with("cd 'a b' && { git "), "{cmd}");
         assert_eq!(in_git_scope(None, "git 'status'"), "git 'status'");
+    }
+
+    #[test]
+    fn absolute_verify_cwd_inside_project_selects_scope() {
+        let t = shared_workspace();
+        let r = t.path();
+        let abs = r.join("tugboat");
+        assert_eq!(
+            resolve_git_scope(r, Some(abs.to_str().unwrap()), "", "plans/a.md"),
+            Some("tugboat".to_string())
+        );
+        // Not yet created subfolder.
+        let new = r.join("brand-new");
+        assert_eq!(
+            resolve_git_scope(r, Some(new.to_str().unwrap()), "", "plans/a.md"),
+            Some("brand-new".to_string())
+        );
+        // The project folder itself means no subfolder scope.
+        assert_eq!(verify_cwd_scope(r, r.to_str().unwrap()), None);
+        // Outside the project folder is ignored.
+        assert_eq!(verify_cwd_scope(r, "/etc"), None);
+        assert_eq!(verify_cwd_scope(r, &format!("{}/../x", r.display())), None);
+    }
+
+    #[test]
+    fn plan_paths_lose_scope_prefix() {
+        assert_eq!(
+            strip_scope_prefix("bill/tests/a.test.js", "bill"),
+            "tests/a.test.js"
+        );
+        assert_eq!(
+            strip_scope_prefix("./bill/index.html", "bill"),
+            "index.html"
+        );
+        assert_eq!(
+            strip_scope_prefix("tests/a.test.js", "bill"),
+            "tests/a.test.js"
+        );
+        assert_eq!(
+            strip_scope_prefix("billboard/a.js", "bill"),
+            "billboard/a.js"
+        );
+        assert_eq!(strip_scope_prefix("bill/", "bill"), "bill/");
+        let mut plan = workflow::ParsedPlan {
+            deliverables: vec!["bill/index.html".into()],
+            required_tests: vec!["bill/tests/a.test.js".into()],
+            ..Default::default()
+        };
+        normalize_plan_paths_for_scope(&mut plan, Some("bill"));
+        assert_eq!(plan.deliverables, vec!["index.html"]);
+        assert_eq!(plan.required_tests, vec!["tests/a.test.js"]);
+    }
+
+    #[test]
+    fn symlinked_gitignore_and_scope_are_refused() {
+        let t = shared_workspace();
+        let r = t.path();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("outside_target");
+        std::fs::create_dir_all(r.join("bill")).unwrap();
+        std::os::unix::fs::symlink(&target, r.join("bill/.gitignore")).unwrap();
+        let (code, _, err) = sh(r, &prepare_scope_script("bill"));
+        assert_ne!(code, 0, "dangling .gitignore symlink accepted");
+        assert!(err.contains("symlinked .gitignore"), "{err}");
+        assert!(!target.exists(), "wrote through dangling symlink");
+
+        std::os::unix::fs::symlink(outside.path(), r.join("linked")).unwrap();
+        let (code, _, err) = sh(r, &prepare_scope_script("linked"));
+        assert_ne!(code, 0);
+        assert!(err.contains("symlinked project folder"), "{err}");
+        assert!(!outside.path().join(".git").exists());
+
+        // Root repo with a dangling .gitignore symlink.
+        let p = tempfile::tempdir().unwrap();
+        git(p.path(), &["init", "-q"]);
+        let t2 = outside.path().join("root_target");
+        std::os::unix::fs::symlink(&t2, p.path().join(".gitignore")).unwrap();
+        let (code, _, _) = sh(p.path(), &ensure_ignore_rules_script());
+        assert_ne!(code, 0);
+        assert!(!t2.exists());
+    }
+
+    #[test]
+    fn env_files_are_not_committed_into_base() {
+        let t = shared_workspace();
+        let r = t.path();
+        std::fs::create_dir_all(r.join("app")).unwrap();
+        std::fs::write(r.join("app/.env"), "SECRET=1\n").unwrap();
+        std::fs::write(r.join("app/.env.local"), "SECRET=2\n").unwrap();
+        std::fs::write(r.join("app/.env.example"), "SECRET=\n").unwrap();
+        std::fs::write(r.join("app/index.html"), "x").unwrap();
+        let (code, _, err) = sh(r, &prepare_scope_script("app"));
+        assert_eq!(code, 0, "{err}");
+        let tracked = git(&r.join("app"), &["ls-files"]);
+        assert!(!tracked.lines().any(|l| l == ".env"), "{tracked}");
+        assert!(!tracked.lines().any(|l| l == ".env.local"), "{tracked}");
+        assert!(tracked.lines().any(|l| l == ".env.example"), "{tracked}");
     }
 }

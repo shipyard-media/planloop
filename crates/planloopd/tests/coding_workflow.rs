@@ -2886,3 +2886,110 @@ async fn coding_workflow_adds_default_gitignore_to_plain_project_and_caps_untrac
     assert!(!review_req.contains(".kip-tools/t.js"), "{review_req}");
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn coding_workflow_absolute_verify_cwd_scopes_git_to_subfolder() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    init_shared_workspace(&proj);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        "## Deliverables\n- tugboat/index.html\n\n## Steps\n- [ ] Edit tugboat/index.html\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "tugboat/index.html", "content": "<p>cwd tugboat</p>\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Fine.","blockers":[]}"#,
+    ));
+    let yaml = coding_yaml(&model.base_url, &proj, &mcp).replace(
+        "      planner_commands: never\n",
+        &format!(
+            "      planner_commands: never\n      cwd: \"{}\"\n",
+            proj.join("tugboat").display()
+        ),
+    );
+    assert!(yaml.contains("cwd:"), "{yaml}");
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let (conv, run) = post_code_message(&daemon, "Refresh the page").await;
+    assert_eq!(
+        run["state"],
+        "success",
+        "{run} {:?}",
+        system_errors(&root, &conv)
+    );
+    assert!(
+        proj.join("tugboat/.git").is_dir(),
+        "verify.cwd subfolder has no repo"
+    );
+    let reqs = model.script.requests();
+    let review_req = reqs.last().unwrap().to_string();
+    assert!(review_req.contains("cwd tugboat"), "{review_req}");
+    assert!(!review_req.contains("node-v22"), "{review_req}");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn coding_workflow_scoped_required_tests_match_scope_relative_diff() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    init_shared_workspace(&proj);
+    std::fs::create_dir_all(proj.join("bill")).unwrap();
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    // Planner writes paths prefixed with the scope, as the old note asked.
+    model.script.push(MockReply::text(
+        "## Deliverables\n- `bill/index.html`\n\n## Required tests\n- `bill/tests/bill.test.js`\n\n## Steps\n- [ ] Build bill\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "bill/index.html", "content": "<p>scoped bill</p>\n"}),
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "bill/tests/bill.test.js", "content": "// scoped test\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Fine.","blockers":[]}"#,
+    ));
+    write_cfg(&root, &coding_yaml(&model.base_url, &proj, &mcp));
+
+    let daemon = Daemon::start(&root).await;
+    let (conv, run) = post_code_message(&daemon, "Make a bill splitter in bill").await;
+    assert_eq!(
+        run["state"],
+        "success",
+        "{run} {:?}",
+        system_errors(&root, &conv)
+    );
+    let evs = validate_and_read_trace(&root, &conv);
+    let verifies: Vec<&Value> = evs
+        .iter()
+        .filter(|e| e["type"] == "workflow.verify")
+        .collect();
+    assert!(!verifies.is_empty(), "no verify event");
+    for v in &verifies {
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["missing_tests"], json!([]), "{v}");
+    }
+    let reqs = model.script.requests();
+    let review_req = reqs.last().unwrap().to_string();
+    assert!(review_req.contains("scoped test"), "{review_req}");
+    daemon.stop().await;
+}
