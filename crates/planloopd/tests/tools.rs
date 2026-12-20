@@ -3318,10 +3318,11 @@ async fn replay_d06_refusals_with_reads_between_them_still_count() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refusal_that_changes_does_not_trip_the_guard() {
-    // Each refusal here names a different place the writes went, so none repeats.
+async fn refusals_that_name_changing_write_places_still_trip_the_guard() {
+    // Issue #15: each refusal here names a different place the writes went, but the step and
+    // the reason are the same, so the run stops at the fourth refusal instead of carrying on.
     let mut turns = vec![call("task__fs_read", json!({"path": "data/products.csv"}))];
-    for i in 0..5 {
+    for i in 0..6 {
         turns.push(call(
             "task__fs_write",
             json!({"path": format!("c{i}.json"), "content": "[]"}),
@@ -3334,6 +3335,54 @@ async fn a_refusal_that_changes_does_not_trip_the_guard() {
     ));
     let (dir, r) = run_task(D10_GOAL, D10_PLAN, "", turns, 2).await;
     let root = dir.path();
+    assert_eq!(r.state, "error", "{:?}", refusals(root, &r.conv));
+    let n = refusals(root, &r.conv);
+    assert_eq!(n.len(), 4, "stopped at the fourth refusal: {n:?}");
+    // The places really did change from one refusal to the next.
+    assert!(
+        n[0].contains("c0.json") && !n[0].contains("c1.json"),
+        "{}",
+        n[0]
+    );
+    assert!(
+        n[1].contains("c1.json") && !n[1].contains("c2.json"),
+        "{}",
+        n[1]
+    );
+    assert!(n[2].contains("c2.json"), "{}", n[2]);
+    let e = r.error.clone().unwrap_or_default();
+    assert!(e.contains("step 3") && e.contains("4 times"), "{e}");
+    let evs = trace(root, &r.conv);
+    assert_eq!(
+        of_type(&evs, "run.end")[0]["reason"],
+        "step_refused_repeatedly"
+    );
+    assert!(
+        plan_text(root).contains("- [ ] Write out/cart.json"),
+        "{}",
+        plan_text(root)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_to_the_right_path_before_the_fourth_refusal_still_ticks_the_step() {
+    // Three refusals that name different places, then the write the step asks for: the guard
+    // has not fired, and the step is ticked.
+    let mut turns = vec![call("task__fs_read", json!({"path": "data/products.csv"}))];
+    for i in 0..3 {
+        turns.push(call(
+            "task__fs_write",
+            json!({"path": format!("c{i}.json"), "content": "[]"}),
+        ));
+        turns.push(call("plan__done", json!({"checked": "written"})));
+    }
+    turns.push(call(
+        "task__fs_write",
+        json!({"path": "out/cart.json", "content": "[]"}),
+    ));
+    turns.push(call("plan__done", json!({"checked": "written"})));
+    let (dir, r) = run_task(D10_GOAL, D10_PLAN, "", turns, 2).await;
+    let root = dir.path();
     assert_eq!(
         r.state,
         "success",
@@ -3341,6 +3390,8 @@ async fn a_refusal_that_changes_does_not_trip_the_guard() {
         r.error,
         refusals(root, &r.conv)
     );
+    assert_eq!(refusals(root, &r.conv).len(), 3);
+    assert_eq!(ticked_steps(root), 3, "{}", plan_text(root));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4217,6 +4268,23 @@ async fn round9_slash_joined_and_former_exception_steps_stay_open() {
         "Get the next post",
     ] {
         stays_open_after(step, step, &["notes.txt"]).await;
+    }
+}
+
+// ---- Issue #14: a lookup on an action-looking path ----
+
+/// A GET (or Query, Fetch) on a path whose segments include a write verb is a write, as on
+/// main: the verb counts inside the path. A read of that path must not tick the step. The same
+/// lookup on a path with no write verb is a read and is ticked by the GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue14_a_get_on_an_action_looking_path_is_a_write_and_a_read_does_not_tick_it() {
+    for step in [
+        "Query /api/cache/clear",
+        "Fetch /api/jobs/9/archive",
+        "Get /api/orders/7/close",
+    ] {
+        let path = step.split_whitespace().nth(1).unwrap();
+        stays_open_after(step, step, &[path]).await;
     }
 }
 
