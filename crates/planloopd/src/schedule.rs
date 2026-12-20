@@ -938,6 +938,309 @@ pub fn cancel_spec() -> Value {
 /// What the agent is told about reminders, once, beside the tools.
 pub const NOTES: &str = "You can set reminders and schedule tasks for later with schedule__add, list them with schedule__list and cancel them with schedule__cancel. Never tell the user you can't remind them or do things later. Reminders and tasks go off from the user's Mac even when the app is closed. The user sees each one as a card in the conversation with a Cancel button, so you don't need to repeat its details.";
 
+/// Max active items listed inline in a subscription turn's `[Session context]` preamble,
+/// keeping the preamble well within `MAX_TASK_BYTES`.
+const MAX_INLINE_ACTIVE_ITEMS: usize = 15;
+
+/// Format `now` in `tz_name` as an unambiguous local timestamp for prompts, e.g.
+/// `Saturday, Dec 19, 2026, 7:38 PM PST (America/Los_Angeles, UTC-08:00)`.
+pub fn format_local_clock(tz_name: &str, now: &Zoned) -> String {
+    let dt = now.strftime("%A, %b %-d, %Y, %-I:%M %p").to_string();
+    let abbr = now.strftime("%Z").to_string();
+    let offset = now.strftime("%:z").to_string();
+    if !abbr.is_empty() && abbr != offset && abbr != tz_name {
+        format!("{dt} {abbr} ({tz_name}, UTC{offset})")
+    } else {
+        format!("{dt} ({tz_name}, UTC{offset})")
+    }
+}
+
+/// Which persistent-scheduler directives a subscription agent turn is allowed to invoke.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubscriptionScheduleCaps {
+    pub allow_add: bool,
+    pub allow_list: bool,
+    pub allow_cancel: bool,
+}
+
+impl SubscriptionScheduleCaps {
+    pub fn any(&self) -> bool {
+        self.allow_add || self.allow_list || self.allow_cancel
+    }
+
+    pub fn allows(&self, tool: &str) -> bool {
+        match tool {
+            SCHEDULE_ADD => self.allow_add,
+            SCHEDULE_LIST => self.allow_list,
+            SCHEDULE_CANCEL => self.allow_cancel,
+            _ => false,
+        }
+    }
+}
+
+/// Build the `[Session context]` preamble prepended to subscription CLI prompts so the CLI
+/// always uses the user's local timezone and routes reminders/tasks to planloopd's persistent
+/// scheduler rather than ephemeral session-only timers.
+pub fn subscription_preamble(
+    tz_name: &str,
+    now: &Zoned,
+    active_items: &[Item],
+    caps: SubscriptionScheduleCaps,
+) -> String {
+    let clock = format_local_clock(tz_name, now);
+    let mut out = format!(
+        "[Session context]\n\
+Current local time: {clock}\n\
+User timezone: {tz_name}\n\
+Always interpret, compute, and report all dates and times in {tz_name}, NEVER UTC. Ignore any container UTC clock."
+    );
+
+    if caps.any() {
+        out.push_str(
+            "\n\nPersistent scheduler (managed by planloopd on the user's Mac):\n\
+- NEVER use built-in ephemeral or session-only timers/cron tools (such as CronCreate, ScheduleWakeup, sleep, or shell cron/at). They die when this headless turn exits and will never fire.\n\
+- Reminders and tasks scheduled via planloopd persist outside this turn, fire on time even when the app is closed, and notify the user's Mac and iPhone.",
+        );
+
+        if caps.allow_list || caps.allow_cancel {
+            if active_items.is_empty() {
+                out.push_str("\n- Active reminders/tasks: none.");
+            } else {
+                out.push_str("\n- Active reminders/tasks:");
+                for item in active_items.iter().take(MAX_INLINE_ACTIVE_ITEMS) {
+                    out.push('\n');
+                    out.push_str("  ");
+                    out.push_str(&item.line());
+                }
+                if active_items.len() > MAX_INLINE_ACTIVE_ITEMS {
+                    let more = active_items.len() - MAX_INLINE_ACTIVE_ITEMS;
+                    out.push_str(&format!("\n  ... and {more} more."));
+                }
+            }
+        }
+
+        if caps.allow_add {
+            out.push_str(&format!(
+                "\n- To set a reminder or scheduled task, output this directive on its own line:\n\
+  [[planloop:schedule.add {{\"kind\":\"reminder\",\"text\":\"Take the pizza out of the oven\",\"in_minutes\":2}}]]\n\
+  Fields: \"kind\" (\"reminder\"|\"task\"), \"text\", and either \"in_minutes\" (number) or \"at\" (local \"YYYY-MM-DDTHH:MM\" or \"HH:MM\" in {tz_name}). Optional \"repeat\": {{\"every\":\"hour\"|\"day\"|\"weekday\"|\"week\"|\"month\"|\"year\",\"interval\":1,\"days\":[\"mon\",...]}}."
+            ));
+        }
+        if caps.allow_cancel {
+            out.push_str(
+                "\n- To cancel an active reminder/task by id, output on its own line:\n\
+  [[planloop:schedule.cancel {\"id\":\"sch_...\"}]]",
+            );
+        }
+        if caps.allow_list {
+            out.push_str(
+                "\n- To list active reminders/tasks, answer from the list above or output on its own line:\n\
+  [[planloop:schedule.list {}]]",
+            );
+        }
+        out.push_str(
+            "\n- Include a short natural confirmation in the user's local timezone alongside any directive. Do not mention the directive syntax or claim the session must stay open; planloopd runs the directive and strips it from the reply.",
+        );
+    }
+
+    out.push_str("\n[/Session context]");
+    out
+}
+
+/// A parsed `[[planloop:schedule.<op> <json>]]` directive emitted by a subscription CLI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubscriptionDirective {
+    pub tool: String,
+    pub args: Value,
+}
+
+/// Result of extracting subscription scheduler directives from a CLI turn's output.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedDirectives {
+    pub directives: Vec<SubscriptionDirective>,
+    pub errors: Vec<String>,
+    pub visible_reply: String,
+}
+
+const DIRECTIVE_PREFIX: &str = "[[planloop:schedule.";
+
+/// Parse and strip `[[planloop:schedule.(add|list|cancel) {...}]]` directive lines from a
+/// subscription CLI's reply. Leaves all non-directive prose intact.
+pub fn parse_subscription_directives(output: &str) -> ParsedDirectives {
+    let mut directives = Vec::new();
+    let mut errors = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut stripped_any = false;
+
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        let candidate = trimmed
+            .strip_prefix('`')
+            .and_then(|s| s.strip_suffix('`'))
+            .map(str::trim)
+            .unwrap_or(trimmed);
+
+        if let Some(inner) = candidate
+            .strip_prefix("[[planloop:")
+            .and_then(|s| s.strip_suffix("]]"))
+        {
+            let inner = inner.trim();
+            let (op, rest) = match inner.find(char::is_whitespace) {
+                Some(idx) => (&inner[..idx], inner[idx..].trim()),
+                None => (inner, ""),
+            };
+            if matches!(op, SCHEDULE_ADD | SCHEDULE_LIST | SCHEDULE_CANCEL) {
+                stripped_any = true;
+                let json_str = if rest.is_empty() && op == SCHEDULE_LIST {
+                    "{}"
+                } else {
+                    rest
+                };
+                match serde_json::from_str::<Value>(json_str) {
+                    Ok(v) if v.is_object() => {
+                        directives.push(SubscriptionDirective {
+                            tool: op.to_string(),
+                            args: v,
+                        });
+                    }
+                    Ok(_) => {
+                        errors.push(format!("`{op}` directive arguments must be a JSON object."));
+                    }
+                    Err(e) => {
+                        errors.push(format!("Could not parse `{op}` directive JSON: {e}"));
+                    }
+                }
+                continue;
+            }
+        }
+        kept.push(raw_line);
+    }
+
+    let cleaned = if stripped_any {
+        strip_empty_code_fences(&kept)
+    } else {
+        kept
+    };
+
+    let mut visible = String::new();
+    let mut blank_run = 0usize;
+    for line in cleaned {
+        if line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !visible.is_empty() {
+                visible.push('\n');
+            }
+        } else {
+            blank_run = 0;
+            if !visible.is_empty() {
+                visible.push('\n');
+            }
+            visible.push_str(line);
+        }
+    }
+
+    ParsedDirectives {
+        directives,
+        errors,
+        visible_reply: visible.trim().to_string(),
+    }
+}
+
+fn strip_empty_code_fences<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with("```") {
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim().is_empty() {
+                j += 1;
+            }
+            if j < lines.len() && lines[j].trim() == "```" {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(lines[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Streaming filter that suppresses `[[planloop:schedule....]]` directives from live SSE
+/// assistant deltas so raw directive tags never flash in the UI while a CLI streams.
+#[derive(Default)]
+pub struct SubscriptionDirectiveStreamFilter {
+    pending: String,
+    in_directive: bool,
+    eat_trailing_newline: bool,
+}
+
+impl SubscriptionDirectiveStreamFilter {
+    pub fn push(&mut self, chunk: &str) -> String {
+        let mut out = String::new();
+        for ch in chunk.chars() {
+            if self.eat_trailing_newline {
+                self.eat_trailing_newline = false;
+                if ch == '`' || ch == '\r' {
+                    self.eat_trailing_newline = true;
+                    continue;
+                }
+                if ch == '\n' {
+                    continue;
+                }
+            }
+
+            if self.in_directive {
+                self.pending.push(ch);
+                if self.pending.ends_with("]]") {
+                    self.pending.clear();
+                    self.in_directive = false;
+                    self.eat_trailing_newline = true;
+                } else if ch == '\n' {
+                    out.push_str(&self.pending);
+                    self.pending.clear();
+                    self.in_directive = false;
+                }
+                continue;
+            }
+
+            if self.pending.is_empty() {
+                if ch == '[' {
+                    self.pending.push(ch);
+                } else {
+                    out.push(ch);
+                }
+            } else {
+                self.pending.push(ch);
+                if self.pending == DIRECTIVE_PREFIX {
+                    self.in_directive = true;
+                } else if !DIRECTIVE_PREFIX.starts_with(&self.pending) {
+                    if ch == '[' {
+                        let flush_len = self.pending.len() - 1;
+                        out.push_str(&self.pending[..flush_len]);
+                        self.pending.drain(..flush_len);
+                    } else {
+                        out.push_str(&self.pending);
+                        self.pending.clear();
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.in_directive {
+            self.pending.clear();
+            self.in_directive = false;
+            String::new()
+        } else {
+            std::mem::take(&mut self.pending)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1471,5 +1774,103 @@ mod tests {
                 i64::from(interval) * 3600
             );
         }
+    }
+
+    #[test]
+    fn format_local_clock_includes_iana_and_offset() {
+        let z = at("2026-12-19T19:38:00");
+        let s = format_local_clock("America/Los_Angeles", &z);
+        assert!(s.contains("Saturday, Dec 19, 2026, 7:38 PM"), "{s}");
+        assert!(s.contains("America/Los_Angeles"), "{s}");
+        assert!(s.contains("UTC-08:00"), "{s}");
+    }
+
+    #[test]
+    fn subscription_preamble_forbids_ephemeral_timers_and_lists_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let sched = Schedule::open(dir.path().join("schedule.json"));
+        let now = Zoned::now().with_time_zone(la());
+        let req = parse_request(
+            &json!({"kind": "reminder", "text": "Take pizza out", "in_minutes": 2}),
+            &now,
+        )
+        .unwrap();
+        let item = sched
+            .add("conv_1", req, "America/Los_Angeles", None)
+            .unwrap();
+
+        let caps = SubscriptionScheduleCaps {
+            allow_add: true,
+            allow_list: true,
+            allow_cancel: true,
+        };
+        let p = subscription_preamble(
+            "America/Los_Angeles",
+            &now,
+            std::slice::from_ref(&item),
+            caps,
+        );
+        assert!(p.contains("America/Los_Angeles"), "{p}");
+        assert!(p.contains("NEVER UTC"), "{p}");
+        assert!(p.contains("CronCreate"), "{p}");
+        assert!(p.contains("[[planloop:schedule.add"), "{p}");
+        assert!(p.contains("[[planloop:schedule.cancel"), "{p}");
+        assert!(p.contains("Take pizza out"), "{p}");
+        assert!(p.contains(&item.id), "{p}");
+
+        let p_no_sched = subscription_preamble(
+            "America/Los_Angeles",
+            &now,
+            &[item],
+            SubscriptionScheduleCaps::default(),
+        );
+        assert!(p_no_sched.contains("America/Los_Angeles"), "{p_no_sched}");
+        assert!(
+            !p_no_sched.contains("[[planloop:schedule.add"),
+            "{p_no_sched}"
+        );
+    }
+
+    #[test]
+    fn parse_subscription_directives_extracts_and_strips_cleanly() {
+        let raw = "I've set a reminder for 7:40 PM PST.\n```\n[[planloop:schedule.add {\"kind\":\"reminder\",\"text\":\"Take the pizza out of the oven\",\"in_minutes\":2}]]\n```\n`[[planloop:schedule.cancel {\"id\":\"sch_abc\"}]]`\n[[planloop:schedule.list]]\nAnd normal [[other:tag]] stays.";
+        let parsed = parse_subscription_directives(raw);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        assert_eq!(parsed.directives.len(), 3);
+        assert_eq!(parsed.directives[0].tool, SCHEDULE_ADD);
+        assert_eq!(
+            parsed.directives[0].args["text"],
+            "Take the pizza out of the oven"
+        );
+        assert_eq!(parsed.directives[0].args["in_minutes"], 2);
+        assert_eq!(parsed.directives[1].tool, SCHEDULE_CANCEL);
+        assert_eq!(parsed.directives[1].args["id"], "sch_abc");
+        assert_eq!(parsed.directives[2].tool, SCHEDULE_LIST);
+        assert_eq!(
+            parsed.visible_reply,
+            "I've set a reminder for 7:40 PM PST.\nAnd normal [[other:tag]] stays."
+        );
+    }
+
+    #[test]
+    fn parse_subscription_directives_reports_malformed_json() {
+        let raw = "Done!\n[[planloop:schedule.add {not json}]]";
+        let parsed = parse_subscription_directives(raw);
+        assert!(parsed.directives.is_empty());
+        assert_eq!(parsed.errors.len(), 1);
+        assert_eq!(parsed.visible_reply, "Done!");
+    }
+
+    #[test]
+    fn stream_filter_hides_directives_across_chunk_boundaries() {
+        let full = "Set for 7:40 PM.\n[[planloop:schedule.add {\"kind\":\"reminder\",\"text\":\"Pizza\",\"in_minutes\":2}]]\nAlso [1] and [[ok]].";
+        let mut f = SubscriptionDirectiveStreamFilter::default();
+        let mut out = String::new();
+        for ch in full.chars() {
+            let mut buf = [0u8; 4];
+            out.push_str(&f.push(ch.encode_utf8(&mut buf)));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(out, "Set for 7:40 PM.\nAlso [1] and [[ok]].");
     }
 }
