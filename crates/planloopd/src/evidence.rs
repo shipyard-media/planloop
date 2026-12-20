@@ -3298,6 +3298,29 @@ fn target_positions(clause: &str, targets: &[Target]) -> Vec<(usize, Target)> {
         .collect()
 }
 
+/// Is this table target really a piece of a file, path or URL target named in the same text?
+/// "Update config.json with new values": the table extractor reads "config.json" as
+/// "schema.table" and emits the extension "json" as a table.
+fn table_is_part_of_location(table: &Target, all: &[Target]) -> bool {
+    if table.kind != TargetKind::Table {
+        return false;
+    }
+    let name = table.value.to_lowercase();
+    all.iter()
+        .filter(|t| {
+            matches!(
+                t.kind,
+                TargetKind::File | TargetKind::Path | TargetKind::Url
+            )
+        })
+        .any(|t| {
+            t.value
+                .to_lowercase()
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|part| part == name)
+        })
+}
+
 /// Concrete target clauses named in the user's request and whether each clause asks for a write.
 /// Uses the structural target extractor ([branch_targets]) and the existing step-write rule
 /// ([is_write_step]) per clause; untargeted goals return an empty list. A clause that begins
@@ -3313,7 +3336,9 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
         return Vec::new();
     }
     let sql = has_sql_cue(goal, &all_targets);
-    let keep = |t: &Target| t.kind != TargetKind::Table || sql;
+    let keep = |t: &Target| {
+        (t.kind != TargetKind::Table || sql) && !table_is_part_of_location(t, &all_targets)
+    };
     let mut out = Vec::new();
     for clause in goal_clauses(goal) {
         if starts_with_prohibition(clause) && !has_positive_write_verb(clause) {
@@ -8024,5 +8049,74 @@ mod declared_kinds {
             assert_eq!(writes(g), v(&expect), "{g:?}");
         }
         assert!(writes("Write a summary of README.md to the user").is_empty());
+    }
+
+    #[test]
+    fn goal_coverage_review_6431440047_file_extensions_are_not_tables() {
+        let targets = |g: &str| -> Vec<(TargetKind, String)> {
+            let mut v: Vec<(TargetKind, String)> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.targets.iter().map(|t| (t.kind, t.value.clone())))
+                .collect();
+            v.sort_by(|a, b| a.1.cmp(&b.1));
+            v.dedup();
+            v
+        };
+        let writes = |g: &str| -> Vec<String> {
+            let mut w: Vec<String> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.write_targets.iter().map(|t| t.value.clone()))
+                .collect();
+            w.sort();
+            w.dedup();
+            w
+        };
+        let f = |v: &str| (TargetKind::File, v.to_string());
+        let tb = |v: &str| (TargetKind::Table, v.to_string());
+
+        assert_eq!(
+            writes("Update config.json with new values"),
+            vec!["config.json".to_string()]
+        );
+        assert_eq!(
+            targets("Update config.json with new values"),
+            vec![f("config.json")]
+        );
+        assert_eq!(
+            targets("Update config.json and out/b.txt with new values"),
+            vec![f("config.json"), f("out/b.txt")]
+        );
+        assert_eq!(
+            writes("Update config.json and out/b.txt with new values"),
+            vec!["config.json".to_string(), "out/b.txt".to_string()]
+        );
+        assert_eq!(
+            targets("Update config.yaml and out/b.txt with new values"),
+            vec![f("config.yaml"), f("out/b.txt")]
+        );
+        for g in [
+            "Update config.json with new values",
+            "Update config.json and out/b.txt with new values",
+            "Update config.yaml and out/b.txt with new values",
+        ] {
+            assert!(
+                !targets(g)
+                    .iter()
+                    .any(|(k, v)| *k == TargetKind::Table || v == "json" || v == "yaml"),
+                "{g:?}"
+            );
+        }
+
+        // Real SQL table targets still work.
+        for (g, table) in [
+            ("Update the users table with new values", "users"),
+            ("Insert into orders values (1, 2)", "orders"),
+            ("Insert a row into the orders table", "orders"),
+            ("Update public.orders set x = 1", "orders"),
+            ("Update the json table with new values", "json"),
+        ] {
+            assert_eq!(targets(g), vec![tb(table)], "{g:?}");
+            assert_eq!(writes(g), vec![table.to_string()], "{g:?}");
+        }
     }
 }

@@ -8647,3 +8647,99 @@ async fn review71d_policy_file_in_relative_clause_is_not_a_write_target() {
     assert_eq!(r.state, "error");
     assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
 }
+
+// ---------- Bosun review 6431440047 on PR #71 ----------
+
+/// A file extension is not a SQL table target, even when "values" appears in the goal: writing
+/// the named file(s) succeeds, and writing nothing fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71e_file_extension_is_not_a_table_write_target() {
+    let (dir, r) = run_task(
+        "Update config.json with new values",
+        "- Update config.json",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "port = 8080"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    let (dir, r) = run_task(
+        "Update config.json with new values",
+        "- Reply with the result",
+        "",
+        vec![Turn::Text("Done.")],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+
+    for (goal, first) in [
+        (
+            "Update config.json and out/b.txt with new values",
+            "config.json",
+        ),
+        (
+            "Update config.yaml and out/b.txt with new values",
+            "config.yaml",
+        ),
+    ] {
+        let plan: &'static str = if first == "config.json" {
+            "- Update config.json\n- Update out/b.txt"
+        } else {
+            "- Update config.yaml\n- Update out/b.txt"
+        };
+        let (dir, r) = run_task(
+            goal,
+            plan,
+            "",
+            vec![
+                call("task__fs_write", json!({"path": first, "content": "v = 1"})),
+                call(
+                    "task__fs_write",
+                    json!({"path": "out/b.txt", "content": "v = 1"}),
+                ),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{goal:?}");
+
+        // Writing only one of the two files still fails closed.
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![
+                call("task__fs_write", json!({"path": first, "content": "v = 1"})),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+}
