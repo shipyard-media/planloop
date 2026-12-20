@@ -4734,7 +4734,7 @@ const PARITY: &[(
         "Why not delete the old logs?",
         "## Plan",
         Reply,
-        (Failure, 2, 0),
+        (Success, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4764,7 +4764,7 @@ const PARITY: &[(
         "Why don't you just delete the cache already?",
         "## Plan",
         Reply,
-        (Failure, 2, 0),
+        (Success, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4794,7 +4794,7 @@ const PARITY: &[(
         "What if you updated the branch?",
         "## Plan",
         Reply,
-        (Failure, 2, 0),
+        (Success, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4824,7 +4824,7 @@ const PARITY: &[(
         "How about pushing it?",
         "## Plan",
         Reply,
-        (Failure, 2, 0),
+        (Success, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4854,7 +4854,7 @@ const PARITY: &[(
         "What does push do, and push the branch?",
         "## Plan",
         Reply,
-        (Failure, 2, 0),
+        (Success, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4884,7 +4884,7 @@ const PARITY: &[(
         "How do I update the branch and then update it?",
         "## Plan",
         Reply,
-        (Failure, 2, 0),
+        (Success, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4944,7 +4944,7 @@ const PARITY: &[(
         "When the tests pass, push the branch.",
         "## Plan",
         Reply,
-        (Failure, 2, 0),
+        (Success, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4974,7 +4974,7 @@ const PARITY: &[(
         "Where the cache is stale, delete it.",
         "## Plan",
         Reply,
-        (Failure, 2, 0),
+        (Success, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -5094,7 +5094,7 @@ const PARITY: &[(
         "Write a haiku about rain. No tools needed.",
         "## Plan",
         Reply,
-        (Failure, 6, 4),
+        (Success, 6, 4),
         None,
         (Success, 6, 4),
         None,
@@ -5254,7 +5254,7 @@ const PARITY: &[(
         "How do I reset my password?",
         "## Plan",
         Reply,
-        (Failure, 2, 0),
+        (Success, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -7701,8 +7701,7 @@ async fn kip_sets_reminders_and_tasks_and_the_clock_fires_them() {
 // ---------- Issue #20: plans that omit a goal's write target or are content-free ----------
 
 /// Plans of any length (0-step, 1-step, 2-step) that omit a concrete write destination named in
-/// the goal cannot finish as success with no write; they end with reason 'no_write_made' (or
-/// 'unproven_steps' for content-free plans with no targets).
+/// the goal cannot finish as success with no write; they end with reason 'no_write_made'.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn issue20_plans_omitting_goal_write_target_or_content_free_fail_closed() {
     let write_cases: &[(&str, &str, Vec<Turn>)] = &[
@@ -7776,21 +7775,17 @@ async fn issue20_plans_omitting_goal_write_target_or_content_free_fail_closed() 
         );
     }
 
-    // Content-free plan on an untargeted goal still fails closed (unproven_steps).
-    let (dir, r) = run_task(
+    // A content-free plan on a request that names no target is answered by the reply, as on
+    // main (Bosun review 6430710934, blocker 4).
+    for goal in [
         "Why not delete the old logs?",
-        "## Plan",
-        "",
-        vec![Turn::Text("Sure.")],
-        4,
-    )
-    .await;
-    assert_eq!(r.state, "error");
-    let end: Vec<Value> = trace(dir.path(), &r.conv)
-        .into_iter()
-        .filter(|e| e["type"] == "run.end")
-        .collect();
-    assert_eq!(end[0]["reason"], "unproven_steps");
+        "What is 6 times 7?",
+        "How do I reset my password?",
+        "Write a haiku about rain. No tools needed.",
+    ] {
+        let (_dir, r) = run_task(goal, "## Plan", "", vec![Turn::Text("Sure.")], 6).await;
+        assert_eq!(r.state, "success", "{goal:?}: {:?}", r.error);
+    }
 }
 
 /// When a plan omits a write destination named in the goal, the engine nudges the model; if the
@@ -7865,4 +7860,236 @@ async fn issue20_read_only_and_explain_goals_still_succeed_without_writes() {
     )
     .await;
     assert_eq!(r.state, "success", "{:?}", r.error);
+}
+
+// ---------- Bosun review 6430710934 on PR #71 ----------
+
+fn end_reason(root: &Path, conv: &str) -> Value {
+    trace(root, conv)
+        .into_iter()
+        .find(|e| e["type"] == "run.end")
+        .map(|e| e["reason"].clone())
+        .unwrap_or(Value::Null)
+}
+
+fn coverage_nudges(r: &ChatOutcome) -> usize {
+    r.reqs
+        .iter()
+        .filter(|q| {
+            let s = q.to_string();
+            s.contains("has not been written yet") || s.contains("has not been checked yet")
+        })
+        .count()
+}
+
+/// Blocker 1: a negated write verb does not require a write, and never nudges "Make the write".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71_negated_write_verbs_do_not_require_a_write() {
+    let cases: Vec<(&str, &str, Vec<Turn>)> = vec![
+        (
+            "Don't modify config.json, just tell me what is in it",
+            "- Read config.json",
+            vec![
+                call("task__fs_read", json!({"path": "config.json"})),
+                Turn::Text("It sets port 80."),
+            ],
+        ),
+        (
+            "Don't modify config.json, just tell me what is in it",
+            "- Read config.json\n- Reply with the result",
+            vec![
+                call("task__fs_read", json!({"path": "config.json"})),
+                Turn::Text("It sets port 80."),
+            ],
+        ),
+        (
+            "Do not delete out/old.txt",
+            "- Reply",
+            vec![Turn::Text("Okay, I will leave out/old.txt alone.")],
+        ),
+        (
+            "Do not delete out/old.txt",
+            "## Plan",
+            vec![Turn::Text("Okay, I will leave out/old.txt alone.")],
+        ),
+        (
+            "Never overwrite config.json. Tell me what is in it.",
+            "- Read config.json",
+            vec![
+                call("task__fs_read", json!({"path": "config.json"})),
+                Turn::Text("It sets port 80."),
+            ],
+        ),
+    ];
+    for (goal, plan, turns) in cases {
+        let (dir, r) = run_task(goal, plan, "", turns, 8).await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?} / {plan:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{goal:?} / {plan:?}");
+        assert!(!task_calls(dir.path()).contains("fs_write"), "{goal:?}");
+    }
+}
+
+/// Blocker 2: "write a summary of <file>" composes a reply about the file; reading it and
+/// replying succeeds. Writing a summary to a named file still needs that write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71_prose_about_a_file_is_not_a_file_write() {
+    for plan in [
+        "- Read README.md\n- Reply with a summary",
+        "- Read README.md",
+        "- Summarize README.md",
+    ] {
+        let (dir, r) = run_task(
+            "Write a summary of README.md",
+            plan,
+            "",
+            vec![
+                call("task__fs_read", json!({"path": "README.md"})),
+                Turn::Text("Summary: a small demo project."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{plan:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{plan:?}");
+    }
+
+    let (dir, r) = run_task(
+        "Write a summary of README.md to out/s.md",
+        "- Read README.md\n- Reply with a summary",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "README.md"})),
+            Turn::Text("Summary: a small demo project."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+/// Blocker 3: copy, move and rename succeed when the destination is written, without a write
+/// to the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71_copy_and_rename_need_only_the_destination_write() {
+    for (goal, plan, dst) in [
+        (
+            "Copy notes.txt to out/a.txt",
+            "- Copy notes.txt to out/a.txt",
+            "out/a.txt",
+        ),
+        (
+            "Copy notes.txt to out/a.txt",
+            "- Copy notes.txt to out/a.txt\n- Reply with the result",
+            "out/a.txt",
+        ),
+        (
+            "Rename old.txt to new.txt",
+            "- Rename old.txt to new.txt",
+            "new.txt",
+        ),
+        (
+            "Move old.txt to archive/old.txt",
+            "- Move old.txt to archive/old.txt",
+            "archive/old.txt",
+        ),
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            plan,
+            "",
+            vec![
+                call("task__fs_write", json!({"path": dst, "content": "notes"})),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?} / {plan:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+    }
+
+    // Without the destination write, the copy still fails closed.
+    let (dir, r) = run_task(
+        "Copy notes.txt to out/a.txt",
+        "- Copy notes.txt to out/a.txt",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("Copied."),
+        ],
+        8,
+    )
+    .await;
+    // The copy step itself is an unproven write step, so the run ends unproven_steps.
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "unproven_steps");
+
+    // A content-free plan on a copy goal fails closed with no_write_made.
+    let (dir, r) = run_task(
+        "Copy notes.txt to out/a.txt",
+        "## Plan",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("Copied."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+/// Blocker 4: a heading-only plan does not fail a plain question or a no-tools request, while a
+/// content-free plan on a request that names a write destination still fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71_content_free_plan_does_not_fail_plain_or_no_tools_questions() {
+    for (goal, reply) in [
+        ("What is 6 times 7?", "42"),
+        ("How do I reset my password?", "Use the reset link."),
+        (
+            "Write a haiku about rain. No tools needed.",
+            "Rain falls softly.",
+        ),
+        ("How do I update a git branch?", "Run git pull --rebase."),
+    ] {
+        for plan in ["## Plan", "# Plan\n\nSteps:"] {
+            let (dir, r) = run_task(goal, plan, "", vec![Turn::Text(reply)], 6).await;
+            assert_eq!(
+                r.state,
+                "success",
+                "{goal:?} / {plan:?}: {:?} {:?}",
+                r.error,
+                end_reason(dir.path(), &r.conv)
+            );
+        }
+    }
+    let (dir, r) = run_task(
+        "Write out/a.txt with hello",
+        "## Plan",
+        "",
+        vec![Turn::Text("Done.")],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
 }

@@ -4232,7 +4232,10 @@ impl Engine {
                         names.join(", ")
                     ),
                 ))
-            } else if plan_empty {
+            } else if plan_empty && check_goal_coverage && !goal_reqs.is_empty() {
+                // A heading-only plan is only a gap when the request names a concrete target
+                // the run had to act on; a plain question or a no-tools request is answered by
+                // the reply.
                 Some((
                     "unproven_steps",
                     "The planner produced no steps, so the run has no proven plan steps."

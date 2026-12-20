@@ -2639,7 +2639,11 @@ pub fn check_step(
 /// SQL tables or recipients), together with whether that clause asks for a write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalClause {
+    /// The targets this clause names that the run must touch with a landed call.
     pub targets: Vec<Target>,
+    /// The targets a landed write must reach: every target of a write clause, or only the
+    /// destinations of a copy, move or rename. Empty when the clause asks for no write.
+    pub write_targets: Vec<Target>,
     pub needs_write: bool,
 }
 
@@ -2752,9 +2756,269 @@ fn has_sql_cue(text: &str, targets: &[Target]) -> bool {
             .any(|t| t.kind == TargetKind::File && t.value.ends_with(".db"))
 }
 
+/// Words of a clause, lowercased, with curly apostrophes made straight and punctuation trimmed.
+fn clause_words(clause: &str) -> Vec<String> {
+    clause
+        .to_lowercase()
+        .replace('\u{2019}', "'")
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+                .to_string()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Words that negate the verb that follows them.
+const NEGATORS: &[&str] = &[
+    "not", "don't", "dont", "never", "cannot", "can't", "cant", "won't", "wont", "without",
+    "avoid", "avoiding", "no",
+];
+
+/// Is the verb at i negated ("don't modify", "do not delete", "never overwrite", "avoid
+/// editing", "without changing", "not to delete")?
+fn verb_negated(ws: &[String], i: usize) -> bool {
+    let mut k = i;
+    let mut skipped_to = false;
+    // "not to delete": look back over "to" and adverbs.
+    while k > 0 {
+        let p = ws[k - 1].as_str();
+        if p == "to" || (p.len() > 3 && p.ends_with("ly")) {
+            skipped_to = skipped_to || p == "to";
+            k -= 1;
+        } else {
+            break;
+        }
+    }
+    if k == 0 {
+        return false;
+    }
+    let p = ws[k - 1].as_str();
+    if p == "not" {
+        // A bare "not" negates before "to" ("be careful not to delete") or after an auxiliary
+        // ("do not", "should not"); "why not drop the users table?" is a suggestion, not a
+        // prohibition.
+        return skipped_to || (k > 1 && AUXILIARIES.contains(&ws[k - 2].as_str()));
+    }
+    NEGATORS.contains(&p)
+}
+
+/// Auxiliaries that "not" follows to negate a verb.
+const AUXILIARIES: &[&str] = &[
+    "do", "does", "did", "must", "should", "shall", "can", "could", "will", "would", "may",
+    "might", "need", "ought",
+];
+
+/// "Please avoid editing config.json": a write verb as a gerund right after a negator.
+fn negated_gerund(clause: &str) -> bool {
+    let ws = clause_words(clause);
+    ws.iter().enumerate().any(|(i, w)| {
+        w.strip_suffix("ing").is_some_and(|stem| {
+            stem.len() >= 3
+                && WRITE_VERBS
+                    .iter()
+                    .any(|v| *v == stem || v.strip_suffix("e") == Some(stem))
+        }) && verb_negated(&ws, i)
+    })
+}
+
+/// Does the clause ask for a change that is not negated? Uses [is_write_step], then drops the
+/// write when every write verb in the clause is negated ("Don't modify config.json", "Do not
+/// delete out/old.txt"). A clause with a write verb that is not negated still asks for a write.
+fn clause_needs_write(clause: &str) -> bool {
+    if !is_write_step(clause) {
+        return false;
+    }
+    let ws = clause_words(clause);
+    let verbs: Vec<usize> = ws
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| WRITE_VERBS.contains(&w.as_str()))
+        .map(|(i, _)| i)
+        .collect();
+    if verbs.is_empty() {
+        return true;
+    }
+    verbs.iter().any(|&i| !verb_negated(&ws, i))
+}
+
+/// Nouns for text that is composed in the reply rather than written to a file.
+const PROSE_NOUNS: &[&str] = &[
+    "summary",
+    "summaries",
+    "report",
+    "reports",
+    "haiku",
+    "poem",
+    "poems",
+    "explanation",
+    "email",
+    "message",
+    "review",
+    "list",
+    "outline",
+    "guide",
+    "post",
+    "note",
+    "notes",
+    "paragraph",
+    "essay",
+    "description",
+    "overview",
+    "analysis",
+    "answer",
+    "reply",
+    "response",
+    "story",
+    "limerick",
+    "sentence",
+    "comment",
+    "blurb",
+    "abstract",
+    "synopsis",
+    "draft",
+    "translation",
+    "bio",
+    "caption",
+    "headline",
+    "title",
+    "query",
+    "regex",
+    "function",
+    "script",
+];
+
+/// Verbs that compose text.
+const COMPOSE_VERBS: &[&str] = &["write", "compose", "draft", "create", "generate", "produce"];
+
+/// "Write a summary of README.md", "compose an explanation about docs/api.md": the clause asks
+/// for prose about the files it names, not for a write to them, unless it also names where to
+/// put the prose ("write a summary of README.md to out/s.md").
+fn composes_prose(clause: &str) -> bool {
+    let ws = clause_words(clause);
+    for (i, w) in ws.iter().enumerate() {
+        if !COMPOSE_VERBS.contains(&w.as_str()) || verb_negated(&ws, i) {
+            continue;
+        }
+        let mut k = i + 1;
+        if ws
+            .get(k)
+            .is_some_and(|n| matches!(n.as_str(), "a" | "an" | "the" | "me" | "us"))
+        {
+            let pronoun = ws[k] == "me" || ws[k] == "us";
+            k += 1;
+            if pronoun
+                && ws
+                    .get(k)
+                    .is_some_and(|n| matches!(n.as_str(), "a" | "an" | "the"))
+            {
+                k += 1;
+            }
+        }
+        // "write a short summary": skip up to two adjectives.
+        let mut hops = 0;
+        while hops < 2
+            && ws
+                .get(k)
+                .is_some_and(|n| !PROSE_NOUNS.contains(&n.as_str()))
+            && ws
+                .get(k + 1)
+                .is_some_and(|n| PROSE_NOUNS.contains(&n.as_str()))
+        {
+            k += 1;
+            hops += 1;
+        }
+        if ws.get(k).is_some_and(|n| PROSE_NOUNS.contains(&n.as_str()))
+            && ws
+                .get(k + 1)
+                .is_some_and(|n| matches!(n.as_str(), "of" | "about" | "for" | "on" | "from"))
+        {
+            let destination = ws[k + 2..]
+                .iter()
+                .any(|n| matches!(n.as_str(), "to" | "into"));
+            return !destination;
+        }
+    }
+    false
+}
+
+/// Verbs that copy, move or rename one target to another.
+const TRANSFER_VERBS: &[&str] = &["copy", "move", "rename", "duplicate", "cp", "mv"];
+
+/// Where each target of the clause appears in its lowercased text.
+fn target_positions(clause: &str, targets: &[Target]) -> Vec<(usize, Target)> {
+    let lower = clause.to_lowercase();
+    targets
+        .iter()
+        .filter_map(|t| {
+            let v = t.value.to_lowercase();
+            lower.find(&v).map(|p| (p, t.clone()))
+        })
+        .collect()
+}
+
+/// For a copy, move or rename clause, the destination targets: those after the last " to ",
+/// " into " or " as ". None when the clause is not a transfer.
+fn transfer_destinations(clause: &str, targets: &[Target]) -> Option<Vec<Target>> {
+    let ws = clause_words(clause);
+    if !ws
+        .iter()
+        .enumerate()
+        .any(|(i, w)| TRANSFER_VERBS.contains(&w.as_str()) && !verb_negated(&ws, i))
+    {
+        return None;
+    }
+    let lower = clause.to_lowercase();
+    let Some(cut) = [" to ", " into ", " as "]
+        .iter()
+        .filter_map(|sep| lower.rfind(sep).map(|p| p + sep.len()))
+        .max()
+    else {
+        return Some(Vec::new());
+    };
+    Some(
+        target_positions(clause, targets)
+            .into_iter()
+            .filter(|(p, _)| *p >= cut)
+            .map(|(_, t)| t)
+            .collect(),
+    )
+}
+
+/// "Write a summary of README.md to out/s.md": when a compose verb names a prose noun and the
+/// clause then says where to put it, only the targets after the last " to " or " into " are
+/// written; the files the prose is about are sources.
+fn prose_destinations(clause: &str, targets: &[Target]) -> Option<Vec<Target>> {
+    let ws = clause_words(clause);
+    let prose = ws.iter().enumerate().any(|(i, w)| {
+        COMPOSE_VERBS.contains(&w.as_str())
+            && ws[i + 1..]
+                .iter()
+                .take(4)
+                .any(|n| PROSE_NOUNS.contains(&n.as_str()))
+    });
+    if !prose {
+        return None;
+    }
+    let lower = clause.to_lowercase();
+    let cut = [" to ", " into "]
+        .iter()
+        .filter_map(|sep| lower.rfind(sep).map(|p| p + sep.len()))
+        .max()?;
+    let dests: Vec<Target> = target_positions(clause, targets)
+        .into_iter()
+        .filter(|(p, _)| *p >= cut)
+        .map(|(_, t)| t)
+        .collect();
+    (!dests.is_empty()).then_some(dests)
+}
+
 /// Concrete target clauses named in the user's request and whether each clause asks for a write.
 /// Uses the structural target extractor ([branch_targets]) and the existing step-write rule
-/// ([is_write_step]) per clause; untargeted goals return an empty list.
+/// ([is_write_step]) per clause; untargeted goals return an empty list. A negated write verb, or
+/// a verb that composes prose about a file, asks for no write; a copy, move or rename asks for a
+/// write only to its destination.
 pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
     let all_targets = branch_targets(goal);
     if all_targets.is_empty() {
@@ -2765,12 +3029,46 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
     let mut out = Vec::new();
     for clause in goal_clauses(goal) {
         let targets: Vec<Target> = branch_targets(clause).into_iter().filter(keep).collect();
-        if !targets.is_empty() {
+        if targets.is_empty() {
+            continue;
+        }
+        if let Some(dests) = transfer_destinations(clause, &targets) {
+            // Only the destination is written; the source is read or left alone, so it is not
+            // required. With no destination target named, nothing is required.
+            out.push(GoalClause {
+                targets: dests.clone(),
+                write_targets: dests.clone(),
+                needs_write: !dests.is_empty(),
+            });
+            continue;
+        }
+        if (is_write_step(clause) && !clause_needs_write(clause)) || negated_gerund(clause) {
+            // Every write verb is negated ("Do not delete out/old.txt"): the request asks for
+            // nothing to be changed, so the named target is not required.
+            continue;
+        }
+        if composes_prose(clause) {
+            // Prose about a file: the file is read, not written.
             out.push(GoalClause {
                 targets,
-                needs_write: is_write_step(clause),
+                write_targets: Vec::new(),
+                needs_write: false,
             });
+            continue;
         }
+        let needs_write = clause_needs_write(clause);
+        let write_targets = if !needs_write {
+            Vec::new()
+        } else if let Some(dests) = prose_destinations(clause, &targets) {
+            dests
+        } else {
+            targets.clone()
+        };
+        out.push(GoalClause {
+            targets,
+            write_targets,
+            needs_write,
+        });
     }
     out
 }
@@ -2778,13 +3076,13 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
 /// Check which concrete goal targets are not covered by landed tool calls in [ledger] (honoring
 /// step redirects in [retargeted] and explicitly tagged proven steps in [proven_steps]).
 ///
-/// - Every concrete target named in the goal must be touched by at least one landed call (read or
-///   write), unless a proven step with an explicit (read)/(change)/(reply)/(think) tag already
+/// - Every concrete target a clause requires must be touched by at least one landed call (read
+///   or write), unless a proven step with an explicit (read)/(change)/(reply)/(think) tag already
 ///   named that target (the engine follows explicit step tags).
-/// - Every write clause (with at least one non-tag-waived target) must also have at least one
-///   landed non-read call matching one of its targets, so reading a source and writing a
-///   destination in the same sentence ("Write out/passwords.txt ... in docs/policy.md") succeeds,
-///   while only reading the destination fails closed.
+/// - Every write clause must also have a landed non-read call matching one of its write targets,
+///   so reading a source and writing a destination in the same sentence ("Write
+///   out/passwords.txt ... in docs/policy.md") succeeds, while only reading the destination fails
+///   closed.
 pub fn uncovered_goal_targets(
     reqs: &[GoalClause],
     ledger: &Ledger,
@@ -2825,23 +3123,32 @@ pub fn uncovered_goal_targets(
         if active.is_empty() {
             continue;
         }
-        let clause_has_write = clause.needs_write && active.iter().any(|t| has_call(t, true));
+        let writes: Vec<&Target> = clause
+            .write_targets
+            .iter()
+            .filter(|t| active.contains(t))
+            .collect();
+        let clause_has_write = clause.needs_write && writes.iter().any(|t| has_call(t, true));
         for t in &active {
-            let touched = has_call(t, false);
-            if !touched {
-                if clause.needs_write {
-                    push_unique(&mut gap.missing_writes, t);
-                } else {
-                    push_unique(&mut gap.missing_reads, t);
-                }
+            if has_call(t, false) {
+                continue;
+            }
+            if clause.needs_write && writes.contains(t) {
+                push_unique(&mut gap.missing_writes, t);
+            } else if !(clause.needs_write && clause_has_write) {
+                // A source named in the same write clause ("... in docs/policy.md") need not be
+                // touched once the destination has been written.
+                push_unique(&mut gap.missing_reads, t);
             }
         }
         if clause.needs_write && !clause_has_write {
-            for t in &active {
+            for t in &writes {
                 push_unique(&mut gap.missing_writes, t);
             }
         }
     }
+    gap.missing_reads
+        .retain(|t| !gap.missing_writes.contains(t));
     gap
 }
 
@@ -7004,5 +7311,99 @@ mod declared_kinds {
             uncovered_goal_targets(&redir_reqs, &redir_ledger, &[(old_t, vec![new_t])], &[])
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn goal_coverage_review_6430710934_negation_prose_and_transfers() {
+        let vals = |g: &str| -> Vec<(Vec<String>, Vec<String>, bool)> {
+            goal_target_requirements(g)
+                .iter()
+                .map(|c| {
+                    (
+                        c.targets.iter().map(|t| t.value.clone()).collect(),
+                        c.write_targets.iter().map(|t| t.value.clone()).collect(),
+                        c.needs_write,
+                    )
+                })
+                .collect()
+        };
+        let none: Vec<(Vec<String>, Vec<String>, bool)> = Vec::new();
+
+        // 1. Negated write verbs require nothing.
+        for g in [
+            "Don't modify config.json, just tell me what is in it",
+            "Do not delete out/old.txt",
+            "Dont delete out/old.txt",
+            "Never overwrite out/a.txt",
+            "Please avoid editing config.json",
+            "Summarize config.json without changing config.json",
+            "You must not update config.json",
+            "You should not delete out/old.txt",
+            "You can't modify config.json",
+            "Be careful not to delete out/old.txt",
+        ] {
+            assert_eq!(vals(g), none, "{g:?}");
+        }
+        // "Do not forget to write" is not a negated write, and "why not" is a suggestion.
+        assert!(vals("Do not forget to write out/a.txt")[0].2);
+        assert!(vals("Why not drop the users table?")[0].2);
+        // A negated verb does not hide a later real write.
+        let mixed = goal_target_requirements("Don't read notes.txt, write out/a.txt with hello");
+        assert!(mixed
+            .iter()
+            .any(|c| c.needs_write && c.write_targets.iter().any(|t| t.value == "out/a.txt")));
+
+        // 2. "Write" that composes prose about a file asks for a read, not a write.
+        for g in [
+            "Write a summary of README.md",
+            "Write a short summary of README.md",
+            "Write an explanation of docs/api.md",
+            "Compose a review of README.md",
+        ] {
+            let v = vals(g);
+            assert_eq!(v.len(), 1, "{g:?}");
+            assert!(!v[0].2, "{g:?}");
+            assert!(v[0].1.is_empty(), "{g:?}");
+        }
+        // ...unless it names where to put the prose, and plain file writes still need a write.
+        let dest = vals("Write a summary of README.md to out/s.md");
+        assert!(dest[0].2);
+        assert_eq!(dest[0].1, vec!["out/s.md".to_string()]);
+        for g in [
+            "Write the summary to out/summary.md",
+            "Write README.md with hello",
+            "Write out/a.txt with hello",
+        ] {
+            assert!(vals(g).iter().any(|c| c.2), "{g:?}");
+        }
+
+        // 3. Copy, move and rename require only the destination.
+        for (g, dst) in [
+            ("Copy notes.txt to out/a.txt", "out/a.txt"),
+            ("Rename old.txt to new.txt", "new.txt"),
+            ("Move old.txt to archive/old.txt", "archive/old.txt"),
+            ("Copy notes.txt into backup/notes.txt", "backup/notes.txt"),
+        ] {
+            let v = vals(g);
+            assert_eq!(v.len(), 1, "{g:?}");
+            assert_eq!(v[0].0, vec![dst.to_string()], "{g:?}");
+            assert_eq!(v[0].1, vec![dst.to_string()], "{g:?}");
+            assert!(v[0].2, "{g:?}");
+        }
+        // Writing only the destination satisfies a copy.
+        let reqs = goal_target_requirements("Copy notes.txt to out/a.txt");
+        let mut ledger = Ledger::default();
+        assert!(ledger.record(
+            "tc_1",
+            "task.fs_write",
+            r#"{"path":"out/a.txt","content":"n"}"#,
+            Some(false),
+            "ok"
+        ));
+        assert!(uncovered_goal_targets(&reqs, &ledger, &[], &[]).is_empty());
+        // Without the destination write it is still missing.
+        assert!(!uncovered_goal_targets(&reqs, &Ledger::default(), &[], &[])
+            .missing_writes
+            .is_empty());
     }
 }
