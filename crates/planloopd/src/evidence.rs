@@ -2935,23 +2935,10 @@ fn composes_prose(clause: &str, targets: &[Target]) -> bool {
                 .is_some_and(|n| matches!(n.as_str(), "of" | "about" | "for" | "on" | "from"))
         {
             // "to the user" or "to me" names no file, so it is not a destination.
-            return destination_cut(clause, targets).is_none();
+            return destination_start(clause, targets).is_none();
         }
     }
     false
-}
-
-/// Byte offset just past the last " to " or " into " that is followed by one of the clause's
-/// targets ("... to out/a.txt"), or None when "to"/"into" is followed by no target ("to the
-/// user", "to me").
-fn destination_cut(clause: &str, targets: &[Target]) -> Option<usize> {
-    let lower = clause.to_lowercase();
-    let positions = target_positions(clause, targets);
-    [" to ", " into "]
-        .iter()
-        .filter_map(|sep| lower.rfind(sep).map(|p| p + sep.len()))
-        .filter(|cut| positions.iter().any(|(p, _)| p >= cut))
-        .max()
 }
 
 /// Markers that start a negated part inside a clause: "but do not delete notes.txt", "and
@@ -2981,9 +2968,34 @@ fn strip_negated_tail(clause: &str) -> &str {
     if lower.len() != clause.len() {
         return clause;
     }
+    // "and don't forget to write out/b.txt" is not a negated part: skip markers whose
+    // negation is followed by "forget"/"forgetting".
+    let is_forget = |m: &str, at: usize| -> bool {
+        if m == " without " {
+            return false;
+        }
+        let rest = lower[at + m.len()..].trim_start();
+        let rest = rest.strip_prefix("to ").unwrap_or(rest).trim_start();
+        let word = rest
+            .split(|c: char| !c.is_alphabetic())
+            .next()
+            .unwrap_or("");
+        matches!(word, "forget" | "forgetting")
+    };
     let Some(cut) = NEGATED_PART_MARKERS
         .iter()
-        .filter_map(|m| lower.find(m))
+        .flat_map(|m| {
+            let mut found = Vec::new();
+            let mut from = 0;
+            while let Some(i) = lower[from..].find(m) {
+                let at = from + i;
+                if !is_forget(m, at) {
+                    found.push(at);
+                }
+                from = at + 1;
+            }
+            found
+        })
         .min()
     else {
         return clause;
@@ -3032,46 +3044,104 @@ fn has_positive_write_verb(clause: &str) -> bool {
         .any(|(i, w)| WRITE_VERBS.contains(&w.as_str()) && !verb_negated(&ws, i))
 }
 
-/// Byte offset just past the last " in " that is followed by one of the clause's targets.
-fn destination_in_cut(clause: &str, targets: &[Target]) -> Option<usize> {
+/// Destination prepositions: "write notes.txt to out/a.txt", "put it in out/a.txt",
+/// "save it as out/a.txt".
+const DESTINATION_PREPOSITIONS: &[&str] = &["to", "into", "in", "as"];
+
+/// Where the concrete target that a preposition ending at 'cut' introduces begins, skipping
+/// spaces, quotes, backticks and an article. None when no target of the clause starts right
+/// there, so "to the user", "to me" and "in place" introduce no destination.
+fn target_after(lower: &str, cut: usize, positions: &[(usize, Target)]) -> Option<usize> {
+    let skip = |mut i: usize| -> usize {
+        let bytes = lower.as_bytes();
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\x60' | b'"' | b'\'' | b'(') {
+            i += 1;
+        }
+        i
+    };
+    let starts_target = |i: usize| positions.iter().any(|(p, _)| *p == i);
+    let mut i = skip(cut);
+    if starts_target(i) {
+        return Some(i);
+    }
+    for art in ["the ", "a ", "an "] {
+        if lower[i..].starts_with(art) {
+            i = skip(i + art.len());
+            break;
+        }
+    }
+    starts_target(i).then_some(i)
+}
+
+/// Is the target at 'p' named as a source, right after "of"/"from" or in a list that follows
+/// one ("the diff of old.txt and new.txt")?
+fn named_as_source(lower: &str, p: usize, positions: &[(usize, Target)]) -> bool {
+    let before = lower[..p].trim_end();
+    if before.ends_with(" of") || before == "of" || before.ends_with(" from") || before == "from" {
+        return true;
+    }
+    for sep in [" and ", ", and ", ", "] {
+        let sep = sep.trim_end();
+        if let Some(head) = before.strip_suffix(sep).map(str::trim_end) {
+            if head.len() == before.trim_end().len() - sep.len() {
+                let prev = positions
+                    .iter()
+                    .filter(|(q, t)| {
+                        *q < p
+                            && head.len() >= t.value.len()
+                            && head.ends_with(&t.value.to_lowercase())
+                    })
+                    .max_by_key(|(q, _)| *q);
+                if let Some((q, _)) = prev {
+                    return named_as_source(lower, *q, positions);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Byte offset where the destinations of a write clause begin: the concrete target introduced
+/// by the last destination preposition ("to", "into", "in", "as") that is followed by one.
+/// Targets before it are sources. None when no such preposition exists.
+///
+/// "in" is weaker than the others: it introduces a destination only when every target before it
+/// is a source ("put the contents of notes.txt in out/a.txt", "create a backup of config.json
+/// in out/backup.json") or names the location of a key ("update key in config.json"). When a
+/// file is written directly before it ("write out/passwords.txt ... every rule in
+/// docs/policy.md"), "in" only names where something is.
+fn destination_start(clause: &str, targets: &[Target]) -> Option<usize> {
     let lower = clause.to_lowercase();
     let positions = target_positions(clause, targets);
-    let cut = lower.rfind(" in ").map(|p| p + 4)?;
-    positions.iter().any(|(p, _)| *p >= cut).then_some(cut)
-}
-
-/// Targets after the last " in " that is followed by a target.
-fn in_destinations(clause: &str, targets: &[Target]) -> Vec<Target> {
-    let Some(cut) = destination_in_cut(clause, targets) else {
-        return Vec::new();
-    };
-    target_positions(clause, targets)
-        .into_iter()
-        .filter(|(p, _)| *p >= cut)
-        .map(|(_, t)| t)
-        .collect()
-}
-
-/// Targets of the clause that are named as a source right after "of" ("the contents of
-/// notes.txt", "a copy of config.json") and before any destination.
-fn of_sources(clause: &str, targets: &[Target]) -> Vec<Target> {
-    let lower = clause.to_lowercase();
-    let dest = destination_cut(clause, targets).unwrap_or(lower.len());
-    target_positions(clause, targets)
-        .into_iter()
-        .filter(|(p, _)| {
-            if *p >= dest {
-                return false;
+    let bytes = lower.as_bytes();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'\'' || c >= 0x80;
+    let mut best: Option<(usize, usize)> = None; // (preposition start, destination start)
+    for prep in DESTINATION_PREPOSITIONS {
+        let mut from = 0;
+        while let Some(i) = lower[from..].find(prep) {
+            let at = from + i;
+            from = at + 1;
+            let end = at + prep.len();
+            if (at > 0 && is_word(bytes[at - 1])) || end >= bytes.len() || is_word(bytes[end]) {
+                continue;
             }
-            let before = lower[..*p].trim_end();
-            before.ends_with(" of") || before == "of"
-        })
-        .map(|(_, t)| t)
-        .collect()
+            let Some(dest) = target_after(&lower, end, &positions) else {
+                continue;
+            };
+            if *prep == "in"
+                && positions
+                    .iter()
+                    .any(|(p, _)| *p < at && !named_as_source(&lower, *p, &positions))
+            {
+                continue;
+            }
+            if best.is_none_or(|(prev, _)| at > prev) {
+                best = Some((at, dest));
+            }
+        }
+    }
+    best.map(|(_, dest)| dest)
 }
-
-/// Verbs that copy, move or rename one target to another.
-const TRANSFER_VERBS: &[&str] = &["copy", "move", "rename", "duplicate", "cp", "mv"];
 
 /// Where each target of the clause appears in its lowercased text.
 fn target_positions(clause: &str, targets: &[Target]) -> Vec<(usize, Target)> {
@@ -3083,62 +3153,6 @@ fn target_positions(clause: &str, targets: &[Target]) -> Vec<(usize, Target)> {
             lower.find(&v).map(|p| (p, t.clone()))
         })
         .collect()
-}
-
-/// For a copy, move or rename clause, the destination targets: those after the last " to ",
-/// " into " or " as ". None when the clause is not a transfer.
-fn transfer_destinations(clause: &str, targets: &[Target]) -> Option<Vec<Target>> {
-    let ws = clause_words(clause);
-    if !ws
-        .iter()
-        .enumerate()
-        .any(|(i, w)| TRANSFER_VERBS.contains(&w.as_str()) && !verb_negated(&ws, i))
-    {
-        return None;
-    }
-    let lower = clause.to_lowercase();
-    let Some(cut) = [" to ", " into ", " as "]
-        .iter()
-        .filter_map(|sep| lower.rfind(sep).map(|p| p + sep.len()))
-        .max()
-    else {
-        return Some(Vec::new());
-    };
-    Some(
-        target_positions(clause, targets)
-            .into_iter()
-            .filter(|(p, _)| *p >= cut)
-            .map(|(_, t)| t)
-            .collect(),
-    )
-}
-
-/// "Write a summary of README.md to out/s.md": when a compose verb names a prose noun and the
-/// clause then says where to put it, only the targets after the last " to " or " into " are
-/// written; the files the prose is about are sources.
-fn prose_destinations(clause: &str, targets: &[Target]) -> Option<Vec<Target>> {
-    let ws = clause_words(clause);
-    let prose = ws.iter().enumerate().any(|(i, w)| {
-        COMPOSE_VERBS.contains(&w.as_str())
-            && ws[i + 1..]
-                .iter()
-                .take(4)
-                .any(|n| PROSE_NOUNS.contains(&n.as_str()))
-    });
-    if !prose {
-        return None;
-    }
-    let lower = clause.to_lowercase();
-    let cut = [" to ", " into "]
-        .iter()
-        .filter_map(|sep| lower.rfind(sep).map(|p| p + sep.len()))
-        .max()?;
-    let dests: Vec<Target> = target_positions(clause, targets)
-        .into_iter()
-        .filter(|(p, _)| *p >= cut)
-        .map(|(_, t)| t)
-        .collect();
-    (!dests.is_empty()).then_some(dests)
 }
 
 /// Concrete target clauses named in the user's request and whether each clause asks for a write.
@@ -3170,33 +3184,6 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
         if targets.is_empty() {
             continue;
         }
-        let ws = clause_words(clause);
-        let noun_copy = ws.iter().enumerate().any(|(i, w)| {
-            w == "copy" && i > 0 && matches!(ws[i - 1].as_str(), "a" | "the" | "another" | "one")
-        });
-        if !noun_copy {
-            if let Some(dests) = transfer_destinations(clause, &targets) {
-                // Only the destination is written; the source is read or left alone, so it is not
-                // required. With no destination target named, nothing is required.
-                out.push(GoalClause {
-                    targets: dests.clone(),
-                    write_targets: dests.clone(),
-                    needs_write: !dests.is_empty(),
-                });
-                continue;
-            }
-        }
-        if noun_copy && destination_in_cut(clause, &targets).is_some() {
-            // "Generate a copy of config.json in out/config.json": the copy goes to the target
-            // after "in", and the source named after "of" is not written.
-            let dests = in_destinations(clause, &targets);
-            out.push(GoalClause {
-                targets: dests.clone(),
-                write_targets: dests.clone(),
-                needs_write: !dests.is_empty(),
-            });
-            continue;
-        }
         if (is_write_step(clause) && !clause_needs_write(clause)) || negated_gerund(clause) {
             // Every write verb is negated ("Do not delete out/old.txt"): the request asks for
             // nothing to be changed, so the named target is not required.
@@ -3212,40 +3199,23 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
             continue;
         }
         let needs_write = clause_needs_write(clause);
-        let write_targets = if !needs_write {
-            Vec::new()
-        } else if let Some(dests) = prose_destinations(clause, &targets) {
-            dests
-        } else if destination_cut(clause, &targets).is_some() {
-            let sources = of_sources(clause, &targets);
-            let kept: Vec<Target> = targets
-                .iter()
-                .filter(|t| !sources.contains(t))
-                .cloned()
-                .collect();
-            if kept.is_empty() {
-                targets.clone()
-            } else {
-                kept
-            }
+        // A destination preposition followed by a concrete target: only the targets from there
+        // on are written, and the targets before it are sources.
+        let destinations: Option<Vec<Target>> = if needs_write {
+            destination_start(clause, &targets).map(|dest| {
+                target_positions(clause, &targets)
+                    .into_iter()
+                    .filter(|(p, _)| *p >= dest)
+                    .map(|(_, t)| t)
+                    .collect()
+            })
         } else {
-            targets.clone()
+            None
         };
-        let targets = if needs_write {
-            // Sources named after "of" need not be touched once a destination is named.
-            let sources = of_sources(clause, &targets);
-            let kept: Vec<Target> = targets
-                .iter()
-                .filter(|t| !sources.contains(t) || write_targets.contains(t))
-                .cloned()
-                .collect();
-            if kept.is_empty() {
-                targets
-            } else {
-                kept
-            }
-        } else {
-            targets
+        let (targets, write_targets) = match destinations {
+            Some(dests) if !dests.is_empty() => (dests.clone(), dests),
+            _ if needs_write => (targets.clone(), targets),
+            _ => (targets, Vec::new()),
         };
         out.push(GoalClause {
             targets,
@@ -7708,5 +7678,85 @@ mod declared_kinds {
         );
         // Earlier transfer behavior is unchanged.
         assert_eq!(writes("Copy notes.txt to out/a.txt"), v(&["out/a.txt"]));
+    }
+
+    #[test]
+    fn goal_coverage_review_6431127007_destination_prepositions() {
+        let writes = |g: &str| -> Vec<String> {
+            let mut w: Vec<String> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.write_targets.iter().map(|t| t.value.clone()))
+                .collect();
+            w.sort();
+            w.dedup();
+            w
+        };
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // The four cases from the review: only the destination is written.
+        for (g, dst) in [
+            ("Write notes.txt to out/a.txt", "out/a.txt"),
+            (
+                "Create a backup of config.json in out/backup.json",
+                "out/backup.json",
+            ),
+            ("Put the contents of notes.txt in out/a.txt", "out/a.txt"),
+            (
+                "Write the diff of old.txt and new.txt to out/diff.txt",
+                "out/diff.txt",
+            ),
+        ] {
+            assert_eq!(writes(g), v(&[dst]), "{g:?}");
+        }
+
+        // Edge cases that must not regress.
+        for g in ["Update config.json in place", "Update key in config.json"] {
+            assert_eq!(writes(g), v(&["config.json"]), "{g:?}");
+        }
+        assert_eq!(
+            writes("Write out/a.txt and out/b.txt"),
+            v(&["out/a.txt", "out/b.txt"])
+        );
+        assert!(writes("Write a summary of README.md to the user").is_empty());
+        assert!(writes("Write a summary of README.md to me").is_empty());
+        assert_eq!(
+            writes("Write a summary of README.md to out/summary.md"),
+            v(&["out/summary.md"])
+        );
+        for (g, dst) in [
+            ("Copy notes.txt to out/a.txt", "out/a.txt"),
+            ("Rename old.txt to new.txt", "new.txt"),
+            ("Rename old.txt as new.txt", "new.txt"),
+            ("Save notes.txt as out/a.txt", "out/a.txt"),
+            (
+                "Generate a copy of config.json in out/config.json",
+                "out/config.json",
+            ),
+            ("Copy a.txt in src/ to out/a.txt", "out/a.txt"),
+            ("Put the value in config.json into out/a.txt", "out/a.txt"),
+            ("Write the results in out/a.txt", "out/a.txt"),
+        ] {
+            assert_eq!(writes(g), v(&[dst]), "{g:?}");
+        }
+        // A file written directly before "in" stays a write target.
+        assert!(writes(
+            "Write out/passwords.txt with 3 different passwords, one per line, that each follow every rule in docs/policy.md."
+        )
+        .contains(&"out/passwords.txt".to_string()));
+
+        // Non-blocking: "don't forget to write" is not a negated part.
+        assert_eq!(
+            writes("Write out/a.txt and don't forget to write out/b.txt"),
+            v(&["out/a.txt", "out/b.txt"])
+        );
+        assert_eq!(
+            writes("Do not forget to write out/a.txt"),
+            v(&["out/a.txt"])
+        );
+        // Real negated parts are still cut.
+        assert_eq!(
+            writes("Write out/a.txt but do not delete notes.txt"),
+            v(&["out/a.txt"])
+        );
     }
 }

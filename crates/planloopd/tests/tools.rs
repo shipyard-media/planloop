@@ -8359,3 +8359,144 @@ async fn review71b_of_named_sources_are_not_write_targets() {
         assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
     }
 }
+
+// ---------- Bosun review 6431127007 on PR #71 ----------
+
+/// A source named before a destination preposition (to, into, in, as) is not a write target:
+/// writing only the destination succeeds. Without the destination write the run fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71c_sources_before_a_destination_are_not_write_targets() {
+    for (goal, dst) in [
+        ("Write notes.txt to out/a.txt", "out/a.txt"),
+        (
+            "Create a backup of config.json in out/backup.json",
+            "out/backup.json",
+        ),
+        ("Put the contents of notes.txt in out/a.txt", "out/a.txt"),
+        (
+            "Write the diff of old.txt and new.txt to out/diff.txt",
+            "out/diff.txt",
+        ),
+        (
+            "Generate a copy of config.json in out/config.json",
+            "out/config.json",
+        ),
+    ] {
+        for plan in ["- Write the destination file"] {
+            let (dir, r) = run_task(
+                goal,
+                plan,
+                "",
+                vec![
+                    call("task__fs_write", json!({"path": dst, "content": "x"})),
+                    Turn::Text("Done."),
+                ],
+                8,
+            )
+            .await;
+            assert_eq!(
+                r.state,
+                "success",
+                "{goal:?} / {plan:?}: {:?} {:?}",
+                r.error,
+                end_reason(dir.path(), &r.conv)
+            );
+            assert_eq!(coverage_nudges(&r), 0, "{goal:?} / {plan:?}");
+        }
+
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![Turn::Text("Done.")],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+}
+
+/// "don't forget to write" keeps the later write required, and plain writes with "in" that
+/// name no destination still need their file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71c_dont_forget_keeps_both_writes_and_in_place_updates_still_write() {
+    let (dir, r) = run_task(
+        "Write out/a.txt and don't forget to write out/b.txt",
+        "- Write out/a.txt\n- Write out/b.txt",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "out/a.txt", "content": "a"}),
+            ),
+            call(
+                "task__fs_write",
+                json!({"path": "out/b.txt", "content": "b"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+
+    // Negative: writing only out/a.txt leaves out/b.txt unwritten.
+    let (dir, r) = run_task(
+        "Write out/a.txt and don't forget to write out/b.txt",
+        "- Write out/a.txt\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "out/a.txt", "content": "a"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+
+    for goal in ["Update config.json in place", "Update key in config.json"] {
+        let (dir, r) = run_task(
+            goal,
+            "- Update config.json",
+            "",
+            vec![
+                call(
+                    "task__fs_write",
+                    json!({"path": "config.json", "content": "port = 80"}),
+                ),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![Turn::Text("Done.")],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+}
