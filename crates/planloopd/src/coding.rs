@@ -215,10 +215,15 @@ struct DiffSnapshot {
 struct ConversationContext {
     /// First user message in the conversation (the original goal).
     original_goal: String,
-    /// True when at least one earlier user turn existed before this run.
+    /// True when an earlier coding workflow run exists in this conversation and the
+    /// current message continues it (a plain-chat turn, or a request for a new project,
+    /// does not make this run a follow-up).
     is_follow_up: bool,
-    /// Git scope from the most recent prior `workflow.start` event in this conversation.
+    /// Git scope from the most recent prior coding `workflow.start` event in this
+    /// conversation. Recorded even when that run used the project root (None).
     prior_scope: Option<String>,
+    /// True when a prior coding workflow run exists in this conversation.
+    had_prior_coding_run: bool,
     /// Most recent prior plan text recorded in the conversation trace, if any.
     prior_plan_summary: Option<String>,
     /// Chronological prior turns (user messages with `planloop_images`, plus concise
@@ -1025,7 +1030,9 @@ fn wrap_verify_command(cmd: &str, cwd: Option<&str>) -> String {
         r#"[ -d ./node_modules/.bin ] && PATH="$(pwd)/node_modules/.bin:$PATH"; export PATH"#;
     match cwd.map(str::trim).filter(|d| !d.is_empty()) {
         Some(dir) => format!(
-            "{path_setup}; cd {} && {{ {local_bin}; {cmd}; }}",
+            // The newline before the closing brace keeps a trailing `# comment` in
+            // `cmd` from commenting out the brace.
+            "{path_setup}; cd {} && {{ {local_bin}; {cmd}\n}}",
             shell_quote(dir)
         ),
         None => format!("{path_setup}; {local_bin}; {cmd}"),
@@ -1042,6 +1049,136 @@ fn cap_context_text(s: &str, max_chars: usize) -> String {
     out
 }
 
+const NEW_PROJECT_PHRASES: &[&str] = &[
+    "new project",
+    "new app",
+    "new folder",
+    "new directory",
+    "separate project",
+    "different project",
+    "another project",
+    "start over",
+    "from scratch",
+];
+
+/// True when the message explicitly asks to start a new, separate project.
+fn asks_for_new_project(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    NEW_PROJECT_PHRASES.iter().any(|p| lower.contains(p))
+}
+
+fn is_folder_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an"
+            | "the"
+            | "this"
+            | "that"
+            | "your"
+            | "my"
+            | "our"
+            | "its"
+            | "it"
+            | "container"
+            | "sandbox"
+            | "browser"
+            | "chat"
+            | "file"
+            | "files"
+            | "workspace"
+            | "repo"
+            | "repository"
+            | "project"
+            | "folder"
+            | "directory"
+            | "place"
+            | "there"
+            | "here"
+            | "order"
+            | "parallel"
+            | "sequence"
+            | "english"
+            | "code"
+    )
+}
+
+/// Folder names the message names explicitly: an existing top-level project folder, a
+/// backticked/quoted name, a name after "folder"/"directory"/"project", or a hyphenated or
+/// underscored name after "in"/"inside"/"into"/"under". Ordinary words ("inside your
+/// container") never count.
+fn explicit_folder_names(root: &Path, text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut push = |name: &str| {
+        let name = name.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '.' | ',' | '/'));
+        if let Some(safe) = safe_scope_path(name) {
+            if !safe.contains('/')
+                && !is_folder_stopword(&safe.to_lowercase())
+                && !NON_PROJECT_DIRS.contains(&safe.as_str())
+                && !found.contains(&safe)
+            {
+                found.push(safe);
+            }
+        }
+    };
+    if let Ok(rd) = std::fs::read_dir(root) {
+        let mut existing: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with('.') && !NON_PROJECT_DIRS.contains(&n.as_str()))
+            .collect();
+        existing.sort();
+        for name in existing {
+            if mentions_name(text, &name) {
+                push(&name);
+            }
+        }
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let clean = |w: &str| -> String {
+        w.trim_matches(|c: char| !is_name_char(c) && c != '.' && c != '/')
+            .trim_end_matches('/')
+            .to_string()
+    };
+    for (i, raw) in words.iter().enumerate() {
+        let quoted = raw.starts_with('`') || raw.starts_with('"') || raw.starts_with('\'');
+        let word = clean(raw);
+        if word.is_empty() {
+            continue;
+        }
+        let prev = i
+            .checked_sub(1)
+            .map(|j| clean(words[j]).to_lowercase())
+            .unwrap_or_default();
+        let prev2 = i
+            .checked_sub(2)
+            .map(|j| clean(words[j]).to_lowercase())
+            .unwrap_or_default();
+        let named_by_keyword =
+            matches!(prev.as_str(), "folder" | "directory" | "dir" | "subfolder")
+                || (prev == "project" && matches!(prev2.as_str(), "in" | "inside" | "into"));
+        let after_in = matches!(prev.as_str(), "in" | "inside" | "into" | "under")
+            || (matches!(prev.as_str(), "folder" | "directory" | "project")
+                && matches!(prev2.as_str(), "in" | "inside" | "into" | "under"));
+        let folder_like = word.contains('-') || word.contains('_') || quoted;
+        if named_by_keyword || (after_in && folder_like) || (quoted && word.contains('/')) {
+            push(&word);
+        }
+    }
+    found
+}
+
+/// Bound follow-up history so long conversations don't bloat the planner prompt: keep the
+/// first prior turn (the original request) and the most recent turns.
+fn bound_prior_turns(turns: &mut Vec<Value>) {
+    const MAX_TURNS: usize = 12;
+    if turns.len() > MAX_TURNS {
+        let first = turns[0].clone();
+        let tail = turns.split_off(turns.len() - (MAX_TURNS - 1));
+        *turns = std::iter::once(first).chain(tail).collect();
+    }
+}
+
 /// Reconstruct prior conversation context (original goal, prior turns, prior git scope,
 /// prior plan, and all attachments across turns) from the conversation's trace file.
 fn extract_conversation_context(
@@ -1054,24 +1191,34 @@ fn extract_conversation_context(
     let mut ctx = ConversationContext::default();
     let mut seen_att_ids: BTreeSet<String> = BTreeSet::new();
     let mut user_texts: Vec<String> = Vec::new();
-    let mut saw_prior_user = false;
+
+    // Only earlier coding workflow runs make this run a follow-up. Plain-chat turns and
+    // their attachments/answers are not part of the coding project context.
+    let coding_runs: BTreeSet<String> = trace
+        .iter()
+        .filter(|e| e["type"] == "workflow.start")
+        .filter_map(|e| e["run"].as_str().map(str::to_string))
+        .collect();
+    ctx.had_prior_coding_run = coding_runs.iter().any(|r| r != current_run);
 
     for ev in &trace {
         let ev_run = ev["run"].as_str().unwrap_or("");
         let is_current = ev_run == current_run;
+        let prior_coding = !is_current && coding_runs.contains(ev_run);
         match ev["type"].as_str().unwrap_or("") {
             "workflow.start" if !is_current => {
-                if let Some(s) = ev["scope"].as_str().and_then(safe_scope_path) {
-                    ctx.prior_scope = Some(s);
-                }
+                ctx.prior_scope = ev["scope"].as_str().and_then(safe_scope_path);
             }
             "message" => {
                 let role = ev["role"].as_str().unwrap_or("");
                 let content = ev["content"].as_str().unwrap_or("");
                 match role {
                     "user" => {
-                        let atts: Vec<Value> =
-                            ev["attachments"].as_array().cloned().unwrap_or_default();
+                        let atts: Vec<Value> = if prior_coding || is_current {
+                            ev["attachments"].as_array().cloned().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         for a in &atts {
                             let key = a["id"]
                                 .as_str()
@@ -1081,7 +1228,7 @@ fn extract_conversation_context(
                                 ctx.all_attachments.push(a.clone());
                             }
                         }
-                        if !content.trim().is_empty() {
+                        if !content.trim().is_empty() && (prior_coding || is_current) {
                             if ctx.original_goal.is_empty() {
                                 ctx.original_goal = content.trim().to_string();
                             }
@@ -1089,19 +1236,18 @@ fn extract_conversation_context(
                         }
                         if is_current {
                             ctx.current_user_atts = atts;
-                        } else {
-                            saw_prior_user = true;
+                        } else if prior_coding {
                             ctx.prior_turns
                                 .push(attachments::model_message(paths, conv, content, &atts));
                         }
                     }
-                    "assistant" if !is_current && !content.trim().is_empty() => {
+                    "assistant" if prior_coding && !content.trim().is_empty() => {
                         ctx.prior_turns.push(json!({
                             "role": "assistant",
                             "content": cap_context_text(content, 1500),
                         }));
                     }
-                    "system" if !is_current && !content.trim().is_empty() => {
+                    "system" if prior_coding && !content.trim().is_empty() => {
                         if content.starts_with("Plan:\n") {
                             ctx.prior_plan_summary = Some(cap_context_text(content, 2500));
                         } else if content.starts_with("Run cancelled:")
@@ -1121,7 +1267,9 @@ fn extract_conversation_context(
         }
     }
 
-    ctx.is_follow_up = saw_prior_user;
+    // A follow-up continues the earlier coding project unless the new message asks for a
+    // new project outright.
+    ctx.is_follow_up = ctx.had_prior_coding_run && !asks_for_new_project(fallback_user_content);
     if ctx.original_goal.is_empty() {
         ctx.original_goal = fallback_user_content.trim().to_string();
     }
@@ -1129,6 +1277,7 @@ fn extract_conversation_context(
         user_texts.push(fallback_user_content.trim().to_string());
     }
     ctx.all_user_text = user_texts.join("\n\n");
+    bound_prior_turns(&mut ctx.prior_turns);
     ctx
 }
 
@@ -1249,28 +1398,47 @@ fi"
     )
 }
 
+/// Choose the project subfolder for this coding run.
+///
+/// - A configured `workflows.coding.verify.cwd` always wins.
+/// - A folder the current message names explicitly wins over the previous run's folder.
+/// - A genuine follow-up that names no folder reuses the previous coding run's folder.
+/// - Otherwise the folder is resolved from the current message alone (a plain-chat turn or
+///   a new-project request never inherits an earlier folder).
+fn select_run_scope(ctx: &WorkflowCtx) -> Option<String> {
+    let cc = &ctx.conversation_context;
+    let cwd = ctx.cfg.workflows.coding.verify.cwd.as_deref();
+    let fresh = || resolve_git_scope(&ctx.project_dir, cwd, &ctx.user_content, &ctx.plan_rel);
+    if cwd.is_some() || !cc.had_prior_coding_run {
+        return fresh();
+    }
+    if !is_shared_workspace(&ctx.project_dir) {
+        return fresh();
+    }
+    let explicit = explicit_folder_names(&ctx.project_dir, &ctx.user_content);
+    if explicit.len() == 1 {
+        return explicit.into_iter().next();
+    }
+    if explicit.len() > 1 {
+        if let Some(prior) = cc.prior_scope.as_deref() {
+            if cc.is_follow_up && explicit.iter().any(|e| e == prior) {
+                return Some(prior.to_string());
+            }
+        }
+        return fresh();
+    }
+    if cc.is_follow_up {
+        return cc.prior_scope.clone();
+    }
+    fresh()
+}
+
 /// Resolve and prepare the git scope for this run. Returns the subfolder git runs in.
 async fn prepare_git_scope(
     toolbox: &mut Toolbox,
     ctx: &WorkflowCtx,
 ) -> Result<Option<String>, String> {
-    let scope = if ctx.cfg.workflows.coding.verify.cwd.is_none() {
-        ctx.conversation_context.prior_scope.clone().or_else(|| {
-            resolve_git_scope(
-                &ctx.project_dir,
-                None,
-                &ctx.conversation_context.all_user_text,
-                &ctx.plan_rel,
-            )
-        })
-    } else {
-        resolve_git_scope(
-            &ctx.project_dir,
-            ctx.cfg.workflows.coding.verify.cwd.as_deref(),
-            &ctx.conversation_context.all_user_text,
-            &ctx.plan_rel,
-        )
-    };
+    let scope = select_run_scope(ctx);
     if !toolbox.has_session("exeat") {
         return Err("exeat tools session is unavailable; refusing to prepare git on host".into());
     }
@@ -2738,7 +2906,7 @@ Do not modify any files in the repository during planning; output only the markd
                     .as_deref()
                     .map(planner_scope_note)
                     .unwrap_or_default()
-            );
+            ) + follow_up_note;
             let sub_msgs = subscription_stage_messages(&sub_role_prompt, &msgs);
             let (reply, _) = self
                 .run_subscription_agent_turn(
@@ -4556,5 +4724,149 @@ mod project_git_scope_tests {
             .contains("Write the file inside your container"));
         // Prior user turn carries planloop_images for attachments::for_model.
         assert!(ctx.prior_turns[0].get("planloop_images").is_some());
+    }
+
+    #[test]
+    fn wrap_verify_command_survives_trailing_hash_comment() {
+        let t = tempfile::tempdir().unwrap();
+        let split = t.path().join("split");
+        std::fs::create_dir_all(&split).unwrap();
+        std::fs::write(split.join("app.js"), "42\n").unwrap();
+        for cmd in [
+            "grep -q 42 app.js # smoke check",
+            "grep -q 42 app.js;# another comment",
+            "# only a comment",
+        ] {
+            let wrapped = wrap_verify_command(cmd, Some("split"));
+            for sh in ["sh", "dash"] {
+                let Ok(out) = std::process::Command::new(sh)
+                    .arg("-c")
+                    .arg(&wrapped)
+                    .current_dir(t.path())
+                    .output()
+                else {
+                    continue;
+                };
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    !err.contains("unexpected") && !err.contains("Syntax error"),
+                    "{sh} failed to parse {cmd:?}: {err}\n{wrapped}"
+                );
+                if !cmd.starts_with('#') {
+                    assert!(out.status.success(), "{sh} {cmd:?}: {err}");
+                }
+            }
+        }
+        // Without a scope the command is not wrapped in braces and still runs.
+        let wrapped = wrap_verify_command("grep -q 42 split/app.js # note", None);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&wrapped)
+            .current_dir(t.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn write_trace(paths: &Paths, conv: &str, lines: &[Value]) {
+        std::fs::create_dir_all(paths.conv_dir(conv)).unwrap();
+        let body = lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(paths.trace(conv), body).unwrap();
+    }
+
+    #[test]
+    fn explicit_folder_names_detect_named_folders_but_not_prose() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("split")).unwrap();
+        std::fs::create_dir_all(t.path().join("other-app")).unwrap();
+        assert_eq!(
+            explicit_folder_names(t.path(), "build X in other-app"),
+            vec!["other-app".to_string()]
+        );
+        assert_eq!(
+            explicit_folder_names(t.path(), "put it in the folder foo"),
+            vec!["foo".to_string()]
+        );
+        assert_eq!(
+            explicit_folder_names(t.path(), "create it in `brand-new`"),
+            vec!["brand-new".to_string()]
+        );
+        assert_eq!(
+            explicit_folder_names(t.path(), "update split to add sliders"),
+            vec!["split".to_string()]
+        );
+        assert!(explicit_folder_names(
+            t.path(),
+            "Lame. Write the file inside your container or at least ask me for permission"
+        )
+        .is_empty());
+        assert!(explicit_folder_names(t.path(), "open it in a browser").is_empty());
+    }
+
+    #[test]
+    fn plain_chat_turns_do_not_make_a_coding_run_a_follow_up() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::under(t.path());
+        let conv = "conv_01PLAINCHAT67";
+        write_trace(
+            &paths,
+            conv,
+            &[
+                json!({"type": "run.start", "run": "run_1", "plan": "plans/2026-12-19-chat.md"}),
+                json!({"type": "message", "run": "run_1", "role": "user", "content": "What is a good name for a cat?"}),
+                json!({"type": "message", "run": "run_1", "role": "assistant", "content": "Mittens."}),
+                json!({"type": "message", "run": "run_2", "role": "user", "content": "Build a todo app in other-app"}),
+            ],
+        );
+        let ctx =
+            extract_conversation_context(&paths, conv, "run_2", "Build a todo app in other-app");
+        assert!(!ctx.is_follow_up);
+        assert!(!ctx.had_prior_coding_run);
+        assert!(ctx.prior_scope.is_none());
+        assert_eq!(ctx.original_goal, "Build a todo app in other-app");
+        assert!(ctx.prior_turns.is_empty());
+    }
+
+    #[test]
+    fn follow_up_after_coding_run_keeps_context_unless_new_project_requested() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::under(t.path());
+        let conv = "conv_01FOLLOWUP67";
+        write_trace(
+            &paths,
+            conv,
+            &[
+                json!({"type": "workflow.start", "run": "run_1", "scope": "split"}),
+                json!({"type": "message", "run": "run_1", "role": "user", "content": "Build a bill splitter"}),
+                json!({"type": "message", "run": "run_1", "role": "system", "content": "Run cancelled: cancelled by you."}),
+                json!({"type": "message", "run": "run_2", "role": "user", "content": "Write the file inside your container"}),
+            ],
+        );
+        let ctx = extract_conversation_context(
+            &paths,
+            conv,
+            "run_2",
+            "Write the file inside your container",
+        );
+        assert!(ctx.is_follow_up);
+        assert_eq!(ctx.prior_scope.as_deref(), Some("split"));
+
+        let ctx = extract_conversation_context(
+            &paths,
+            conv,
+            "run_2",
+            "Start a new project for a todo list",
+        );
+        assert!(!ctx.is_follow_up);
+        assert!(ctx.had_prior_coding_run);
     }
 }

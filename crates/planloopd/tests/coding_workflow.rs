@@ -3151,8 +3151,8 @@ workflows:
     enabled: always
     cross_family: off
     verify:
-      commands: ["fake_node_e2e"]
-      planner_commands: never
+      commands: ["true"]
+      planner_commands: ask
 "#,
         model.base_url,
         ws.display(),
@@ -3174,7 +3174,8 @@ workflows:
         .unwrap()
     })
     .await;
-    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    let _ = posted;
+    let run = run_coding_wait_approving(&root, daemon.socket.clone(), &conv).await;
     assert_eq!(run["state"], "success", "{run}");
 
     let trace = validate_and_read_trace(&root, &conv);
@@ -3184,9 +3185,29 @@ workflows:
         .expect("workflow.verify event");
     assert_eq!(verify_ev["ok"], true, "{verify_ev}");
     let results = verify_ev["results"].as_array().unwrap();
-    assert_eq!(results.len(), 1, "{verify_ev}");
-    assert_eq!(results[0]["command"], "fake_node_e2e");
-    assert_eq!(results[0]["exit_code"], 0);
+    let cmds: Vec<&str> = results
+        .iter()
+        .filter_map(|r| r["command"].as_str())
+        .collect();
+    // Configured command plus the planner's "cd split && fake_node_e2e" with the redundant
+    // "cd split" stripped; the bare "cd split" and both prose bullets are not run.
+    assert_eq!(cmds, vec!["true", "fake_node_e2e"], "{verify_ev}");
+    for r in results {
+        assert_eq!(r["exit_code"], 0, "{verify_ev}");
+    }
+    let approvals: Vec<&str> = trace
+        .iter()
+        .filter(|e| e["type"] == "approval.requested" && e["tool"] == "workflow.verify")
+        .filter_map(|e| e["label"].as_str())
+        .collect();
+    // Normalization happens before approval, so the person is asked about the stripped command.
+    assert_eq!(approvals, vec!["fake_node_e2e"], "{approvals:?}");
+    assert!(
+        !approvals
+            .iter()
+            .any(|l| l.starts_with("Open ") || l.starts_with("A:")),
+        "{approvals:?}"
+    );
     daemon.stop().await;
 }
 
@@ -3369,5 +3390,189 @@ workflows:
         "turn 2 planner missing image_url from turn 1: {turn2_plan}"
     );
 
+    daemon.stop().await;
+}
+
+/// Waits for the conversation's latest run to finish, approving pending planner verify commands.
+async fn run_coding_wait_approving(root: &Path, sock: PathBuf, conv: &str) -> Value {
+    let trace_path = root.join("sessions").join(conv).join("trace.jsonl");
+    let conv_s = conv.to_string();
+    blocking(move || {
+        let c = Client::new(sock);
+        let mut approved: std::collections::BTreeSet<String> = Default::default();
+        for _ in 0..800 {
+            let mut run_id = String::new();
+            if let Ok(text) = std::fs::read_to_string(&trace_path) {
+                for line in text.lines() {
+                    let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    if ev["type"] == "run.start" {
+                        run_id = ev["run"].as_str().unwrap_or("").to_string();
+                    }
+                    if ev["type"] == "approval.requested" && ev["tool"] == "workflow.verify" {
+                        let id = ev["approval"].as_str().unwrap_or("").to_string();
+                        if approved.insert(id.clone()) {
+                            let _ = c.call("POST", &format!("/v1/approvals/{id}/approve"), None);
+                        }
+                    }
+                }
+            }
+            if !run_id.is_empty() {
+                let v = c.call("GET", &format!("/v1/runs/{run_id}"), None).unwrap();
+                if v["state"] != "running" {
+                    return v;
+                }
+            }
+            let _ = &conv_s;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("run did not finish in time");
+    })
+    .await
+}
+
+async fn post_code(sock: PathBuf, conv: String, content: &str) -> Value {
+    let content = content.to_string();
+    let posted = blocking(move || {
+        Client::new(sock)
+            .call(
+                "POST",
+                &format!("/v1/conversations/{conv}/messages"),
+                Some(&json!({"content": content, "workflow": "code"})),
+            )
+            .unwrap()
+    })
+    .await;
+    posted
+}
+
+#[tokio::test]
+async fn coding_workflow_explicit_new_folder_overrides_sticky_follow_up_scope() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&ws);
+    std::fs::create_dir_all(ws.join(".kip-tools")).unwrap();
+    std::fs::create_dir_all(ws.join("split")).unwrap();
+    std::fs::create_dir_all(ws.join("other-app")).unwrap();
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    let plan = |file: &str| {
+        format!(
+            "## Goal\nWork.\n\n## Deliverables\n- `{file}`\n\n## Required tests\n- `{file}`\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write {file}\n"
+        )
+    };
+    // Turn 1 in split
+    model.script.push(MockReply::text(plan("app.js")));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "split/app.js", "content": "export const v = 1;\n"}),
+    ));
+    model.script.push(MockReply::text("Done 1."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"ok","blockers":[]}"#,
+    ));
+    // Turn 2 follow-up stays in split
+    model.script.push(MockReply::text(plan("more.js")));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "split/more.js", "content": "export const v = 2;\n"}),
+    ));
+    model.script.push(MockReply::text("Done 2."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"ok","blockers":[]}"#,
+    ));
+    // Turn 3 explicitly names other-app
+    model.script.push(MockReply::text(plan("todo.js")));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "other-app/todo.js", "content": "export const todo = [];\n"}),
+    ));
+    model.script.push(MockReply::text("Done 3."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"ok","blockers":[]}"#,
+    ));
+    // Turn 4 asks for a brand-new project without naming a folder
+    model.script.push(MockReply::text(plan("fresh.js")));
+    model.script.push(MockReply::text("Nothing to add."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"ok","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        ws.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    let posted = post_code(
+        daemon.socket.clone(),
+        conv.clone(),
+        "Make an itemized bill splitter in split",
+    )
+    .await;
+    let r1 = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(r1["state"], "success", "{r1}");
+    let posted = post_code(
+        daemon.socket.clone(),
+        conv.clone(),
+        "Also add percentage sliders",
+    )
+    .await;
+    let r2 = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(r2["state"], "success", "{r2}");
+    let posted = post_code(
+        daemon.socket.clone(),
+        conv.clone(),
+        "Build a todo list in other-app",
+    )
+    .await;
+    let r3 = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(r3["state"], "success", "{r3}");
+
+    let trace = validate_and_read_trace(&root, &conv);
+    let scopes: Vec<Option<&str>> = trace
+        .iter()
+        .filter(|e| e["type"] == "workflow.start")
+        .map(|e| e["scope"].as_str())
+        .collect();
+    assert_eq!(
+        scopes,
+        vec![Some("split"), Some("split"), Some("other-app")],
+        "follow-up keeps split, explicit other-app switches"
+    );
+    assert!(
+        ws.join("other-app").join("todo.js").exists() || ws.join("other-app").join(".git").exists()
+    );
     daemon.stop().await;
 }
