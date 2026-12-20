@@ -2602,3 +2602,394 @@ workflows:
     );
     daemon.stop().await;
 }
+
+// ---------- #63: per-project git isolation, default .gitignore, untracked cap ----------
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn coding_yaml(model_url: &str, proj: &Path, mcp: &Path) -> String {
+    format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{model_url}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        proj.display(),
+        mcp.display(),
+    )
+}
+
+async fn post_code_message(daemon: &Daemon, content: &str) -> (String, Value) {
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let content = content.to_string();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": content, "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    (conv, run)
+}
+
+fn system_errors(root: &Path, conv: &str) -> Vec<String> {
+    validate_and_read_trace(root, conv)
+        .iter()
+        .filter(|e| e["type"] == "message" && e["role"] == "system")
+        .map(|e| e["content"].as_str().unwrap_or("").to_string())
+        .filter(|c| c.contains("git"))
+        .collect()
+}
+
+/// Shared workspace: root repo holding only a README, runtime toolchains, and a sibling
+/// task folder, like the e2e run/project.
+fn init_shared_workspace(proj: &Path) {
+    std::fs::create_dir_all(proj).unwrap();
+    std::fs::write(proj.join("README.md"), "workspace\n").unwrap();
+    git_out(proj, &["init", "-q"]);
+    git_out(proj, &["add", "."]);
+    git_out(proj, &["commit", "-q", "-m", "init"]);
+    for i in 0..300 {
+        let d = proj.join("tools/node-v22.12.0-linux-arm64/lib");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(format!("m{i}.js")), "").unwrap();
+    }
+    std::fs::create_dir_all(proj.join(".kip-tools/n")).unwrap();
+    std::fs::write(proj.join(".kip-tools/n/x.js"), "").unwrap();
+    std::fs::create_dir_all(proj.join("tugboat")).unwrap();
+    std::fs::write(proj.join("tugboat/index.html"), "<p>old task</p>\n").unwrap();
+}
+
+#[tokio::test]
+async fn coding_workflow_isolates_git_in_task_subfolder_of_shared_workspace() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    init_shared_workspace(&proj);
+    std::fs::create_dir_all(proj.join("bill")).unwrap();
+    let root_head = git_out(&proj, &["rev-parse", "HEAD"]);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        "## Deliverables\n- bill/index.html\n\n## Steps\n- [ ] Write bill/index.html\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "bill/index.html", "content": "<p>split the bill</p>\n"}),
+    ));
+    // Runtime toolchain files dropped inside the task folder must stay out of git.
+    model.script.push(MockReply::tool(
+        "exeat__exec",
+        json!({"command": "mkdir -p bill/.kip-tools/n bill/node_modules/p && echo x > bill/.kip-tools/n/a.js && echo y > bill/node_modules/p/b.js"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Fine.","blockers":[]}"#,
+    ));
+    write_cfg(&root, &coding_yaml(&model.base_url, &proj, &mcp));
+
+    let daemon = Daemon::start(&root).await;
+    let (conv, run) =
+        post_code_message(&daemon, "Make a web page in bill that splits a bill").await;
+    assert_eq!(
+        run["state"],
+        "success",
+        "{run} {:?}",
+        system_errors(&root, &conv)
+    );
+
+    // The named project subfolder got its own repo.
+    let folder = "bill".to_string();
+    let sub = proj.join(&folder);
+    assert!(sub.join(".git").is_dir(), "no repo in {}", sub.display());
+    let ignore = std::fs::read_to_string(sub.join(".gitignore")).unwrap();
+    for pat in [
+        ".kip-tools/",
+        "tools/",
+        "node_modules/",
+        "target/",
+        ".build/",
+    ] {
+        assert!(ignore.lines().any(|l| l == pat), "missing {pat}: {ignore}");
+    }
+
+    // Root repo untouched: same HEAD, no new .gitignore, sibling task folder still there.
+    assert_eq!(git_out(&proj, &["rev-parse", "HEAD"]), root_head);
+    assert!(!proj.join(".gitignore").exists());
+    assert!(proj.join("tugboat/index.html").exists());
+
+    // Planner and reviewer were told about / saw only the task folder.
+    let reqs = model.script.requests();
+    let planner_req = reqs.first().unwrap().to_string();
+    assert!(
+        planner_req.contains(&format!("{folder}/")),
+        "planner not scoped: {planner_req}"
+    );
+    let review_req = reqs.last().unwrap().to_string();
+    assert!(
+        review_req.contains("split the bill"),
+        "reviewer missed change: {review_req}"
+    );
+    assert!(
+        !review_req.contains("node-v22"),
+        "toolchain leaked into review: {review_req}"
+    );
+    assert!(
+        !review_req.contains("old task"),
+        "sibling task leaked into review: {review_req}"
+    );
+    assert!(
+        !review_req.contains("node_modules/p"),
+        "deps leaked into review: {review_req}"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn coding_workflow_uses_named_project_subfolder_in_shared_workspace() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    init_shared_workspace(&proj);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        "## Deliverables\n- tugboat/index.html\n\n## Steps\n- [ ] Edit tugboat/index.html\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "tugboat/index.html", "content": "<p>new tugboat</p>\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Fine.","blockers":[]}"#,
+    ));
+    write_cfg(&root, &coding_yaml(&model.base_url, &proj, &mcp));
+
+    let daemon = Daemon::start(&root).await;
+    let (conv, run) = post_code_message(&daemon, "Update the tugboat page title").await;
+    assert_eq!(
+        run["state"],
+        "success",
+        "{run} {:?}",
+        system_errors(&root, &conv)
+    );
+    let sub = proj.join("tugboat");
+    assert!(sub.join(".git").is_dir());
+    // Existing files were committed as the base, and the edit shows against that base.
+    assert_eq!(
+        git_out(&sub, &["show", "HEAD:index.html"]),
+        "<p>old task</p>"
+    );
+    let reqs = model.script.requests();
+    let review_req = reqs.last().unwrap().to_string();
+    assert!(review_req.contains("new tugboat"), "{review_req}");
+    assert!(!review_req.contains("node-v22"), "{review_req}");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn coding_workflow_adds_default_gitignore_to_plain_project_and_caps_untracked() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let head = git_out(&proj, &["rev-parse", "HEAD"]);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        "## Deliverables\n- src/lib.rs\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__exec",
+        json!({"command": "mkdir -p gen && i=0; while [ $i -lt 260 ]; do echo generated-marker-$i > gen/out-$i.txt; i=$((i+1)); done; mkdir -p .kip-tools && echo t > .kip-tools/t.js"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Fine.","blockers":[]}"#,
+    ));
+    write_cfg(&root, &coding_yaml(&model.base_url, &proj, &mcp));
+
+    let daemon = Daemon::start(&root).await;
+    let (conv, run) = post_code_message(&daemon, "Make answer return 42").await;
+    assert_eq!(
+        run["state"],
+        "success",
+        "{run} {:?}",
+        system_errors(&root, &conv)
+    );
+
+    // Plain project: git stays at the root, no subfolder repo is created.
+    assert!(!proj.join("src/.git").exists());
+    assert_eq!(git_out(&proj, &["rev-parse", "HEAD"]), head);
+    let ignore = std::fs::read_to_string(proj.join(".gitignore")).unwrap();
+    assert!(ignore.lines().any(|l| l == ".kip-tools/"), "{ignore}");
+
+    let reqs = model.script.requests();
+    let review_req = reqs.last().unwrap().to_string();
+    assert!(
+        review_req.contains("untracked truncated: showing 50 of 261 new untracked files")
+            || review_req.contains("untracked truncated: showing 50 of 260 new untracked files"),
+        "no untracked summary: {review_req}"
+    );
+    assert!(
+        !review_req.contains("generated-marker-259"),
+        "cap not applied: {review_req}"
+    );
+    assert!(!review_req.contains(".kip-tools/t.js"), "{review_req}");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn coding_workflow_absolute_verify_cwd_scopes_git_to_subfolder() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    init_shared_workspace(&proj);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        "## Deliverables\n- tugboat/index.html\n\n## Steps\n- [ ] Edit tugboat/index.html\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "tugboat/index.html", "content": "<p>cwd tugboat</p>\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Fine.","blockers":[]}"#,
+    ));
+    let yaml = coding_yaml(&model.base_url, &proj, &mcp).replace(
+        "      planner_commands: never\n",
+        &format!(
+            "      planner_commands: never\n      cwd: \"{}\"\n",
+            proj.join("tugboat").display()
+        ),
+    );
+    assert!(yaml.contains("cwd:"), "{yaml}");
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let (conv, run) = post_code_message(&daemon, "Refresh the page").await;
+    assert_eq!(
+        run["state"],
+        "success",
+        "{run} {:?}",
+        system_errors(&root, &conv)
+    );
+    assert!(
+        proj.join("tugboat/.git").is_dir(),
+        "verify.cwd subfolder has no repo"
+    );
+    let reqs = model.script.requests();
+    let review_req = reqs.last().unwrap().to_string();
+    assert!(review_req.contains("cwd tugboat"), "{review_req}");
+    assert!(!review_req.contains("node-v22"), "{review_req}");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn coding_workflow_scoped_required_tests_match_scope_relative_diff() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    init_shared_workspace(&proj);
+    std::fs::create_dir_all(proj.join("bill")).unwrap();
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    // Planner writes paths prefixed with the scope, as the old note asked.
+    model.script.push(MockReply::text(
+        "## Deliverables\n- `bill/index.html`\n\n## Required tests\n- `bill/tests/bill.test.js`\n\n## Steps\n- [ ] Build bill\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "bill/index.html", "content": "<p>scoped bill</p>\n"}),
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "bill/tests/bill.test.js", "content": "// scoped test\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Fine.","blockers":[]}"#,
+    ));
+    write_cfg(&root, &coding_yaml(&model.base_url, &proj, &mcp));
+
+    let daemon = Daemon::start(&root).await;
+    let (conv, run) = post_code_message(&daemon, "Make a bill splitter in bill").await;
+    assert_eq!(
+        run["state"],
+        "success",
+        "{run} {:?}",
+        system_errors(&root, &conv)
+    );
+    let evs = validate_and_read_trace(&root, &conv);
+    let verifies: Vec<&Value> = evs
+        .iter()
+        .filter(|e| e["type"] == "workflow.verify")
+        .collect();
+    assert!(!verifies.is_empty(), "no verify event");
+    for v in &verifies {
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["missing_tests"], json!([]), "{v}");
+    }
+    let reqs = model.script.requests();
+    let review_req = reqs.last().unwrap().to_string();
+    assert!(review_req.contains("scoped test"), "{review_req}");
+    daemon.stop().await;
+}

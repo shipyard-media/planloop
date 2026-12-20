@@ -35,6 +35,8 @@ use crate::workflow::{
 const VERIFY_TAIL_MAX_LINES: usize = 200;
 const VERIFY_TAIL_MAX_BYTES: usize = 16 * 1024;
 const UNTRACKED_FILE_MAX_BYTES: usize = 200 * 1024;
+/// Most new untracked files whose contents are read and shown in one diff snapshot.
+const UNTRACKED_SNAPSHOT_MAX_FILES: usize = 50;
 
 /// Parameters passed from `Engine::start_coding_run` into `Engine::run_coding_workflow`.
 pub struct CodingRunParams {
@@ -190,9 +192,18 @@ struct VerifyCmdResult {
 struct DiffSnapshot {
     diff_stat: String,
     file_diffs: Vec<(String, String)>,
+    /// Every changed path: tracked changes plus all new untracked files, even those past
+    /// the untracked cap (their contents are summarized in diff_stat instead).
     diff_files: Vec<String>,
     changed_lines: usize,
     sha256: String,
+    /// Number of new untracked files (not present at the base snapshot).
+    #[allow(dead_code)]
+    untracked_total: usize,
+    /// True when more than UNTRACKED_SNAPSHOT_MAX_FILES new untracked files existed, so
+    /// only the first ones were read and shown.
+    #[allow(dead_code)]
+    untracked_truncated: bool,
 }
 
 struct WorkflowCtx {
@@ -212,6 +223,10 @@ struct WorkflowCtx {
 
     base: String,
     initial_untracked: BTreeSet<String>,
+    /// Project subfolder (relative to project_dir) that git runs in, when the configured
+    /// project folder is a shared workspace holding several projects. None means git runs
+    /// at project_dir itself.
+    git_scope: Option<String>,
     state: WorkflowState,
     open_stage: Option<OpenStage>,
     workflow_started: bool,
@@ -622,6 +637,426 @@ fn build_safe_git_command(args: &[&str]) -> String {
     parts.join(" ")
 }
 
+/// Run a command inside the task's project subfolder (relative to the sandbox /work root).
+fn in_git_scope(scope: Option<&str>, cmd: &str) -> String {
+    match scope {
+        Some(s) if !s.is_empty() => format!("cd {} && {{ {cmd}; }}", shell_quote(s)),
+        _ => cmd.to_string(),
+    }
+}
+
+/// Default ignore rules for repositories planloop prepares. Runtime and sandbox toolchains,
+/// dependencies, build output, and caches should never be tracked or listed.
+const DEFAULT_GITIGNORE_PATTERNS: &[&str] = &[
+    ".kip-tools/",
+    "tools/",
+    "node_modules/",
+    "target/",
+    ".build/",
+    "dist/",
+    "build/",
+    ".next/",
+    ".cache/",
+    ".npm-cache/",
+    "__pycache__/",
+    "*.pyc",
+    ".venv/",
+    "venv/",
+    ".DS_Store",
+    ".env",
+    ".env.*",
+    "!.env.example",
+];
+
+const DEFAULT_GITIGNORE_HEADER: &str =
+    "# Added by planloop: runtime toolchains, dependencies, build output, caches";
+
+/// Directory names at a shared workspace root that are never a task's project folder.
+const NON_PROJECT_DIRS: &[&str] = &[
+    "tools",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "vendor",
+    "screenshots",
+];
+
+/// Host path of the folder git runs in for this run.
+fn git_scope_dir(ctx: &WorkflowCtx) -> PathBuf {
+    match ctx.git_scope.as_deref() {
+        Some(s) => ctx.project_dir.join(s),
+        None => ctx.project_dir.clone(),
+    }
+}
+
+/// A relative path that stays inside the workspace: normal components only.
+fn safe_scope_path(s: &str) -> Option<String> {
+    let s = s.trim().trim_end_matches('/');
+    if s.is_empty() || s == "." || !is_safe_repo_rel_path(s) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn root_has_project_manifest(root: &Path) -> bool {
+    [
+        "Cargo.toml",
+        "package.json",
+        "Package.swift",
+        "go.mod",
+        "pyproject.toml",
+        "setup.py",
+        "pom.xml",
+        "build.gradle",
+        "Gemfile",
+        "Makefile",
+    ]
+    .iter()
+    .any(|n| root.join(n).is_file())
+}
+
+/// A shared workspace is a git repo root with no project manifest of its own that holds
+/// sandbox runtime toolchains or nested project repos. Several unrelated chats write their
+/// output into such a folder side by side.
+fn is_shared_workspace(root: &Path) -> bool {
+    if !root.join(".git").exists() || root_has_project_manifest(root) {
+        return false;
+    }
+    if root.join(".kip-tools").exists() || root.join("tools").is_dir() {
+        return true;
+    }
+    std::fs::read_dir(root)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let p = e.path();
+                p.is_dir()
+                    && !e.file_name().to_string_lossy().starts_with('.')
+                    && p.join(".git").exists()
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+/// True when the folder name appears in the text as a whole word or path component.
+fn mentions_name(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let name = name.to_lowercase();
+    let mut start = 0;
+    while let Some(i) = lower[start..].find(&name) {
+        let at = start + i;
+        let end = at + name.len();
+        let before_ok = lower[..at].chars().next_back().is_none_or(|c| {
+            !is_name_char(c)
+                && !(c == '.'
+                    && lower[..at - 1]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric))
+        });
+        let rest = &lower[end..];
+        let after_ok = match rest.chars().next() {
+            None => true,
+            Some(c) if is_name_char(c) => false,
+            // "name.ext" is a file, "name." at the end of a sentence is fine.
+            Some('.') => !rest[1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric()),
+            Some(_) => true,
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// Folder name for a task, from its plan file name without the date prefix.
+fn task_folder_name(plan_rel: &str) -> String {
+    let stem = Path::new(plan_rel)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let b = stem.as_bytes();
+    let dated = b.len() > 11
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b'-';
+    let stem = if dated { stem[11..].to_string() } else { stem };
+    let mut out = String::new();
+    for c in stem.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let mut out = out.trim_matches('-').to_string();
+    if out.len() > 48 {
+        out.truncate(48);
+        out = out.trim_end_matches('-').to_string();
+    }
+    if out.is_empty() {
+        out = "task".into();
+    }
+    if NON_PROJECT_DIRS.contains(&out.as_str()) {
+        out = format!("task-{out}");
+    }
+    out
+}
+
+/// Pick the project subfolder for a coding run. Returns None when git should run at the
+/// configured project folder itself.
+///
+/// - A configured workflows.coding.verify.cwd names the folder explicitly.
+/// - Otherwise only a shared workspace is split up. If the request names exactly one
+///   existing top-level folder, that folder is the project; else the task gets its own
+///   folder named after its plan.
+fn resolve_git_scope(
+    root: &Path,
+    verify_cwd: Option<&str>,
+    user_content: &str,
+    plan_rel: &str,
+) -> Option<String> {
+    let shared = is_shared_workspace(root);
+    if let Some(c) = verify_cwd.and_then(|c| verify_cwd_scope(root, c)) {
+        if shared || root.join(&c).join(".git").exists() {
+            return Some(c);
+        }
+    }
+    if !shared {
+        return None;
+    }
+    let mut named: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.')
+                || NON_PROJECT_DIRS.contains(&name.as_str())
+                || !e.path().is_dir()
+            {
+                continue;
+            }
+            if mentions_name(user_content, &name) {
+                named.push(name);
+            }
+        }
+    }
+    named.sort();
+    named.dedup();
+    if named.len() == 1 {
+        return named.pop();
+    }
+    let mut folder = task_folder_name(plan_rel);
+    // Never take over a plain file that happens to have the task's name.
+    if root.join(&folder).is_file() {
+        folder = format!("{folder}-project");
+    }
+    Some(folder)
+}
+
+/// Turn workflows.coding.verify.cwd into a scope relative to the project folder. The config
+/// schema requires an absolute path; a relative one is accepted too. Returns None when the
+/// path is the project folder itself, lies outside it, or is not a safe relative path.
+fn verify_cwd_scope(root: &Path, cwd: &str) -> Option<String> {
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    let p = Path::new(cwd);
+    if !p.is_absolute() {
+        return safe_scope_path(cwd);
+    }
+    // Resolve symlinks on the longest existing prefix so /var vs /private/var and
+    // not-yet-created folders both compare correctly.
+    let norm = |path: &Path| -> PathBuf {
+        let mut existing = path.to_path_buf();
+        let mut rest: Vec<std::ffi::OsString> = Vec::new();
+        while !existing.exists() {
+            match (
+                existing.file_name().map(|n| n.to_os_string()),
+                existing.parent().map(|p| p.to_path_buf()),
+            ) {
+                (Some(n), Some(par)) => {
+                    rest.push(n);
+                    existing = par;
+                }
+                _ => break,
+            }
+        }
+        let mut out = existing.canonicalize().unwrap_or(existing);
+        for n in rest.into_iter().rev() {
+            out.push(n);
+        }
+        out
+    };
+    let rel = norm(p).strip_prefix(norm(root)).ok()?.to_path_buf();
+    safe_scope_path(rel.to_str()?)
+}
+
+/// Drop a leading scope prefix from a plan path, so paths the planner wrote relative to
+/// the workspace (scope/tests/a.js) match git paths relative to the scope (tests/a.js).
+fn strip_scope_prefix(path: &str, scope: &str) -> String {
+    let t = path.trim();
+    let (body, tick) = if t.len() >= 2 && t.starts_with('\u{60}') && t.ends_with('\u{60}') {
+        (&t[1..t.len() - 1], true)
+    } else {
+        (t, false)
+    };
+    let b = body.trim().trim_start_matches("./");
+    let scope = scope.trim_matches('/');
+    let stripped = b
+        .strip_prefix(scope)
+        .and_then(|r| r.strip_prefix('/'))
+        .map(|r| r.trim_start_matches("./"))
+        .filter(|r| !r.is_empty());
+    match stripped {
+        Some(r) if tick => format!("\u{60}{r}\u{60}"),
+        Some(r) => r.to_string(),
+        None => path.to_string(),
+    }
+}
+
+/// Make plan deliverables and required tests relative to the git scope.
+fn normalize_plan_paths_for_scope(plan: &mut workflow::ParsedPlan, scope: Option<&str>) {
+    let Some(scope) = scope.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    for p in plan
+        .deliverables
+        .iter_mut()
+        .chain(plan.required_tests.iter_mut())
+    {
+        *p = strip_scope_prefix(p, scope);
+    }
+}
+
+fn planner_scope_note(scope: &str) -> String {
+    format!(
+        "\nThis workspace holds several separate projects. This task's project folder is {q}{scope}/{q}. \
+Plan every file inside {q}{scope}/{q} and write deliverable and test paths relative to that folder \
+(for example {q}index.html{q}, not {q}{scope}/index.html{q}). Do not plan files at the workspace root or in other project folders.",
+        q = "\u{60}"
+    )
+}
+
+fn coder_scope_note(scope: Option<&str>) -> String {
+    match scope {
+        Some(s) => format!(
+            " This task's project folder is {q}{s}/{q} in the workspace: create and edit files only inside {q}{s}/{q}, and treat {q}{s}/{q} as the project root.",
+            q = "\u{60}"
+        ),
+        None => String::new(),
+    }
+}
+
+/// Shell that makes sure the repo at the current directory ignores runtime/toolchain files.
+/// A missing .gitignore gets the defaults. An existing .gitignore is never edited (it may be
+/// tracked); defaults it lacks go to .git/info/exclude, which git honors too and which never
+/// shows up in diffs.
+fn ensure_ignore_rules_script() -> String {
+    let patterns = DEFAULT_GITIGNORE_PATTERNS
+        .iter()
+        .map(|p| shell_quote(p))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "if [ -L .gitignore ]; then echo 'refusing symlinked .gitignore' >&2; exit 1; fi; \
+if [ ! -e .gitignore ]; then printf '%s\\n' {header} {patterns} > .gitignore; \
+else gd=$(git rev-parse --git-dir 2>/dev/null); \
+if [ -n \"$gd\" ]; then \
+if [ -L \"$gd\" ] || [ -L \"$gd/info\" ] || [ -L \"$gd/info/exclude\" ]; then echo 'refusing symlinked git exclude' >&2; exit 1; fi; \
+mkdir -p \"$gd/info\"; for pat in {patterns}; do \
+if ! grep -qxF -- \"$pat\" .gitignore 2>/dev/null && ! grep -qxF -- \"$pat\" \"$gd/info/exclude\" 2>/dev/null; then printf '%s\\n' \"$pat\" >> \"$gd/info/exclude\"; fi; \
+done; fi; fi",
+        header = shell_quote(DEFAULT_GITIGNORE_HEADER),
+    )
+}
+
+/// Shell that prepares a task's project subfolder as its own repository: create it, init git
+/// when it is not already the top of a repo, add ignore rules, and make a base commit when
+/// the repo has none yet.
+fn prepare_scope_script(scope: &str) -> String {
+    let ignore = ensure_ignore_rules_script();
+    let q = shell_quote(scope);
+    // Refuse a symlinked scope folder or any symlinked parent component of it.
+    let mut checks = Vec::new();
+    let mut prefix = String::new();
+    for comp in scope.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(comp);
+        checks.push(format!(
+            "if [ -L {c} ]; then echo 'refusing symlinked project folder' >&2; exit 1; fi",
+            c = shell_quote(&prefix)
+        ));
+    }
+    let guard = checks.join("; ");
+    format!(
+        "{guard}; mkdir -p {q} && cd {q} && \
+if [ -L .git ]; then echo 'refusing symlinked .git' >&2; exit 1; fi; \
+if [ \"$(git rev-parse --show-toplevel 2>/dev/null)\" != \"$(pwd -P)\" ]; then git -c init.defaultBranch=main init -q .; fi && \
+{{ {ignore}; }} && \
+if ! git rev-parse --verify -q HEAD >/dev/null 2>&1; then \
+git -c core.hooksPath=/dev/null add -A && \
+git -c core.hooksPath=/dev/null -c user.name=planloop -c user.email=planloop@localhost -c commit.gpgsign=false commit -q --allow-empty -m 'Initial commit'; \
+fi"
+    )
+}
+
+/// Resolve and prepare the git scope for this run. Returns the subfolder git runs in.
+async fn prepare_git_scope(
+    toolbox: &mut Toolbox,
+    ctx: &WorkflowCtx,
+) -> Result<Option<String>, String> {
+    let scope = resolve_git_scope(
+        &ctx.project_dir,
+        ctx.cfg.workflows.coding.verify.cwd.as_deref(),
+        &ctx.user_content,
+        &ctx.plan_rel,
+    );
+    if !toolbox.has_session("exeat") {
+        return Err("exeat tools session is unavailable; refusing to prepare git on host".into());
+    }
+    let cmd = match scope.as_deref() {
+        Some(s) => prepare_scope_script(s),
+        None => {
+            // Only touch ignore rules of a folder that is itself a repo root.
+            format!(
+                "if [ \"$(git rev-parse --show-toplevel 2>/dev/null)\" = \"$(pwd -P)\" ]; then {{ {ignore}; }}; fi",
+                ignore = ensure_ignore_rules_script()
+            )
+        }
+    };
+    let out = exec_framed(toolbox, &cmd, 60, &ctx.cancel)
+        .await
+        .map_err(|e| format!("exeat git setup failed: {e}"))?;
+    if out.timed_out {
+        return Err("exeat git setup timed out".into());
+    }
+    if out.code != Some(0) {
+        return Err(format!(
+            "git setup exited with status {:?}: {}",
+            out.code,
+            out.stderr.trim()
+        ));
+    }
+    Ok(scope)
+}
+
 /// Largest framed result printed inline. exeat mcp clips every tool result to 60,000
 /// characters (MAX_RESULT_CHARS), so a bigger frame is saved to a temp file in the sandbox
 /// and read back in pieces that each stay under that clip (see exec_framed).
@@ -833,13 +1268,14 @@ async fn exec_framed(
 /// Run git and return only its stdout, so warnings on stderr never mix into the output.
 async fn run_git_stdout(
     toolbox: &mut Toolbox,
+    scope: Option<&str>,
     args: &[&str],
     cancel: &CancellationToken,
 ) -> Result<String, String> {
     if !toolbox.has_session("exeat") {
         return Err("exeat tools session is unavailable; refusing to run git on host".into());
     }
-    let cmd = build_safe_git_command(args);
+    let cmd = in_git_scope(scope, &build_safe_git_command(args));
     let out = exec_framed(toolbox, &cmd, 30, cancel)
         .await
         .map_err(|e| format!("exeat git command failed: {e}"))?;
@@ -872,22 +1308,24 @@ fn split_nul_paths(raw: &str) -> Vec<String> {
 /// List file names with \`-z\` so non-ASCII, quote, backslash, and newline names come back raw.
 async fn git_list_paths(
     toolbox: &mut Toolbox,
+    scope: Option<&str>,
     args: &[&str],
     cancel: &CancellationToken,
 ) -> Result<Vec<String>, String> {
-    let raw = run_git_stdout(toolbox, args, cancel).await?;
+    let raw = run_git_stdout(toolbox, scope, args, cancel).await?;
     Ok(split_nul_paths(&raw))
 }
 
 async fn run_git_cmd(
     toolbox: &mut Toolbox,
+    scope: Option<&str>,
     args: &[&str],
     cancel: &CancellationToken,
 ) -> Result<String, String> {
     if !toolbox.has_session("exeat") {
         return Err("exeat tools session is unavailable; refusing to run git on host".into());
     }
-    let cmd = build_safe_git_command(args);
+    let cmd = in_git_scope(scope, &build_safe_git_command(args));
     let out = exec_framed(toolbox, &cmd, 30, cancel)
         .await
         .map_err(|e| format!("exeat git command failed: {e}"))?;
@@ -975,6 +1413,7 @@ fn display_path(p: &str) -> String {
 /// opening non-regular files (FIFOs, devices, sockets), capped at UNTRACKED_FILE_MAX_BYTES.
 async fn read_untracked_via_exeat(
     toolbox: &mut Toolbox,
+    scope: Option<&str>,
     rel_path: &str,
     cancel: &CancellationToken,
 ) -> Result<UntrackedEntry, String> {
@@ -996,6 +1435,7 @@ async fn read_untracked_via_exeat(
     let cmd = format!(
         "p={quoted}; cur=''; set -f; IFS=/; for seg in $p; do if [ -z \"$cur\" ]; then cur=\"$seg\"; else cur=\"$cur/$seg\"; fi; if [ -L \"$cur\" ]; then printf 'symlink '; readlink -- \"$cur\" 2>/dev/null || printf '\\n'; exit 3; fi; done; set +f; if [ ! -e \"$p\" ]; then printf 'missing\\n'; exit 3; fi; if [ -d \"$p\" ]; then printf 'directory\\n'; exit 3; fi; if [ -p \"$p\" ]; then printf 'fifo\\n'; exit 3; fi; if [ -S \"$p\" ]; then printf 'socket\\n'; exit 3; fi; if [ ! -f \"$p\" ]; then printf 'other\\n'; exit 3; fi; head -c {read_limit} \"./$p\""
     );
+    let cmd = in_git_scope(scope, &cmd);
     let outcome = exec_framed(toolbox, &cmd, 15, cancel)
         .await
         .map_err(|e| format!("exeat read failed for untracked file {rel_path}: {e}"))?;
@@ -1040,6 +1480,7 @@ async fn read_untracked_via_exeat(
 /// paths, NUL-safe.
 async fn list_special_untracked(
     toolbox: &mut Toolbox,
+    scope: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<Vec<String>, String> {
     if !toolbox.has_session("exeat") {
@@ -1049,7 +1490,8 @@ async fn list_special_untracked(
     }
     let cmd =
         "find . -path ./.git -prune -o \\( -type p -o -type s -o -type b -o -type c \\) -print0";
-    let outcome = exec_framed(toolbox, cmd, 30, cancel)
+    let cmd = in_git_scope(scope, cmd);
+    let outcome = exec_framed(toolbox, &cmd, 30, cancel)
         .await
         .map_err(|e| format!("exeat scan for special files failed: {e}"))?;
     let code = outcome.code.unwrap_or(-1);
@@ -1075,6 +1517,7 @@ async fn list_special_untracked(
     let ignore_cmd = format!(
         "printf '%s\\0' {stdin} | git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotePath=false check-ignore -z --stdin"
     );
+    let ignore_cmd = in_git_scope(scope, &ignore_cmd);
     let call_res = exec_framed(toolbox, &ignore_cmd, 30, cancel).await;
     if call_res.as_ref().err().map(String::as_str) == Some("cancelled") {
         return Err("cancelled".into());
@@ -1100,16 +1543,18 @@ async fn list_special_untracked(
 
 async fn collect_diff_snapshot(
     toolbox: &mut Toolbox,
+    scope: Option<&str>,
     base: &str,
     initial_untracked: &BTreeSet<String>,
     cancel: &CancellationToken,
 ) -> Result<DiffSnapshot, String> {
     let mut tracked_files =
-        git_list_paths(toolbox, &["diff", "--name-only", "-z", base], cancel).await?;
+        git_list_paths(toolbox, scope, &["diff", "--name-only", "-z", base], cancel).await?;
     tracked_files.retain(|p| !p.is_empty());
 
     let untracked_all = git_list_paths(
         toolbox,
+        scope,
         &["ls-files", "-z", "--others", "--exclude-standard"],
         cancel,
     )
@@ -1120,7 +1565,7 @@ async fn collect_diff_snapshot(
         .collect();
     // Special files git leaves out of ls-files (FIFOs, sockets, devices) are still listed,
     // and noted as skipped, so the reviewer sees that they were created.
-    for p in list_special_untracked(toolbox, cancel).await? {
+    for p in list_special_untracked(toolbox, scope, cancel).await? {
         if !initial_untracked.contains(&p) && !untracked_files.contains(&p) {
             untracked_files.push(p);
         }
@@ -1128,7 +1573,19 @@ async fn collect_diff_snapshot(
     untracked_files.sort();
     untracked_files.dedup();
 
-    let mut diff_stat = run_git_cmd(toolbox, &["diff", "--stat", base], cancel).await?;
+    // A workspace that still holds thousands of untracked runtime files must not turn into
+    // thousands of sandbox reads or a multi-megabyte reviewer payload. Read and show at most
+    // UNTRACKED_SNAPSHOT_MAX_FILES new untracked files, but keep every path in diff_files
+    // so the missing-tests check and structural checks still see the whole change.
+    let untracked_total = untracked_files.len();
+    let untracked_truncated = untracked_total > UNTRACKED_SNAPSHOT_MAX_FILES;
+    let untracked_to_read: Vec<String> = untracked_files
+        .iter()
+        .take(UNTRACKED_SNAPSHOT_MAX_FILES)
+        .cloned()
+        .collect();
+
+    let mut diff_stat = run_git_cmd(toolbox, scope, &["diff", "--stat", base], cancel).await?;
 
     let mut file_diffs = Vec::new();
     let mut changed_lines = 0usize;
@@ -1137,7 +1594,7 @@ async fn collect_diff_snapshot(
     for path in &tracked_files {
         // :(literal) keeps pathspec magic characters in names from changing the match.
         let spec = format!(":(literal){path}");
-        let diff = run_git_cmd(toolbox, &["diff", base, "--", &spec], cancel).await?;
+        let diff = run_git_cmd(toolbox, scope, &["diff", base, "--", &spec], cancel).await?;
         changed_lines += count_diff_changed_lines(&diff);
         hasher.update(b"T:");
         hasher.update(path.as_bytes());
@@ -1148,8 +1605,8 @@ async fn collect_diff_snapshot(
     }
 
     let mut included_untracked: Vec<(String, String)> = Vec::new();
-    for path in &untracked_files {
-        let (diff, label) = match read_untracked_via_exeat(toolbox, path, cancel).await? {
+    for path in &untracked_to_read {
+        let (diff, label) = match read_untracked_via_exeat(toolbox, scope, path, cancel).await? {
             UntrackedEntry::Content(bytes, truncated) => (
                 format_untracked_diff(path, &bytes, truncated),
                 "untracked".to_string(),
@@ -1180,9 +1637,18 @@ async fn collect_diff_snapshot(
             diff_stat.push_str(&format!(" {} ({label})\n", display_path(u)));
         }
     }
+    if untracked_truncated {
+        if !diff_stat.is_empty() && !diff_stat.ends_with('\n') {
+            diff_stat.push('\n');
+        }
+        diff_stat.push_str(&format!(
+            " [untracked truncated: showing {} of {untracked_total} new untracked files; add a .gitignore for runtime, dependency, or build files]\n",
+            untracked_to_read.len()
+        ));
+    }
 
     let mut diff_files = tracked_files;
-    diff_files.extend(included_untracked.into_iter().map(|(p, _)| p));
+    diff_files.extend(untracked_files.iter().cloned());
     diff_files.sort();
     diff_files.dedup();
 
@@ -1195,6 +1661,8 @@ async fn collect_diff_snapshot(
         diff_files,
         changed_lines,
         sha256,
+        untracked_total,
+        untracked_truncated,
     })
 }
 
@@ -1580,6 +2048,7 @@ impl Engine {
             cancel: params.cancel,
             base: String::new(),
             initial_untracked: BTreeSet::new(),
+            git_scope: None,
             state,
             open_stage: None,
             workflow_started: false,
@@ -1800,7 +2269,16 @@ impl Engine {
         }
 
         // Record base commit and pre-existing untracked files inside exeat (fail closed).
-        let base = run_git_cmd(toolbox, &["rev-parse", "HEAD"], &ctx.cancel)
+        // Keep git inside this task's project folder when the configured project is a shared
+        // workspace, and make sure the repo ignores runtime/toolchain files (#63).
+        let scope = prepare_git_scope(toolbox, ctx)
+            .await
+            .map_err(|e| map_git_err(e, &ctx.cancel))?;
+        ctx.git_scope = scope;
+        let scope = ctx.git_scope.clone();
+        let scope = scope.as_deref();
+
+        let base = run_git_cmd(toolbox, scope, &["rev-parse", "HEAD"], &ctx.cancel)
             .await
             .map_err(|e| map_git_err(e, &ctx.cancel))?
             .trim()
@@ -1813,6 +2291,7 @@ impl Engine {
         ctx.base = base.clone();
         ctx.initial_untracked = git_list_paths(
             toolbox,
+            scope,
             &["ls-files", "-z", "--others", "--exclude-standard"],
             &ctx.cancel,
         )
@@ -1821,7 +2300,7 @@ impl Engine {
         .into_iter()
         .collect();
         ctx.initial_untracked.extend(
-            list_special_untracked(toolbox, &ctx.cancel)
+            list_special_untracked(toolbox, scope, &ctx.cancel)
                 .await
                 .map_err(|e| map_git_err(e, &ctx.cancel))?,
         );
@@ -1829,7 +2308,7 @@ impl Engine {
         let base_verify_commands = if !ctx.cfg.workflows.coding.verify.commands.is_empty() {
             ctx.cfg.workflows.coding.verify.commands.clone()
         } else {
-            workflow::detect_verify_commands(&ctx.project_dir)
+            workflow::detect_verify_commands(&git_scope_dir(ctx))
         };
 
         // Update plan front matter with workflow metadata before emitting workflow.start.
@@ -1961,17 +2440,29 @@ impl Engine {
             &ctx.bare_egress,
             &ctx.avail_agents,
         )?;
+        let planner_system = match ctx.git_scope.as_deref() {
+            Some(scope) => format!(
+                "{}{}",
+                workflow::planner_prompt(),
+                planner_scope_note(scope)
+            ),
+            None => workflow::planner_prompt().to_string(),
+        };
         let msgs = vec![
-            json!({"role": "system", "content": workflow::planner_prompt()}),
+            json!({"role": "system", "content": planner_system}),
             json!({"role": "user", "content": ctx.user_content}),
         ];
 
         let (plan_text, stage_usage) = if let Some(agent) = chain[0].subscription_agent.clone() {
             let sub_role_prompt = format!(
-                "{}
+                "{}{}
 
 Do not modify any files in the repository during planning; output only the markdown plan.",
-                workflow::planner_prompt()
+                workflow::planner_prompt(),
+                ctx.git_scope
+                    .as_deref()
+                    .map(planner_scope_note)
+                    .unwrap_or_default()
             );
             let sub_msgs = subscription_stage_messages(&sub_role_prompt, &msgs);
             let (reply, _) = self
@@ -2011,6 +2502,7 @@ Do not modify any files in the repository during planning; output only the markd
 
         ctx.plan_body = plan_text.clone();
         ctx.parsed_plan = workflow::parse_plan_sections(&plan_text);
+        normalize_plan_paths_for_scope(&mut ctx.parsed_plan, ctx.git_scope.as_deref());
 
         // Write plan body into the conversation's plan file, then add structured steps.
         let body_section = plan_text.trim().to_string();
@@ -2070,25 +2562,36 @@ Do not modify any files in the repository during planning; output only the markd
         );
 
         let before_hash = if is_revise {
-            let snap =
-                collect_diff_snapshot(toolbox, &ctx.base, &ctx.initial_untracked, &ctx.cancel)
-                    .await
-                    .map_err(|e| map_git_err(e, &ctx.cancel))?;
+            let snap = collect_diff_snapshot(
+                toolbox,
+                ctx.git_scope.as_deref(),
+                &ctx.base,
+                &ctx.initial_untracked,
+                &ctx.cancel,
+            )
+            .await
+            .map_err(|e| map_git_err(e, &ctx.cancel))?;
             Some(snap.sha256)
         } else {
             None
         };
 
         let prompt = if is_revise {
-            format_revise_prompt(
+            let mut revise = format_revise_prompt(
                 &ctx.plan_body,
                 &ctx.last_blockers,
                 ctx.last_verify_failures.as_deref(),
                 ctx.user_guidance.as_deref(),
-            )
+            );
+            let note = coder_scope_note(ctx.git_scope.as_deref());
+            if !note.is_empty() {
+                revise = format!("{note}\n\n{revise}");
+            }
+            revise
         } else {
             format!(
-                "Implement the following plan in the project repository and write all required tests. Make the edits directly and do not stop early.\n\n## Request\n{}\n\n## Plan\n{}",
+                "Implement the following plan in the project repository and write all required tests. Make the edits directly and do not stop early.{}\n\n## Request\n{}\n\n## Plan\n{}",
+                coder_scope_note(ctx.git_scope.as_deref()),
                 ctx.user_content,
                 ctx.plan_body.trim()
             )
@@ -2193,10 +2696,15 @@ Do not modify any files in the repository during planning; output only the markd
             }
         };
 
-        let after_snap =
-            collect_diff_snapshot(toolbox, &ctx.base, &ctx.initial_untracked, &ctx.cancel)
-                .await
-                .map_err(|e| map_git_err(e, &ctx.cancel))?;
+        let after_snap = collect_diff_snapshot(
+            toolbox,
+            ctx.git_scope.as_deref(),
+            &ctx.base,
+            &ctx.initial_untracked,
+            &ctx.cancel,
+        )
+        .await
+        .map_err(|e| map_git_err(e, &ctx.cancel))?;
         ctx.last_diff_hash = after_snap.sha256.clone();
 
         if let Some(before) = before_hash {
@@ -2331,7 +2839,15 @@ Do not modify any files in the repository during planning; output only the markd
         }
 
         let timeout = Duration::from_secs(ctx.cfg.workflows.coding.timeout_minutes() as u64 * 60);
-        let cwd = ctx.cfg.workflows.coding.verify.cwd.as_deref();
+        // Configured verify.cwd wins; otherwise verify inside this task's project folder.
+        let cwd = ctx
+            .cfg
+            .workflows
+            .coding
+            .verify
+            .cwd
+            .as_deref()
+            .or(ctx.git_scope.as_deref());
         let mut results = Vec::with_capacity(commands.len());
         let mut all_cmds_ok = true;
 
@@ -2414,9 +2930,15 @@ Do not modify any files in the repository during planning; output only the markd
         }
 
         // Check missing_tests: planned ## Required tests paths absent from diff + untracked files.
-        let snap = collect_diff_snapshot(toolbox, &ctx.base, &ctx.initial_untracked, &ctx.cancel)
-            .await
-            .map_err(|e| map_git_err(e, &ctx.cancel))?;
+        let snap = collect_diff_snapshot(
+            toolbox,
+            ctx.git_scope.as_deref(),
+            &ctx.base,
+            &ctx.initial_untracked,
+            &ctx.cancel,
+        )
+        .await
+        .map_err(|e| map_git_err(e, &ctx.cancel))?;
         let touched: BTreeSet<String> = snap
             .diff_files
             .iter()
@@ -2521,9 +3043,15 @@ Do not modify any files in the repository during planning; output only the markd
         }
 
         // Collect fresh diff snapshot (NO coder prose!).
-        let snap = collect_diff_snapshot(toolbox, &ctx.base, &ctx.initial_untracked, &ctx.cancel)
-            .await
-            .map_err(|e| map_git_err(e, &ctx.cancel))?;
+        let snap = collect_diff_snapshot(
+            toolbox,
+            ctx.git_scope.as_deref(),
+            &ctx.base,
+            &ctx.initial_untracked,
+            &ctx.cancel,
+        )
+        .await
+        .map_err(|e| map_git_err(e, &ctx.cancel))?;
         let redacted_plan = redact_secrets(&ctx.plan_body);
         let redacted_verify = redact_secrets(&ctx.last_verify_summary);
         let redacted_stat = redact_secrets(&snap.diff_stat);
@@ -3211,5 +3739,343 @@ mod coding_security_tests {
         assert!(content.contains("## Verify"), "{content}");
         assert!(content.contains("## Required tests"), "{content}");
         assert!(content.contains("Add a helper in src/lib.rs"), "{content}");
+    }
+}
+
+#[cfg(test)]
+mod project_git_scope_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn sh(dir: &Path, cmd: &str) -> (i32, String, String) {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A shared workspace like the e2e run/project: root repo with only a README, runtime
+    /// toolchains, and sibling task folders.
+    fn shared_workspace() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::write(r.join("README.md"), "workspace\n").unwrap();
+        git(r, &["init", "-q"]);
+        git(r, &["add", "."]);
+        git(r, &["commit", "-q", "-m", "init"]);
+        std::fs::create_dir_all(r.join(".kip-tools/n/node-v22/lib")).unwrap();
+        std::fs::write(r.join(".kip-tools/n/node-v22/lib/a.js"), "").unwrap();
+        std::fs::create_dir_all(r.join("tools/node-v22.12.0-linux-arm64/bin")).unwrap();
+        std::fs::create_dir_all(r.join("ultra-water/src")).unwrap();
+        std::fs::create_dir_all(r.join("ultra-water/.git")).unwrap();
+        std::fs::create_dir_all(r.join("tugboat")).unwrap();
+        t
+    }
+
+    #[test]
+    fn shared_workspace_detected_but_real_project_is_not() {
+        let t = shared_workspace();
+        assert!(is_shared_workspace(t.path()));
+
+        // A normal project with a manifest keeps git at its root even with a tools/ folder.
+        let p = tempfile::tempdir().unwrap();
+        git(p.path(), &["init", "-q"]);
+        std::fs::write(p.path().join("package.json"), "{}").unwrap();
+        std::fs::create_dir_all(p.path().join("tools")).unwrap();
+        assert!(!is_shared_workspace(p.path()));
+
+        // A plain repo without toolchains or nested repos is not shared.
+        let q = tempfile::tempdir().unwrap();
+        git(q.path(), &["init", "-q"]);
+        std::fs::create_dir_all(q.path().join("src")).unwrap();
+        assert!(!is_shared_workspace(q.path()));
+        assert_eq!(
+            resolve_git_scope(q.path(), None, "fix src", "plans/2026-12-19-fix.md"),
+            None
+        );
+    }
+
+    #[test]
+    fn scope_is_task_folder_or_named_existing_folder() {
+        let t = shared_workspace();
+        let r = t.path();
+        assert_eq!(
+            resolve_git_scope(
+                r,
+                None,
+                "Make a web page that splits a bill",
+                "plans/2026-12-19-make-a-web-page-that-splits-3.md"
+            ),
+            Some("make-a-web-page-that-splits-3".to_string())
+        );
+        assert_eq!(
+            resolve_git_scope(
+                r,
+                None,
+                "Add a boat to ultra-water please",
+                "plans/2026-12-19-add-a-boat.md"
+            ),
+            Some("ultra-water".to_string())
+        );
+        // Prefix of another folder name is not a mention.
+        assert_eq!(
+            resolve_git_scope(r, None, "work in ultra-water-boat", "plans/2026-12-19-x.md"),
+            Some("x".to_string())
+        );
+        // Toolchain folders are never chosen, even if named.
+        assert_eq!(
+            resolve_git_scope(r, None, "upgrade tools", "plans/2026-12-19-y.md"),
+            Some("y".to_string())
+        );
+        // Explicit verify.cwd wins and must stay inside the workspace.
+        assert_eq!(
+            resolve_git_scope(r, Some("tugboat/"), None_str(), "plans/a.md"),
+            Some("tugboat".into())
+        );
+        assert_eq!(
+            resolve_git_scope(r, Some("../escape"), "hi", "plans/2026-12-19-z.md"),
+            Some("z".into())
+        );
+    }
+
+    #[allow(non_snake_case)]
+    fn None_str() -> &'static str {
+        ""
+    }
+
+    #[test]
+    fn task_folder_names_are_sanitized() {
+        assert_eq!(
+            task_folder_name("plans/2026-12-19-Make A Page!.md"),
+            "make-a-page"
+        );
+        assert_eq!(task_folder_name("plans/tools.md"), "task-tools");
+        assert_eq!(task_folder_name("plans/---.md"), "task");
+    }
+
+    #[test]
+    fn prepare_scope_creates_isolated_repo_with_default_gitignore() {
+        let t = shared_workspace();
+        let r = t.path();
+        let root_head = git(r, &["rev-parse", "HEAD"]);
+        let (code, _, err) = sh(r, &prepare_scope_script("bill-splitter"));
+        assert_eq!(code, 0, "{err}");
+        let sub = r.join("bill-splitter");
+        assert!(sub.join(".git").is_dir());
+        let ignore = std::fs::read_to_string(sub.join(".gitignore")).unwrap();
+        for pat in [
+            ".kip-tools/",
+            "tools/",
+            "node_modules/",
+            "target/",
+            ".build/",
+            ".cache/",
+        ] {
+            assert!(
+                ignore.lines().any(|l| l == pat),
+                "missing {pat} in {ignore}"
+            );
+        }
+        assert!(git(&sub, &["rev-parse", "HEAD"]).len() >= 40);
+        // The root repo is untouched and does not see the subfolder's runtime files.
+        assert_eq!(git(r, &["rev-parse", "HEAD"]), root_head);
+        assert!(!r.join(".gitignore").exists());
+
+        // Runtime files dropped into the subfolder stay untracked.
+        std::fs::create_dir_all(sub.join(".kip-tools/n")).unwrap();
+        std::fs::write(sub.join(".kip-tools/n/x.js"), "").unwrap();
+        std::fs::create_dir_all(sub.join("node_modules/p")).unwrap();
+        std::fs::write(sub.join("node_modules/p/i.js"), "").unwrap();
+        std::fs::write(sub.join("index.html"), "<p>hi</p>").unwrap();
+        let others = git(&sub, &["ls-files", "--others", "--exclude-standard"]);
+        assert_eq!(others, "index.html");
+
+        // Running again is idempotent.
+        let head = git(&sub, &["rev-parse", "HEAD"]);
+        let (code, _, err) = sh(r, &prepare_scope_script("bill-splitter"));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(git(&sub, &["rev-parse", "HEAD"]), head);
+    }
+
+    #[test]
+    fn prepare_scope_keeps_existing_nested_repo_and_its_gitignore() {
+        let t = shared_workspace();
+        let r = t.path();
+        let sub = r.join("app");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".gitignore"), "custom/\n").unwrap();
+        std::fs::write(sub.join("main.txt"), "x").unwrap();
+        git(&sub, &["init", "-q"]);
+        git(&sub, &["add", "."]);
+        git(&sub, &["commit", "-q", "-m", "app"]);
+        let head = git(&sub, &["rev-parse", "HEAD"]);
+        let (code, _, err) = sh(r, &prepare_scope_script("app"));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(git(&sub, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            std::fs::read_to_string(sub.join(".gitignore")).unwrap(),
+            "custom/\n"
+        );
+        let exclude = std::fs::read_to_string(sub.join(".git/info/exclude")).unwrap();
+        assert!(exclude.lines().any(|l| l == ".kip-tools/"), "{exclude}");
+        assert!(exclude.lines().any(|l| l == "node_modules/"), "{exclude}");
+        assert!(git(&sub, &["status", "--porcelain"]).is_empty());
+    }
+
+    #[test]
+    fn root_repo_gets_default_gitignore_when_missing_without_commit() {
+        let p = tempfile::tempdir().unwrap();
+        let r = p.path();
+        std::fs::write(r.join("a.txt"), "a").unwrap();
+        git(r, &["init", "-q"]);
+        git(r, &["add", "."]);
+        git(r, &["commit", "-q", "-m", "init"]);
+        let head = git(r, &["rev-parse", "HEAD"]);
+        let cmd = format!(
+            "if [ \"$(git rev-parse --show-toplevel 2>/dev/null)\" = \"$(pwd -P)\" ]; then {{ {ignore}; }}; fi",
+            ignore = ensure_ignore_rules_script()
+        );
+        let (code, _, err) = sh(r, &cmd);
+        assert_eq!(code, 0, "{err}");
+        assert!(r.join(".gitignore").exists());
+        assert_eq!(git(r, &["rev-parse", "HEAD"]), head);
+        std::fs::create_dir_all(r.join(".kip-tools")).unwrap();
+        std::fs::write(r.join(".kip-tools/x"), "").unwrap();
+        std::fs::create_dir_all(r.join("target")).unwrap();
+        std::fs::write(r.join("target/y"), "").unwrap();
+        assert_eq!(
+            git(r, &["ls-files", "--others", "--exclude-standard"]),
+            ".gitignore"
+        );
+    }
+
+    #[test]
+    fn scoped_git_command_runs_in_subfolder() {
+        let cmd = in_git_scope(Some("a b"), &build_safe_git_command(&["status"]));
+        assert!(cmd.starts_with("cd 'a b' && { git "), "{cmd}");
+        assert_eq!(in_git_scope(None, "git 'status'"), "git 'status'");
+    }
+
+    #[test]
+    fn absolute_verify_cwd_inside_project_selects_scope() {
+        let t = shared_workspace();
+        let r = t.path();
+        let abs = r.join("tugboat");
+        assert_eq!(
+            resolve_git_scope(r, Some(abs.to_str().unwrap()), "", "plans/a.md"),
+            Some("tugboat".to_string())
+        );
+        // Not yet created subfolder.
+        let new = r.join("brand-new");
+        assert_eq!(
+            resolve_git_scope(r, Some(new.to_str().unwrap()), "", "plans/a.md"),
+            Some("brand-new".to_string())
+        );
+        // The project folder itself means no subfolder scope.
+        assert_eq!(verify_cwd_scope(r, r.to_str().unwrap()), None);
+        // Outside the project folder is ignored.
+        assert_eq!(verify_cwd_scope(r, "/etc"), None);
+        assert_eq!(verify_cwd_scope(r, &format!("{}/../x", r.display())), None);
+    }
+
+    #[test]
+    fn plan_paths_lose_scope_prefix() {
+        assert_eq!(
+            strip_scope_prefix("bill/tests/a.test.js", "bill"),
+            "tests/a.test.js"
+        );
+        assert_eq!(
+            strip_scope_prefix("./bill/index.html", "bill"),
+            "index.html"
+        );
+        assert_eq!(
+            strip_scope_prefix("tests/a.test.js", "bill"),
+            "tests/a.test.js"
+        );
+        assert_eq!(
+            strip_scope_prefix("billboard/a.js", "bill"),
+            "billboard/a.js"
+        );
+        assert_eq!(strip_scope_prefix("bill/", "bill"), "bill/");
+        let mut plan = workflow::ParsedPlan {
+            deliverables: vec!["bill/index.html".into()],
+            required_tests: vec!["bill/tests/a.test.js".into()],
+            ..Default::default()
+        };
+        normalize_plan_paths_for_scope(&mut plan, Some("bill"));
+        assert_eq!(plan.deliverables, vec!["index.html"]);
+        assert_eq!(plan.required_tests, vec!["tests/a.test.js"]);
+    }
+
+    #[test]
+    fn symlinked_gitignore_and_scope_are_refused() {
+        let t = shared_workspace();
+        let r = t.path();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("outside_target");
+        std::fs::create_dir_all(r.join("bill")).unwrap();
+        std::os::unix::fs::symlink(&target, r.join("bill/.gitignore")).unwrap();
+        let (code, _, err) = sh(r, &prepare_scope_script("bill"));
+        assert_ne!(code, 0, "dangling .gitignore symlink accepted");
+        assert!(err.contains("symlinked .gitignore"), "{err}");
+        assert!(!target.exists(), "wrote through dangling symlink");
+
+        std::os::unix::fs::symlink(outside.path(), r.join("linked")).unwrap();
+        let (code, _, err) = sh(r, &prepare_scope_script("linked"));
+        assert_ne!(code, 0);
+        assert!(err.contains("symlinked project folder"), "{err}");
+        assert!(!outside.path().join(".git").exists());
+
+        // Root repo with a dangling .gitignore symlink.
+        let p = tempfile::tempdir().unwrap();
+        git(p.path(), &["init", "-q"]);
+        let t2 = outside.path().join("root_target");
+        std::os::unix::fs::symlink(&t2, p.path().join(".gitignore")).unwrap();
+        let (code, _, _) = sh(p.path(), &ensure_ignore_rules_script());
+        assert_ne!(code, 0);
+        assert!(!t2.exists());
+    }
+
+    #[test]
+    fn env_files_are_not_committed_into_base() {
+        let t = shared_workspace();
+        let r = t.path();
+        std::fs::create_dir_all(r.join("app")).unwrap();
+        std::fs::write(r.join("app/.env"), "SECRET=1\n").unwrap();
+        std::fs::write(r.join("app/.env.local"), "SECRET=2\n").unwrap();
+        std::fs::write(r.join("app/.env.example"), "SECRET=\n").unwrap();
+        std::fs::write(r.join("app/index.html"), "x").unwrap();
+        let (code, _, err) = sh(r, &prepare_scope_script("app"));
+        assert_eq!(code, 0, "{err}");
+        let tracked = git(&r.join("app"), &["ls-files"]);
+        assert!(!tracked.lines().any(|l| l == ".env"), "{tracked}");
+        assert!(!tracked.lines().any(|l| l == ".env.local"), "{tracked}");
+        assert!(tracked.lines().any(|l| l == ".env.example"), "{tracked}");
     }
 }
