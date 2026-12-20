@@ -4494,8 +4494,8 @@ const PARITY: &[(
         "Update config.json?",
         "- Explain the update",
         Reply,
-        (Success, 6, 4),
-        Some(Success),
+        (Failure, 6, 4),
+        Some(Failure),
         (Success, 6, 4),
         Some(Success),
     ),
@@ -4524,8 +4524,8 @@ const PARITY: &[(
         "Read notes.txt and summarize it",
         "- Summarize the notes",
         Reply,
-        (Success, 6, 4),
-        Some(Success),
+        (Failure, 6, 4),
+        Some(Failure),
         (Success, 6, 4),
         Some(Success),
     ),
@@ -4544,7 +4544,7 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "## Plan",
         Reply,
-        (Success, 6, 4),
+        (Failure, 6, 4),
         None,
         (Success, 6, 4),
         None,
@@ -4574,7 +4574,7 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "Write out/a.txt with hello",
         Reply,
-        (Success, 6, 4),
+        (Failure, 6, 4),
         Some(Failure),
         (Success, 6, 4),
         Some(Failure),
@@ -4584,8 +4584,8 @@ const PARITY: &[(
         "Read notes.txt and write out/a.txt with hello",
         "- Read notes.txt",
         Read,
-        (Success, 3, 0),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 3, 0),
         Some(Success),
     ),
@@ -4594,8 +4594,8 @@ const PARITY: &[(
         "Read notes.txt and write out/a.txt with hello",
         "- Read notes.txt",
         Readdone,
-        (Success, 4, 0),
-        Some(Success),
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 4, 0),
         Some(Success),
     ),
@@ -4604,8 +4604,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Explain the write",
         Read,
-        (Success, 3, 0),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 3, 0),
         Some(Success),
     ),
@@ -4614,8 +4614,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Explain the write",
         Readdone,
-        (Success, 4, 0),
-        Some(Success),
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 4, 0),
         Some(Success),
     ),
@@ -4624,8 +4624,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Check the notes",
         Read,
-        (Success, 3, 0),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 3, 0),
         Some(Success),
     ),
@@ -4634,8 +4634,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Check the notes",
         Readdone,
-        (Success, 4, 0),
-        Some(Success),
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 4, 0),
         Some(Success),
     ),
@@ -4644,8 +4644,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Read notes.txt",
         Read,
-        (Success, 3, 0),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 3, 0),
         Some(Success),
     ),
@@ -4654,8 +4654,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Read notes.txt",
         Readdone,
-        (Success, 4, 0),
-        Some(Success),
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 4, 0),
         Some(Success),
     ),
@@ -4704,8 +4704,8 @@ const PARITY: &[(
         "Drop the users table",
         "- Explain dropping users",
         Read,
-        (Success, 3, 0),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 3, 0),
         Some(Success),
     ),
@@ -4714,10 +4714,10 @@ const PARITY: &[(
         "Drop the users table",
         "- Explain dropping users",
         Readdone,
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 4, 0),
         Some(Success),
-        (Success, 4, 0),
-        Some(Success),
     ),
     (
         "r3 B",
@@ -4734,7 +4734,7 @@ const PARITY: &[(
         "Why not delete the old logs?",
         "## Plan",
         Reply,
-        (Success, 2, 0),
+        (Failure, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4764,7 +4764,7 @@ const PARITY: &[(
         "Why don't you just delete the cache already?",
         "## Plan",
         Reply,
-        (Success, 2, 0),
+        (Failure, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4794,7 +4794,7 @@ const PARITY: &[(
         "What if you updated the branch?",
         "## Plan",
         Reply,
-        (Success, 2, 0),
+        (Failure, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4824,7 +4824,7 @@ const PARITY: &[(
         "How about pushing it?",
         "## Plan",
         Reply,
-        (Success, 2, 0),
+        (Failure, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4854,7 +4854,7 @@ const PARITY: &[(
         "What does push do, and push the branch?",
         "## Plan",
         Reply,
-        (Success, 2, 0),
+        (Failure, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4884,7 +4884,7 @@ const PARITY: &[(
         "How do I update the branch and then update it?",
         "## Plan",
         Reply,
-        (Success, 2, 0),
+        (Failure, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4904,8 +4904,8 @@ const PARITY: &[(
         "Why not drop the users table?",
         "Sure, that is the plan.",
         Reply,
-        (Success, 2, 0),
-        Some(Success),
+        (Failure, 6, 4),
+        Some(Failure),
         (Success, 2, 0),
         Some(Success),
     ),
@@ -4914,7 +4914,7 @@ const PARITY: &[(
         "Why not drop the users table?",
         "## Plan",
         Reply,
-        (Success, 2, 0),
+        (Failure, 6, 4),
         None,
         (Success, 2, 0),
         None,
@@ -4924,8 +4924,8 @@ const PARITY: &[(
         "Why not drop the users table?",
         "- Explain how to do it",
         Reply,
-        (Success, 2, 0),
-        Some(Success),
+        (Failure, 6, 4),
+        Some(Failure),
         (Success, 2, 0),
         Some(Success),
     ),
@@ -4944,7 +4944,7 @@ const PARITY: &[(
         "When the tests pass, push the branch.",
         "## Plan",
         Reply,
-        (Success, 2, 0),
+        (Failure, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -4974,7 +4974,7 @@ const PARITY: &[(
         "Where the cache is stale, delete it.",
         "## Plan",
         Reply,
-        (Success, 2, 0),
+        (Failure, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -5094,7 +5094,7 @@ const PARITY: &[(
         "Write a haiku about rain. No tools needed.",
         "## Plan",
         Reply,
-        (Success, 6, 4),
+        (Failure, 6, 4),
         None,
         (Success, 6, 4),
         None,
@@ -5254,7 +5254,7 @@ const PARITY: &[(
         "How do I reset my password?",
         "## Plan",
         Reply,
-        (Success, 2, 0),
+        (Failure, 2, 0),
         None,
         (Success, 2, 0),
         None,
@@ -5294,8 +5294,8 @@ const PARITY: &[(
         "Read notes.txt and write out/a.txt with hello",
         "- Read notes.txt",
         Run::ReadEmpty,
-        (Success, 4, 1),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 4, 1),
         Some(Success),
     ),
@@ -5304,8 +5304,8 @@ const PARITY: &[(
         "Read notes.txt and write out/a.txt with hello",
         "- Read notes.txt",
         Run::ReaddoneEmpty,
-        (Success, 5, 1),
-        Some(Success),
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 5, 1),
         Some(Success),
     ),
@@ -5314,8 +5314,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Read notes.txt",
         Run::ReadEmpty,
-        (Success, 4, 1),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 4, 1),
         Some(Success),
     ),
@@ -5324,8 +5324,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Read notes.txt",
         Run::ReaddoneEmpty,
-        (Success, 5, 1),
-        Some(Success),
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 5, 1),
         Some(Success),
     ),
@@ -5404,7 +5404,7 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "## Plan",
         Run::ReplyEmpty,
-        (Success, 6, 4),
+        (Failure, 6, 4),
         None,
         (Success, 6, 4),
         None,
@@ -5414,7 +5414,7 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "## Plan",
         Run::ReadEmpty,
-        (Success, 4, 1),
+        (Failure, 7, 4),
         None,
         (Success, 4, 1),
         None,
@@ -5479,6 +5479,8 @@ async fn run_parity(goal: &str, plan: &str, run: Run) -> (End, usize, usize) {
             s.contains("not done yet")
                 || s.contains("needs your tools")
                 || s.contains("did not call a tool")
+                || s.contains("has not been written yet")
+                || s.contains("has not been checked yet")
         })
         .count();
     (end, r.reqs.len(), nudges)
@@ -5533,8 +5535,14 @@ fn the_recorded_one_step_nudge_counts_are_mains() {
         // plan, or is a zero-step plan main does not check.
     }
     for &(src, goal, plan, _, one, _, _, main_two) in PARITY {
-        if one.0 == Failure {
-            assert_eq!(main_two, Some(Failure), "{src} {goal:?} / {plan:?}");
+        if one.0 == Failure && main_two != Some(Failure) {
+            // Rows that succeeded on main_two but now fail are the #20 fixes: content-free plans
+            // (## Plan) or goals naming a concrete target that went uncovered.
+            assert!(
+                plan == "## Plan"
+                    || !planloopd::evidence::goal_target_requirements(goal).is_empty(),
+                "{src} {goal:?} / {plan:?}"
+            );
         }
     }
 }
@@ -7688,4 +7696,173 @@ async fn kip_sets_reminders_and_tasks_and_the_clock_fires_them() {
     let last = model.requests().last().unwrap().clone();
     assert!(!last.to_string().contains("schedule__"));
     d.stop().await;
+}
+
+// ---------- Issue #20: plans that omit a goal's write target or are content-free ----------
+
+/// Plans of any length (0-step, 1-step, 2-step) that omit a concrete write destination named in
+/// the goal cannot finish as success with no write; they end with reason 'no_write_made' (or
+/// 'unproven_steps' for content-free plans with no targets).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue20_plans_omitting_goal_write_target_or_content_free_fail_closed() {
+    let write_cases: &[(&str, &str, Vec<Turn>)] = &[
+        // 0-step content-free plan
+        (
+            "Write out/a.txt with hello",
+            "## Plan",
+            vec![Turn::Text("Done.")],
+        ),
+        // 0-step bare line
+        (
+            "Write out/a.txt with hello",
+            "Write out/a.txt with hello",
+            vec![Turn::Text("Done.")],
+        ),
+        // 1-step plan omitting write target
+        (
+            "Read notes.txt and write out/a.txt with hello",
+            "- Read notes.txt",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("All set."),
+            ],
+        ),
+        // 2-step plan omitting write target
+        (
+            "Read notes.txt and write out/a.txt with hello",
+            "- Read notes.txt\n- Reply with the result",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("All set."),
+            ],
+        ),
+        // 1-step explain plan on question-shaped file update
+        (
+            "Update config.json?",
+            "- Explain the update",
+            vec![Turn::Text("Edit config.json to update it.")],
+        ),
+        // 2-step explain plan on SQL table drop
+        (
+            "Drop the users table",
+            "- Explain dropping users\n- Reply with the result",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("Run DROP TABLE users."),
+            ],
+        ),
+        // Reading the write target itself is not a write
+        (
+            "Write out/a.txt with hello",
+            "- Read out/a.txt",
+            vec![
+                call("task__fs_read", json!({"path": "out/a.txt"})),
+                Turn::Text("Checked out/a.txt."),
+            ],
+        ),
+    ];
+
+    for (goal, plan, turns) in write_cases {
+        let (dir, r) = run_task(goal, plan, "", turns.clone(), 8).await;
+        assert_eq!(r.state, "error", "expected error for {goal:?} / {plan:?}");
+        let end: Vec<Value> = trace(dir.path(), &r.conv)
+            .into_iter()
+            .filter(|e| e["type"] == "run.end")
+            .collect();
+        assert_eq!(
+            end[0]["reason"], "no_write_made",
+            "expected no_write_made for {goal:?} / {plan:?}, got {:?}",
+            end[0]
+        );
+    }
+
+    // Content-free plan on an untargeted goal still fails closed (unproven_steps).
+    let (dir, r) = run_task(
+        "Why not delete the old logs?",
+        "## Plan",
+        "",
+        vec![Turn::Text("Sure.")],
+        4,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    let end: Vec<Value> = trace(dir.path(), &r.conv)
+        .into_iter()
+        .filter(|e| e["type"] == "run.end")
+        .collect();
+    assert_eq!(end[0]["reason"], "unproven_steps");
+}
+
+/// When a plan omits a write destination named in the goal, the engine nudges the model; if the
+/// model then makes the write and replies, the run succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue20_nudge_on_uncovered_goal_target_lets_model_complete_the_write() {
+    let (dir, r) = run_task(
+        "Read notes.txt and write out/a.txt with hello",
+        "- Read notes.txt",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("I read notes.txt."),
+            call(
+                "task__fs_write",
+                json!({"path": "out/a.txt", "content": "hello"}),
+            ),
+            Turn::Text("Read notes.txt and wrote out/a.txt."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert!(
+        r.reqs
+            .iter()
+            .any(|q| q.to_string().contains("has not been written yet")),
+        "expected goal-coverage nudge"
+    );
+    assert!(task_calls(dir.path()).contains("fs_write"));
+}
+
+/// Legitimate read-only, explain-only, and creative-writing goals still succeed with zero writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue20_read_only_and_explain_goals_still_succeed_without_writes() {
+    // Read-only goal with a file target succeeds once the file is read.
+    let (_dir, r) = run_task(
+        "Read notes.txt and summarize it",
+        "- Read notes.txt\n- Reply with a summary",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("Summary of notes.txt."),
+        ],
+        4,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+
+    // Explain-only Q&A goal with no concrete targets succeeds with a reply.
+    let (_dir, r) = run_task(
+        "Can I safely delete merged branches?",
+        "- Explain whether merged branches can be deleted",
+        "",
+        vec![Turn::Text(
+            "Yes, git branch -d is safe for merged branches.",
+        )],
+        4,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+
+    // Creative-writing no-tools goal succeeds with a reply.
+    let (_dir, r) = run_task(
+        "Write a haiku about rain. No tools needed.",
+        "- Compose a haiku",
+        "",
+        vec![Turn::Text(
+            "Soft rain on the roof\nQuiet puddles catch the sky\nCool wind wakes the leaves",
+        )],
+        4,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
 }

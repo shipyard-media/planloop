@@ -825,7 +825,7 @@ fn branch_targets(step: &str) -> Vec<Target> {
         if w.len() < 3 || w.contains('<') || w.contains('{') || w.contains('}') {
             continue;
         }
-        let w = w.trim_end_matches(|c: char| ",.;:".contains(c));
+        let w = w.trim_end_matches(|c: char| ",.;:?!".contains(c));
         if w.contains('@') && w.contains('.') && !w.starts_with('@') && !w.contains('/') {
             push(
                 Target {
@@ -2633,6 +2633,216 @@ pub fn check_step(
         StepKind::Write => write_proof(step, work, ledger).map(Proof::Call),
         StepKind::Final | StepKind::WriteAndReply => unreachable!(),
     }
+}
+
+/// A clause in the user's request that names one or more concrete targets (files, paths, URLs,
+/// SQL tables or recipients), together with whether that clause asks for a write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalClause {
+    pub targets: Vec<Target>,
+    pub needs_write: bool,
+}
+
+/// What concrete goal targets are still missing from the run's landed tool calls.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GoalCoverageGap {
+    /// Targets from write clauses that had no landed write (or were never written).
+    pub missing_writes: Vec<Target>,
+    /// Targets from read/other clauses that had no landed tool call at all.
+    pub missing_reads: Vec<Target>,
+}
+
+impl GoalCoverageGap {
+    pub fn is_empty(&self) -> bool {
+        self.missing_writes.is_empty() && self.missing_reads.is_empty()
+    }
+}
+
+/// Split a request into clauses on sentence boundaries (newline, ';', '!', '?', '. ') and on
+/// coordinating boundaries (' and ', ' then ', ', ') when the right-hand side begins with an
+/// action verb, so "Read notes.txt and write out/a.txt" separates the read from the write while
+/// "Write out/a.txt and out/b.txt" keeps both targets under the write.
+fn goal_clauses(goal: &str) -> Vec<&str> {
+    let mut sentences: Vec<&str> = Vec::new();
+    let bytes = goal.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let split = match bytes[i] {
+            b'\n' | b';' | b'!' | b'?' => true,
+            b'.' => i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace(),
+            _ => false,
+        };
+        if split {
+            let s = goal[start..i].trim();
+            if !s.is_empty() {
+                sentences.push(s);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = goal[start..].trim();
+    if !tail.is_empty() {
+        sentences.push(tail);
+    }
+
+    let starts_with_action = |s: &str| -> bool {
+        let Some(first) = s.split_whitespace().next() else {
+            return false;
+        };
+        let w = first
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        WRITE_VERBS.contains(&w.as_str()) || READ_LEADS.contains(&w.as_str())
+    };
+
+    let mut clauses: Vec<&str> = Vec::new();
+    for sent in sentences {
+        let lower = sent.to_ascii_lowercase();
+        let mut cstart = 0usize;
+        let mut pos = 0usize;
+        while pos < sent.len() {
+            let rest_lower = &lower[pos..];
+            let sep_len = if rest_lower.starts_with(" and then ") {
+                Some(10)
+            } else if rest_lower.starts_with(", then ") {
+                Some(7)
+            } else if rest_lower.starts_with(" then ") {
+                Some(6)
+            } else if rest_lower.starts_with(" and ") {
+                Some(5)
+            } else if rest_lower.starts_with(", ") {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(len) = sep_len {
+                let rhs = sent[pos + len..].trim();
+                if starts_with_action(rhs) {
+                    let lhs = sent[cstart..pos].trim();
+                    if !lhs.is_empty() {
+                        clauses.push(lhs);
+                    }
+                    cstart = pos + len;
+                    pos = cstart;
+                    continue;
+                }
+            }
+            pos += sent[pos..].chars().next().map_or(1, char::len_utf8);
+        }
+        let rem = sent[cstart..].trim();
+        if !rem.is_empty() {
+            clauses.push(rem);
+        }
+    }
+    clauses
+}
+
+/// Does the request actually talk about SQL/tables (so a Table target from [branch_targets] is a
+/// real table, not an English phrase like "update the branch")?
+fn has_sql_cue(text: &str, targets: &[Target]) -> bool {
+    const SQL_CUES: &[&str] = &[
+        "set", "values", "where", "table", "tables", "row", "rows", "record", "records", "column",
+        "columns", "database", "db", "sql", "sqlite", "postgres", "mysql", "select",
+    ];
+    words(text).iter().any(|w| SQL_CUES.contains(&w.as_str()))
+        || targets
+            .iter()
+            .any(|t| t.kind == TargetKind::File && t.value.ends_with(".db"))
+}
+
+/// Concrete target clauses named in the user's request and whether each clause asks for a write.
+/// Uses the structural target extractor ([branch_targets]) and the existing step-write rule
+/// ([is_write_step]) per clause; untargeted goals return an empty list.
+pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
+    let all_targets = branch_targets(goal);
+    if all_targets.is_empty() {
+        return Vec::new();
+    }
+    let sql = has_sql_cue(goal, &all_targets);
+    let keep = |t: &Target| t.kind != TargetKind::Table || sql;
+    let mut out = Vec::new();
+    for clause in goal_clauses(goal) {
+        let targets: Vec<Target> = branch_targets(clause).into_iter().filter(keep).collect();
+        if !targets.is_empty() {
+            out.push(GoalClause {
+                targets,
+                needs_write: is_write_step(clause),
+            });
+        }
+    }
+    out
+}
+
+/// Check which concrete goal targets are not covered by landed tool calls in [ledger] (honoring
+/// step redirects in [retargeted] and explicitly tagged proven steps in [proven_steps]).
+///
+/// - Every concrete target named in the goal must be touched by at least one landed call (read or
+///   write), unless a proven step with an explicit (read)/(change)/(reply)/(think) tag already
+///   named that target (the engine follows explicit step tags).
+/// - Every write clause (with at least one non-tag-waived target) must also have at least one
+///   landed non-read call matching one of its targets, so reading a source and writing a
+///   destination in the same sentence ("Write out/passwords.txt ... in docs/policy.md") succeeds,
+///   while only reading the destination fails closed.
+pub fn uncovered_goal_targets(
+    reqs: &[GoalClause],
+    ledger: &Ledger,
+    retargeted: &[(Target, Vec<Target>)],
+    proven_steps: &[&str],
+) -> GoalCoverageGap {
+    let mut gap = GoalCoverageGap::default();
+    let push_unique = |list: &mut Vec<Target>, t: &Target| {
+        if !list.contains(t) {
+            list.push(t.clone());
+        }
+    };
+    let explicitly_tagged_target = |target: &Target| -> bool {
+        proven_steps.iter().any(|step| {
+            declared_kind(step).is_some_and(|(_, body)| branch_targets(body).contains(target))
+        })
+    };
+    let has_call = |target: &Target, write_only: bool| -> bool {
+        let mut candidates: Vec<&Target> = vec![target];
+        for (old, news) in retargeted {
+            if old == target {
+                candidates.extend(news.iter());
+            }
+        }
+        ledger.calls.iter().any(|c| {
+            c.landed
+                && (!write_only || c.kind != Kind::Read)
+                && candidates.iter().any(|t| c.matches_from(t, None))
+        })
+    };
+
+    for clause in reqs {
+        let active: Vec<&Target> = clause
+            .targets
+            .iter()
+            .filter(|t| !explicitly_tagged_target(t))
+            .collect();
+        if active.is_empty() {
+            continue;
+        }
+        let clause_has_write = clause.needs_write && active.iter().any(|t| has_call(t, true));
+        for t in &active {
+            let touched = has_call(t, false);
+            if !touched {
+                if clause.needs_write {
+                    push_unique(&mut gap.missing_writes, t);
+                } else {
+                    push_unique(&mut gap.missing_reads, t);
+                }
+            }
+        }
+        if clause.needs_write && !clause_has_write {
+            for t in &active {
+                push_unique(&mut gap.missing_writes, t);
+            }
+        }
+    }
+    gap
 }
 
 #[cfg(test)]
@@ -6658,5 +6868,141 @@ mod declared_kinds {
         assert!(!tag_below_wording("(read) Read data/users.csv"));
         assert!(!tag_below_wording("(reply) Reply with the totals"));
         assert!(!tag_below_wording("Write out/a.txt with hello"));
+    }
+
+    #[test]
+    fn goal_target_requirements_and_coverage_matrix() {
+        // Untargeted prose and creative-writing goals produce no target requirements.
+        for g in [
+            "What is 6 times 7?",
+            "How do I update a git branch?",
+            "Can I safely delete merged branches?",
+            "Write a haiku about rain",
+            "Write a SQL query that lists all users",
+            "Update the branch",
+        ] {
+            assert!(
+                goal_target_requirements(g).is_empty(),
+                "expected no goal targets for {g:?}"
+            );
+        }
+
+        // Question mark after a filename still extracts the file target.
+        let reqs = goal_target_requirements("Update config.json?");
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].targets[0].value, "config.json");
+        assert!(reqs[0].needs_write);
+
+        // Mixed read + write clauses separate read targets from write targets.
+        let reqs = goal_target_requirements("Read notes.txt and write out/a.txt with hello");
+        assert_eq!(reqs.len(), 2);
+        assert!(!reqs[0].needs_write);
+        assert_eq!(reqs[0].targets[0].value, "notes.txt");
+        assert!(reqs[1].needs_write);
+        assert_eq!(reqs[1].targets[0].value, "out/a.txt");
+
+        // Only reading notes.txt leaves out/a.txt as a missing write.
+        let mut ledger = Ledger::default();
+        assert!(ledger.record(
+            "tc_1",
+            "task.fs_read",
+            r#"{"path":"notes.txt"}"#,
+            Some(true),
+            "ok"
+        ));
+        let gap = uncovered_goal_targets(&reqs, &ledger, &[], &["Read notes.txt"]);
+        assert!(gap.missing_reads.is_empty());
+        assert_eq!(gap.missing_writes.len(), 1);
+        assert_eq!(gap.missing_writes[0].value, "out/a.txt");
+
+        // Reading out/a.txt still does not satisfy the write requirement.
+        assert!(ledger.record(
+            "tc_2",
+            "task.fs_read",
+            r#"{"path":"out/a.txt"}"#,
+            Some(true),
+            "ok"
+        ));
+        let gap = uncovered_goal_targets(&reqs, &ledger, &[], &["Read notes.txt"]);
+        assert_eq!(gap.missing_writes.len(), 1);
+        assert_eq!(gap.missing_writes[0].value, "out/a.txt");
+
+        // Writing out/a.txt satisfies the goal.
+        assert!(ledger.record(
+            "tc_3",
+            "task.fs_write",
+            r#"{"path":"out/a.txt","content":"hello"}"#,
+            Some(false),
+            "ok"
+        ));
+        let gap = uncovered_goal_targets(&reqs, &ledger, &[], &["Read notes.txt"]);
+        assert!(gap.is_empty());
+
+        // Single sentence with source + destination ("Write out/passwords.txt ... in docs/policy.md"):
+        // reading the source and writing the destination satisfies the clause.
+        let d11 = goal_target_requirements(
+            "Write out/passwords.txt with 3 passwords that follow every rule in docs/policy.md.",
+        );
+        assert_eq!(d11.len(), 1);
+        assert!(d11[0].needs_write);
+        let mut d11_ledger = Ledger::default();
+        assert!(d11_ledger.record(
+            "tc_1",
+            "task.fs_read",
+            r#"{"path":"docs/policy.md"}"#,
+            Some(true),
+            "ok"
+        ));
+        assert!(d11_ledger.record(
+            "tc_2",
+            "task.fs_write",
+            r#"{"path":"out/passwords.txt","content":"a"}"#,
+            Some(false),
+            "ok"
+        ));
+        assert!(uncovered_goal_targets(&d11, &d11_ledger, &[], &[]).is_empty());
+
+        // SQL table with explicit SQL cue ("table") is captured.
+        let drop_reqs = goal_target_requirements("Drop the users table");
+        assert_eq!(drop_reqs.len(), 1);
+        assert!(drop_reqs[0].needs_write);
+        assert_eq!(drop_reqs[0].targets[0].kind, TargetKind::Table);
+        assert_eq!(drop_reqs[0].targets[0].value, "users");
+
+        // Explicitly tagged proven step waives its target (engine follows explicit tags).
+        let reqs = goal_target_requirements("Write out/a.txt with hello");
+        let empty_ledger = Ledger::default();
+        let gap = uncovered_goal_targets(
+            &reqs,
+            &empty_ledger,
+            &[],
+            &["(reply) Write out/a.txt with hello"],
+        );
+        assert!(gap.is_empty());
+
+        // Redirected target satisfies the original goal target.
+        let redir_reqs = goal_target_requirements("POST /api/v1/reports");
+        let mut redir_ledger = Ledger::default();
+        assert!(redir_ledger.record(
+            "tc_1",
+            "web.post",
+            r#"{"url":"https://api.test/api/v2/reports"}"#,
+            Some(false),
+            r#"{"status":200}"#,
+        ));
+        let old_t = Target {
+            kind: TargetKind::Url,
+            value: "/api/v1/reports".into(),
+            host: None,
+        };
+        let new_t = Target {
+            kind: TargetKind::Url,
+            value: "/api/v2/reports".into(),
+            host: None,
+        };
+        assert!(
+            uncovered_goal_targets(&redir_reqs, &redir_ledger, &[(old_t, vec![new_t])], &[])
+                .is_empty()
+        );
     }
 }
