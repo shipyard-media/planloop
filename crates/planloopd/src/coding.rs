@@ -15,12 +15,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use crate::attachments;
 use crate::config::{
     self, Config, CrossFamily, EscalatePolicy, PlannerCommands, Resolved, WorkflowEnabled,
 };
 use crate::engine::{lock, read_trace, ApiError, Engine, StageCallUsage, Totals, WorkflowRunInfo};
 use crate::mcp;
 use crate::model::{self, ModelError};
+use crate::paths::Paths;
 use crate::plan;
 use crate::settings::{self, CodingWorkflowOverrides};
 use crate::tools::Toolbox;
@@ -206,12 +208,37 @@ struct DiffSnapshot {
     untracked_truncated: bool,
 }
 
+/// Conversation context reconstructed from the conversation trace so follow-up runs
+/// (including after a cancellation or failure) preserve the original goal, prior scope,
+/// prior plan/turns, and attached images/files.
+#[derive(Debug, Clone, Default)]
+struct ConversationContext {
+    /// First user message in the conversation (the original goal).
+    original_goal: String,
+    /// True when at least one earlier user turn existed before this run.
+    is_follow_up: bool,
+    /// Git scope from the most recent prior `workflow.start` event in this conversation.
+    prior_scope: Option<String>,
+    /// Most recent prior plan text recorded in the conversation trace, if any.
+    prior_plan_summary: Option<String>,
+    /// Chronological prior turns (user messages with `planloop_images`, plus concise
+    /// assistant/system outcomes) to feed into follow-up planning.
+    prior_turns: Vec<Value>,
+    /// Attachment records on the current run's user message.
+    current_user_atts: Vec<Value>,
+    /// Deduplicated chronological list of all attachments across the conversation.
+    all_attachments: Vec<Value>,
+    /// Combined user request text across turns (used for scope matching and reviewer context).
+    all_user_text: String,
+}
+
 struct WorkflowCtx {
     conv: String,
     run: String,
     plan_rel: String,
     step: String,
     user_content: String,
+    conversation_context: ConversationContext,
     cfg: Config,
     roles: SelectedRoles,
     bare_egress: Vec<String>,
@@ -929,7 +956,202 @@ fn strip_scope_prefix(path: &str, scope: &str) -> String {
     }
 }
 
-/// Make plan deliverables and required tests relative to the git scope.
+/// Detect when a coder exited with zero file changes because it refused to write due to
+/// missing sandbox write permissions instead of making edits or prompting the user.
+fn detect_write_permission_refusal(reply: &str) -> Option<&'static str> {
+    let lower = reply.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "write permission",
+        "permission to write",
+        "write access",
+        "permission hasn't been granted",
+        "hasn't been granted",
+        "haven't been granted",
+        "don't have permission",
+        "do not have permission",
+        "no permission to write",
+        "cannot write to",
+        "unable to write to",
+        "permission denied",
+    ];
+    PATTERNS.iter().copied().find(|p| lower.contains(p))
+}
+
+/// Strip a redundant `cd <scope>` prefix (or drop a bare standalone `cd <scope>` line)
+/// when verification already runs inside `<scope>`.
+fn normalize_verify_command_for_scope(cmd: &str, scope: Option<&str>) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some(scope) = scope
+        .map(|s| s.trim().trim_matches('/'))
+        .filter(|s| !s.is_empty())
+    else {
+        return Some(trimmed.to_string());
+    };
+    let matches_scope_target = |raw: &str| -> bool {
+        let unquoted = raw
+            .trim()
+            .trim_matches('\'')
+            .trim_matches('"')
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        unquoted == scope
+    };
+    if let Some(after_cd) = trimmed.strip_prefix("cd ") {
+        let after_cd = after_cd.trim_start();
+        if matches_scope_target(after_cd) {
+            return None;
+        }
+        for sep in ["&&", ";"] {
+            if let Some((target, rest)) = after_cd.split_once(sep) {
+                if matches_scope_target(target) {
+                    let rest = rest.trim();
+                    return (!rest.is_empty()).then(|| rest.to_string());
+                }
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+/// Wrap a verification command so sandbox toolchains (`.kip-tools/*/bin`,
+/// `.kip-tools/*/*/bin`, `tools/*/bin`, `/work/.kip-tools/...`, `/work/tools/...`,
+/// and local `./node_modules/.bin`) are on `PATH` before executing `cmd` in `cwd`.
+fn wrap_verify_command(cmd: &str, cwd: Option<&str>) -> String {
+    let path_setup = r#"_root=$(pwd); for _d in "$_root/.kip-tools/bin" "$_root/.kip-tools"/*/bin "$_root/.kip-tools"/*/*/bin "$_root/tools/bin" "$_root/tools"/*/bin "$_root/tools"/*/*/bin /work/.kip-tools/bin /work/.kip-tools/*/bin /work/.kip-tools/*/*/bin /work/tools/bin /work/tools/*/bin /work/tools/*/*/bin; do [ -d "$_d" ] && PATH="$_d:$PATH"; done"#;
+    let local_bin =
+        r#"[ -d ./node_modules/.bin ] && PATH="$(pwd)/node_modules/.bin:$PATH"; export PATH"#;
+    match cwd.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(dir) => format!(
+            "{path_setup}; cd {} && {{ {local_bin}; {cmd}; }}",
+            shell_quote(dir)
+        ),
+        None => format!("{path_setup}; {local_bin}; {cmd}"),
+    }
+}
+
+fn cap_context_text(s: &str, max_chars: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= max_chars {
+        return t.to_string();
+    }
+    let mut out: String = t.chars().take(max_chars).collect();
+    out.push_str("...");
+    out
+}
+
+/// Reconstruct prior conversation context (original goal, prior turns, prior git scope,
+/// prior plan, and all attachments across turns) from the conversation's trace file.
+fn extract_conversation_context(
+    paths: &Paths,
+    conv: &str,
+    current_run: &str,
+    fallback_user_content: &str,
+) -> ConversationContext {
+    let trace = read_trace(paths, conv);
+    let mut ctx = ConversationContext::default();
+    let mut seen_att_ids: BTreeSet<String> = BTreeSet::new();
+    let mut user_texts: Vec<String> = Vec::new();
+    let mut saw_prior_user = false;
+
+    for ev in &trace {
+        let ev_run = ev["run"].as_str().unwrap_or("");
+        let is_current = ev_run == current_run;
+        match ev["type"].as_str().unwrap_or("") {
+            "workflow.start" if !is_current => {
+                if let Some(s) = ev["scope"].as_str().and_then(safe_scope_path) {
+                    ctx.prior_scope = Some(s);
+                }
+            }
+            "message" => {
+                let role = ev["role"].as_str().unwrap_or("");
+                let content = ev["content"].as_str().unwrap_or("");
+                match role {
+                    "user" => {
+                        let atts: Vec<Value> =
+                            ev["attachments"].as_array().cloned().unwrap_or_default();
+                        for a in &atts {
+                            let key = a["id"]
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| a.to_string());
+                            if seen_att_ids.insert(key) {
+                                ctx.all_attachments.push(a.clone());
+                            }
+                        }
+                        if !content.trim().is_empty() {
+                            if ctx.original_goal.is_empty() {
+                                ctx.original_goal = content.trim().to_string();
+                            }
+                            user_texts.push(content.trim().to_string());
+                        }
+                        if is_current {
+                            ctx.current_user_atts = atts;
+                        } else {
+                            saw_prior_user = true;
+                            ctx.prior_turns
+                                .push(attachments::model_message(paths, conv, content, &atts));
+                        }
+                    }
+                    "assistant" if !is_current && !content.trim().is_empty() => {
+                        ctx.prior_turns.push(json!({
+                            "role": "assistant",
+                            "content": cap_context_text(content, 1500),
+                        }));
+                    }
+                    "system" if !is_current && !content.trim().is_empty() => {
+                        if content.starts_with("Plan:\n") {
+                            ctx.prior_plan_summary = Some(cap_context_text(content, 2500));
+                        } else if content.starts_with("Run cancelled:")
+                            || content.starts_with("Workflow error:")
+                            || content.starts_with("Coder ")
+                        {
+                            ctx.prior_turns.push(json!({
+                                "role": "assistant",
+                                "content": format!("[Previous run status] {}", cap_context_text(content, 600)),
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ctx.is_follow_up = saw_prior_user;
+    if ctx.original_goal.is_empty() {
+        ctx.original_goal = fallback_user_content.trim().to_string();
+    }
+    if user_texts.is_empty() && !fallback_user_content.trim().is_empty() {
+        user_texts.push(fallback_user_content.trim().to_string());
+    }
+    ctx.all_user_text = user_texts.join("\n\n");
+    ctx
+}
+
+/// Format a concise attachment listing for the coder prompt so subscription/tool coders
+/// know the workspace paths of uploaded files and photos.
+fn format_attachment_note(atts: &[Value]) -> String {
+    if atts.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    for a in atts {
+        let name = a["name"].as_str().unwrap_or("file");
+        let kind = a["kind"].as_str().unwrap_or("file");
+        let place = match a["path"].as_str() {
+            Some(p) => format!("saved in the workspace at `{p}`"),
+            None => "attached in conversation".into(),
+        };
+        lines.push(format!("- {name} ({kind}), {place}"));
+    }
+    format!("\n\n## Attached files\n{}", lines.join("\n"))
+}
+
+/// Make plan deliverables, required tests, and verify commands relative to the git scope.
 fn normalize_plan_paths_for_scope(plan: &mut workflow::ParsedPlan, scope: Option<&str>) {
     let Some(scope) = scope.filter(|s| !s.is_empty()) else {
         return;
@@ -941,13 +1163,23 @@ fn normalize_plan_paths_for_scope(plan: &mut workflow::ParsedPlan, scope: Option
     {
         *p = strip_scope_prefix(p, scope);
     }
+    let mut normalized_cmds = Vec::with_capacity(plan.verify_commands.len());
+    for c in plan.verify_commands.drain(..) {
+        if let Some(clean) = normalize_verify_command_for_scope(&c, Some(scope)) {
+            if !normalized_cmds.iter().any(|existing| existing == &clean) {
+                normalized_cmds.push(clean);
+            }
+        }
+    }
+    plan.verify_commands = normalized_cmds;
 }
 
 fn planner_scope_note(scope: &str) -> String {
     format!(
         "\nThis workspace holds several separate projects. This task's project folder is {q}{scope}/{q}. \
 Plan every file inside {q}{scope}/{q} and write deliverable and test paths relative to that folder \
-(for example {q}index.html{q}, not {q}{scope}/index.html{q}). Do not plan files at the workspace root or in other project folders.",
+(for example {q}index.html{q}, not {q}{scope}/index.html{q}). Write verify commands to run from inside {q}{scope}/{q} \
+(do not prefix them with {q}cd {scope}{q}). Do not plan files at the workspace root or in other project folders.",
         q = "\u{60}"
     )
 }
@@ -1022,12 +1254,23 @@ async fn prepare_git_scope(
     toolbox: &mut Toolbox,
     ctx: &WorkflowCtx,
 ) -> Result<Option<String>, String> {
-    let scope = resolve_git_scope(
-        &ctx.project_dir,
-        ctx.cfg.workflows.coding.verify.cwd.as_deref(),
-        &ctx.user_content,
-        &ctx.plan_rel,
-    );
+    let scope = if ctx.cfg.workflows.coding.verify.cwd.is_none() {
+        ctx.conversation_context.prior_scope.clone().or_else(|| {
+            resolve_git_scope(
+                &ctx.project_dir,
+                None,
+                &ctx.conversation_context.all_user_text,
+                &ctx.plan_rel,
+            )
+        })
+    } else {
+        resolve_git_scope(
+            &ctx.project_dir,
+            ctx.cfg.workflows.coding.verify.cwd.as_deref(),
+            &ctx.conversation_context.all_user_text,
+            &ctx.plan_rel,
+        )
+    };
     if !toolbox.has_session("exeat") {
         return Err("exeat tools session is unavailable; refusing to prepare git on host".into());
     }
@@ -2032,12 +2275,19 @@ impl Engine {
     pub(crate) async fn run_coding_workflow(self: Arc<Self>, params: CodingRunParams) {
         let t0 = Instant::now();
         let state = WorkflowState::new(&params.cfg.workflows.coding);
+        let conversation_context = extract_conversation_context(
+            &self.paths,
+            &params.conv,
+            &params.run,
+            &params.user_content,
+        );
         let mut ctx = WorkflowCtx {
             conv: params.conv,
             run: params.run,
             plan_rel: params.plan_rel,
             step: params.step,
             user_content: params.user_content,
+            conversation_context,
             cfg: params.cfg,
             roles: params.roles,
             bare_egress: params.bare_egress,
@@ -2316,16 +2566,16 @@ impl Engine {
 
         // Emit workflow.start (trace + SSE).
         ctx.workflow_started = true;
-        ctx.emit_trace_and_sse(
-            self,
-            "workflow.start",
-            json!({
-                "roles": ctx.roles_map(),
-                "cross_family": ctx.roles.cross_family_satisfied,
-                "base": ctx.base,
-                "verify": base_verify_commands,
-            }),
-        );
+        let mut wf_start = json!({
+            "roles": ctx.roles_map(),
+            "cross_family": ctx.roles.cross_family_satisfied,
+            "base": ctx.base,
+            "verify": base_verify_commands,
+        });
+        if let Some(s) = ctx.git_scope.as_deref() {
+            wf_start["scope"] = json!(s);
+        }
+        ctx.emit_trace_and_sse(self, "workflow.start", wf_start);
 
         // Stage loop driven by workflow::next_stage.
         loop {
@@ -2383,7 +2633,7 @@ impl Engine {
                             ctx.roles.rereviewer = rev.rereviewer;
                             ctx.roles.reviewer_fallbacks = rev.reviewer_fallbacks;
                             ctx.roles.cross_family_satisfied = rev.cross_family_satisfied;
-                            ctx.next_stage_reason = Some("overflow");
+                            ctx.next_stage_reason.get_or_insert("overflow");
                         }
                         Err(e) => {
                             ctx.final_error = Some(e.to_string());
@@ -2440,18 +2690,43 @@ impl Engine {
             &ctx.bare_egress,
             &ctx.avail_agents,
         )?;
+        let follow_up_note = if ctx.conversation_context.is_follow_up {
+            "\nThis is a follow-up turn in an ongoing conversation. Preserve the user's original goal, attached images/files, and existing project scope; update the plan to address the user's follow-up rather than starting an unrelated task from scratch."
+        } else {
+            ""
+        };
         let planner_system = match ctx.git_scope.as_deref() {
             Some(scope) => format!(
-                "{}{}",
+                "{}{}{}",
                 workflow::planner_prompt(),
-                planner_scope_note(scope)
+                planner_scope_note(scope),
+                follow_up_note
             ),
-            None => workflow::planner_prompt().to_string(),
+            None => format!("{}{}", workflow::planner_prompt(), follow_up_note),
         };
-        let msgs = vec![
-            json!({"role": "system", "content": planner_system}),
-            json!({"role": "user", "content": ctx.user_content}),
-        ];
+        let mut msgs = vec![json!({"role": "system", "content": planner_system})];
+        if ctx.conversation_context.is_follow_up {
+            msgs.extend(ctx.conversation_context.prior_turns.iter().cloned());
+            if let Some(prior_plan) = ctx.conversation_context.prior_plan_summary.as_deref() {
+                msgs.push(json!({
+                    "role": "assistant",
+                    "content": format!("[Previous plan]\n{prior_plan}"),
+                }));
+            }
+            msgs.push(attachments::model_message(
+                &self.paths,
+                &ctx.conv,
+                &ctx.user_content,
+                &ctx.conversation_context.current_user_atts,
+            ));
+        } else {
+            msgs.push(attachments::model_message(
+                &self.paths,
+                &ctx.conv,
+                &ctx.user_content,
+                &ctx.conversation_context.all_attachments,
+            ));
+        }
 
         let (plan_text, stage_usage) = if let Some(agent) = chain[0].subscription_agent.clone() {
             let sub_role_prompt = format!(
@@ -2562,19 +2837,25 @@ Do not modify any files in the repository during planning; output only the markd
             reason,
         );
 
-        let before_hash = if is_revise {
-            let snap = collect_diff_snapshot(
-                toolbox,
-                ctx.git_scope.as_deref(),
-                &ctx.base,
-                &ctx.initial_untracked,
-                &ctx.cancel,
+        let before_snap = collect_diff_snapshot(
+            toolbox,
+            ctx.git_scope.as_deref(),
+            &ctx.base,
+            &ctx.initial_untracked,
+            &ctx.cancel,
+        )
+        .await
+        .map_err(|e| map_git_err(e, &ctx.cancel))?;
+        let before_hash = before_snap.sha256;
+
+        let att_note = format_attachment_note(&ctx.conversation_context.all_attachments);
+        let request_block = if ctx.conversation_context.is_follow_up {
+            format!(
+                "Original request:\n{}\n\nFollow-up request:\n{}",
+                ctx.conversation_context.original_goal, ctx.user_content
             )
-            .await
-            .map_err(|e| map_git_err(e, &ctx.cancel))?;
-            Some(snap.sha256)
         } else {
-            None
+            ctx.user_content.clone()
         };
 
         let prompt = if is_revise {
@@ -2588,12 +2869,16 @@ Do not modify any files in the repository during planning; output only the markd
             if !note.is_empty() {
                 revise = format!("{note}\n\n{revise}");
             }
+            if !att_note.is_empty() {
+                revise.push_str(&att_note);
+            }
             revise
         } else {
             format!(
-                "Implement the following plan in the project repository and write all required tests. Make the edits directly and do not stop early.{}\n\n## Request\n{}\n\n## Plan\n{}",
+                "Implement the following plan in the project repository and write all required tests. Make the edits directly and do not stop early.{}\n\n## Request\n{}{}\n\n## Plan\n{}",
                 coder_scope_note(ctx.git_scope.as_deref()),
-                ctx.user_content,
+                request_block,
+                att_note,
                 ctx.plan_body.trim()
             )
         };
@@ -2602,7 +2887,7 @@ Do not modify any files in the repository during planning; output only the markd
         let chain =
             resolve_single_alias(&ctx.cfg, &coder_alias, &ctx.bare_egress, &ctx.avail_agents)?;
 
-        let run_result: Result<Value, ModelError> =
+        let run_result: Result<(Value, String), ModelError> =
             if let Some(agent) = chain[0].subscription_agent.clone() {
                 let synthetic_history = vec![json!({"role": "user", "content": prompt})];
                 match self
@@ -2618,7 +2903,7 @@ Do not modify any files in the repository during planning; output only the markd
                     )
                     .await
                 {
-                    Ok(_) => Ok(ctx.usage_accum.record_subscription()),
+                    Ok((reply, _)) => Ok((ctx.usage_accum.record_subscription(), reply)),
                     Err(e) => Err(e),
                 }
             } else {
@@ -2665,7 +2950,7 @@ Do not modify any files in the repository during planning; output only the markd
                 ctx.totals.tool_calls += res.totals.tool_calls;
                 let stage_usage = ctx.usage_accum.record_api_or_local(&res.calls);
                 match res.outcome {
-                    Ok(_) => Ok(stage_usage),
+                    Ok((reply, _)) => Ok((stage_usage, reply)),
                     Err(e) => {
                         // Still record stage usage if partial calls ran before error.
                         if is_quota_overflow(&e) {
@@ -2682,8 +2967,8 @@ Do not modify any files in the repository during planning; output only the markd
                 }
             };
 
-        let stage_usage = match run_result {
-            Ok(u) => u,
+        let (stage_usage, coder_reply) = match run_result {
+            Ok(pair) => pair,
             Err(e) if is_quota_overflow(&e) => {
                 ctx.finish_stage(self, false, None);
                 let has_fallback = !ctx.roles.coder_fallbacks.is_empty();
@@ -2709,8 +2994,43 @@ Do not modify any files in the repository during planning; output only the markd
         .map_err(|e| map_git_err(e, &ctx.cancel))?;
         ctx.last_diff_hash = after_snap.sha256.clone();
 
-        if let Some(before) = before_hash {
-            if after_snap.sha256 == before {
+        if after_snap.sha256 == before_hash {
+            if let Some(phrase) = detect_write_permission_refusal(&coder_reply) {
+                ctx.finish_stage(self, false, Some(stage_usage));
+                let has_fallback = !ctx.roles.coder_fallbacks.is_empty();
+                let note = if has_fallback {
+                    format!(
+                        "Coder {coder_alias} made no file changes because it reported missing write permissions ({phrase}); falling back to {}.",
+                        ctx.roles.coder_fallbacks[0]
+                    )
+                } else {
+                    format!(
+                        "Coder {coder_alias} made no file changes because it reported missing write permissions ({phrase}) and no approval prompt was emitted."
+                    )
+                };
+                ctx.emit_trace_and_sse(self, "message", json!({"role": "system", "content": note}));
+                if has_fallback {
+                    ctx.next_stage_reason = Some("fallback");
+                    return Ok(Transition::FallbackCoder {
+                        stage: ctx.state.stage,
+                        state: ctx.state.clone(),
+                    });
+                }
+                ctx.final_error = Some(note);
+                let action = match ctx.state.escalate {
+                    EscalatePolicy::Stop => EscalationAction::Stop,
+                    EscalatePolicy::ModelThenAsk | EscalatePolicy::Ask => EscalationAction::AskUser,
+                };
+                return Ok(Transition::Escalate {
+                    reason: EscalationReason::VerifyNoProgress,
+                    action,
+                    state: ctx.state.clone(),
+                });
+            }
+        }
+
+        if is_revise {
+            if after_snap.sha256 == before_hash {
                 ctx.consecutive_no_progress += 1;
                 ctx.finish_stage(self, true, Some(stage_usage));
                 if ctx.consecutive_no_progress >= 2 {
@@ -2860,12 +3180,7 @@ Do not modify any files in the repository during planning; output only the markd
                 }
                 return Err(ModelError::Cancelled);
             }
-            let effective_cmd = match cwd {
-                Some(dir) if !dir.trim().is_empty() => {
-                    format!("cd {} && {cmd}", shell_quote(dir.trim()))
-                }
-                _ => cmd.clone(),
-            };
+            let effective_cmd = wrap_verify_command(cmd, cwd);
             let args = json!({
                 "command": effective_cmd,
                 "timeout_secs": timeout.as_secs(),
@@ -3071,6 +3386,10 @@ Do not modify any files in the repository during planning; output only the markd
             &ctx.parsed_plan.deliverables,
             workflow::DEFAULT_DIFF_MAX_BYTES,
         );
+        let req_text = redact_secrets(&ctx.conversation_context.all_user_text);
+        if !req_text.trim().is_empty() {
+            payload = format!("## Original user request\n{req_text}\n\n{payload}");
+        }
         if is_rereview && !ctx.last_blockers.is_empty() {
             let prior_json =
                 serde_json::to_string_pretty(&ctx.last_blockers).unwrap_or_else(|_| "[]".into());
@@ -3122,7 +3441,12 @@ Do not modify any files in the repository during planning; output only the markd
 
             let mut msgs = vec![
                 json!({"role": "system", "content": system_prompt}),
-                json!({"role": "user", "content": payload}),
+                attachments::model_message(
+                    &self.paths,
+                    &ctx.conv,
+                    &payload,
+                    &ctx.conversation_context.all_attachments,
+                ),
             ];
             let mut stage_calls = Vec::new();
             let mut verdict_ok: Option<ReviewVerdict> = None;
@@ -4079,5 +4403,158 @@ mod project_git_scope_tests {
         assert!(!tracked.lines().any(|l| l == ".env"), "{tracked}");
         assert!(!tracked.lines().any(|l| l == ".env.local"), "{tracked}");
         assert!(tracked.lines().any(|l| l == ".env.example"), "{tracked}");
+    }
+
+    #[test]
+    fn write_permission_refusal_detector_catches_sandbox_denials() {
+        assert!(detect_write_permission_refusal(
+            "I've stopped: nothing is built yet because I don't have write permission for split/..."
+        )
+        .is_some());
+        assert!(detect_write_permission_refusal(
+            "Write access to that folder hasn't been granted."
+        )
+        .is_some());
+        assert!(
+            detect_write_permission_refusal("Permission denied when creating index.html").is_some()
+        );
+        assert!(
+            detect_write_permission_refusal("Implemented split/index.html and ran tests.")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn normalize_verify_command_strips_redundant_cd_scope() {
+        assert_eq!(
+            normalize_verify_command_for_scope("cd split", Some("split")),
+            None
+        );
+        assert_eq!(
+            normalize_verify_command_for_scope("cd ./split/", Some("split")),
+            None
+        );
+        assert_eq!(
+            normalize_verify_command_for_scope("cd 'split'", Some("split")),
+            None
+        );
+        assert_eq!(
+            normalize_verify_command_for_scope(
+                "cd split && node --test tests/*.test.js",
+                Some("split")
+            ),
+            Some("node --test tests/*.test.js".to_string())
+        );
+        assert_eq!(
+            normalize_verify_command_for_scope("cd split; npm test", Some("split")),
+            Some("npm test".to_string())
+        );
+        assert_eq!(
+            normalize_verify_command_for_scope("cd other && npm test", Some("split")),
+            Some("cd other && npm test".to_string())
+        );
+
+        let mut plan = workflow::ParsedPlan {
+            deliverables: vec!["split/index.html".into()],
+            required_tests: vec!["split/tests/a.test.js".into()],
+            verify_commands: vec![
+                "cd split".into(),
+                "cd split && node --test tests/*.test.js".into(),
+                "node --test tests/*.test.js".into(),
+            ],
+            steps: vec![],
+        };
+        normalize_plan_paths_for_scope(&mut plan, Some("split"));
+        assert_eq!(plan.deliverables, vec!["index.html"]);
+        assert_eq!(plan.required_tests, vec!["tests/a.test.js"]);
+        assert_eq!(plan.verify_commands, vec!["node --test tests/*.test.js"]);
+    }
+
+    #[test]
+    fn wrap_verify_command_puts_sandbox_tool_bins_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let node_bin = t.path().join(".kip-tools/n/node-v22.11.0/bin");
+        let tools_bin = t.path().join("tools/custom/bin");
+        let split_dir = t.path().join("split");
+        std::fs::create_dir_all(&node_bin).unwrap();
+        std::fs::create_dir_all(&tools_bin).unwrap();
+        std::fs::create_dir_all(&split_dir).unwrap();
+
+        let fake_node = node_bin.join("fake_node_67");
+        std::fs::write(&fake_node, "#!/bin/sh\necho NODE_OK\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_tool = tools_bin.join("fake_tool_67");
+        std::fs::write(&fake_tool, "#!/bin/sh\necho TOOL_OK\n").unwrap();
+        std::fs::set_permissions(&fake_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wrapped = wrap_verify_command(
+            "fake_node_67 && fake_tool_67 && basename $(pwd)",
+            Some("split"),
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&wrapped)
+            .current_dir(t.path())
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "wrapped verify failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("NODE_OK"), "{stdout}");
+        assert!(stdout.contains("TOOL_OK"), "{stdout}");
+        assert!(stdout.contains("split"), "{stdout}");
+    }
+
+    #[test]
+    fn extract_conversation_context_preserves_goal_scope_and_attachments() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::under(t.path());
+        let conv = "conv_01TESTCONV67";
+        std::fs::create_dir_all(paths.conv_dir(conv)).unwrap();
+        let att = json!({
+            "id": "att_01RECEIPT67",
+            "name": "Photo.jpeg",
+            "type": "image/jpeg",
+            "size": 1024,
+            "kind": "image",
+            "path": ".kip/uploads/Photo 8.jpeg"
+        });
+        let lines = [
+            json!({"type": "workflow.start", "run": "run_1", "scope": "split"}),
+            json!({"type": "message", "run": "run_1", "role": "user", "content": "Build a bill splitter for this receipt", "attachments": [att]}),
+            json!({"type": "message", "run": "run_1", "role": "system", "content": "Run cancelled: cancelled by you."}),
+            json!({"type": "message", "run": "run_2", "role": "user", "content": "Write the file inside your container"}),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(paths.trace(conv), body).unwrap();
+
+        let ctx = extract_conversation_context(
+            &paths,
+            conv,
+            "run_2",
+            "Write the file inside your container",
+        );
+        assert!(ctx.is_follow_up);
+        assert_eq!(ctx.original_goal, "Build a bill splitter for this receipt");
+        assert_eq!(ctx.prior_scope.as_deref(), Some("split"));
+        assert_eq!(ctx.all_attachments.len(), 1);
+        assert_eq!(ctx.all_attachments[0]["id"], "att_01RECEIPT67");
+        assert!(ctx.all_user_text.contains("Build a bill splitter"));
+        assert!(ctx
+            .all_user_text
+            .contains("Write the file inside your container"));
+        // Prior user turn carries planloop_images for attachments::for_model.
+        assert!(ctx.prior_turns[0].get("planloop_images").is_some());
     }
 }
