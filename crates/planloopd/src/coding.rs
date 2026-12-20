@@ -2474,6 +2474,7 @@ Do not modify any files in the repository during planning; output only the markd
                     chain[0].subscription_model.as_deref(),
                     &sub_msgs,
                     Some(&ctx.cfg),
+                    crate::schedule::SubscriptionScheduleCaps::default(),
                     &ctx.cancel,
                 )
                 .await?;
@@ -2614,6 +2615,7 @@ Do not modify any files in the repository during planning; output only the markd
                         chain[0].subscription_model.as_deref(),
                         &synthetic_history,
                         Some(&ctx.cfg),
+                        crate::schedule::SubscriptionScheduleCaps::default(),
                         &ctx.cancel,
                     )
                     .await

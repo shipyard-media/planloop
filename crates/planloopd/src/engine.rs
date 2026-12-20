@@ -3381,6 +3381,10 @@ impl Engine {
 
         let (outcome, totals, run_steps, proven) =
             if let Some(agent) = chain[0].subscription_agent.clone() {
+                // Schedule directives follow config.yaml's tools.approvals (see
+                // subscription_schedule_caps): ask needs the person's approval, and an
+                // unreadable config.yaml fails closed.
+                let schedule_caps = subscription_schedule_caps(cfg.as_ref());
                 let outcome = self
                     .run_subscription_agent_turn(
                         &conv,
@@ -3390,6 +3394,7 @@ impl Engine {
                         chain[0].subscription_model.as_deref(),
                         &history,
                         cfg.as_ref(),
+                        schedule_caps,
                         &cancel,
                     )
                     .await;
@@ -5194,7 +5199,18 @@ impl Engine {
 
     /// Format conversation history into a prompt for an exeat-backed subscription coding agent,
     /// keeping the latest user message intact and capping total size to `MAX_TASK_BYTES`.
+    #[allow(dead_code)]
     fn format_subscription_prompt(history: &[Value], max_bytes: usize) -> String {
+        Self::format_subscription_prompt_with_context(history, None, max_bytes)
+    }
+
+    /// Format conversation history with an optional `[Session context]` preamble (local time,
+    /// timezone, and persistent scheduler instructions), capping total size to `max_bytes`.
+    fn format_subscription_prompt_with_context(
+        history: &[Value],
+        preamble: Option<&str>,
+        max_bytes: usize,
+    ) -> String {
         let extract = |v: &Value| -> String {
             if let Some(s) = v["content"].as_str() {
                 return redact_secrets(s).trim().to_string();
@@ -5228,49 +5244,64 @@ impl Engine {
         if turns.is_empty() {
             return String::new();
         }
-        if turns.len() == 1 {
-            let mut s = turns[0].1.clone();
-            if s.len() > max_bytes {
-                let mut end = max_bytes;
+        let trunc = |mut s: String, limit: usize| -> String {
+            if s.len() > limit {
+                let mut end = limit;
                 while !s.is_char_boundary(end) {
                     end -= 1;
                 }
                 s.truncate(end);
             }
-            return s;
+            s
+        };
+        // The preamble is capped so the latest user message always fits after it.
+        let latest_len = turns[turns.len() - 1].1.len();
+        let preamble_cap = crate::schedule::MAX_SUBSCRIPTION_PREAMBLE_BYTES
+            .min(max_bytes.saturating_sub(latest_len.min(max_bytes) + "User: ".len() + 2));
+        let preamble_prefix = match preamble.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => format!(
+                "{}\n\n",
+                trunc(p.to_string(), preamble_cap.saturating_sub(2))
+            ),
+            None => String::new(),
+        };
+        if preamble_prefix.len() >= max_bytes {
+            return trunc(preamble_prefix, max_bytes);
         }
-        let latest = &turns[turns.len() - 1].1;
-        let mut latest_trimmed = latest.clone();
-        if latest_trimmed.len() > max_bytes {
-            let mut end = max_bytes;
-            while !latest_trimmed.is_char_boundary(end) {
-                end -= 1;
+        let body_budget = max_bytes - preamble_prefix.len();
+        let body = if turns.len() == 1 {
+            trunc(turns[0].1.clone(), body_budget)
+        } else {
+            let latest_trimmed = trunc(turns[turns.len() - 1].1.clone(), body_budget);
+            let footer = format!("User: {latest_trimmed}");
+            if footer.len() >= body_budget {
+                latest_trimmed
+            } else {
+                let mut prefix_lines: Vec<String> = Vec::new();
+                let mut used = footer.len();
+                for (role, text) in turns[..turns.len() - 1].iter().rev() {
+                    let who = if *role == "user" { "User" } else { "Assistant" };
+                    let line = format!("{who}: {text}\n\n");
+                    if used + line.len() > body_budget {
+                        break;
+                    }
+                    used += line.len();
+                    prefix_lines.push(line);
+                }
+                prefix_lines.reverse();
+                let mut out = String::with_capacity(used);
+                for line in prefix_lines {
+                    out.push_str(&line);
+                }
+                out.push_str(&footer);
+                out
             }
-            latest_trimmed.truncate(end);
-            return latest_trimmed;
+        };
+        if preamble_prefix.is_empty() {
+            body
+        } else {
+            format!("{preamble_prefix}{body}")
         }
-        let footer = format!("User: {latest_trimmed}");
-        if footer.len() >= max_bytes {
-            return latest_trimmed;
-        }
-        let mut prefix_lines: Vec<String> = Vec::new();
-        let mut used = footer.len();
-        for (role, text) in turns[..turns.len() - 1].iter().rev() {
-            let who = if *role == "user" { "User" } else { "Assistant" };
-            let line = format!("{who}: {text}\n\n");
-            if used + line.len() > max_bytes {
-                break;
-            }
-            used += line.len();
-            prefix_lines.push(line);
-        }
-        prefix_lines.reverse();
-        let mut out = String::with_capacity(used);
-        for line in prefix_lines {
-            out.push_str(&line);
-        }
-        out.push_str(&footer);
-        out
     }
 
     /// Run a main chat conversation turn through a signed-in subscription coding agent CLI
@@ -5287,6 +5318,7 @@ impl Engine {
         model: Option<&str>,
         history: &[Value],
         cfg: Option<&config::Config>,
+        schedule_caps: crate::schedule::SubscriptionScheduleCaps,
         cancel: &CancellationToken,
     ) -> Result<(String, String), ModelError> {
         let Some(client) = exeat::Client::from_env() else {
@@ -5298,7 +5330,21 @@ impl Engine {
         let project = cfg
             .and_then(|c| c.exeat.project_folder())
             .unwrap_or_else(|| self.paths.conv_dir(conv).display().to_string());
-        let prompt = Self::format_subscription_prompt(history, crate::tools::MAX_TASK_BYTES);
+        let tz_name = self.time_zone_for(conv);
+        let tz = crate::schedule::zone(&tz_name).unwrap_or_else(jiff::tz::TimeZone::system);
+        let now = jiff::Zoned::now().with_time_zone(tz);
+        let active_items = if schedule_caps.list.offered() || schedule_caps.cancel.offered() {
+            self.schedule.list(None, false)
+        } else {
+            Vec::new()
+        };
+        let preamble =
+            crate::schedule::subscription_preamble(&tz_name, &now, &active_items, schedule_caps);
+        let prompt = Self::format_subscription_prompt_with_context(
+            history,
+            Some(&preamble),
+            crate::tools::MAX_TASK_BYTES,
+        );
         if prompt.trim().is_empty() {
             return Err(ModelError::Stream("empty prompt".into()));
         }
@@ -5365,9 +5411,22 @@ impl Engine {
         let mut missing = 0u32;
         let mut sanitizer = StreamSanitizer::default();
         let mut recon = RawStreamReconciler::default();
+        let mut directive_filter = schedule_caps
+            .any()
+            .then(crate::schedule::SubscriptionDirectiveStreamFilter::default);
 
-        let emit_delta = |delta: &str| {
+        let mut emit_delta = |delta: &str| {
             if delta.is_empty() {
+                return;
+            }
+            let filtered;
+            let to_send = if let Some(f) = directive_filter.as_mut() {
+                filtered = f.push(delta);
+                filtered.as_str()
+            } else {
+                delta
+            };
+            if to_send.is_empty() {
                 return;
             }
             self.emit(
@@ -5378,7 +5437,7 @@ impl Engine {
                     "conv": conv,
                     "run": run,
                     "role": "assistant",
-                    "delta": delta,
+                    "delta": to_send,
                 }),
             );
         };
@@ -5542,6 +5601,23 @@ impl Engine {
         }
         let tail_delta = sanitizer.finish();
         emit_delta(&tail_delta);
+        drop(emit_delta);
+        if let Some(f) = directive_filter.as_mut() {
+            let rem = f.finish();
+            if !rem.is_empty() {
+                self.emit(
+                    conv,
+                    run,
+                    json!({
+                        "type": "message",
+                        "conv": conv,
+                        "run": run,
+                        "role": "assistant",
+                        "delta": rem,
+                    }),
+                );
+            }
+        }
         let final_output = sanitizer.emitted().to_string();
 
         let exit_code = session.as_ref().and_then(|s| s.exit_code);
@@ -5552,7 +5628,80 @@ impl Engine {
                 "{agent_name} finished, but part of its output could not be recovered from exeat's log, so the reply may be incomplete"
             )))
         } else if exit_code == Some(0) {
-            let reply = final_output.trim().to_string();
+            let reply = if schedule_caps.any() {
+                let parsed = crate::schedule::parse_subscription_directives(&final_output);
+                let mut reply = parsed.visible_reply;
+                let mut notes: Vec<String> = Vec::new();
+                for dir in parsed.directives {
+                    let sched_tc = crate::util::new_id("tc_");
+                    match schedule_caps.access(&dir.tool) {
+                        crate::schedule::DirectiveAccess::Off => {
+                            notes.push(format!(
+                                "`{}` is turned off (by configuration, or because config.yaml could not be read), so nothing was changed.",
+                                dir.tool
+                            ));
+                            continue;
+                        }
+                        crate::schedule::DirectiveAccess::Ask => {
+                            let timeout = cfg
+                                .map(|c| c.tools.approval_timeout())
+                                .unwrap_or(std::time::Duration::from_secs(300));
+                            let label = approval_label(&dir.tool, &dir.args);
+                            let (approved, by) = self
+                                .ask_person(
+                                    conv, run, &sched_tc, &dir.tool, &label, &dir.args, timeout,
+                                    cancel,
+                                )
+                                .await;
+                            if !approved {
+                                notes.push(format!(
+                                    "Not approved ({by}): `{}` was not run.",
+                                    dir.tool
+                                ));
+                                continue;
+                            }
+                        }
+                        crate::schedule::DirectiveAccess::Allow => {}
+                    }
+                    let (ok, summary, text) =
+                        self.schedule_tool(conv, run, &sched_tc, &dir.tool, &dir.args);
+                    if ok {
+                        if dir.tool == crate::schedule::SCHEDULE_LIST {
+                            notes.push(text);
+                        } else if reply.is_empty() {
+                            if dir.tool == crate::schedule::SCHEDULE_CANCEL {
+                                notes.push(text);
+                            } else {
+                                notes.push(format!("{summary}."));
+                            }
+                        }
+                    } else {
+                        notes.push(format!("Could not complete `{}`: {summary}", dir.tool));
+                    }
+                }
+                for err in parsed.errors {
+                    notes.push(err);
+                }
+                if !notes.is_empty() {
+                    let joined = notes.join(
+                        "
+",
+                    );
+                    if reply.is_empty() {
+                        reply = joined;
+                    } else {
+                        reply.push_str(
+                            "
+
+",
+                        );
+                        reply.push_str(&joined);
+                    }
+                }
+                reply
+            } else {
+                final_output.trim().to_string()
+            };
             let reply = if reply.is_empty() {
                 format!("{agent_name} completed with no output.")
             } else {
@@ -6439,6 +6588,149 @@ impl CallClock {
         } else {
             self.deadline.min(self.ceiling)
         }
+    }
+}
+
+/// Which persistent-scheduler directives a subscription chat turn may use, from config.yaml's
+/// tools.approvals: allow runs them, ask runs them only after the person approves, deny turns
+/// them off. No config (config.yaml missing or unreadable) fails closed: nothing is offered.
+fn subscription_schedule_caps(
+    cfg: Option<&config::Config>,
+) -> crate::schedule::SubscriptionScheduleCaps {
+    use crate::schedule::{DirectiveAccess, SubscriptionScheduleCaps};
+    let Some(c) = cfg else {
+        return SubscriptionScheduleCaps::default();
+    };
+    let access = |tool: &str| match c.tools.policy(tool) {
+        config::Policy::Allow => DirectiveAccess::Allow,
+        config::Policy::Ask => DirectiveAccess::Ask,
+        config::Policy::Deny => DirectiveAccess::Off,
+    };
+    SubscriptionScheduleCaps {
+        add: access(crate::schedule::SCHEDULE_ADD),
+        list: access(crate::schedule::SCHEDULE_LIST),
+        cancel: access(crate::schedule::SCHEDULE_CANCEL),
+    }
+}
+
+#[cfg(test)]
+mod subscription_caps_tests {
+    use super::*;
+    use crate::schedule::DirectiveAccess;
+
+    fn cfg_with(approvals: &[(&str, &str)]) -> config::Config {
+        let mut c: config::Config = serde_yaml_ng::from_str("schema: 1\nmodels:\n  default: local/qwen3\n  aliases:\n    local/qwen3: { base_url: \"http://127.0.0.1:11434/v1\", model: qwen3 }\n")
+        .unwrap();
+        for (k, v) in approvals {
+            c.tools.approvals.insert(k.to_string(), v.to_string());
+        }
+        c
+    }
+
+    #[test]
+    fn subscription_schedule_caps_honor_ask_deny_and_fail_closed_without_config() {
+        let none = subscription_schedule_caps(None);
+        assert_eq!(none, crate::schedule::SubscriptionScheduleCaps::default());
+        assert!(!none.any(), "unreadable config must fail closed");
+
+        let d = subscription_schedule_caps(Some(&cfg_with(&[])));
+        assert_eq!(
+            (d.add, d.list, d.cancel),
+            (
+                DirectiveAccess::Allow,
+                DirectiveAccess::Allow,
+                DirectiveAccess::Allow
+            )
+        );
+
+        let ask = subscription_schedule_caps(Some(&cfg_with(&[("schedule.add", "ask")])));
+        assert_eq!(ask.add, DirectiveAccess::Ask);
+        assert_eq!(ask.cancel, DirectiveAccess::Allow);
+
+        let star = subscription_schedule_caps(Some(&cfg_with(&[("*", "ask")])));
+        assert_eq!(
+            (star.add, star.list, star.cancel),
+            (
+                DirectiveAccess::Ask,
+                DirectiveAccess::Ask,
+                DirectiveAccess::Ask
+            )
+        );
+
+        let wild = subscription_schedule_caps(Some(&cfg_with(&[("schedule.*", "ask")])));
+        assert_eq!(wild.add, DirectiveAccess::Ask);
+
+        let deny = subscription_schedule_caps(Some(&cfg_with(&[("schedule.add", "deny")])));
+        assert_eq!(deny.add, DirectiveAccess::Off);
+    }
+}
+
+#[cfg(test)]
+mod subscription_prompt_budget_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_schedule_preamble_never_drops_the_user_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let sched = crate::schedule::Schedule::open(dir.path().join("schedule.json"));
+        let la = jiff::tz::TimeZone::get("America/Los_Angeles").unwrap();
+        let now = jiff::Zoned::now().with_time_zone(la);
+        let mut items = Vec::new();
+        for i in 0..15 {
+            let text = format!("item {i} {}", "y".repeat(3900));
+            let req = crate::schedule::parse_request(
+                &json!({"kind": "task", "text": text, "in_minutes": 600}),
+                &now,
+            )
+            .unwrap();
+            items.push(
+                sched
+                    .add("conv_1", req, "America/Los_Angeles", None)
+                    .unwrap(),
+            );
+        }
+        let caps = crate::schedule::SubscriptionScheduleCaps {
+            add: crate::schedule::DirectiveAccess::Allow,
+            list: crate::schedule::DirectiveAccess::Allow,
+            cancel: crate::schedule::DirectiveAccess::Allow,
+        };
+        let preamble =
+            crate::schedule::subscription_preamble("America/Los_Angeles", &now, &items, caps);
+        assert!(
+            preamble.len() <= crate::schedule::MAX_SUBSCRIPTION_PREAMBLE_BYTES,
+            "{}",
+            preamble.len()
+        );
+        let user = "Remind me in two minutes to take the pizza out of the oven";
+        let history = vec![
+            json!({"role": "user", "content": "Earlier question"}),
+            json!({"role": "assistant", "content": "z".repeat(9000)}),
+            json!({"role": "user", "content": user}),
+        ];
+        let prompt = Engine::format_subscription_prompt_with_context(
+            &history,
+            Some(&preamble),
+            crate::tools::MAX_TASK_BYTES,
+        );
+        assert!(
+            prompt.len() <= crate::tools::MAX_TASK_BYTES,
+            "{}",
+            prompt.len()
+        );
+        assert!(prompt.starts_with("[Session context]"), "{prompt}");
+        assert!(prompt.contains(user), "{prompt}");
+
+        // A huge preamble passed in directly is still capped so the user message survives.
+        let huge = format!(
+            "[Session context]\n{}\n[/Session context]",
+            "w".repeat(20000)
+        );
+        let prompt = Engine::format_subscription_prompt_with_context(
+            &history,
+            Some(&huge),
+            crate::tools::MAX_TASK_BYTES,
+        );
+        assert!(prompt.contains(user), "{prompt}");
     }
 }
 
