@@ -20,6 +20,28 @@ pub const TOOL_RETRIES: u32 = 2;
 /// (reason step_refused_repeatedly) instead of using up the model-call budget.
 pub const MAX_SAME_REFUSALS: u32 = 4;
 
+/// The part of a plan.done refusal that says why the step is unproven, without the list of
+/// places the writes so far went to. That list ("Your writes so far went to `c0.json`, not to
+/// out/cart.json.", or "No write has succeeded yet." before any write) changes after every new
+/// write to another place, so comparing the whole text reset the repeat count and the guard
+/// fired less often than intended. Two refusals of the same step with the same key are the same
+/// reason.
+pub fn refusal_key(why: &str) -> String {
+    const WENT: &str = " Your writes so far went to ";
+    const NONE: &str = " No write has succeeded yet.";
+    let mut key = why.to_string();
+    if let Some(i) = key.find(WENT) {
+        // The list ends with ", not to <want>." and the next sentence starts " A read".
+        // The last one: a place in the list may itself contain ". A read".
+        let end = key[i..]
+            .rfind(". A read")
+            .map(|j| i + j + 1)
+            .unwrap_or(key.len());
+        key.replace_range(i..end, "");
+    }
+    key.replace(NONE, "")
+}
+
 /// What to add to a plan.done refusal that has now happened n times in a row, so a model that
 /// keeps calling plan.done is told what to do instead, and then that the run will stop.
 pub fn refusal_advice(n: u32) -> String {
@@ -354,7 +376,24 @@ pub fn not_processed(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+
+    #[test]
+    fn the_refusal_key_ignores_where_the_writes_went() {
+        let a = "this step changes something, but no write that names out/cart.json has succeeded yet. What counts: a tool call that writes or sends, with its own path, url or table argument exactly out/cart.json. No write has succeeded yet. A read does not count";
+        let b = "this step changes something, but no write that names out/cart.json has succeeded yet. What counts: a tool call that writes or sends, with its own path, url or table argument exactly out/cart.json. Your writes so far went to `c0.json`, not to out/cart.json. A read does not count";
+        let c = "this step changes something, but no write that names out/cart.json has succeeded yet. What counts: a tool call that writes or sends, with its own path, url or table argument exactly out/cart.json. Your writes so far went to `c0.json`, `d. A read.txt`, `c1.json`, not to out/cart.json. A read does not count";
+        assert_eq!(refusal_key(a), refusal_key(b));
+        assert_eq!(refusal_key(b), refusal_key(c));
+        assert!(!refusal_key(c).contains("c0.json"));
+        assert!(refusal_key(c).contains("A read does not count"));
+        // A different reason is still a different key.
+        let other = "this step needs a tool call, and none was made for it yet; call the tool that reads what the step names";
+        assert_ne!(refusal_key(other), refusal_key(b));
+        let target = b.replace("out/cart.json", "out/other.json");
+        assert_ne!(refusal_key(&target), refusal_key(b));
+    }
 
     #[test]
     fn parses_numbered_and_bulleted_plans() {

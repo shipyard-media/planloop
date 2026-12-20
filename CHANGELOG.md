@@ -8,6 +8,12 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Fixed
+
+- A date format that a step names (`month/day/year`, `mm/dd/yyyy`, `YYYY/MM/DD`) no longer decides which write satisfies the step (fixes #13). `step_targets` still lists it, as on main, so a reply step that names one stays a write; the check of a write step now uses the targets without date formats. "Write the corrected dates to out/dates.txt, dates formatted as mm/dd/yyyy" is satisfied by the write to out/dates.txt, and a write step whose only target is a date format takes any landed write since the step began instead of waiting for a write to a path called mm/dd/yyyy.
+- The guard that ends a run after plan.done refuses the same step four times in a row for the same reason counts on the step and the reason without the list of places the writes so far went to (fixes #15). That list changed after every write to another path, which reset the count.
+- Documented in SPEC.md that a GET, HEAD, Query or Fetch on a path whose segments include a write verb ("Query /api/cache/clear", "Fetch /api/jobs/9/archive", "Get /api/orders/7/close") is a write, as on main, since the noun-use exception was removed; POST, PUT, PATCH and DELETE on such a path are writes too (fixes #14). Unit and daemon tests pin it.
+
 ### Changed
 
 - Claude Code is the coding agent `exeat.run` uses when a request names none and nobody picked a

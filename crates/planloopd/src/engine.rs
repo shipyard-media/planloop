@@ -4434,11 +4434,14 @@ impl Engine {
                     Err(why) => {
                         // The same step refused for the same reason again and again will not
                         // get better by asking again: say what to do, then stop the run.
+                        // Count on the step and the reason, without the list of places the
+                        // writes went, which changes after each new write elsewhere.
+                        let key = steps::refusal_key(&why);
                         let n = match refused {
-                            Some((rid, rwhy, n)) if *rid == id && *rwhy == why => *n + 1,
+                            Some((rid, rwhy, n)) if *rid == id && *rwhy == key => *n + 1,
                             _ => 1,
                         };
-                        *refused = Some((id.clone(), why.clone(), n));
+                        *refused = Some((id.clone(), key, n));
                         if n >= steps::MAX_SAME_REFUSALS {
                             *stuck = Some(format!(
                                 "step {} was refused {n} times in a row for the same reason, so the run stopped instead of using up its model calls: {why}",

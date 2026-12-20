@@ -801,6 +801,9 @@ const NOT_TABLES: &[&str] = &[
 /// Paths, URL paths, files, recipients and tables a step names exactly (no placeholders): every
 /// target main finds (main's rule, ported in [main_rules]) and then the ones this branch adds.
 /// No target main found is ever dropped, so a write that main would ask for is still asked for.
+/// This includes a date format such as month/day/year, which main counts. Use it to decide
+/// whether a step names a target (the reply alone, the no-tools waiver); use [proof_targets]
+/// to decide which write satisfies the step.
 pub fn step_targets(step: &str) -> Vec<Target> {
     let mut out = main_rules::step_targets(step);
     for t in branch_targets(step) {
@@ -809,6 +812,37 @@ pub fn step_targets(step: &str) -> Vec<Target> {
         }
     }
     out
+}
+
+/// A target that is a date format ("month/day/year", "mm/dd/yyyy", "YYYY/MM/DD"): main counts it,
+/// but no write can name it as its path, so it never decides which write satisfies a step.
+fn is_date_format_target(t: &Target) -> bool {
+    matches!(t.kind, TargetKind::Path | TargetKind::Url) && is_date_format(&t.value)
+}
+
+/// Is this slashed word a date format? The date part of [not_a_path], without the word pairs
+/// such as yes/no.
+fn is_date_format(w: &str) -> bool {
+    let w = w.trim_matches('/').to_lowercase();
+    w.contains('/')
+        && w.split('/')
+            .all(|p| DATE_PARTS.contains(&p) || DATE_LETTERS.contains(&p))
+        && w.split('/').any(|p| DATE_PARTS.contains(&p))
+        && w.split('/').any(|p| matches!(p, "day" | "dd" | "d"))
+        && (w.split('/').count() >= 3
+            || w.split('/')
+                .any(|p| matches!(p, "year" | "yyyy" | "yy" | "y")))
+}
+
+/// The targets a write must name to satisfy a step: [step_targets] without the date formats.
+/// A step whose only targets are date formats ("Save the report, dates as mm/dd/yyyy") is
+/// satisfied by any landed write made since the step began, like a write step that names no
+/// target, instead of staying unproven for want of a write to a path called mm/dd/yyyy.
+pub fn proof_targets(step: &str) -> Vec<Target> {
+    step_targets(step)
+        .into_iter()
+        .filter(|t| !is_date_format_target(t))
+        .collect()
 }
 
 /// The targets this branch's cleaner rules find (date formats, verb pairs and words that are not
@@ -2489,7 +2523,7 @@ pub fn tag_below_wording(step: &str) -> bool {
 /// one whose parsed field equals a target (an unknown tool counts too, if it matches); a step
 /// that names none takes any write made since the step began.
 fn write_proof(step: &str, work: &StepWork, ledger: &Ledger) -> Result<String, String> {
-    let targets = step_targets(step);
+    let targets = proof_targets(step);
     let free = |c: &&EvCall| c.landed && !ledger.claimed.contains(&c.tc);
     let found = if targets.is_empty() {
         ledger.calls[work.start.min(ledger.calls.len())..]
@@ -4473,6 +4507,99 @@ mod step_check_fixes {
     }
 
     #[test]
+    fn a_date_format_is_not_a_target_a_write_must_name() {
+        // Issue #13: main counts a date format as a path, and step_targets keeps it so a reply
+        // step that names one is still a write. It is not a place a write can go, though.
+        let vals = |v: Vec<Target>| v.into_iter().map(|t| t.value).collect::<Vec<_>>();
+        for f in [
+            "month/day/year",
+            "day/month/year",
+            "mm/dd/yyyy",
+            "dd/mm/yyyy",
+            "MM/DD/YYYY",
+            "YYYY/MM/DD",
+            "yyyy/mm/dd",
+            "M/D/YYYY",
+            "mm/dd/yy",
+            "DD/MM/YYYY",
+        ] {
+            let step = format!("Format dates as {f}");
+            assert_eq!(vals(step_targets(&step)), [f], "{f}");
+            assert!(proof_targets(&step).is_empty(), "{f}");
+        }
+        // Real paths and URL paths stay, including ones that contain date words.
+        for (step, want) in [
+            ("Write src/main.rs", "src/main.rs"),
+            ("POST /api/v1/users", "/api/v1/users"),
+            ("Write logs/year/2024.txt", "logs/year/2024.txt"),
+            ("Write to day/month", "day/month"),
+            ("Write to m/d", "m/d"),
+            ("Write out/dates.csv", "out/dates.csv"),
+            ("Write reports/mm/dd/yyyy.md", "reports/mm/dd/yyyy.md"),
+        ] {
+            assert!(
+                vals(proof_targets(step)).contains(&want.to_string()),
+                "{step}: {:?}",
+                proof_targets(step)
+            );
+        }
+        // A write step that names a real file and a date format needs the write to that file.
+        let step = "Write the corrected dates to out/dates.txt, dates formatted as mm/dd/yyyy";
+        assert_eq!(vals(proof_targets(step)), ["out/dates.txt"]);
+        let w = StepWork::starting_at(0);
+        let mut l = Ledger::default();
+        l.record(
+            "tc_1",
+            "task__fs_write",
+            &json!({"path": "other.txt", "content": "x"}).to_string(),
+            None,
+            "ok",
+        );
+        assert!(check_step(step, &w, &l, None).is_err());
+        l.record(
+            "tc_2",
+            "task__fs_write",
+            &json!({"path": "out/dates.txt", "content": "x"}).to_string(),
+            None,
+            "ok",
+        );
+        assert!(check_step(step, &w, &l, None).is_ok());
+
+        // A write step whose only target is a date format takes any landed write made since the
+        // step began, like a write step with no target, and is never ticked by a read or a reply.
+        let step = "Save the summary, with dates as MM/DD/YYYY";
+        assert_eq!(kind(step), StepKind::Write, "{:?}", kind(step));
+        assert_eq!(vals(step_targets(step)), ["MM/DD/YYYY"]);
+        assert!(proof_targets(step).is_empty());
+        let l = Ledger::default();
+        assert!(check_step(step, &w, &l, Some("Saved.")).is_err());
+        let mut l = Ledger::default();
+        l.record(
+            "tc_1",
+            "task__fs_read",
+            &json!({"path": "notes.txt"}).to_string(),
+            None,
+            "notes",
+        );
+        assert!(
+            check_step(step, &w, &l, None).is_err(),
+            "a read is not a write"
+        );
+        l.record(
+            "tc_2",
+            "task__fs_write",
+            &json!({"path": "summary.txt", "content": "x"}).to_string(),
+            None,
+            "ok",
+        );
+        assert!(check_step(step, &w, &l, None).is_ok());
+
+        // Issue #12 stays fixed: a reply step that names a date format is still a write.
+        assert_eq!(step_kind("Write the answer as mm/dd/yyyy"), StepKind::Write);
+        assert!(!is_final_reply("Write the answer as mm/dd/yyyy"));
+    }
+
+    #[test]
     fn a_date_format_is_not_a_path() {
         // d15 s0: "... where the format is month/day/year" named a path no call could touch, so
         // the step needed a read of "month/day/year" and the run ended unproven.
@@ -5210,6 +5337,50 @@ mod review_four {
         assert!(is_write_step("Read config.json; the port must be set"));
         // "updated" is a participle, not the verb "update", so the modal rule does not reach it.
         assert!(!is_write_step("Check the config; it needs to be updated"));
+    }
+}
+
+#[cfg(test)]
+mod issue_14_action_paths {
+    use super::*;
+
+    /// Issue #14: a lookup word followed by a path whose segments include a write verb
+    /// ("Query /api/cache/clear") is a write, because a write verb counts anywhere, paths
+    /// included, and the noun-use exception that once made these reads was removed. Every HTTP
+    /// method on such a path is a write; the same lookup word on a path with no write verb is a
+    /// read.
+    #[test]
+    fn a_lookup_on_an_action_looking_path_is_a_write_whatever_the_method() {
+        for s in [
+            "Query /api/cache/clear",
+            "Fetch /api/jobs/9/archive",
+            "Get /api/orders/7/close",
+            "GET /api/cache/clear",
+            "HEAD /api/cache/clear",
+            "Read /api/cache/clear",
+            "List /api/jobs/9/archive",
+            "Fetch the data from /api/users/3/delete",
+            "POST /api/cache/clear",
+            "PUT /api/orders/7/close",
+            "PATCH /api/orders/7/close",
+            "DELETE /api/jobs/9/archive",
+            "Call POST /api/cache/clear",
+            "Send a DELETE to /api/jobs/9/archive",
+            "Get /api/cache/clear and then clear it",
+        ] {
+            assert!(is_write_step(s), "{s}");
+            assert_eq!(step_kind(s), StepKind::Write, "{s}");
+        }
+        for s in [
+            "GET /api/users",
+            "Get /api/users/7",
+            "Fetch /api/reports",
+            "Query /api/search?q=x",
+            "Read /api/users",
+        ] {
+            assert!(!is_write_step(s), "{s}");
+            assert_eq!(step_kind(s), StepKind::Read, "{s}");
+        }
     }
 }
 
