@@ -3044,6 +3044,145 @@ fn has_positive_write_verb(clause: &str) -> bool {
         .any(|(i, w)| WRITE_VERBS.contains(&w.as_str()) && !verb_negated(&ws, i))
 }
 
+/// Words that turn a following "to" into a reference rather than a destination: "according to
+/// docs/spec.md", "similar to old.txt", "next to notes.txt".
+const REFERENCE_TO_WORDS: &[&str] = &[
+    "according",
+    "similar",
+    "similarly",
+    "compared",
+    "equal",
+    "equals",
+    "next",
+    "close",
+    "related",
+    "relative",
+    "due",
+    "prior",
+    "opposite",
+    "contrary",
+    "subject",
+    "referring",
+    "referencing",
+    "reference",
+    "respect",
+    "thanks",
+    "owing",
+    "akin",
+    "identical",
+    "equivalent",
+    "adjacent",
+];
+
+/// Phrases that introduce a reference file (read, not written): "based on input.txt",
+/// "according to docs/spec.md", "per docs/policy.md", "using template.md", "from input.txt".
+const REFERENCE_PHRASES: &[&str] = &[
+    " based on ",
+    " according to ",
+    " per ",
+    " using ",
+    " from ",
+    " as described in ",
+    " as specified in ",
+    " as defined in ",
+    " as listed in ",
+    " described in ",
+    " specified in ",
+    " defined in ",
+    " listed in ",
+    " similar to ",
+    " compared to ",
+    " relative to ",
+    " next to ",
+    " close to ",
+    " related to ",
+    " equal to ",
+    " prior to ",
+    " contrary to ",
+    " opposite to ",
+    " with ",
+    " following ",
+];
+
+/// Words that start a trailing modifier or reference part of a clause. Destination targets are
+/// collected only up to the first of these after the destination.
+const TRAILING_MODIFIER_STARTS: &[&str] = &[
+    " based on ",
+    " according to ",
+    " per ",
+    " using ",
+    " from ",
+    " with ",
+    " that ",
+    " which ",
+    " whose ",
+    " following ",
+    " as described ",
+    " as specified ",
+    " as defined ",
+    " described in ",
+    " specified in ",
+    " defined in ",
+];
+
+/// The word right before byte offset 'at' in lowercased text.
+fn word_before(lower: &str, at: usize) -> &str {
+    let head = lower[..at].trim_end();
+    let start = head
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_alphanumeric() || *c == '\'' || *c == '_')
+        .last()
+        .map(|(i, _)| i)
+        .unwrap_or(head.len());
+    &head[start..]
+}
+
+/// Start offsets of every whole-phrase occurrence of any phrase in 'phrases'. Phrases carry
+/// their surrounding spaces; the clause is padded with spaces so phrases at either end match.
+fn phrase_starts(lower: &str, phrases: &[&str]) -> Vec<usize> {
+    let padded = format!(" {lower} ");
+    let mut out = Vec::new();
+    for ph in phrases {
+        let mut from = 0;
+        while let Some(i) = padded[from..].find(ph) {
+            let at = from + i;
+            out.push(at); // padded index == lower index of the phrase's first word... see below
+            from = at + 1;
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Is the target at 'p' introduced by a reference phrase or inside a relative clause ("that
+/// ... in docs/policy.md", "which ...")?
+fn in_reference_modifier(lower: &str, p: usize) -> bool {
+    let before = &lower[..p];
+    if phrase_starts(before, REFERENCE_PHRASES)
+        .iter()
+        .any(|s| *s < p)
+    {
+        return true;
+    }
+    let padded = format!(" {before} ");
+    [" that ", " which ", " whose "]
+        .iter()
+        .any(|w| padded.contains(w))
+}
+
+/// Byte offset where trailing modifiers begin after 'from', or the end of the clause.
+fn trailing_modifier_cut(lower: &str, from: usize) -> usize {
+    let tail = &lower[from..];
+    let padded = format!(" {tail}");
+    TRAILING_MODIFIER_STARTS
+        .iter()
+        .filter_map(|m| padded.find(m))
+        .min()
+        .map(|i| from + i)
+        .unwrap_or(lower.len())
+}
+
 /// Destination prepositions: "write notes.txt to out/a.txt", "put it in out/a.txt",
 /// "save it as out/a.txt".
 const DESTINATION_PREPOSITIONS: &[&str] = &["to", "into", "in", "as"];
@@ -3125,6 +3264,10 @@ fn destination_start(clause: &str, targets: &[Target]) -> Option<usize> {
             if (at > 0 && is_word(bytes[at - 1])) || end >= bytes.len() || is_word(bytes[end]) {
                 continue;
             }
+            if *prep == "to" && REFERENCE_TO_WORDS.contains(&word_before(&lower, at)) {
+                // "according to docs/spec.md": a reference, not a destination.
+                continue;
+            }
             let Some(dest) = target_after(&lower, end, &positions) else {
                 continue;
             };
@@ -3203,9 +3346,17 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
         // on are written, and the targets before it are sources.
         let destinations: Option<Vec<Target>> = if needs_write {
             destination_start(clause, &targets).map(|dest| {
+                // Stop at a trailing reference or modifier ("to out/a.txt based on
+                // input.txt"): later targets are references, not destinations.
+                let lower = clause.to_lowercase();
+                let end = if lower.len() == clause.len() {
+                    trailing_modifier_cut(&lower, dest)
+                } else {
+                    clause.len()
+                };
                 target_positions(clause, &targets)
                     .into_iter()
-                    .filter(|(p, _)| *p >= dest)
+                    .filter(|(p, _)| *p >= dest && *p < end)
                     .map(|(_, t)| t)
                     .collect()
             })
@@ -3214,7 +3365,37 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
         };
         let (targets, write_targets) = match destinations {
             Some(dests) if !dests.is_empty() => (dests.clone(), dests),
-            _ if needs_write => (targets.clone(), targets),
+            _ if needs_write => {
+                // No destination preposition: targets inside a reference or relative modifier
+                // ("... that each follow every rule in docs/policy.md", "according to
+                // docs/spec.md") are references, not write targets.
+                let lower = clause.to_lowercase();
+                let writes: Vec<Target> = if lower.len() == clause.len() {
+                    let positions = target_positions(clause, &targets);
+                    positions
+                        .iter()
+                        .filter(|(p, _)| {
+                            if in_reference_modifier(&lower, *p) {
+                                return false;
+                            }
+                            // "write out/a.txt with the contents of notes.txt": a target after
+                            // " with " is content or a source when a target comes before it.
+                            let before_with = positions
+                                .iter()
+                                .any(|(q, _)| *q < *p && lower[*q..*p].contains(" with "));
+                            !before_with
+                        })
+                        .map(|(_, t)| t.clone())
+                        .collect()
+                } else {
+                    targets.clone()
+                };
+                if writes.is_empty() {
+                    (targets.clone(), targets)
+                } else {
+                    (targets, writes)
+                }
+            }
             _ => (targets, Vec::new()),
         };
         out.push(GoalClause {
@@ -7758,5 +7939,90 @@ mod declared_kinds {
             writes("Write out/a.txt but do not delete notes.txt"),
             v(&["out/a.txt"])
         );
+    }
+
+    #[test]
+    fn goal_coverage_review_6431292639_reference_files_are_not_write_targets() {
+        let writes = |g: &str| -> Vec<String> {
+            let mut w: Vec<String> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.write_targets.iter().map(|t| t.value.clone()))
+                .collect();
+            w.sort();
+            w.dedup();
+            w
+        };
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // 1. "according to <file>" is a reference, not a destination.
+        for g in [
+            "Update config.json according to docs/spec.md",
+            "Update config.json per docs/spec.md",
+            "Update config.json based on docs/spec.md",
+            "Update config.json using docs/spec.md",
+            "Update config.json similar to old.txt",
+        ] {
+            let w = writes(g);
+            assert_eq!(w, v(&["config.json"]), "{g:?}");
+        }
+        assert!(!writes("Update config.json according to docs/spec.md")
+            .contains(&"docs/spec.md".to_string()));
+
+        // 2. Trailing reference files are not write targets.
+        let passwords = "Write out/passwords.txt with 3 different passwords, one per line, that each follow every rule in docs/policy.md.";
+        assert_eq!(writes(passwords), v(&["out/passwords.txt"]));
+        assert!(!writes(passwords).contains(&"docs/policy.md".to_string()));
+        let based = "Write the output to out/a.txt based on input.txt";
+        assert_eq!(writes(based), v(&["out/a.txt"]));
+        assert!(!writes(based).contains(&"input.txt".to_string()));
+        assert_eq!(
+            writes("Write out/a.txt and out/b.txt based on input.txt"),
+            v(&["out/a.txt", "out/b.txt"])
+        );
+        assert_eq!(
+            writes("Write out/a.txt with the contents of notes.txt"),
+            v(&["out/a.txt"])
+        );
+
+        // Earlier cases still hold.
+        for (g, expect) in [
+            (
+                "Write out/a.txt and out/b.txt",
+                vec!["out/a.txt", "out/b.txt"],
+            ),
+            (
+                "Write out/a.txt and don't forget to write out/b.txt",
+                vec!["out/a.txt", "out/b.txt"],
+            ),
+            ("Update config.json in place", vec!["config.json"]),
+            ("Update key in config.json", vec!["config.json"]),
+            ("Write notes.txt to out/a.txt", vec!["out/a.txt"]),
+            (
+                "Create a backup of config.json in out/backup.json",
+                vec!["out/backup.json"],
+            ),
+            (
+                "Put the contents of notes.txt in out/a.txt",
+                vec!["out/a.txt"],
+            ),
+            (
+                "Write the diff of old.txt and new.txt to out/diff.txt",
+                vec!["out/diff.txt"],
+            ),
+            (
+                "Write a summary of README.md to out/summary.md",
+                vec!["out/summary.md"],
+            ),
+            ("Copy notes.txt to out/a.txt", vec!["out/a.txt"]),
+            ("Rename old.txt to new.txt", vec!["new.txt"]),
+            (
+                "Generate a copy of config.json in out/config.json",
+                vec!["out/config.json"],
+            ),
+            ("Write out/a.txt with hello", vec!["out/a.txt"]),
+        ] {
+            assert_eq!(writes(g), v(&expect), "{g:?}");
+        }
+        assert!(writes("Write a summary of README.md to the user").is_empty());
     }
 }

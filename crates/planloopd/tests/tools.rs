@@ -8500,3 +8500,150 @@ async fn review71c_dont_forget_keeps_both_writes_and_in_place_updates_still_writ
         assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
     }
 }
+
+// ---------- Bosun review 6431292639 on PR #71 ----------
+
+/// "according to <file>" names a reference, so writing the updated file succeeds after reading
+/// the reference, and not writing it fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71d_according_to_file_is_a_reference_not_the_write_target() {
+    let (dir, r) = run_task(
+        "Update config.json according to docs/spec.md",
+        "- Read docs/spec.md\n- Update config.json",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "docs/spec.md"})),
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "port = 80"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    let (dir, r) = run_task(
+        "Update config.json according to docs/spec.md",
+        "- Read docs/spec.md\n- Reply with the result",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "docs/spec.md"})),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+/// A trailing reference after the destination ("based on input.txt") is not a write target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71d_based_on_source_is_not_a_write_target() {
+    let (dir, r) = run_task(
+        "Write the output to out/a.txt based on input.txt",
+        "- Read input.txt\n- Write out/a.txt",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "input.txt"})),
+            call(
+                "task__fs_write",
+                json!({"path": "out/a.txt", "content": "o"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    let (dir, r) = run_task(
+        "Write the output to out/a.txt based on input.txt",
+        "- Read input.txt\n- Reply with the result",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "input.txt"})),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+/// A policy file named in a trailing relative clause is a reference: writing the requested file
+/// succeeds, while writing only the policy file (or nothing) fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71d_policy_file_in_relative_clause_is_not_a_write_target() {
+    const GOAL: &str = "Write out/passwords.txt with 3 different passwords, one per line, that each follow every rule in docs/policy.md.";
+    let (dir, r) = run_task(
+        GOAL,
+        "- Read docs/policy.md\n- Write out/passwords.txt",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "docs/policy.md"})),
+            call(
+                "task__fs_write",
+                json!({"path": "out/passwords.txt", "content": "a\nb\nc"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    // Only the policy file written.
+    let (dir, r) = run_task(
+        GOAL,
+        "- Write docs/policy.md\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "docs/policy.md", "content": "rules"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+
+    // No write at all.
+    let (dir, r) = run_task(
+        GOAL,
+        "- Reply with the result",
+        "",
+        vec![Turn::Text("Done.")],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
