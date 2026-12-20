@@ -45,11 +45,17 @@ still works and keeps the order safe if that dev-dependency ever gets a version.
    checks all three instead. The publish workflow dry-runs each crate right before it uploads it,
    when its dependencies are already on crates.io.
 
-`crates/planloopd` and `crates/planloop-contract` set `exclude = ["tests/"]`, so their crate
-tarballs carry no `tests/` directory. The daemon's unit tests replay d08 traces with
-`include_str!` on `crates/planloopd/tests/fixtures/stepcheck/`, so `cargo test` run from an
-unpacked tarball does not compile. Build, install and the publish verify are not affected.
-Run the tests from a checkout of the repository.
+`crates/planloop-contract` sets `exclude = ["tests/"]`, so its crate tarball carries no `tests/`
+directory. Its integration tests read fixtures from the repository's `contract/` directory, which
+is not part of the crate, so run those from a checkout of the repository. The crate's unit tests
+run from the unpacked tarball.
+
+`crates/planloopd` sets `exclude = ["tests/*.rs"]`, so its crate tarball leaves out the
+integration test sources but keeps the test data under `tests/data/` and `tests/fixtures/`.
+The daemon's unit tests read that data with `include_str!`, so `cargo test` run from the
+unpacked tarball compiles and passes. The integration tests use the CLI's `planloop_client`
+library through a path-only dev-dependency, which Cargo drops from the published crate, so run
+them from a checkout of the repository.
 
 ## Tag and GitHub release
 

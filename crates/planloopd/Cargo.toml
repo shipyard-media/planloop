@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
-exclude = ["tests/"]
+exclude = ["tests/*.rs"]
 categories = ["command-line-utilities", "development-tools"]
 
 [lib]
