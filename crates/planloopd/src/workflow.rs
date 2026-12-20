@@ -1886,6 +1886,103 @@ fn clean_plan_token(raw: &str) -> String {
     head.trim().trim_matches('`').to_string()
 }
 
+fn is_shell_fence_lang(lang: &str) -> bool {
+    matches!(
+        lang.trim().to_ascii_lowercase().as_str(),
+        "" | "sh" | "bash" | "zsh" | "shell" | "console" | "posix" | "dash"
+    )
+}
+
+fn has_unbalanced_quotes(s: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            _ => {}
+        }
+    }
+    in_single || in_double
+}
+
+/// Guard against executing manual-check prose lines (such as "Open index.html in a browser"
+/// or "A: verify sliders work") as shell commands during verification.
+pub(crate) fn is_plausible_shell_command(raw: &str, from_code_span: bool) -> bool {
+    let s = raw.trim().strip_prefix("$ ").unwrap_or(raw.trim()).trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("none") || s.starts_with('#') {
+        return false;
+    }
+    if has_unbalanced_quotes(s) {
+        return false;
+    }
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    let Some(&first) = tokens.first() else {
+        return false;
+    };
+    // Prose labels like "A:", "Manual:", "Step 1:", "Note:".
+    if first.ends_with(':') {
+        return false;
+    }
+    // Capitalized English sentence openers ("Open ...", "Verify ...", "Manually ..."),
+    // while still allowing env var prefixes like `FOO=1 cargo test`.
+    if first.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && !first.contains('=') {
+        return false;
+    }
+    // Sentence-ending punctuation after a plain word ("in a browser.", "works?").
+    if let Some(last) = tokens.last() {
+        if let Some(stem) = last
+            .strip_suffix('.')
+            .or_else(|| last.strip_suffix('?'))
+            .or_else(|| last.strip_suffix('!'))
+        {
+            if stem.len() >= 3 && stem.chars().all(|c| c.is_ascii_alphabetic()) {
+                return false;
+            }
+        }
+    }
+    if !from_code_span {
+        // Unquoted multi-word prose bullets without any flags, paths, or shell operators.
+        let has_shell_marker = s.contains('/')
+            || s.contains('=')
+            || s.contains('|')
+            || s.contains("&&")
+            || s.contains(';')
+            || s.contains('>')
+            || tokens.iter().skip(1).any(|t| t.starts_with('-'));
+        if tokens.len() >= 5 && !has_shell_marker {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_verify_command_from_bullet(item: &str) -> Option<String> {
+    let trimmed = item.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('`') {
+        if let Some(end) = rest.find('`') {
+            let cmd = rest[..end].trim();
+            let cmd = cmd.strip_prefix("$ ").unwrap_or(cmd).trim();
+            return is_plausible_shell_command(cmd, true).then(|| cmd.to_string());
+        }
+        return None;
+    }
+    let cmd = trimmed.strip_prefix("$ ").unwrap_or(trimmed).trim();
+    is_plausible_shell_command(cmd, false).then(|| cmd.to_string())
+}
+
 /// Parse `## Deliverables`, `## Required tests`, `## Verify`, and `## Steps` sections from
 /// the planner's Markdown plan.
 pub fn parse_plan_sections(markdown: &str) -> ParsedPlan {
@@ -1900,11 +1997,19 @@ pub fn parse_plan_sections(markdown: &str) -> ParsedPlan {
     let mut section = Section::None;
     let mut out = ParsedPlan::default();
     let mut in_code_fence = false;
+    let mut shell_fence = false;
 
     for raw_line in markdown.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
-            in_code_fence = !in_code_fence;
+        if let Some(fence_rest) = trimmed.strip_prefix("```") {
+            if in_code_fence {
+                in_code_fence = false;
+                shell_fence = false;
+            } else {
+                in_code_fence = true;
+                let lang = fence_rest.split_whitespace().next().unwrap_or("");
+                shell_fence = is_shell_fence_lang(lang);
+            }
             continue;
         }
         if !in_code_fence && trimmed.starts_with('#') {
@@ -1942,13 +2047,15 @@ pub fn parse_plan_sections(markdown: &str) -> ParsedPlan {
             }
             Section::Verify => {
                 if in_code_fence {
-                    if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                        out.verify_commands.push(trimmed.to_string());
+                    if shell_fence {
+                        let cmd = trimmed.strip_prefix("$ ").unwrap_or(trimmed).trim();
+                        if is_plausible_shell_command(cmd, true) {
+                            out.verify_commands.push(cmd.to_string());
+                        }
                     }
                 } else if let Some(item) = strip_list_marker(raw_line) {
-                    let cmd = item.trim().trim_matches('`').trim();
-                    if !cmd.is_empty() && !cmd.eq_ignore_ascii_case("none") {
-                        out.verify_commands.push(cmd.to_string());
+                    if let Some(cmd) = extract_verify_command_from_bullet(item) {
+                        out.verify_commands.push(cmd);
                     }
                 }
             }
@@ -1973,6 +2080,7 @@ pub fn parse_plan_sections(markdown: &str) -> ParsedPlan {
 /// System prompt for the planner stage of the coding workflow.
 pub fn planner_prompt() -> &'static str {
     "You are the planner in a structured coding workflow. Do not edit code directly.\n\
+Inspect any attached images or files carefully and incorporate their actual contents into the plan.\n\
 Produce a concise, concrete Markdown implementation plan using these exact headings:\n\
 ## Goal\n\
 Short goal and non-goals.\n\
@@ -1981,7 +2089,7 @@ Short goal and non-goals.\n\
 ## Required tests\n\
 - Exact relative test file paths that must be created or modified.\n\
 ## Verify\n\
-- Shell commands to verify the build and tests.\n\
+- Exact, executable shell commands only (in backticks or a ```sh block). Never include manual browser checks or prose instructions here. For Node.js tests, pass explicit test files or globs (for example `node --test tests/*.test.js`), not a bare directory.\n\
 ## Steps\n\
 - [ ] Ordered implementation steps.\n\
 Keep the plan tightly scoped to the user's request and existing repository conventions."
@@ -1990,7 +2098,7 @@ Keep the plan tightly scoped to the user's request and existing repository conve
 /// System prompt for the independent reviewer stage of the coding workflow.
 pub fn reviewer_prompt() -> &'static str {
     "You are an independent code reviewer in a structured coding workflow.\n\
-Review the diff against the plan, verification output, and repository standards.\n\
+Review the diff against the original user request (including any attached images), the plan, verification output, and repository standards. Return request_changes with a spec blocker if the implementation ignores or drifts from the user's original request or attached images.\n\
 Respond with ONLY a JSON object conforming to urn:planloop:schema:1:review-verdict:\n\
 {\n\
   \"verdict\": \"approve\" | \"request_changes\",\n\
@@ -3125,6 +3233,49 @@ workflows:
         assert_eq!(
             err2,
             RoleSelectError::NoAvailableCandidate { role: "rereviewer" }
+        );
+    }
+
+    #[test]
+    fn parse_plan_sections_ignores_prose_and_manual_checks_in_verify() {
+        let md = r#"
+## Goal
+Build a bill splitter.
+
+## Deliverables
+- `index.html`
+- `split.js`
+
+## Required tests
+- `tests/split.test.js`
+
+## Verify
+- Open index.html in a browser and check that every slider updates totals.
+- A: verify that clicking a checkbox recalculates the user's share
+- Manually inspect the layout on mobile screens.
+- `node --test tests/*.test.js` (unit tests)
+- `cargo test --workspace`
+
+```text
+Open the page and confirm it looks good.
+```
+
+```sh
+# run smoke test
+$ node -e "require('./split.js')"
+```
+
+## Steps
+- [ ] Implement split logic
+"#;
+        let parsed = parse_plan_sections(md);
+        assert_eq!(
+            parsed.verify_commands,
+            vec![
+                "node --test tests/*.test.js".to_string(),
+                "cargo test --workspace".to_string(),
+                r#"node -e "require('./split.js')""#.to_string(),
+            ]
         );
     }
 }

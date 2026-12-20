@@ -2993,3 +2993,609 @@ async fn coding_workflow_scoped_required_tests_match_scope_relative_diff() {
     assert!(review_req.contains("scoped test"), "{review_req}");
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn coding_workflow_falls_back_when_subscription_coder_refuses_write_permission() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, exeat) =
+        start_mock_exeat_with_agents(tmp.path(), vec![], vec!["claude"]).await;
+    *exeat.sub_run_reply.lock().unwrap() =
+        "I've stopped: nothing is built yet because I don't have write permission for split/; write access to that folder hasn't been granted.".to_string();
+
+    let model = start_local_model().await;
+    // 1. Planner
+    model.script.push(MockReply::text(
+        "## Goal\nReturn 42.\n\n## Deliverables\n- `src/lib.rs`\n\n## Required tests\n- `src/lib.rs`\n\n## Verify\n- `grep -q 42 src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // 2. Fallback coder (local/m) after agent/claude refuses write permissions with zero diff
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+    ));
+    model.script.push(MockReply::text("Wrote src/lib.rs."));
+    // 3. Reviewer approves
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    roles:
+      planner: ["local/m"]
+      coder: ["agent/claude", "local/m"]
+      reviewer: ["local/m"]
+      rereviewer: ["local/m"]
+    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let trace = validate_and_read_trace(&root, &conv);
+    let claude_failed = trace.iter().any(|e| {
+        e["type"] == "workflow.stage"
+            && e["stage"] == "code"
+            && e["state"] == "finished"
+            && e["alias"] == "agent/claude"
+            && e["ok"] == false
+    });
+    assert!(
+        claude_failed,
+        "expected agent/claude code stage to be marked ok=false"
+    );
+    let perm_note = trace.iter().any(|e| {
+        e["type"] == "message"
+            && e["role"] == "system"
+            && e["content"].as_str().is_some_and(|s| {
+                s.contains("missing write permissions") && s.contains("falling back to local/m")
+            })
+    });
+    assert!(
+        perm_note,
+        "expected system message explaining write-permission fallback"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn coding_workflow_verify_uses_sandbox_tool_path_strips_cd_scope_and_skips_prose() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    // Shared workspace with .kip-tools/n/node-v22/bin/fake_node_e2e and existing split/ folder.
+    init_git_repo(&ws);
+    let node_bin = ws.join(".kip-tools/n/node-v22/bin");
+    std::fs::create_dir_all(&node_bin).unwrap();
+    std::fs::create_dir_all(ws.join("split")).unwrap();
+    std::fs::create_dir_all(ws.join("other-app")).unwrap();
+    let fake_node = node_bin.join("fake_node_e2e");
+    std::fs::write(&fake_node, "#!/bin/sh\ngrep -q 42 app.js\n").unwrap();
+    std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    // Planner emits redundant `cd split`, `cd split && fake_node_e2e`, AND prose manual checks.
+    model.script.push(MockReply::text(
+        "## Goal\nBuild app in split.\n\n## Deliverables\n- `split/app.js`\n\n## Required tests\n- `split/app.js`\n\n## Verify\n- Open index.html in a browser and test sliders.\n- A: confirm totals update\n```sh\ncd split\ncd split && fake_node_e2e\n```\n\n## Steps\n- [ ] Write split/app.js\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "split/app.js", "content": "export const answer = 42;\n"}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Verified.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: ask
+"#,
+        model.base_url,
+        ws.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Build the bill splitter in split", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let _ = posted;
+    let run = run_coding_wait_approving(&root, daemon.socket.clone(), &conv).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let trace = validate_and_read_trace(&root, &conv);
+    let verify_ev = trace
+        .iter()
+        .find(|e| e["type"] == "workflow.verify")
+        .expect("workflow.verify event");
+    assert_eq!(verify_ev["ok"], true, "{verify_ev}");
+    let results = verify_ev["results"].as_array().unwrap();
+    let cmds: Vec<&str> = results
+        .iter()
+        .filter_map(|r| r["command"].as_str())
+        .collect();
+    // Configured command plus the planner's "cd split && fake_node_e2e" with the redundant
+    // "cd split" stripped; the bare "cd split" and both prose bullets are not run.
+    assert_eq!(cmds, vec!["true", "fake_node_e2e"], "{verify_ev}");
+    for r in results {
+        assert_eq!(r["exit_code"], 0, "{verify_ev}");
+    }
+    let approvals: Vec<&str> = trace
+        .iter()
+        .filter(|e| e["type"] == "approval.requested" && e["tool"] == "workflow.verify")
+        .filter_map(|e| e["label"].as_str())
+        .collect();
+    // Normalization happens before approval, so the person is asked about the stripped command.
+    assert_eq!(approvals, vec!["fake_node_e2e"], "{approvals:?}");
+    assert!(
+        !approvals
+            .iter()
+            .any(|l| l.starts_with("Open ") || l.starts_with("A:")),
+        "{approvals:?}"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn coding_workflow_followup_preserves_goal_scope_and_multimodal_images() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    // Shared workspace with existing split/ folder so turn 1 scopes to split/.
+    init_git_repo(&ws);
+    std::fs::create_dir_all(ws.join(".kip-tools")).unwrap();
+    std::fs::create_dir_all(ws.join("split")).unwrap();
+    std::fs::create_dir_all(ws.join("other-app")).unwrap();
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    // Turn 1: planner, coder, reviewer
+    model.script.push(MockReply::text(
+        "## Goal\nBuild bill splitter.\n\n## Deliverables\n- `app.js`\n\n## Required tests\n- `app.js`\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write app.js\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "split/app.js", "content": "export const v = 1;\n"}),
+    ));
+    model.script.push(MockReply::text("Done turn 1."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Turn 1 ok.","blockers":[]}"#,
+    ));
+
+    // Turn 2 (follow-up without naming 'split' or re-attaching photo): planner, coder, reviewer
+    model.script.push(MockReply::text(
+        "## Goal\nAdd percentage sliders to bill splitter.\n\n## Deliverables\n- `sliders.js`\n\n## Required tests\n- `sliders.js`\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write sliders.js\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "split/sliders.js", "content": "export const slider = 100;\n"}),
+    ));
+    model.script.push(MockReply::text("Done turn 2."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Turn 2 ok.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b", vision: true }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        ws.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    // Upload a tiny valid PNG receipt photo via the conversation attachment endpoint.
+    let sock = root.join(".run/planloop.sock");
+    let conv_up = conv.clone();
+    let att_id: String = blocking(move || {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n0000";
+        let mut s = UnixStream::connect(&sock).unwrap();
+        let req = format!(
+            "POST /v1/conversations/{conv_up}/attachments?name=receipt.png HTTP/1.1\r\nHost: localhost\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            png.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(png).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_slice(&raw[split + 4..]).unwrap();
+        body["id"].as_str().unwrap().to_string()
+    })
+    .await;
+
+    // Turn 1 with attached receipt photo.
+    let c1 = daemon.client();
+    let conv1 = conv.clone();
+    let att1 = att_id.clone();
+    let posted1 = blocking(move || {
+        c1.call(
+            "POST",
+            &format!("/v1/conversations/{conv1}/messages"),
+            Some(&json!({
+                "content": "Make an itemized bill splitter in split for this receipt",
+                "attachments": [att1],
+                "workflow": "code"
+            })),
+        )
+        .unwrap()
+    })
+    .await;
+    let run1 = wait_for_run_end(daemon.client(), posted1["run"].as_str().unwrap().into()).await;
+    assert_eq!(run1["state"], "success", "{run1}");
+
+    // Turn 2 follow-up that does NOT mention "split" or re-attach the photo.
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted2 = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({
+                "content": "Write the file inside your container with percentage sliders",
+                "workflow": "code"
+            })),
+        )
+        .unwrap()
+    })
+    .await;
+    let run2 = wait_for_run_end(daemon.client(), posted2["run"].as_str().unwrap().into()).await;
+    assert_eq!(run2["state"], "success", "{run2}");
+
+    // Verify turn 2 stayed in scope "split" (no bogus new folder created).
+    let trace = validate_and_read_trace(&root, &conv);
+    let scopes: Vec<&str> = trace
+        .iter()
+        .filter(|e| e["type"] == "workflow.start")
+        .filter_map(|e| e["scope"].as_str())
+        .collect();
+    assert_eq!(
+        scopes,
+        vec!["split", "split"],
+        "follow-up should preserve prior scope"
+    );
+
+    // Verify planner and reviewer requests received multimodal image_url AND original user goal.
+    let reqs = model.script.requests();
+    // Turn 1 planner (req 0) has image_url
+    assert!(
+        reqs[0].to_string().contains("data:image/png;base64,"),
+        "turn 1 planner missing image_url: {}",
+        reqs[0]
+    );
+    // Turn 2 reviewer (last req) has BOTH Original user request AND image_url from turn 1!
+    let turn2_review = reqs.last().unwrap().to_string();
+    assert!(
+        turn2_review.contains("## Original user request"),
+        "turn 2 reviewer missing Original user request: {turn2_review}"
+    );
+    assert!(
+        turn2_review.contains("Make an itemized bill splitter"),
+        "turn 2 reviewer missing original bill-splitter goal: {turn2_review}"
+    );
+    assert!(
+        turn2_review.contains("data:image/png;base64,"),
+        "turn 2 reviewer missing image_url from turn 1: {turn2_review}"
+    );
+    // Turn 2 planner (req 4) also has original goal + image_url!
+    let turn2_plan = reqs[4].to_string();
+    assert!(
+        turn2_plan.contains("Make an itemized bill splitter"),
+        "turn 2 planner missing original goal: {turn2_plan}"
+    );
+    assert!(
+        turn2_plan.contains("data:image/png;base64,"),
+        "turn 2 planner missing image_url from turn 1: {turn2_plan}"
+    );
+
+    daemon.stop().await;
+}
+
+/// Waits for the conversation's latest run to finish, approving pending planner verify commands.
+async fn run_coding_wait_approving(root: &Path, sock: PathBuf, conv: &str) -> Value {
+    let trace_path = root.join("sessions").join(conv).join("trace.jsonl");
+    let conv_s = conv.to_string();
+    blocking(move || {
+        let c = Client::new(sock);
+        let mut approved: std::collections::BTreeSet<String> = Default::default();
+        for _ in 0..800 {
+            let mut run_id = String::new();
+            if let Ok(text) = std::fs::read_to_string(&trace_path) {
+                for line in text.lines() {
+                    let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    if ev["type"] == "run.start" {
+                        run_id = ev["run"].as_str().unwrap_or("").to_string();
+                    }
+                    if ev["type"] == "approval.requested" && ev["tool"] == "workflow.verify" {
+                        let id = ev["approval"].as_str().unwrap_or("").to_string();
+                        if approved.insert(id.clone()) {
+                            let _ = c.call("POST", &format!("/v1/approvals/{id}/approve"), None);
+                        }
+                    }
+                }
+            }
+            if !run_id.is_empty() {
+                let v = c.call("GET", &format!("/v1/runs/{run_id}"), None).unwrap();
+                if v["state"] != "running" {
+                    return v;
+                }
+            }
+            let _ = &conv_s;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("run did not finish in time");
+    })
+    .await
+}
+
+async fn post_code(sock: PathBuf, conv: String, content: &str) -> Value {
+    let content = content.to_string();
+    let posted = blocking(move || {
+        Client::new(sock)
+            .call(
+                "POST",
+                &format!("/v1/conversations/{conv}/messages"),
+                Some(&json!({"content": content, "workflow": "code"})),
+            )
+            .unwrap()
+    })
+    .await;
+    posted
+}
+
+#[tokio::test]
+async fn coding_workflow_explicit_new_folder_overrides_sticky_follow_up_scope() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&ws);
+    std::fs::create_dir_all(ws.join(".kip-tools")).unwrap();
+    std::fs::create_dir_all(ws.join("split")).unwrap();
+    std::fs::create_dir_all(ws.join("other-app")).unwrap();
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    let plan = |file: &str| {
+        format!(
+            "## Goal\nWork.\n\n## Deliverables\n- `{file}`\n\n## Required tests\n- `{file}`\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write {file}\n"
+        )
+    };
+    // Turn 1 in split
+    model.script.push(MockReply::text(plan("app.js")));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "split/app.js", "content": "export const v = 1;\n"}),
+    ));
+    model.script.push(MockReply::text("Done 1."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"ok","blockers":[]}"#,
+    ));
+    // Turn 2 follow-up stays in split
+    model.script.push(MockReply::text(plan("more.js")));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "split/more.js", "content": "export const v = 2;\n"}),
+    ));
+    model.script.push(MockReply::text("Done 2."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"ok","blockers":[]}"#,
+    ));
+    // Turn 3 explicitly names other-app
+    model.script.push(MockReply::text(plan("todo.js")));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "other-app/todo.js", "content": "export const todo = [];\n"}),
+    ));
+    model.script.push(MockReply::text("Done 3."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"ok","blockers":[]}"#,
+    ));
+    // Turn 4 asks for a brand-new project without naming a folder
+    model.script.push(MockReply::text(
+        "## Goal\nCountdown timer.\n\n## Deliverables\n- `timer.js`\n\n## Required tests\n- none\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write timer.js\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "timer.js", "content": "export const timer = 0;\n"}),
+    ));
+    model.script.push(MockReply::text("Done 4."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"ok","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        ws.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    let posted = post_code(
+        daemon.socket.clone(),
+        conv.clone(),
+        "Make an itemized bill splitter in split",
+    )
+    .await;
+    let r1 = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(r1["state"], "success", "{r1}");
+    let posted = post_code(
+        daemon.socket.clone(),
+        conv.clone(),
+        "Also add percentage sliders",
+    )
+    .await;
+    let r2 = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(r2["state"], "success", "{r2}");
+    let posted = post_code(
+        daemon.socket.clone(),
+        conv.clone(),
+        "Build a todo list in other-app",
+    )
+    .await;
+    let r3 = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(r3["state"], "success", "{r3}");
+    let posted = post_code(
+        daemon.socket.clone(),
+        conv.clone(),
+        "Start a new project for a countdown timer",
+    )
+    .await;
+    let r4 = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(r4["state"], "success", "{r4}");
+
+    let trace = validate_and_read_trace(&root, &conv);
+    let scopes: Vec<Option<&str>> = trace
+        .iter()
+        .filter(|e| e["type"] == "workflow.start")
+        .map(|e| e["scope"].as_str())
+        .collect();
+    assert_eq!(
+        scopes,
+        vec![Some("split"), Some("split"), Some("other-app"), scopes[3]],
+        "follow-up keeps split, explicit other-app switches"
+    );
+    let fresh_scope = scopes[3].expect("new project gets its own task folder");
+    assert!(
+        fresh_scope != "other-app" && fresh_scope != "split",
+        "new-project request must not reuse the old scope: {scopes:?}"
+    );
+    assert_eq!(
+        fresh_scope, "start-a-new-project-for-a-countdown-timer",
+        "new project gets a folder named after the new request, not the conversation's first plan"
+    );
+    assert!(
+        ws.join("other-app").join("todo.js").exists() || ws.join("other-app").join(".git").exists()
+    );
+    daemon.stop().await;
+}

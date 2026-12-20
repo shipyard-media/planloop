@@ -720,6 +720,10 @@
           "verify": {
             "type": "array",
             "items": { "type": "string", "minLength": 1 }
+          },
+          "scope": {
+            "type": "string",
+            "minLength": 1
           }
         }
       }
