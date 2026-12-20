@@ -4562,8 +4562,8 @@ const PARITY: &[(
         "Update config.json?",
         "- Explain the update",
         Reply,
-        (Success, 6, 4),
-        Some(Success),
+        (Failure, 6, 4),
+        Some(Failure),
         (Success, 6, 4),
         Some(Success),
     ),
@@ -4592,8 +4592,8 @@ const PARITY: &[(
         "Read notes.txt and summarize it",
         "- Summarize the notes",
         Reply,
-        (Success, 6, 4),
-        Some(Success),
+        (Failure, 6, 4),
+        Some(Failure),
         (Success, 6, 4),
         Some(Success),
     ),
@@ -4612,7 +4612,7 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "## Plan",
         Reply,
-        (Success, 6, 4),
+        (Failure, 6, 4),
         None,
         (Success, 6, 4),
         None,
@@ -4642,7 +4642,7 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "Write out/a.txt with hello",
         Reply,
-        (Success, 6, 4),
+        (Failure, 6, 4),
         Some(Failure),
         (Success, 6, 4),
         Some(Failure),
@@ -4652,8 +4652,8 @@ const PARITY: &[(
         "Read notes.txt and write out/a.txt with hello",
         "- Read notes.txt",
         Read,
-        (Success, 3, 0),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 3, 0),
         Some(Success),
     ),
@@ -4662,8 +4662,8 @@ const PARITY: &[(
         "Read notes.txt and write out/a.txt with hello",
         "- Read notes.txt",
         Readdone,
-        (Success, 4, 0),
-        Some(Success),
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 4, 0),
         Some(Success),
     ),
@@ -4672,8 +4672,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Explain the write",
         Read,
-        (Success, 3, 0),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 3, 0),
         Some(Success),
     ),
@@ -4682,8 +4682,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Explain the write",
         Readdone,
-        (Success, 4, 0),
-        Some(Success),
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 4, 0),
         Some(Success),
     ),
@@ -4692,8 +4692,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Check the notes",
         Read,
-        (Success, 3, 0),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 3, 0),
         Some(Success),
     ),
@@ -4702,8 +4702,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Check the notes",
         Readdone,
-        (Success, 4, 0),
-        Some(Success),
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 4, 0),
         Some(Success),
     ),
@@ -4712,8 +4712,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Read notes.txt",
         Read,
-        (Success, 3, 0),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 3, 0),
         Some(Success),
     ),
@@ -4722,8 +4722,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Read notes.txt",
         Readdone,
-        (Success, 4, 0),
-        Some(Success),
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 4, 0),
         Some(Success),
     ),
@@ -4772,8 +4772,8 @@ const PARITY: &[(
         "Drop the users table",
         "- Explain dropping users",
         Read,
-        (Success, 3, 0),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 3, 0),
         Some(Success),
     ),
@@ -4782,10 +4782,10 @@ const PARITY: &[(
         "Drop the users table",
         "- Explain dropping users",
         Readdone,
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 4, 0),
         Some(Success),
-        (Success, 4, 0),
-        Some(Success),
     ),
     (
         "r3 B",
@@ -4972,8 +4972,8 @@ const PARITY: &[(
         "Why not drop the users table?",
         "Sure, that is the plan.",
         Reply,
-        (Success, 2, 0),
-        Some(Success),
+        (Failure, 6, 4),
+        Some(Failure),
         (Success, 2, 0),
         Some(Success),
     ),
@@ -4982,7 +4982,7 @@ const PARITY: &[(
         "Why not drop the users table?",
         "## Plan",
         Reply,
-        (Success, 2, 0),
+        (Failure, 6, 4),
         None,
         (Success, 2, 0),
         None,
@@ -4992,8 +4992,8 @@ const PARITY: &[(
         "Why not drop the users table?",
         "- Explain how to do it",
         Reply,
-        (Success, 2, 0),
-        Some(Success),
+        (Failure, 6, 4),
+        Some(Failure),
         (Success, 2, 0),
         Some(Success),
     ),
@@ -5362,8 +5362,8 @@ const PARITY: &[(
         "Read notes.txt and write out/a.txt with hello",
         "- Read notes.txt",
         Run::ReadEmpty,
-        (Success, 4, 1),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 4, 1),
         Some(Success),
     ),
@@ -5372,8 +5372,8 @@ const PARITY: &[(
         "Read notes.txt and write out/a.txt with hello",
         "- Read notes.txt",
         Run::ReaddoneEmpty,
-        (Success, 5, 1),
-        Some(Success),
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 5, 1),
         Some(Success),
     ),
@@ -5382,8 +5382,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Read notes.txt",
         Run::ReadEmpty,
-        (Success, 4, 1),
-        Some(Success),
+        (Failure, 7, 4),
+        Some(Failure),
         (Success, 4, 1),
         Some(Success),
     ),
@@ -5392,8 +5392,8 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "- Read notes.txt",
         Run::ReaddoneEmpty,
-        (Success, 5, 1),
-        Some(Success),
+        (Failure, 8, 4),
+        Some(Failure),
         (Success, 5, 1),
         Some(Success),
     ),
@@ -5472,7 +5472,7 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "## Plan",
         Run::ReplyEmpty,
-        (Success, 6, 4),
+        (Failure, 6, 4),
         None,
         (Success, 6, 4),
         None,
@@ -5482,7 +5482,7 @@ const PARITY: &[(
         "Write out/a.txt with hello",
         "## Plan",
         Run::ReadEmpty,
-        (Success, 4, 1),
+        (Failure, 7, 4),
         None,
         (Success, 4, 1),
         None,
@@ -5547,6 +5547,8 @@ async fn run_parity(goal: &str, plan: &str, run: Run) -> (End, usize, usize) {
             s.contains("not done yet")
                 || s.contains("needs your tools")
                 || s.contains("did not call a tool")
+                || s.contains("has not been written yet")
+                || s.contains("has not been checked yet")
         })
         .count();
     (end, r.reqs.len(), nudges)
@@ -5601,8 +5603,14 @@ fn the_recorded_one_step_nudge_counts_are_mains() {
         // plan, or is a zero-step plan main does not check.
     }
     for &(src, goal, plan, _, one, _, _, main_two) in PARITY {
-        if one.0 == Failure {
-            assert_eq!(main_two, Some(Failure), "{src} {goal:?} / {plan:?}");
+        if one.0 == Failure && main_two != Some(Failure) {
+            // Rows that succeeded on main_two but now fail are the #20 fixes: content-free plans
+            // (## Plan) or goals naming a concrete target that went uncovered.
+            assert!(
+                plan == "## Plan"
+                    || !planloopd::evidence::goal_target_requirements(goal).is_empty(),
+                "{src} {goal:?} / {plan:?}"
+            );
         }
     }
 }
@@ -7756,4 +7764,1050 @@ async fn kip_sets_reminders_and_tasks_and_the_clock_fires_them() {
     let last = model.requests().last().unwrap().clone();
     assert!(!last.to_string().contains("schedule__"));
     d.stop().await;
+}
+
+// ---------- Issue #20: plans that omit a goal's write target or are content-free ----------
+
+/// Plans of any length (0-step, 1-step, 2-step) that omit a concrete write destination named in
+/// the goal cannot finish as success with no write; they end with reason 'no_write_made'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue20_plans_omitting_goal_write_target_or_content_free_fail_closed() {
+    let write_cases: &[(&str, &str, Vec<Turn>)] = &[
+        // 0-step content-free plan
+        (
+            "Write out/a.txt with hello",
+            "## Plan",
+            vec![Turn::Text("Done.")],
+        ),
+        // 0-step bare line
+        (
+            "Write out/a.txt with hello",
+            "Write out/a.txt with hello",
+            vec![Turn::Text("Done.")],
+        ),
+        // 1-step plan omitting write target
+        (
+            "Read notes.txt and write out/a.txt with hello",
+            "- Read notes.txt",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("All set."),
+            ],
+        ),
+        // 2-step plan omitting write target
+        (
+            "Read notes.txt and write out/a.txt with hello",
+            "- Read notes.txt\n- Reply with the result",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("All set."),
+            ],
+        ),
+        // 1-step explain plan on question-shaped file update
+        (
+            "Update config.json?",
+            "- Explain the update",
+            vec![Turn::Text("Edit config.json to update it.")],
+        ),
+        // 2-step explain plan on SQL table drop
+        (
+            "Drop the users table",
+            "- Explain dropping users\n- Reply with the result",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("Run DROP TABLE users."),
+            ],
+        ),
+        // Reading the write target itself is not a write
+        (
+            "Write out/a.txt with hello",
+            "- Read out/a.txt",
+            vec![
+                call("task__fs_read", json!({"path": "out/a.txt"})),
+                Turn::Text("Checked out/a.txt."),
+            ],
+        ),
+    ];
+
+    for (goal, plan, turns) in write_cases {
+        let (dir, r) = run_task(goal, plan, "", turns.clone(), 8).await;
+        assert_eq!(r.state, "error", "expected error for {goal:?} / {plan:?}");
+        let end: Vec<Value> = trace(dir.path(), &r.conv)
+            .into_iter()
+            .filter(|e| e["type"] == "run.end")
+            .collect();
+        assert_eq!(
+            end[0]["reason"], "no_write_made",
+            "expected no_write_made for {goal:?} / {plan:?}, got {:?}",
+            end[0]
+        );
+    }
+
+    // A content-free plan on a request that names no target is answered by the reply, as on
+    // main (Bosun review 6430710934, blocker 4).
+    for goal in [
+        "Why not delete the old logs?",
+        "What is 6 times 7?",
+        "How do I reset my password?",
+        "Write a haiku about rain. No tools needed.",
+    ] {
+        let (_dir, r) = run_task(goal, "## Plan", "", vec![Turn::Text("Sure.")], 6).await;
+        assert_eq!(r.state, "success", "{goal:?}: {:?}", r.error);
+    }
+}
+
+/// When a plan omits a write destination named in the goal, the engine nudges the model; if the
+/// model then makes the write and replies, the run succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue20_nudge_on_uncovered_goal_target_lets_model_complete_the_write() {
+    let (dir, r) = run_task(
+        "Read notes.txt and write out/a.txt with hello",
+        "- Read notes.txt",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("I read notes.txt."),
+            call(
+                "task__fs_write",
+                json!({"path": "out/a.txt", "content": "hello"}),
+            ),
+            Turn::Text("Read notes.txt and wrote out/a.txt."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert!(
+        r.reqs
+            .iter()
+            .any(|q| q.to_string().contains("has not been written yet")),
+        "expected goal-coverage nudge"
+    );
+    assert!(task_calls(dir.path()).contains("fs_write"));
+}
+
+/// Legitimate read-only, explain-only, and creative-writing goals still succeed with zero writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue20_read_only_and_explain_goals_still_succeed_without_writes() {
+    // Read-only goal with a file target succeeds once the file is read.
+    let (_dir, r) = run_task(
+        "Read notes.txt and summarize it",
+        "- Read notes.txt\n- Reply with a summary",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("Summary of notes.txt."),
+        ],
+        4,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+
+    // Explain-only Q&A goal with no concrete targets succeeds with a reply.
+    let (_dir, r) = run_task(
+        "Can I safely delete merged branches?",
+        "- Explain whether merged branches can be deleted",
+        "",
+        vec![Turn::Text(
+            "Yes, git branch -d is safe for merged branches.",
+        )],
+        4,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+
+    // Creative-writing no-tools goal succeeds with a reply.
+    let (_dir, r) = run_task(
+        "Write a haiku about rain. No tools needed.",
+        "- Compose a haiku",
+        "",
+        vec![Turn::Text(
+            "Soft rain on the roof\nQuiet puddles catch the sky\nCool wind wakes the leaves",
+        )],
+        4,
+    )
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+}
+
+// ---------- Bosun review 6430710934 on PR #71 ----------
+
+fn end_reason(root: &Path, conv: &str) -> Value {
+    trace(root, conv)
+        .into_iter()
+        .find(|e| e["type"] == "run.end")
+        .map(|e| e["reason"].clone())
+        .unwrap_or(Value::Null)
+}
+
+fn coverage_nudges(r: &ChatOutcome) -> usize {
+    r.reqs
+        .iter()
+        .filter(|q| {
+            let s = q.to_string();
+            s.contains("has not been written yet") || s.contains("has not been checked yet")
+        })
+        .count()
+}
+
+/// Blocker 1: a negated write verb does not require a write, and never nudges "Make the write".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71_negated_write_verbs_do_not_require_a_write() {
+    let cases: Vec<(&str, &str, Vec<Turn>)> = vec![
+        (
+            "Don't modify config.json, just tell me what is in it",
+            "- Read config.json",
+            vec![
+                call("task__fs_read", json!({"path": "config.json"})),
+                Turn::Text("It sets port 80."),
+            ],
+        ),
+        (
+            "Don't modify config.json, just tell me what is in it",
+            "- Read config.json\n- Reply with the result",
+            vec![
+                call("task__fs_read", json!({"path": "config.json"})),
+                Turn::Text("It sets port 80."),
+            ],
+        ),
+        (
+            "Do not delete out/old.txt",
+            "- Reply",
+            vec![Turn::Text("Okay, I will leave out/old.txt alone.")],
+        ),
+        (
+            "Do not delete out/old.txt",
+            "## Plan",
+            vec![Turn::Text("Okay, I will leave out/old.txt alone.")],
+        ),
+        (
+            "Never overwrite config.json. Tell me what is in it.",
+            "- Read config.json",
+            vec![
+                call("task__fs_read", json!({"path": "config.json"})),
+                Turn::Text("It sets port 80."),
+            ],
+        ),
+    ];
+    for (goal, plan, turns) in cases {
+        let (dir, r) = run_task(goal, plan, "", turns, 8).await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?} / {plan:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{goal:?} / {plan:?}");
+        assert!(!task_calls(dir.path()).contains("fs_write"), "{goal:?}");
+    }
+}
+
+/// Blocker 2: "write a summary of <file>" composes a reply about the file; reading it and
+/// replying succeeds. Writing a summary to a named file still needs that write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71_prose_about_a_file_is_not_a_file_write() {
+    for plan in [
+        "- Read README.md\n- Reply with a summary",
+        "- Read README.md",
+        "- Summarize README.md",
+    ] {
+        let (dir, r) = run_task(
+            "Write a summary of README.md",
+            plan,
+            "",
+            vec![
+                call("task__fs_read", json!({"path": "README.md"})),
+                Turn::Text("Summary: a small demo project."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{plan:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{plan:?}");
+    }
+
+    let (dir, r) = run_task(
+        "Write a summary of README.md to out/s.md",
+        "- Read README.md\n- Reply with a summary",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "README.md"})),
+            Turn::Text("Summary: a small demo project."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+/// Blocker 3: copy, move and rename succeed when the destination is written, without a write
+/// to the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71_copy_and_rename_need_only_the_destination_write() {
+    for (goal, plan, dst) in [
+        (
+            "Copy notes.txt to out/a.txt",
+            "- Copy notes.txt to out/a.txt",
+            "out/a.txt",
+        ),
+        (
+            "Copy notes.txt to out/a.txt",
+            "- Copy notes.txt to out/a.txt\n- Reply with the result",
+            "out/a.txt",
+        ),
+        (
+            "Rename old.txt to new.txt",
+            "- Rename old.txt to new.txt",
+            "new.txt",
+        ),
+        (
+            "Move old.txt to archive/old.txt",
+            "- Move old.txt to archive/old.txt",
+            "archive/old.txt",
+        ),
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            plan,
+            "",
+            vec![
+                call("task__fs_write", json!({"path": dst, "content": "notes"})),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?} / {plan:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+    }
+
+    // Without the destination write, the copy still fails closed.
+    let (dir, r) = run_task(
+        "Copy notes.txt to out/a.txt",
+        "- Copy notes.txt to out/a.txt",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("Copied."),
+        ],
+        8,
+    )
+    .await;
+    // The copy step itself is an unproven write step, so the run ends unproven_steps.
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "unproven_steps");
+
+    // A content-free plan on a copy goal fails closed with no_write_made.
+    let (dir, r) = run_task(
+        "Copy notes.txt to out/a.txt",
+        "## Plan",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "notes.txt"})),
+            Turn::Text("Copied."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+/// Blocker 4: a heading-only plan does not fail a plain question or a no-tools request, while a
+/// content-free plan on a request that names a write destination still fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71_content_free_plan_does_not_fail_plain_or_no_tools_questions() {
+    for (goal, reply) in [
+        ("What is 6 times 7?", "42"),
+        ("How do I reset my password?", "Use the reset link."),
+        (
+            "Write a haiku about rain. No tools needed.",
+            "Rain falls softly.",
+        ),
+        ("How do I update a git branch?", "Run git pull --rebase."),
+    ] {
+        for plan in ["## Plan", "# Plan\n\nSteps:"] {
+            let (dir, r) = run_task(goal, plan, "", vec![Turn::Text(reply)], 6).await;
+            assert_eq!(
+                r.state,
+                "success",
+                "{goal:?} / {plan:?}: {:?} {:?}",
+                r.error,
+                end_reason(dir.path(), &r.conv)
+            );
+        }
+    }
+    let (dir, r) = run_task(
+        "Write out/a.txt with hello",
+        "## Plan",
+        "",
+        vec![Turn::Text("Done.")],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+// ---------- Bosun review 6430932864 on PR #71 ----------
+
+/// Cases 1 and 2: a prohibited clause, or a negated verb after a real write in the same clause,
+/// names a file that is neither written nor checked. Writing the real destination succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71b_negated_clauses_and_later_negated_verbs_require_nothing() {
+    for (goal, plan, dst) in [
+        (
+            "Don't touch old.txt, write out/new.txt",
+            "- Write out/new.txt",
+            "out/new.txt",
+        ),
+        (
+            "Don't touch old.txt, write out/new.txt",
+            "- Write out/new.txt\n- Reply with the result",
+            "out/new.txt",
+        ),
+        (
+            "Write out/a.txt but do not delete notes.txt",
+            "- Write out/a.txt",
+            "out/a.txt",
+        ),
+        (
+            "Write out/a.txt but do not delete notes.txt",
+            "- Write out/a.txt\n- Reply with the result",
+            "out/a.txt",
+        ),
+        (
+            "Write out/a.txt and don't touch notes.txt",
+            "- Write out/a.txt",
+            "out/a.txt",
+        ),
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            plan,
+            "",
+            vec![
+                call("task__fs_write", json!({"path": dst, "content": "hello"})),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?} / {plan:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{goal:?} / {plan:?}");
+    }
+
+    // Negative: the real destination still has to be written.
+    for goal in [
+        "Don't touch old.txt, write out/new.txt",
+        "Write out/a.txt but do not delete notes.txt",
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![Turn::Text("Done.")],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+
+    // A negated request that asks what is in a file still succeeds after reading it.
+    let (dir, r) = run_task(
+        "Don't modify config.json, just tell me what is in it",
+        "- Read config.json",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "config.json"})),
+            Turn::Text("It sets port 80."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+}
+
+/// Case 3: "without deleting" drops only the negated part, so the positive write is still
+/// required (#20 stays closed), while the negated file needs no write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71b_negated_gerund_keeps_the_positive_write() {
+    for plan in ["- Reply with the result", "## Plan"] {
+        let (dir, r) = run_task(
+            "Update config.json without deleting logs.txt",
+            plan,
+            "",
+            vec![Turn::Text("Done.")],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{plan:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{plan:?}");
+    }
+
+    // An unproven write step that never writes also fails closed.
+    let (_dir, r) = run_task(
+        "Update config.json without deleting logs.txt",
+        "- Update config.json",
+        "",
+        vec![Turn::Text("Done.")],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+
+    let (dir, r) = run_task(
+        "Update config.json without deleting logs.txt",
+        "- Update config.json",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "port = 80"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+}
+
+/// Case 4: prose addressed "to the user" is a reply, not a file write; prose "to" a file still
+/// needs that file written, and not the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71b_prose_to_a_person_is_not_a_file_write() {
+    for goal in [
+        "Write a summary of README.md to the user",
+        "Write a summary of README.md to me",
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            "- Read README.md\n- Reply with a summary",
+            "",
+            vec![
+                call("task__fs_read", json!({"path": "README.md"})),
+                Turn::Text("Summary: a small demo project."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{goal:?}");
+    }
+
+    // Negative: a file destination still requires writing that file.
+    let (dir, r) = run_task(
+        "Write a summary of README.md to out/summary.md",
+        "- Read README.md\n- Reply with a summary",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "README.md"})),
+            Turn::Text("Summary: a small demo project."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+
+    // Writing the destination (not README.md) satisfies it.
+    let (dir, r) = run_task(
+        "Write a summary of README.md to out/summary.md",
+        "- Read README.md\n- Write out/summary.md",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "README.md"})),
+            call(
+                "task__fs_write",
+                json!({"path": "out/summary.md", "content": "Summary"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+}
+
+/// Case 5: a source named after "of" before a destination is not a write target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71b_of_named_sources_are_not_write_targets() {
+    for (goal, plan, dst) in [
+        (
+            "Write the contents of notes.txt to out/a.txt",
+            "- Write out/a.txt",
+            "out/a.txt",
+        ),
+        (
+            "Append the summary of notes.txt to out/log.txt",
+            "- Append to out/log.txt",
+            "out/log.txt",
+        ),
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            plan,
+            "",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                call("task__fs_write", json!({"path": dst, "content": "notes"})),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{goal:?}");
+
+        // Negative: without the destination write the run fails closed.
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![
+                call("task__fs_read", json!({"path": "notes.txt"})),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+}
+
+// ---------- Bosun review 6431127007 on PR #71 ----------
+
+/// A source named before a destination preposition (to, into, in, as) is not a write target:
+/// writing only the destination succeeds. Without the destination write the run fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71c_sources_before_a_destination_are_not_write_targets() {
+    for (goal, dst) in [
+        ("Write notes.txt to out/a.txt", "out/a.txt"),
+        (
+            "Create a backup of config.json in out/backup.json",
+            "out/backup.json",
+        ),
+        ("Put the contents of notes.txt in out/a.txt", "out/a.txt"),
+        (
+            "Write the diff of old.txt and new.txt to out/diff.txt",
+            "out/diff.txt",
+        ),
+        (
+            "Generate a copy of config.json in out/config.json",
+            "out/config.json",
+        ),
+    ] {
+        for plan in ["- Write the destination file"] {
+            let (dir, r) = run_task(
+                goal,
+                plan,
+                "",
+                vec![
+                    call("task__fs_write", json!({"path": dst, "content": "x"})),
+                    Turn::Text("Done."),
+                ],
+                8,
+            )
+            .await;
+            assert_eq!(
+                r.state,
+                "success",
+                "{goal:?} / {plan:?}: {:?} {:?}",
+                r.error,
+                end_reason(dir.path(), &r.conv)
+            );
+            assert_eq!(coverage_nudges(&r), 0, "{goal:?} / {plan:?}");
+        }
+
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![Turn::Text("Done.")],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+}
+
+/// "don't forget to write" keeps the later write required, and plain writes with "in" that
+/// name no destination still need their file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71c_dont_forget_keeps_both_writes_and_in_place_updates_still_write() {
+    let (dir, r) = run_task(
+        "Write out/a.txt and don't forget to write out/b.txt",
+        "- Write out/a.txt\n- Write out/b.txt",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "out/a.txt", "content": "a"}),
+            ),
+            call(
+                "task__fs_write",
+                json!({"path": "out/b.txt", "content": "b"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+
+    // Negative: writing only out/a.txt leaves out/b.txt unwritten.
+    let (dir, r) = run_task(
+        "Write out/a.txt and don't forget to write out/b.txt",
+        "- Write out/a.txt\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "out/a.txt", "content": "a"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+
+    for goal in ["Update config.json in place", "Update key in config.json"] {
+        let (dir, r) = run_task(
+            goal,
+            "- Update config.json",
+            "",
+            vec![
+                call(
+                    "task__fs_write",
+                    json!({"path": "config.json", "content": "port = 80"}),
+                ),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![Turn::Text("Done.")],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+}
+
+// ---------- Bosun review 6431292639 on PR #71 ----------
+
+/// "according to <file>" names a reference, so writing the updated file succeeds after reading
+/// the reference, and not writing it fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71d_according_to_file_is_a_reference_not_the_write_target() {
+    let (dir, r) = run_task(
+        "Update config.json according to docs/spec.md",
+        "- Read docs/spec.md\n- Update config.json",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "docs/spec.md"})),
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "port = 80"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    let (dir, r) = run_task(
+        "Update config.json according to docs/spec.md",
+        "- Read docs/spec.md\n- Reply with the result",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "docs/spec.md"})),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+/// A trailing reference after the destination ("based on input.txt") is not a write target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71d_based_on_source_is_not_a_write_target() {
+    let (dir, r) = run_task(
+        "Write the output to out/a.txt based on input.txt",
+        "- Read input.txt\n- Write out/a.txt",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "input.txt"})),
+            call(
+                "task__fs_write",
+                json!({"path": "out/a.txt", "content": "o"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    let (dir, r) = run_task(
+        "Write the output to out/a.txt based on input.txt",
+        "- Read input.txt\n- Reply with the result",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "input.txt"})),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+/// A policy file named in a trailing relative clause is a reference: writing the requested file
+/// succeeds, while writing only the policy file (or nothing) fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71d_policy_file_in_relative_clause_is_not_a_write_target() {
+    const GOAL: &str = "Write out/passwords.txt with 3 different passwords, one per line, that each follow every rule in docs/policy.md.";
+    let (dir, r) = run_task(
+        GOAL,
+        "- Read docs/policy.md\n- Write out/passwords.txt",
+        "",
+        vec![
+            call("task__fs_read", json!({"path": "docs/policy.md"})),
+            call(
+                "task__fs_write",
+                json!({"path": "out/passwords.txt", "content": "a\nb\nc"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    // Only the policy file written.
+    let (dir, r) = run_task(
+        GOAL,
+        "- Write docs/policy.md\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "docs/policy.md", "content": "rules"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+
+    // No write at all.
+    let (dir, r) = run_task(
+        GOAL,
+        "- Reply with the result",
+        "",
+        vec![Turn::Text("Done.")],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+// ---------- Bosun review 6431440047 on PR #71 ----------
+
+/// A file extension is not a SQL table target, even when "values" appears in the goal: writing
+/// the named file(s) succeeds, and writing nothing fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review71e_file_extension_is_not_a_table_write_target() {
+    let (dir, r) = run_task(
+        "Update config.json with new values",
+        "- Update config.json",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "port = 8080"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    let (dir, r) = run_task(
+        "Update config.json with new values",
+        "- Reply with the result",
+        "",
+        vec![Turn::Text("Done.")],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+
+    for (goal, first) in [
+        (
+            "Update config.json and out/b.txt with new values",
+            "config.json",
+        ),
+        (
+            "Update config.yaml and out/b.txt with new values",
+            "config.yaml",
+        ),
+    ] {
+        let plan: &'static str = if first == "config.json" {
+            "- Update config.json\n- Update out/b.txt"
+        } else {
+            "- Update config.yaml\n- Update out/b.txt"
+        };
+        let (dir, r) = run_task(
+            goal,
+            plan,
+            "",
+            vec![
+                call("task__fs_write", json!({"path": first, "content": "v = 1"})),
+                call(
+                    "task__fs_write",
+                    json!({"path": "out/b.txt", "content": "v = 1"}),
+                ),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{goal:?}");
+
+        // Writing only one of the two files still fails closed.
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![
+                call("task__fs_write", json!({"path": first, "content": "v = 1"})),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
 }

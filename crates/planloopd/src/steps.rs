@@ -108,6 +108,19 @@ pub fn parse_steps(reply: &str) -> Vec<String> {
     out
 }
 
+/// A planning reply with no parseable steps and no non-heading content (for example empty text,
+/// `## Plan`, or `Plan:`). In the enforced plan loop, a content-free planning reply cannot
+/// silently skip step checks and finish as `success`.
+pub fn is_content_free_plan(reply: &str) -> bool {
+    if !parse_steps(reply).is_empty() {
+        return false;
+    }
+    reply.lines().all(|line| {
+        let t = line.trim();
+        t.is_empty() || t.starts_with('#') || t.ends_with(':')
+    })
+}
+
 /// A reply that says what it is about to do instead of doing it ("Next, I will fetch ...").
 pub fn announces_action(reply: &str) -> bool {
     let l = reply.to_lowercase();
@@ -595,5 +608,21 @@ mod tests {
         assert!(lean_prompt("Friday", false, Voice::Planloop).starts_with(
             "You are Planloop, an agent on the user's own computer. Today is Friday."
         ));
+    }
+
+    #[test]
+    fn is_content_free_plan_rejects_empty_and_heading_only_replies() {
+        for empty in ["", "   \n\t  ", "## Plan", "# Plan\n\nSteps:", "Checklist:"] {
+            assert!(is_content_free_plan(empty), "{empty:?}");
+        }
+        for ok in [
+            "- Read notes.txt",
+            "1. Write out/a.txt with hello",
+            "Reply with the answer",
+            "To update the branch, run git pull --rebase",
+            "## Plan\n- Read notes.txt",
+        ] {
+            assert!(!is_content_free_plan(ok), "{ok:?}");
+        }
     }
 }

@@ -100,6 +100,9 @@ pub(crate) struct ToolLoopResult {
     pub calls: Vec<StageCallUsage>,
     pub run_steps: Vec<(String, String)>,
     pub proven: HashSet<String>,
+    /// Uncovered concrete goal targets or a content-free plan in enforced plan mode:
+    /// (run.end reason, human-readable note).
+    pub coverage_gap: Option<(&'static str, String)>,
 }
 
 /// The plan file as one plain-loop run knows it. The model is sent the plan once at the start
@@ -3379,7 +3382,7 @@ impl Engine {
             })
             .collect();
 
-        let (outcome, totals, run_steps, proven) =
+        let (outcome, totals, run_steps, proven, coverage_gap) =
             if let Some(agent) = chain[0].subscription_agent.clone() {
                 // Schedule directives follow config.yaml's tools.approvals (see
                 // subscription_schedule_caps): ask needs the person's approval, and an
@@ -3398,7 +3401,7 @@ impl Engine {
                         &cancel,
                     )
                     .await;
-                (outcome, Totals::default(), Vec::new(), HashSet::new())
+                (outcome, Totals::default(), Vec::new(), HashSet::new(), None)
             } else {
                 // The enforced plan loop runs only when config turns it on (tools.plan_steps,
                 // default off) and there are tools to step through. Otherwise plain tool loop.
@@ -3422,7 +3425,13 @@ impl Engine {
                         &cancel,
                     )
                     .await;
-                (res.outcome, res.totals, res.run_steps, res.proven)
+                (
+                    res.outcome,
+                    res.totals,
+                    res.run_steps,
+                    res.proven,
+                    res.coverage_gap,
+                )
             };
         // A plan that cannot be read cannot show that its steps were done: fail closed.
         let plan_unreadable =
@@ -3449,6 +3458,7 @@ impl Engine {
                 );
                 self.emit(&conv, &run, json!({"type": "message", "conv": conv, "run": run, "role": "assistant", "content": content}));
                 let mut unproven: Option<String> = None;
+                let mut end_reason: Option<&'static str> = None;
                 if plan_unreadable {
                     let note = "The run ended but its plan file could not be read, so no step is shown to be done.".to_string();
                     let _ = self.append(
@@ -3458,9 +3468,8 @@ impl Engine {
                         json!({"role": "system", "content": note}),
                     );
                     unproven = Some(note);
-                } else if open_steps == 0 {
-                    self.finish_plan(&conv, &run, &plan_rel, &step, "done");
-                } else {
+                    end_reason = Some("unproven_steps");
+                } else if open_steps > 0 {
                     // A run is not done while a step lacks evidence: the plan stays active and
                     // says which steps were never shown to be done.
                     let list = open_texts
@@ -3477,16 +3486,29 @@ impl Engine {
                     );
                     self.finish_plan(&conv, &run, &plan_rel, &step, "active");
                     unproven = Some(note);
+                    end_reason = Some("unproven_steps");
+                } else if let Some((reason, note)) = coverage_gap {
+                    let _ = self.append(
+                        &conv,
+                        &run,
+                        "message",
+                        json!({"role": "system", "content": note}),
+                    );
+                    self.finish_plan(&conv, &run, &plan_rel, &step, "active");
+                    unproven = Some(note);
+                    end_reason = Some(reason);
+                } else {
+                    self.finish_plan(&conv, &run, &plan_rel, &step, "done");
                 }
-                // The reply is kept, but a run with an unproven step did not succeed.
+                // The reply is kept, but a run with an unproven step or uncovered goal did not succeed.
                 let end_status = if unproven.is_some() {
                     "error"
                 } else {
                     "success"
                 };
                 let mut end = json!({"status": end_status, "totals": totals.json(ms)});
-                if unproven.is_some() {
-                    end["reason"] = json!("unproven_steps");
+                if let Some(reason) = end_reason {
+                    end["reason"] = json!(reason);
                 }
                 let _ = self.append(&conv, &run, "run.end", end);
                 self.write_summary(
@@ -3639,6 +3661,14 @@ impl Engine {
         let mut proven: std::collections::HashSet<String> = Default::default();
         let mut ledger = evidence::Ledger::default();
         let mut failed = false;
+        let check_goal_coverage = use_steps && !skip_planning_call && !no_tools;
+        let goal_reqs = if check_goal_coverage {
+            evidence::goal_target_requirements(&goal)
+        } else {
+            Vec::new()
+        };
+        let mut plan_empty = false;
+        let mut retargeted: Vec<(evidence::Target, Vec<evidence::Target>)> = Vec::new();
 
         if !skip_planning_call && use_steps && steps < max_steps {
             // 1. The planning call: no tools, only the request; its steps go into the plan file.
@@ -3660,9 +3690,12 @@ impl Engine {
                         cost_usd: out.cost_usd,
                         estimated: out.estimated,
                     });
-                    let planned = steps::parse_steps(&redact_secrets(&out.content));
+                    let plan_reply = redact_secrets(&out.content);
+                    let planned = steps::parse_steps(&plan_reply);
                     if !planned.is_empty() {
                         run_steps = self.add_run_steps(conv, run, plan_rel, step, &planned);
+                    } else if steps::is_content_free_plan(&plan_reply) {
+                        plan_empty = true;
                     }
                     planned_len = run_steps.len();
                 }
@@ -3859,6 +3892,44 @@ impl Engine {
                 {
                     nudges += 1;
                     nudge = Some("You said what you will do but did not call a tool. Call the tool now; do not describe it.".into());
+                }
+                if nudge.is_none()
+                    && check_goal_coverage
+                    && !goal_reqs.is_empty()
+                    && nudges < steps::MAX_NUDGES
+                {
+                    let proven_texts: Vec<&str> = run_steps
+                        .iter()
+                        .filter(|(id, _)| proven.contains(id))
+                        .map(|(_, text)| text.as_str())
+                        .collect();
+                    let gap = evidence::uncovered_goal_targets(
+                        &goal_reqs,
+                        &ledger,
+                        &retargeted,
+                        &proven_texts,
+                    );
+                    if !gap.is_empty() {
+                        nudges += 1;
+                        if !gap.missing_writes.is_empty() {
+                            let write_names: Vec<&str> = gap
+                                .missing_writes
+                                .iter()
+                                .map(|t| t.value.as_str())
+                                .collect();
+                            nudge = Some(format!(
+                                "The request names {} which has not been written yet. Make the write now before finishing.",
+                                write_names.join(", ")
+                            ));
+                        } else {
+                            let names: Vec<&str> =
+                                gap.missing_reads.iter().map(|t| t.value.as_str()).collect();
+                            nudge = Some(format!(
+                                "The request names {} which has not been checked yet. Use a tool on it before finishing.",
+                                names.join(", ")
+                            ));
+                        }
+                    }
                 }
                 match nudge {
                     Some(n) => {
@@ -4077,6 +4148,11 @@ impl Engine {
                                     "message",
                                     json!({"role": "system", "content": redact_secrets(&note)}),
                                 );
+                                let old_targets = evidence::step_targets(&old_text);
+                                let new_targets = evidence::step_targets(&new_text);
+                                for ot in old_targets {
+                                    retargeted.push((ot, new_targets.clone()));
+                                }
                                 run_steps[p].1 = new_text;
                                 work.start = ledger.len();
                                 work.strict = true;
@@ -4123,12 +4199,62 @@ impl Engine {
             }
         }
 
+        let coverage_gap = if use_steps && !skip_planning_call {
+            let proven_texts: Vec<&str> = run_steps
+                .iter()
+                .filter(|(id, _)| proven.contains(id))
+                .map(|(_, text)| text.as_str())
+                .collect();
+            let gap = if !goal_reqs.is_empty() {
+                evidence::uncovered_goal_targets(&goal_reqs, &ledger, &retargeted, &proven_texts)
+            } else {
+                evidence::GoalCoverageGap::default()
+            };
+            if !gap.missing_writes.is_empty() {
+                let write_names: Vec<&str> = gap
+                    .missing_writes
+                    .iter()
+                    .map(|t| t.value.as_str())
+                    .collect();
+                Some((
+                    "no_write_made",
+                    format!(
+                        "The run ended with no write to {} required by the request.",
+                        write_names.join(", ")
+                    ),
+                ))
+            } else if !gap.missing_reads.is_empty() {
+                let names: Vec<&str> = gap.missing_reads.iter().map(|t| t.value.as_str()).collect();
+                Some((
+                    "unproven_steps",
+                    format!(
+                        "The run ended without using a tool on {} named in the request.",
+                        names.join(", ")
+                    ),
+                ))
+            } else if plan_empty && check_goal_coverage && !goal_reqs.is_empty() {
+                // A heading-only plan is only a gap when the request names a concrete target
+                // the run had to act on; a plain question or a no-tools request is answered by
+                // the reply.
+                Some((
+                    "unproven_steps",
+                    "The planner produced no steps, so the run has no proven plan steps."
+                        .to_string(),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         ToolLoopResult {
             outcome,
             totals,
             calls,
             run_steps,
             proven,
+            coverage_gap,
         }
     }
 
