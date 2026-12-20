@@ -349,6 +349,136 @@ pub(crate) fn read_trace(paths: &Paths, conv: &str) -> Vec<Value> {
         .collect()
 }
 
+/// One model a subscription CLI can run, as advertised in `GET /v1/models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubscriptionModel {
+    id: String,
+    name: String,
+    agent_default: bool,
+}
+
+/// Curated models per subscription CLI, checked against the CLIs installed on Dec 19 2026:
+/// Claude Code 2.1.337 (`--model` takes `opus`/`sonnet`/`fable`/`haiku` or a full name such as
+/// `claude-opus-5-5`), Codex 0.172.0 (`codex exec -m`, its model cache), Antigravity CLI 1.6.1
+/// (`agy models`) and Grok Build 1.0.97 (`grok models`). `(id, name, cli default)`.
+fn curated_subscription_models(agent: &str) -> &'static [(&'static str, &'static str, bool)] {
+    match agent {
+        "claude" => &[
+            ("claude-opus-5-5", "Claude Opus 5.5", true),
+            ("claude-sonnet-5-5", "Claude Sonnet 5.5", false),
+            ("claude-haiku-5-5", "Claude Haiku 5.5", false),
+            ("claude-fable-5-2", "Claude Fable 5.2", false),
+        ],
+        "codex" => &[
+            ("gpt-6.3-astra", "GPT-6.3-Astra", false),
+            ("gpt-6.2-astra", "GPT-6.2-Astra", true),
+            ("gpt-6.2-sol", "GPT-6.2-Sol", false),
+            ("gpt-6.1-terra", "GPT-6.1 Terra", false),
+            ("gpt-6.1-sol", "GPT-6.1-Sol", false),
+            ("gpt-6-astra", "GPT-6-Astra", false),
+            ("gpt-6-sol", "GPT-6-Sol", false),
+            ("gpt-6-luna", "GPT-6-Luna", false),
+            ("gpt-5.6-luna", "GPT-5.6-Luna", false),
+        ],
+        "agy" => &[
+            ("gemini-4-neon-high", "Gemini Neon (High)", false),
+            ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)", false),
+            ("gemini-4-neon-medium", "Gemini Neon (Medium)", false),
+            ("gemini-4-neon-low", "Gemini Neon (Low)", false),
+            ("gemini-4-carbon-high", "Gemini Carbon (High)", false),
+            ("gemini-4-carbon-medium", "Gemini Carbon (Medium)", false),
+            ("gemini-4-carbon-low", "Gemini Carbon (Low)", false),
+            ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)", false),
+            ("gemini-4-hydrogen-xhigh", "Gemini Hydrogen (XHigh)", false),
+            (
+                "gemini-4-hydrogen-medium",
+                "Gemini Hydrogen (Medium)",
+                false,
+            ),
+            ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)", false),
+            ("gemini-helium-high", "Gemini Helium (High)", false),
+            ("gemini-helium-xhigh", "Gemini Helium (XHigh)", false),
+            ("gemini-helium-medium", "Gemini Helium (Medium)", false),
+            ("gemini-helium-low", "Gemini Helium (Low)", false),
+            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", false),
+            ("gemini-pro-orchestrator", "Orchestrator (Carbon)", false),
+            ("claude-opus-5-5-high", "Claude Opus 5.5 (High)", false),
+            ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)", false),
+            ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)", false),
+            ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", false),
+            (
+                "claude-sonnet-5-5-medium",
+                "Claude Sonnet 5.5 (Medium)",
+                false,
+            ),
+            ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)", false),
+        ],
+        "grok" => &[
+            ("grok-4.7", "Grok 4.7", true),
+            ("grok-4.6", "Grok 4.6", false),
+            ("grok-4.5", "Grok 4.5", false),
+            ("grok-4.3", "Grok 4.3", false),
+            ("grok-4.20-0309-reasoning", "Grok 4.20 Reasoning", false),
+            (
+                "grok-4.20-0309-non-reasoning",
+                "Grok 4.20 Non-Reasoning",
+                false,
+            ),
+            ("grok-4.20-multi-agent-0309", "Grok 4.20 Multi-Agent", false),
+        ],
+        _ => &[],
+    }
+}
+
+/// Display name for one subscription CLI model: the name exeat gave, else the curated name,
+/// else the id as people say it.
+fn subscription_model_name(agent: &str, id: &str, given: Option<&str>) -> String {
+    if let Some(n) = given.filter(|n| !n.trim().is_empty()) {
+        return n.to_string();
+    }
+    if let Some((_, name, _)) = curated_subscription_models(agent)
+        .iter()
+        .find(|(m, _, _)| *m == id)
+    {
+        return (*name).to_string();
+    }
+    let synth = config::Alias::discovered("anthropic", id);
+    settings::display_name(&synth)
+}
+
+/// The models a signed-in subscription CLI offers: the list exeat reports for it when there is
+/// one, else the curated list. `:batch` / `:tee` variants are dropped.
+fn subscription_models_for(sa: &exeat::SubscriptionAgentInfo) -> Vec<SubscriptionModel> {
+    if !sa.models.is_empty() {
+        let any_default = sa.models.iter().any(|m| m.default);
+        return sa
+            .models
+            .iter()
+            .filter(|m| !model::is_non_chat_variant(&m.id))
+            .map(|m| SubscriptionModel {
+                id: m.id.clone(),
+                name: subscription_model_name(&sa.id, &m.id, m.name.as_deref()),
+                agent_default: m.default,
+            })
+            .enumerate()
+            .map(|(i, mut m)| {
+                if !any_default && i == 0 {
+                    m.agent_default = true;
+                }
+                m
+            })
+            .collect();
+    }
+    curated_subscription_models(&sa.id)
+        .iter()
+        .map(|(id, name, d)| SubscriptionModel {
+            id: (*id).to_string(),
+            name: (*name).to_string(),
+            agent_default: *d,
+        })
+        .collect()
+}
+
 impl Engine {
     /// Prepare the root, recover interrupted runs, and bring the index up to date.
     pub fn open(paths: Paths) -> Result<Arc<Self>, String> {
@@ -859,7 +989,13 @@ impl Engine {
             aliases.push(v);
         }
 
-        let fetched = self.fetch_egress_model_lists(&egress).await;
+        let mut fetched = self.fetch_egress_model_lists(&egress).await;
+        // Raw `:batch` / `:tee` variants never show in the picker, not even in the raw lists.
+        for (_, res) in &mut fetched {
+            if let Ok(ids) = res {
+                ids.retain(|m| !model::is_non_chat_variant(m));
+            }
+        }
         let mut providers = serde_json::Map::new();
         for (p, res) in fetched {
             let upstream_ids = match &res {
@@ -906,39 +1042,80 @@ impl Engine {
         let mut subscription_agents_json = Vec::new();
         for sa in &sub_agents {
             let id = format!("agent/{}", sa.id);
-            if seen_aliases.contains(&id) {
-                continue;
+            let label = config::subscription_provider_label(&sa.id);
+            let models = subscription_models_for(sa);
+            // The bare `agent/<cli>` row stays only while it is the saved default, or when the
+            // CLI has no model list; otherwise each concrete model is its own row.
+            if !seen_aliases.contains(&id) && (models.is_empty() || default == id) {
+                aliases.push(json!({
+                    "alias": id,
+                    "model": sa.id,
+                    "default": id == default,
+                    "name": sa.name,
+                    "provider_name": label,
+                    "group": label,
+                    "via": "exeat-agent",
+                    "provider": sa.id,
+                    "agent": sa.id,
+                    "auth": sa.auth,
+                    "available": true,
+                    "source": "subscription",
+                    "kind": "subscription",
+                    "agent_default": true,
+                }));
+                seen_aliases.insert(id.clone());
             }
-            aliases.push(json!({
-                "alias": id,
-                "model": sa.id,
-                "default": id == default,
-                "name": sa.name,
-                "provider_name": sa.provider_name,
-                "via": "exeat-agent",
-                "provider": sa.id,
-                "agent": sa.id,
-                "auth": sa.auth,
-                "available": true,
-                "source": "subscription",
-                "kind": "subscription",
-            }));
+            let mut models_json = Vec::new();
+            for m in &models {
+                let mid = config::subscription_model_alias(&sa.id, &m.id);
+                models_json.push(json!({
+                    "alias": mid,
+                    "model": m.id,
+                    "name": m.name,
+                    "agent_default": m.agent_default,
+                }));
+                if seen_aliases.contains(&mid) || cfg.models.aliases.contains_key(&mid) {
+                    continue;
+                }
+                let mut row = json!({
+                    "alias": mid,
+                    "model": m.id,
+                    "default": mid == default,
+                    "name": m.name,
+                    "provider_name": label,
+                    "group": label,
+                    "via": "exeat-agent",
+                    "provider": sa.id,
+                    "agent": sa.id,
+                    "auth": sa.auth,
+                    "available": true,
+                    "source": "subscription",
+                    "kind": "subscription",
+                    "agent_default": m.agent_default,
+                });
+                if model::is_legacy_model(&m.id) {
+                    row["legacy"] = json!(true);
+                }
+                aliases.push(row);
+                seen_aliases.insert(mid);
+            }
             subscription_agents_json.push(json!({
                 "alias": id,
                 "agent": sa.id,
                 "name": sa.name,
-                "provider_name": sa.provider_name,
+                "group": label,
+                "provider_name": label,
                 "auth": sa.auth,
                 "description": sa.description,
                 "available": true,
+                "models": models_json,
             }));
-            seen_aliases.insert(id);
         }
 
         // If the saved default is a discovered model outside the curated cap (or from an
-        // inactive provider) or an unavailable subscription agent, still surface it so the UI
-        // knows what is selected.
-        if !seen_aliases.contains(&default) {
+        // inactive provider), a filtered `:batch`/`:tee` variant someone saved, or an
+        // unavailable subscription agent, still surface it so the UI knows what is selected.
+        if !seen_aliases.contains(&default) && !cfg.models.aliases.contains_key(&default) {
             if let Some((p, m)) = config::parse_discovered_alias(&default) {
                 let synth = config::Alias::discovered(p, m);
                 let available = egress.iter().any(|e| e == p);
@@ -958,21 +1135,52 @@ impl Engine {
                     v["why"] = json!(config::frontier_error(&default, &synth));
                 }
                 aliases.push(v);
-            } else if let Some(agent) = config::parse_subscription_alias(&default) {
-                aliases.push(json!({
+            } else if let Some((agent, model_id)) = config::parse_subscription_model_alias(&default)
+            {
+                let signed_in = sub_agents.iter().any(|sa| sa.id == agent);
+                let label = config::subscription_provider_label(agent);
+                let name = match (sub_agents.iter().find(|sa| sa.id == agent), model_id) {
+                    (Some(sa), None) => sa.name.clone(),
+                    (_, Some(m)) => subscription_model_name(agent, m, None),
+                    (_, None) => agent_display_name(agent),
+                };
+                let mut v = json!({
                     "alias": default,
-                    "model": agent,
+                    "model": model_id.unwrap_or(agent),
                     "default": true,
-                    "name": agent_display_name(agent),
-                    "provider_name": config::subscription_provider_label(agent),
+                    "name": name,
+                    "provider_name": label,
+                    "group": label,
                     "via": "exeat-agent",
                     "provider": agent,
                     "agent": agent,
-                    "available": false,
+                    "available": signed_in,
                     "source": "subscription",
                     "kind": "subscription",
-                    "why": config::subscription_agent_error(agent),
-                }));
+                    "agent_default": model_id.is_none(),
+                });
+                if !signed_in {
+                    v["why"] = json!(config::subscription_agent_error(agent));
+                }
+                aliases.push(v);
+            }
+        }
+
+        // Every row carries its source group, so apps can group without their own mapping.
+        for row in &mut aliases {
+            if row.get("group").is_none() {
+                let group = row["provider_name"].clone();
+                row["group"] = group;
+            }
+            if row.get("provider").is_none() {
+                row["provider"] = json!("local");
+            }
+            if row["kind"] == "api" {
+                if let Some(m) = row["model"].as_str() {
+                    if model::is_legacy_model(m) {
+                        row["legacy"] = json!(true);
+                    }
+                }
             }
         }
 
@@ -1037,15 +1245,27 @@ impl Engine {
         }
         for sa in self.subscription_agents().await {
             let id = format!("agent/{}", sa.id);
-            if seen_aliases.contains(&id) {
-                continue;
+            let models = subscription_models_for(&sa);
+            if models.is_empty() && !seen_aliases.contains(&id) {
+                seen_aliases.insert(id.clone());
+                out.push(crate::tools::ModelChoice {
+                    alias: id,
+                    name: sa.name,
+                    provider: sa.provider_name.clone(),
+                });
             }
-            seen_aliases.insert(id.clone());
-            out.push(crate::tools::ModelChoice {
-                alias: id,
-                name: sa.name,
-                provider: sa.provider_name,
-            });
+            for m in models {
+                let mid = config::subscription_model_alias(&sa.id, &m.id);
+                if seen_aliases.contains(&mid) {
+                    continue;
+                }
+                seen_aliases.insert(mid.clone());
+                out.push(crate::tools::ModelChoice {
+                    alias: mid,
+                    name: format!("{} ({})", m.name, sa.provider_name),
+                    provider: sa.provider_name.clone(),
+                });
+            }
         }
         out
     }
@@ -1066,7 +1286,7 @@ impl Engine {
             }
             return Ok("config");
         }
-        if let Some(agent) = config::parse_subscription_alias(alias) {
+        if let Some((agent, _)) = config::parse_subscription_model_alias(alias) {
             let subs = self.subscription_agents().await;
             if subs.iter().any(|a| a.id == agent) {
                 return Ok("subscription");
@@ -2544,7 +2764,7 @@ impl Engine {
         // The message's own alias, else the conversation's model, else the app-wide default.
         let alias = settings::alias_for_egress(&self.paths, &cfg, conv, alias, &egress);
         let chain = if !cfg.models.aliases.contains_key(&alias)
-            && config::parse_subscription_alias(&alias).is_some()
+            && config::parse_subscription_model_alias(&alias).is_some()
         {
             let subs: Vec<String> = self
                 .subscription_agents()
@@ -3167,6 +3387,7 @@ impl Engine {
                         &run,
                         &agent,
                         &chain[0].alias,
+                        chain[0].subscription_model.as_deref(),
                         &history,
                         cfg.as_ref(),
                         &cancel,
@@ -5063,6 +5284,7 @@ impl Engine {
         run: &str,
         agent: &str,
         alias: &str,
+        model: Option<&str>,
         history: &[Value],
         cfg: Option<&config::Config>,
         cancel: &CancellationToken,
@@ -5097,11 +5319,16 @@ impl Engine {
             return Err(ModelError::Cancelled);
         }
 
-        let body = json!({
+        let mut body = json!({
             "project": project,
             "agent": agent,
             "prompt": prompt,
         });
+        // `agent/<cli>/<model_id>`: ask exeat to run the CLI with `--model <model_id>`.
+        // A bare `agent/<cli>` sends no model, so the CLI runs its own default.
+        if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+            body["model"] = json!(m);
+        }
         let started = match client.request("POST", "/v1/runs", Some(&body)).await {
             Ok(r) if r.ok() => r.json(),
             Ok(r) => {

@@ -415,6 +415,10 @@ pub struct Resolved {
     /// `Some(agent)`: run the conversation turn through a signed-in coding agent CLI in exeat
     /// (`claude`, `codex`, `grok`, `agy`).
     pub subscription_agent: Option<String>,
+    /// For a subscription agent picked as `agent/<cli>/<model_id>`: the model the CLI runs
+    /// (`--model <model_id>` through exeat). `None` for a bare `agent/<cli>`, which runs the
+    /// CLI's own default model.
+    pub subscription_model: Option<String>,
 }
 
 /// Whether a model takes pictures, when config doesn't say. Claude models do; OpenAI's
@@ -464,13 +468,50 @@ pub fn parse_subscription_alias(alias: &str) -> Option<&str> {
     SUBSCRIPTION_AGENTS.contains(&agent).then_some(agent)
 }
 
-/// Human-readable provider label for a subscription-backed coding agent.
+/// Parse a subscription alias: bare `agent/{cli}` (the CLI's default model) or the per-model
+/// form `agent/{cli}/{model_id}` (e.g. `agent/claude/claude-opus-5-5`). Returns the CLI name
+/// and, for the per-model form, the model id. The model id must be a plain CLI model id:
+/// 1-128 characters of letters, digits, `.`, `_`, `-`, `:`, `+` or `/`, starting with a
+/// letter or digit, so it can never be read as a CLI flag.
+pub fn parse_subscription_model_alias(alias: &str) -> Option<(&str, Option<&str>)> {
+    let rest = alias.strip_prefix("agent/")?;
+    match rest.split_once('/') {
+        None => SUBSCRIPTION_AGENTS.contains(&rest).then_some((rest, None)),
+        Some((agent, model)) => {
+            if !SUBSCRIPTION_AGENTS.contains(&agent) || !valid_subscription_model_id(model) {
+                return None;
+            }
+            Some((agent, Some(model)))
+        }
+    }
+}
+
+/// Whether `model` is a plain CLI model id (see `parse_subscription_model_alias`).
+pub fn valid_subscription_model_id(model: &str) -> bool {
+    let mut bytes = model.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    model.len() <= 128
+        && first.is_ascii_alphanumeric()
+        && bytes.all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'+' | b'/')
+        })
+}
+
+/// The selectable alias for one model of a subscription CLI: `agent/{cli}/{model_id}`.
+pub fn subscription_model_alias(agent: &str, model: &str) -> String {
+    format!("agent/{agent}/{model}")
+}
+
+/// Human-readable source label for a subscription-backed coding agent, the same label used
+/// as its `group` in `GET /v1/models`.
 pub fn subscription_provider_label(agent: &str) -> &'static str {
     match agent {
-        "claude" => "Claude Subscription",
-        "codex" => "Codex Subscription",
-        "grok" => "SuperGrok Subscription",
-        "agy" => "Google Subscription",
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "grok" => "Grok Build",
+        "agy" => "Antigravity",
         _ => "Subscription",
     }
 }
@@ -600,18 +641,20 @@ impl Config {
         subscription_agents: &[String],
     ) -> Result<Vec<Resolved>, String> {
         let name = requested.unwrap_or(&self.models.default);
+        // An explicit config.yaml alias always wins over a subscription alias of the same name.
         if !self.models.aliases.contains_key(name) {
-            if let Some(agent) = parse_subscription_alias(name) {
+            if let Some((agent, model)) = parse_subscription_model_alias(name) {
                 if !subscription_agents.iter().any(|a| a == agent) {
                     return Err(subscription_agent_error(agent));
                 }
                 return Ok(vec![Resolved {
                     alias: name.to_string(),
                     base_url: String::new(),
-                    model: agent.to_string(),
+                    model: model.unwrap_or(agent).to_string(),
                     egress: None,
                     vision: false,
                     subscription_agent: Some(agent.to_string()),
+                    subscription_model: model.map(str::to_string),
                 }]);
             }
         }
@@ -644,6 +687,7 @@ impl Config {
             egress: a.egress_provider().map(str::to_string),
             vision: a.sees_images(),
             subscription_agent: None,
+            subscription_model: None,
         };
         if !usable(primary) {
             return Err(frontier_error(name, primary));
@@ -696,6 +740,37 @@ mod tests {
         assert_eq!(parse_subscription_alias("agent/agy"), Some("agy"));
         assert_eq!(parse_subscription_alias("agent/ollama"), None);
         assert_eq!(parse_subscription_alias("claude"), None);
+        // The bare parser keeps its old meaning; the per-model form has its own parser.
+        assert_eq!(
+            parse_subscription_alias("agent/claude/claude-opus-5-5"),
+            None
+        );
+        assert_eq!(
+            parse_subscription_model_alias("agent/claude"),
+            Some(("claude", None))
+        );
+        assert_eq!(
+            parse_subscription_model_alias("agent/claude/claude-opus-5-5"),
+            Some(("claude", Some("claude-opus-5-5")))
+        );
+        assert_eq!(
+            parse_subscription_model_alias("agent/codex/gpt-6.2-astra"),
+            Some(("codex", Some("gpt-6.2-astra")))
+        );
+        assert_eq!(
+            parse_subscription_model_alias("agent/agy/gemini-4-neon-high"),
+            Some(("agy", Some("gemini-4-neon-high")))
+        );
+        for bad in [
+            "agent/claude/",
+            "agent/claude/-x",
+            "agent/claude/a b",
+            "agent/ollama/x",
+            "agent/claude/$(id)",
+            "claude/opus",
+        ] {
+            assert_eq!(parse_subscription_model_alias(bad), None, "{bad}");
+        }
 
         let cfg: Config = serde_yaml_ng::from_str(
             "models:\n  default: local/q\n  aliases:\n    local/q: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\n",
@@ -727,6 +802,39 @@ mod tests {
             err.contains("agent/codex") && err.contains("exeat"),
             "{err}"
         );
+
+        // Bare agent/claude runs the CLI default: no model is forwarded.
+        assert_eq!(resolved[0].subscription_model, None);
+        assert_eq!(resolved[0].model, "claude");
+
+        // agent/claude/<model> runs that model.
+        let per = cfg
+            .resolve_with_agents(Some("agent/claude/claude-sonnet-5-5"), &[], &subs)
+            .unwrap();
+        assert_eq!(per[0].alias, "agent/claude/claude-sonnet-5-5");
+        assert_eq!(per[0].subscription_agent.as_deref(), Some("claude"));
+        assert_eq!(
+            per[0].subscription_model.as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(per[0].model, "claude-sonnet-5-5");
+
+        // Not signed in: refused, naming the bare agent.
+        let err = cfg
+            .resolve_with_agents(Some("agent/codex/gpt-6.2-astra"), &[], &subs)
+            .unwrap_err();
+        assert!(err.contains("agent/codex"), "{err}");
+
+        // Explicit config.yaml alias named agent/claude/<model> takes precedence.
+        let cfg_override: Config = serde_yaml_ng::from_str(
+            "models:\n  default: local/q\n  aliases:\n    local/q: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\n    agent/claude/claude-sonnet-5-5: { base_url: \"http://127.0.0.1:11434/v1\", model: local-override }\n",
+        )
+        .unwrap();
+        let ov = cfg_override
+            .resolve_with_agents(Some("agent/claude/claude-sonnet-5-5"), &[], &subs)
+            .unwrap();
+        assert_eq!(ov[0].model, "local-override");
+        assert!(ov[0].subscription_agent.is_none());
     }
 
     #[test]

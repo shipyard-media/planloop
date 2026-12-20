@@ -292,7 +292,7 @@ models:
     // Upstream /v1/models 502 for gemini still falls back to curated gemini models.
     let gem = find("gemini/gemini-2.5-pro").expect("gemini fallback discovered");
     assert_eq!(gem["source"], "discovered");
-    assert_eq!(gem["provider_name"], "Google");
+    assert_eq!(gem["provider_name"], "Gemini");
 
     // 2. PUT /v1/models/default accepts an auto-discovered model and rejects an inactive provider.
     let c = d.client();

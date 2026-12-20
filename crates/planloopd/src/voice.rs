@@ -407,6 +407,7 @@ mod tests {
             vision: false,
             egress: egress.map(str::to_string),
             subscription_agent: None,
+            subscription_model: None,
         }
     }
 

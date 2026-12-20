@@ -314,7 +314,7 @@ fn selection_valid(
     if !matches!(source, Some("discovered") | Some("subscription")) {
         return false;
     }
-    if crate::config::parse_subscription_alias(alias).is_some() {
+    if crate::config::parse_subscription_model_alias(alias).is_some() {
         return true;
     }
     if let Some((provider, model_id)) = crate::config::parse_discovered_alias(alias) {
@@ -446,13 +446,13 @@ pub fn display_name(a: &Alias) -> String {
     out
 }
 
-/// Who serves a model, in plain words: "Anthropic", or "On this Mac" for a local model.
+/// Who serves a model, in plain words: "Anthropic", or "On This Mac" for a local model.
 pub fn provider_label(a: &Alias) -> String {
     match a.egress_provider() {
         Some("anthropic") => "Anthropic".into(),
         Some("openai") => "OpenAI".into(),
         Some("xai") => "xAI".into(),
-        Some("google") | Some("gemini") => "Google".into(),
+        Some("google") | Some("gemini") => "Gemini".into(),
         Some("groq") => "Groq".into(),
         Some("openrouter") => "OpenRouter".into(),
         Some(p) => {
@@ -462,7 +462,7 @@ pub fn provider_label(a: &Alias) -> String {
                 None => String::new(),
             }
         }
-        None => "On this Mac".into(),
+        None => "On This Mac".into(),
     }
 }
 
@@ -543,7 +543,7 @@ mod tests {
             "Grok Code Fast 1"
         );
         assert_eq!(display_name(&alias(None, "qwen3:14b")), "qwen3:14b");
-        assert_eq!(provider_label(&alias(None, "qwen3:14b")), "On this Mac");
+        assert_eq!(provider_label(&alias(None, "qwen3:14b")), "On This Mac");
         assert_eq!(provider_label(&alias(Some("anthropic"), "x")), "Anthropic");
     }
 

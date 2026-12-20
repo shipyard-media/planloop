@@ -490,19 +490,36 @@ models:
     let aliases = m["aliases"].as_array().unwrap();
     let find = |id: &str| aliases.iter().find(|a| a["alias"] == id).cloned();
 
-    let claude = find("agent/claude").expect("agent/claude surfaced");
+    // With per-model rows, the bare `agent/claude` row appears only while it is the default.
+    assert!(
+        find("agent/claude").is_none(),
+        "bare agent/claude only when default"
+    );
+    let claude =
+        find("agent/claude/claude-opus-5-5").expect("agent/claude/claude-opus-5-5 surfaced");
+    assert_eq!(claude["group"], "Claude Code");
+    assert_eq!(claude["agent_default"], true);
+    assert_eq!(claude["model"], "claude-opus-5-5");
     assert_eq!(claude["kind"], "subscription");
     assert_eq!(claude["source"], "subscription");
     assert_eq!(claude["via"], "exeat-agent");
     assert_eq!(claude["agent"], "claude");
-    assert_eq!(claude["name"], "Claude Code");
-    assert_eq!(claude["provider_name"], "Claude Subscription");
+    assert_eq!(claude["name"], "Claude Opus 5.5");
+    assert_eq!(claude["provider_name"], "Claude Code");
     assert_eq!(claude["auth"], "subscription");
     assert_eq!(claude["available"], true);
 
-    let codex = find("agent/codex").expect("agent/codex surfaced");
+    let codex = find("agent/codex/gpt-6.2-astra").expect("agent/codex/gpt-6.2-astra surfaced");
     assert_eq!(codex["kind"], "subscription");
-    assert_eq!(codex["provider_name"], "Codex Subscription");
+    assert_eq!(codex["provider_name"], "Codex");
+    assert_eq!(codex["group"], "Codex");
+    let local = find("local/qwen3").expect("local present");
+    assert_eq!(local["group"], "On This Mac");
+    assert_eq!(local["provider_name"], "On This Mac");
+    assert!(
+        aliases.iter().all(|a| a["group"].is_string()),
+        "{aliases:?}"
+    );
 
     assert!(
         find("agent/grok").is_none(),
@@ -527,6 +544,20 @@ models:
     .await
     .unwrap();
     assert_eq!(set_def["default"], "agent/claude");
+    // Saved as default, the bare `agent/claude` row is listed again.
+    let c = d.client();
+    let m2 = tokio::task::spawn_blocking(move || c.call("GET", "/v1/models", None).unwrap())
+        .await
+        .unwrap();
+    let bare = m2["aliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["alias"] == "agent/claude")
+        .cloned()
+        .expect("bare agent/claude listed while it is the default");
+    assert_eq!(bare["default"], true);
+    assert_eq!(bare["provider_name"], "Claude Code");
 
     let c = d.client();
     let bad = tokio::task::spawn_blocking(move || {
