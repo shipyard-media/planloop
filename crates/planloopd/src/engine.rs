@@ -5521,6 +5521,7 @@ impl Engine {
                         model,
                         &project,
                         &prompt,
+                        history,
                         cfg,
                         schedule_caps,
                         mode,
@@ -5948,6 +5949,7 @@ impl Engine {
         model: Option<&str>,
         project: &str,
         prompt: &str,
+        history: &[Value],
         cfg: Option<&config::Config>,
         schedule_caps: crate::schedule::SubscriptionScheduleCaps,
         mode: SubscriptionAgentMode,
@@ -5990,11 +5992,38 @@ impl Engine {
             .any()
             .then(crate::schedule::SubscriptionDirectiveStreamFilter::default);
 
+        let effective_model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .or_else(|| Some(mode.default_agy_model()));
+        let (img_files, extra_dirs) =
+            crate::attachments::ensure_agy_image_paths(&self.paths, history);
+        let full_prompt = if img_files.is_empty() {
+            prompt.to_string()
+        } else {
+            let mut note = String::from(
+                "
+
+[Attached images available on disk — inspect them directly if relevant:
+",
+            );
+            for (name, path) in &img_files {
+                note.push_str(&format!(
+                    "- {name}: {}
+",
+                    path.display()
+                ));
+            }
+            note.push(']');
+            format!("{prompt}{note}")
+        };
+
         let res = crate::agy::run_print_turn(
             project,
-            prompt,
-            model,
+            &full_prompt,
+            effective_model,
             mode == SubscriptionAgentMode::CodingWrite,
+            &extra_dirs,
             max,
             cancel,
             |raw| {
@@ -6990,10 +7019,25 @@ fn subscription_schedule_caps(
 /// Execution mode for a subscription-backed CLI agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SubscriptionAgentMode {
-    /// Default non-coding or read-only turn (main chat, workflow planner).
+    /// Conversational / main chat turn (read-only by default; bare `agent/agy` uses
+    /// `gemini-4-neon-medium` for fast chat & vision/receipt handling).
     Default,
-    /// Coding workflow implementation/revision stage (`code` / `revise`).
+    /// Coding workflow planning or review stage (read-only; bare `agent/agy` uses
+    /// `gemini-4-neon-high`).
+    PlanOrReview,
+    /// Coding workflow implementation/revision stage (`code` / `revise`; enables
+    /// `--mode accept-edits` for `agy`, bare `agent/agy` uses `gemini-4-hydrogen-high`).
     CodingWrite,
+}
+
+impl SubscriptionAgentMode {
+    pub(crate) fn default_agy_model(self) -> &'static str {
+        match self {
+            SubscriptionAgentMode::Default => crate::agy::DEFAULT_CHAT_MODEL,
+            SubscriptionAgentMode::PlanOrReview => crate::agy::DEFAULT_PLAN_REVIEW_MODEL,
+            SubscriptionAgentMode::CodingWrite => crate::agy::DEFAULT_CODE_MODEL,
+        }
+    }
 }
 
 /// Extra CLI arguments appended to exeat `POST /v1/runs` (`body.command`) for a subscription agent.

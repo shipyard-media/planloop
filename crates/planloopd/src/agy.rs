@@ -31,6 +31,15 @@ pub const CACHE_TTL: Duration = Duration::from_secs(60);
 /// Maximum stderr bytes retained from a headless `agy -p` run for error reporting.
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 
+/// Default `agy` model for conversational/chat turns (fast, handles vision/receipts cleanly).
+pub const DEFAULT_CHAT_MODEL: &str = "gemini-4-neon-medium";
+
+/// Default `agy` model for coding workflow planning and review stages.
+pub const DEFAULT_PLAN_REVIEW_MODEL: &str = "gemini-4-neon-high";
+
+/// Default `agy` model for coding workflow implementation/revision stages.
+pub const DEFAULT_CODE_MODEL: &str = "gemini-4-hydrogen-high";
+
 /// Cached host `agy` discovery snapshot held by `Engine`.
 #[derive(Debug, Default)]
 pub struct HostAgyCache {
@@ -181,7 +190,12 @@ pub async fn discover_host_agent() -> Option<SubscriptionAgentInfo> {
 /// - Never passes `--dangerously-skip-permissions` on the host.
 /// - In coding/revise stages (`coding_write = true`), passes `--mode accept-edits` so file
 ///   edits succeed non-interactively.
-pub fn build_print_args(prompt: &str, model: Option<&str>, coding_write: bool) -> Vec<String> {
+pub fn build_print_args(
+    prompt: &str,
+    model: Option<&str>,
+    coding_write: bool,
+    extra_dirs: &[PathBuf],
+) -> Vec<String> {
     let mut args = vec![
         "--output-format".to_string(),
         "text".to_string(),
@@ -194,6 +208,10 @@ pub fn build_print_args(prompt: &str, model: Option<&str>, coding_write: bool) -
     if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
         args.push("--model".to_string());
         args.push(m.to_string());
+    }
+    for dir in extra_dirs {
+        args.push("--add-dir".to_string());
+        args.push(dir.display().to_string());
     }
     args.push("-p".to_string());
     args.push(prompt.to_string());
@@ -211,11 +229,13 @@ pub fn exeat_command_args(coding_write: bool) -> Vec<String> {
 
 /// Run one headless turn through the unmodified host `agy -p` CLI, streaming UTF-8 chunks
 /// as they arrive, honoring cancellation and `max_duration`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_print_turn<F>(
     project_dir: &str,
     prompt: &str,
     model: Option<&str>,
     coding_write: bool,
+    extra_dirs: &[PathBuf],
     max_duration: Duration,
     cancel: &CancellationToken,
     mut on_chunk: F,
@@ -229,7 +249,7 @@ where
         ));
     };
 
-    let args = build_print_args(prompt, model, coding_write);
+    let args = build_print_args(prompt, model, coding_write, extra_dirs);
     let mut cmd = Command::new(&bin);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -405,7 +425,7 @@ plain-model-id
 
     #[test]
     fn build_print_args_respects_stage_mode_and_never_uses_plan_or_bypass() {
-        let default_args = build_print_args("Make a plan", Some("gemini-4-neon-high"), false);
+        let default_args = build_print_args("Make a plan", Some("gemini-4-neon-high"), false, &[]);
         assert_eq!(
             default_args,
             vec![
@@ -425,7 +445,8 @@ plain-model-id
             "default/plan mode must not pass --mode plan or bypass flags: {default_args:?}"
         );
 
-        let write_args = build_print_args("Edit main.rs", Some("gemini-4-hydrogen-high"), true);
+        let write_args =
+            build_print_args("Edit main.rs", Some("gemini-4-hydrogen-high"), true, &[]);
         assert_eq!(
             write_args,
             vec![
@@ -445,7 +466,16 @@ plain-model-id
             "host coding mode must not pass --dangerously-skip-permissions: {write_args:?}"
         );
 
-        let bare_args = build_print_args("Hello", None, false);
+        let bare_args = build_print_args("Hello", None, false, &[]);
+        let with_dir = build_print_args(
+            "Read receipt",
+            Some(DEFAULT_CHAT_MODEL),
+            false,
+            &[PathBuf::from("/tmp/conv/attachments")],
+        );
+        assert!(with_dir
+            .windows(2)
+            .any(|w| w == ["--add-dir", "/tmp/conv/attachments"]));
         assert_eq!(
             bare_args,
             vec![

@@ -354,6 +354,52 @@ workflows:
         "host agy must never pass bypass flag: {logged}"
     );
 
+    // 3. Bare agent/agy chat turn with an image attachment defaults to gemini-4-neon-medium
+    //    and passes --add-dir <conv>/attachments plus the on-disk .png path.
+    std::fs::write(&argv_log, "").unwrap();
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let att_meta = planloopd::attachments::store(
+        &Paths::under(&root),
+        &conv,
+        "receipt.png",
+        Some("image/png"),
+        &png_bytes,
+    )
+    .unwrap();
+    let att_id = att_meta.id;
+    let img_started = call(
+        &d,
+        "POST",
+        &format!("/v1/conversations/{conv}/messages"),
+        Some(json!({
+            "content": "What is on this receipt?",
+            "alias": "agent/agy",
+            "attachments": [att_id]
+        })),
+    )
+    .await;
+    let img_run = wait_run(&d, img_started["run"].as_str().unwrap()).await;
+    assert_eq!(img_run["state"], "success", "{img_run}");
+    let img_logged = std::fs::read_to_string(&argv_log).unwrap();
+    assert!(
+        img_logged.contains("[--model] [gemini-4-neon-medium]"),
+        "bare agent/agy chat must default to gemini-4-neon-medium: {img_logged}"
+    );
+    assert!(
+        img_logged.contains("[--add-dir]") && img_logged.contains("attachments"),
+        "image attachment must pass --add-dir to agy: {img_logged}"
+    );
+    assert!(
+        img_logged.contains("receipt.png"),
+        "prompt must reference the on-disk receipt.png path: {img_logged}"
+    );
+
     // 4. Non-zero exit surfaces a redacted error cleanly.
     std::fs::write(&mode_file, "fail").unwrap();
     let fail_started = call(

@@ -3118,7 +3118,7 @@ Do not modify any files in the repository during planning; output only the markd
                     &sub_msgs,
                     Some(&ctx.cfg),
                     crate::schedule::SubscriptionScheduleCaps::default(),
-                    crate::engine::SubscriptionAgentMode::Default,
+                    crate::engine::SubscriptionAgentMode::PlanOrReview,
                     &ctx.cancel,
                 )
                 .await?;
@@ -3803,12 +3803,14 @@ Do not modify any files in the repository during planning; output only the markd
                 last_err = format!("reviewer alias `{cand_alias}` is unavailable");
                 continue;
             };
-            if chain[0].subscription_agent.is_some() {
-                ctx.finish_stage(self, false, None);
-                last_err = format!(
-                    "reviewer alias `{cand_alias}` is a subscription coding agent with write access and cannot run as reviewer"
-                );
-                continue;
+            if let Some(sub_agent) = chain[0].subscription_agent.as_deref() {
+                if sub_agent != "agy" {
+                    ctx.finish_stage(self, false, None);
+                    last_err = format!(
+                        "reviewer alias `{cand_alias}` is a subscription coding agent with write access and cannot run as reviewer"
+                    );
+                    continue;
+                }
             }
 
             let mut msgs = vec![
@@ -3827,22 +3829,44 @@ Do not modify any files in the repository during planning; output only the markd
                 if ctx.cancel.is_cancelled() {
                     return Err(ModelError::Cancelled);
                 }
-                let call_res = self
-                    .call_model(&ctx.conv, &ctx.run, &chain, &msgs, &[], &ctx.cancel, false)
+                let call_res = if let Some(sub_agent) = chain[0].subscription_agent.clone() {
+                    let sub_role_prompt = format!(
+                        "{system_prompt}
+
+Do not modify any files in the repository during review; return only the JSON verdict object."
+                    );
+                    let sub_msgs = subscription_stage_messages(&sub_role_prompt, &msgs);
+                    self.run_subscription_agent_turn(
+                        &ctx.conv,
+                        &ctx.run,
+                        &sub_agent,
+                        cand_alias,
+                        chain[0].subscription_model.as_deref(),
+                        &sub_msgs,
+                        Some(&ctx.cfg),
+                        crate::schedule::SubscriptionScheduleCaps::default(),
+                        crate::engine::SubscriptionAgentMode::PlanOrReview,
+                        &ctx.cancel,
+                    )
                     .await
-                    .map(|(out, target)| {
-                        ctx.totals.input_tokens += out.input_tokens;
-                        ctx.totals.output_tokens += out.output_tokens;
-                        let call = StageCallUsage {
-                            model: target.model,
-                            egress: target.egress,
-                            input_tokens: out.input_tokens,
-                            output_tokens: out.output_tokens,
-                            cost_usd: out.cost_usd,
-                            estimated: out.estimated,
-                        };
-                        (out.content, Some(call))
-                    });
+                    .map(|(reply, _)| (reply, None))
+                } else {
+                    self.call_model(&ctx.conv, &ctx.run, &chain, &msgs, &[], &ctx.cancel, false)
+                        .await
+                        .map(|(out, target)| {
+                            ctx.totals.input_tokens += out.input_tokens;
+                            ctx.totals.output_tokens += out.output_tokens;
+                            let call = StageCallUsage {
+                                model: target.model,
+                                egress: target.egress,
+                                input_tokens: out.input_tokens,
+                                output_tokens: out.output_tokens,
+                                cost_usd: out.cost_usd,
+                                estimated: out.estimated,
+                            };
+                            (out.content, Some(call))
+                        })
+                };
 
                 let (reply_text, maybe_call) = match call_res {
                     Ok(pair) => pair,

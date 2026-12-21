@@ -748,6 +748,55 @@ fn size_words(n: u64) -> String {
 /// line per attachment, and the text of small text files. `atts` are trace records
 /// (`Meta::public`). The pictures ride along under a key that `for_model` turns into image
 /// input or a note, and that is never sent as it is.
+/// Collect on-disk image attachment paths referenced in `history` for unmodified CLI agents
+/// (such as `agy -p --add-dir …`). Ensures a sibling file with the clean filename/extension
+/// exists next to `attachments/<id>/data` so the CLI recognizes the image format.
+pub fn ensure_agy_image_paths(
+    paths: &Paths,
+    history: &[Value],
+) -> (Vec<(String, PathBuf)>, Vec<PathBuf>) {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for m in history {
+        let Some(conv) = m[IMAGES_KEY]["conv"].as_str() else {
+            continue;
+        };
+        let Some(imgs) = m[IMAGES_KEY]["images"].as_array() else {
+            continue;
+        };
+        let conv_att_dir = dir(paths, conv);
+        for img in imgs {
+            let Some(id) = img["id"].as_str().filter(|id| valid_id(id)) else {
+                continue;
+            };
+            let mime = img["type"].as_str().unwrap_or("image/png");
+            let raw_name = img["name"].as_str().unwrap_or("image");
+            let safe_name = clean_name(raw_name, mime);
+            let item_dir = conv_att_dir.join(id);
+            let raw_path = item_dir.join("data");
+            if !raw_path.is_file() {
+                continue;
+            }
+            let named_path = item_dir.join(&safe_name);
+            if !named_path.is_file() && std::fs::hard_link(&raw_path, &named_path).is_err() {
+                let _ = std::fs::copy(&raw_path, &named_path);
+            }
+            let target = if named_path.is_file() {
+                named_path
+            } else {
+                raw_path
+            };
+            if !files.iter().any(|(_, p)| p == &target) {
+                files.push((safe_name, target));
+            }
+            if !dirs.contains(&conv_att_dir) {
+                dirs.push(conv_att_dir.clone());
+            }
+        }
+    }
+    (files, dirs)
+}
+
 pub fn model_message(paths: &Paths, conv: &str, content: &str, atts: &[Value]) -> Value {
     let mut text = content.to_string();
     let mut lines: Vec<String> = Vec::new();
