@@ -267,6 +267,22 @@ async fn conversation_messages(State(e): State<Arc<Engine>>, Path(conv): Path<St
     ok(e.conversation_messages(&conv)?)
 }
 
+/// `GET /v1/conversations/{id}/assets?kind=image|pdf|file|link&q=<text>`: the conversation's
+/// media, files and links for the inspector (`Engine::conversation_assets`).
+async fn conversation_assets(
+    State(e): State<Arc<Engine>>,
+    Path(conv): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Api {
+    let q = query(raw);
+    let kind = q
+        .get("kind")
+        .map(|v| percent_decode(v))
+        .filter(|v| !v.is_empty());
+    let needle = q.get("q").map(|v| percent_decode(v));
+    ok(e.conversation_assets(&conv, kind.as_deref(), needle.as_deref())?)
+}
+
 async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, body: Bytes) -> Api {
     let v = parse_body(&body)?;
     let content = v["content"]
@@ -755,6 +771,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
             "/v1/conversations/{id}/messages",
             get(conversation_messages).post(post_message),
         )
+        .route("/v1/conversations/{id}/assets", get(conversation_assets))
         .route(
             "/v1/conversations/{id}/attachments",
             post(upload_attachment).layer(axum::extract::DefaultBodyLimit::max(

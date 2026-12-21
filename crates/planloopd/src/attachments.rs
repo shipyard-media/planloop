@@ -254,6 +254,11 @@ fn file_type(given: Option<&str>, name: &str) -> String {
     .into()
 }
 
+/// A file's type by its name's extension alone (`application/octet-stream` when unknown).
+pub(crate) fn type_by_name(name: &str) -> String {
+    file_type(None, name)
+}
+
 /// Text a person could read: a text type or a source-code extension, valid UTF-8, no NULs.
 fn as_text<'a>(mime: &str, name: &str, data: &'a [u8]) -> Option<&'a str> {
     let ext = split_ext(name).1.to_ascii_lowercase();
@@ -754,6 +759,26 @@ pub struct StagedAgyImages {
     _dir: Option<tempfile::TempDir>,
     pub files: Vec<(String, PathBuf)>,
     pub extra_dirs: Vec<PathBuf>,
+}
+
+impl StagedAgyImages {
+    /// An empty staging result (no attachments for this turn).
+    pub fn none() -> Self {
+        Self {
+            _dir: None,
+            files: Vec::new(),
+            extra_dirs: Vec::new(),
+        }
+    }
+
+    /// The per-turn staging directory, when any attachment was staged.
+    pub fn dir(&self) -> Option<&Path> {
+        if self.files.is_empty() {
+            None
+        } else {
+            self._dir.as_ref().map(|d| d.path())
+        }
+    }
 }
 
 fn valid_conv_id(conv: &str) -> bool {

@@ -35,6 +35,11 @@ pub struct Meta {
     pub auto_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceMeta>,
+    /// The folder the conversation's latest coding workflow ran in (canonical when it
+    /// exists). After the person attaches or detaches a project, coding done in another
+    /// folder doesn't make a message a follow-up there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding_folder: Option<String>,
 }
 
 /// Where a conversation's files live, as `meta.json` keeps it.
@@ -54,7 +59,10 @@ impl Meta {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.title.is_none() && self.auto_title.is_none() && self.workspace.is_none()
+        self.title.is_none()
+            && self.auto_title.is_none()
+            && self.workspace.is_none()
+            && self.coding_folder.is_none()
     }
 }
 
@@ -329,6 +337,7 @@ mod tests {
             title: Some("Dog demo".into()),
             auto_title: None,
             workspace: None,
+            coding_folder: None,
         };
         assert!(
             write_meta(&paths, conv, &meta).is_err(),

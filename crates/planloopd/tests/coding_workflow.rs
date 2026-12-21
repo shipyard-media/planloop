@@ -260,11 +260,15 @@ async fn exeat_health(State(st): State<MockExeat>) -> Response {
 }
 
 async fn exeat_setup(State(st): State<MockExeat>) -> Response {
-    let agents: Vec<Value> = st
+    let mut agents: Vec<Value> = st
         .agents
         .iter()
         .map(|a| json!({"name": a, "available": true, "auth": "subscription"}))
         .collect();
+    // A mock container `agy` (#101) is advertised as a signed-in subscription agent.
+    if mock_container_agy_bin().is_some() && !st.agents.iter().any(|a| a == "agy") {
+        agents.push(json!({"name": "agy", "available": true, "auth": "subscription", "subscription_signed_in": true}));
+    }
     axum::Json(json!({"ready": true, "agents": agents})).into_response()
 }
 
@@ -297,6 +301,55 @@ async fn exeat_events(State(st): State<MockExeat>) -> Response {
         .unwrap()
 }
 
+// Mock of exeat running the unmodified `agy` CLI inside a container (#101): when
+// `PLANLOOP_AGY_BIN` names an executable, the mock runs it in `body.project` with
+// `body.command` plus `--model=<body.model>`, feeding `body.prompt` on stdin, and records
+// the request so tests can assert the container contract.
+fn mock_container_agy_bin() -> Option<PathBuf> {
+    let raw = std::env::var_os("PLANLOOP_AGY_BIN")?;
+    let p = PathBuf::from(raw);
+    (p.is_absolute() && p.is_file()).then_some(p)
+}
+
+async fn run_mock_container_agy(bin: &Path, body: &Value) -> (String, i32) {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = tokio::process::Command::new(bin);
+    if let Some(args) = body["command"].as_array() {
+        for a in args.iter().filter_map(|a| a.as_str()) {
+            cmd.arg(a);
+        }
+    }
+    if let Some(m) = body["model"].as_str().filter(|m| !m.is_empty()) {
+        cmd.arg(format!("--model={m}"));
+    }
+    if let Some(p) = body["project"].as_str() {
+        cmd.current_dir(p);
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (format!("mock container agy failed to start: {e}"), 127i32),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin
+            .write_all(body["prompt"].as_str().unwrap_or("").as_bytes())
+            .await;
+    }
+    match child.wait_with_output().await {
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if !out.status.success() {
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            (text, out.status.code().unwrap_or(1))
+        }
+        Err(e) => (format!("mock container agy failed: {e}"), 127i32),
+    }
+}
+
 async fn exeat_start_run(
     State(st): State<MockExeat>,
     axum::Json(body): axum::Json<Value>,
@@ -305,7 +358,15 @@ async fn exeat_start_run(
     let agent = body["agent"].as_str().unwrap_or("claude").to_string();
     let n = st.sub_run_requests.lock().unwrap().len();
     let sbx = format!("sbx_wf{n:04}");
-    let reply = st.sub_run_reply.lock().unwrap().clone();
+    let mut reply = st.sub_run_reply.lock().unwrap().clone();
+    let mut exit = 0i32;
+    if agent == "agy" {
+        if let Some(bin) = mock_container_agy_bin() {
+            let (text, code) = run_mock_container_agy(&bin, &body).await;
+            reply = text;
+            exit = code;
+        }
+    }
     st.sessions.lock().unwrap().push(MockSubSession {
         id: sbx.clone(),
         status: "running".into(),
@@ -319,11 +380,12 @@ async fn exeat_start_run(
         tokio::time::sleep(Duration::from_millis(25)).await;
         let _ = st2
             .events
-            .send(json!({"type": "output", "sandbox": sbx2, "delta": reply}));
+            .send(json!({"type": "output", "sandbox": sbx2, "delta": reply.clone()}));
         tokio::time::sleep(Duration::from_millis(40)).await;
         let mut list = st2.sessions.lock().unwrap();
         if let Some(s) = list.iter_mut().find(|s| s.id == sbx2) {
-            s.exit_code = Some(0);
+            s.exit_code = Some(exit);
+            s.log = reply.clone();
             s.status = "exited".into();
         }
     });
@@ -3753,9 +3815,13 @@ workflows:
     ]);
     // 1. Read-only planner stage must NOT pass write-enabling flags.
     assert_eq!(sub_reqs[0]["agent"], "claude");
-    assert!(
-        sub_reqs[0].get("command").is_none(),
-        "read-only plan stage must omit command flags, got: {}",
+    assert_eq!(
+        sub_reqs[0]["command"],
+        json!([
+            "--disallowedTools",
+            "Bash,Edit,Write,MultiEdit,NotebookEdit"
+        ]),
+        "read-only plan stage must deny writing tools, got: {}",
         sub_reqs[0]
     );
     // 2. Code stage must pass write-enabling flags.
@@ -4331,8 +4397,8 @@ fi
     ));
 
     let mcp = write_mock_exeat_mcp(tmp.path());
-    // Mock exeat has no agy agent (matching policies/default.yaml), so host agy -p runs.
-    let (_exeat_guard, _exeat) = start_mock_exeat_with_agents(tmp.path(), vec![], vec![]).await;
+    // #101: mock exeat advertises the mock container `agy` as a signed-in subscription agent.
+    let (_exeat_guard, exeat) = start_mock_exeat_with_agents(tmp.path(), vec![], vec![]).await;
 
     let yaml = format!(
         r#"schema: 1
@@ -4400,9 +4466,56 @@ workflows:
         2,
         "expected plan + code agy calls: {wf_logged}"
     );
+    // #101: every stage ran inside exeat as subscription agy, with stage-appropriate flags
+    // and no chat-turn host lockdown settings.
+    let stage_reqs = exeat.sub_run_requests.lock().unwrap().clone();
+    assert_eq!(stage_reqs.len(), 2, "{stage_reqs:?}");
+    for r in &stage_reqs {
+        assert_eq!(r["agent"], "agy", "{r}");
+        assert_eq!(r["auth"], "subscription", "{r}");
+        let cmd = r["command"].to_string();
+        assert!(
+            !cmd.contains("strict") && !cmd.contains("sandbox"),
+            "coding stages must not carry the chat-turn host lockdown: {r}"
+        );
+    }
+    // Plan stage is read-only: slash commands (/goal) disabled and shell + file writes denied.
+    let plan_cmd = stage_reqs[0]["command"].to_string();
     assert!(
-        lines[0].contains("[--model=gemini-4-neon-high]") && !lines[0].contains("--mode="),
-        "plan stage must omit --mode (never --mode plan): {}",
+        plan_cmd.contains("--disable-slash-commands") && plan_cmd.contains("write_file(*)"),
+        "plan stage must be read-only: {plan_cmd}"
+    );
+    assert!(
+        !stage_reqs[1]["command"].to_string().contains("settings"),
+        "code stage must not carry read-only settings: {}",
+        stage_reqs[1]
+    );
+    assert_eq!(
+        stage_reqs[0]["model"], "gemini-4-neon-high",
+        "{stage_reqs:?}"
+    );
+    assert!(
+        !stage_reqs[0]["command"]
+            .to_string()
+            .contains("accept-edits"),
+        "{stage_reqs:?}"
+    );
+    assert_eq!(
+        stage_reqs[1]["model"], "gemini-4-hydrogen-high",
+        "{stage_reqs:?}"
+    );
+    assert!(
+        stage_reqs[1]["command"]
+            .to_string()
+            .contains("--mode=accept-edits"),
+        "{stage_reqs:?}"
+    );
+    assert!(
+        lines[0].contains("[--model=gemini-4-neon-high]")
+            && lines[0].contains("[--disable-slash-commands]")
+            && lines[0].contains("write_file(*)")
+            && !lines[0].contains("--mode="),
+        "plan stage must run read-only deny rules: {}",
         lines[0]
     );
     assert!(
@@ -4552,8 +4665,11 @@ workflows:
         "expected plan + code + review agy calls: {wf_logged}"
     );
     assert!(
-        lines[0].contains("[--model=gemini-4-neon-high]") && !lines[0].contains("--mode="),
-        "plan stage must use gemini-4-neon-high without --mode: {}",
+        lines[0].contains("[--model=gemini-4-neon-high]")
+            && lines[0].contains("[--disable-slash-commands]")
+            && lines[0].contains("write_file(*)")
+            && !lines[0].contains("--mode="),
+        "plan stage must use gemini-4-neon-high in read-only deny rules: {}",
         lines[0]
     );
     assert!(
@@ -4563,8 +4679,11 @@ workflows:
         lines[1]
     );
     assert!(
-        lines[2].contains("[--model=gemini-4-neon-high]") && !lines[2].contains("--mode="),
-        "review stage must use gemini-4-neon-high without --mode: {}",
+        lines[2].contains("[--model=gemini-4-neon-high]")
+            && lines[2].contains("[--disable-slash-commands]")
+            && lines[2].contains("write_file(*)")
+            && !lines[2].contains("--mode="),
+        "review stage must use gemini-4-neon-high in read-only deny rules: {}",
         lines[2]
     );
 
@@ -5332,8 +5451,8 @@ async fn conversation_agy_model_runs_coding_workflow_on_agy_issue_85() {
             "{selected}: planner/reviewer left agy"
         );
         assert_eq!(
-            summary[2]["subscription_runs"], 0,
-            "{selected}: coder left agy for claude"
+            summary[2]["subscription_runs"], 3,
+            "{selected}: plan + code + review must run as containerized agy through exeat"
         );
         let lines: Vec<&str> = argv.lines().filter(|l| l.starts_with("ARGS:")).collect();
         assert_eq!(
@@ -5342,7 +5461,10 @@ async fn conversation_agy_model_runs_coding_workflow_on_agy_issue_85() {
             "{selected}: expected plan + code + review agy calls: {argv}"
         );
         assert!(
-            lines[0].contains("[--model=gemini-4-neon-high]") && !lines[0].contains("--mode="),
+            lines[0].contains("[--model=gemini-4-neon-high]")
+                && lines[0].contains("[--disable-slash-commands]")
+                && lines[0].contains("write_file(*)")
+                && !lines[0].contains("--mode="),
             "{}",
             lines[0]
         );
@@ -5353,7 +5475,10 @@ async fn conversation_agy_model_runs_coding_workflow_on_agy_issue_85() {
             lines[1]
         );
         assert!(
-            lines[2].contains("[--model=gemini-4-neon-high]") && !lines[2].contains("--mode="),
+            lines[2].contains("[--model=gemini-4-neon-high]")
+                && lines[2].contains("[--disable-slash-commands]")
+                && lines[2].contains("write_file(*)")
+                && !lines[2].contains("--mode="),
             "{}",
             lines[2]
         );
@@ -5762,6 +5887,205 @@ workflows:
         .position(|e| e["type"] == "workflow.start" && e["run"] == run_id.as_str())
         .unwrap();
     assert!(asked < started);
+
+    daemon.stop().await;
+}
+
+/// Bosun's review of #108: ordinary follow-ups after a coding run stay in chat, compliments
+/// don't ask, greeting-prefixed edits still reach coding, questions naming a file don't ask,
+/// and coding done before a workspace switch doesn't carry over to the new folder.
+#[tokio::test]
+async fn bosun_review_follow_ups_greetings_questions_and_workspace_switches() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&shared);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: auto
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        shared.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+    let daemon = Daemon::start(&root).await;
+
+    let pending_edit_approval = |run: String| {
+        let c = daemon.client();
+        blocking(move || {
+            let v = c.call("GET", "/v1/approvals", None).unwrap();
+            v["approvals"].as_array().unwrap().iter().any(|a| {
+                a["run"] == run.as_str() && a["tool"] == "workflow.code" && a["state"] == "pending"
+            })
+        })
+    };
+    // Sends the message and checks it stayed in chat with no coding workflow and no edit
+    // approval.
+    macro_rules! stays_chat {
+        ($conv:expr, $content:expr) => {{
+            let conv: String = $conv;
+            let content: &str = $content;
+            model.script.push(MockReply::text("Sure, here you go."));
+            let posted = post_in(&daemon, &conv, content).await;
+            assert!(posted["workflow"].is_null(), "{content}: {posted}");
+            let run_id = posted["run"].as_str().unwrap().to_string();
+            let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+            assert_eq!(run["state"], "success", "{content}: {run}");
+            assert!(run["workflow"].is_null(), "{content}: {run}");
+            assert!(!workflow_started(&root, &conv, &run_id), "{content}");
+            assert!(!pending_edit_approval(run_id).await, "{content} asked");
+        }};
+    }
+
+    // --- A: build a page, then ordinary follow-ups and compliments stay chat. ---
+    let c = daemon.client();
+    let a = blocking(move || c.create_conversation().unwrap()).await;
+    let a_dir = root.join("workspaces").join(&a);
+    push_index_html_change(&model, "<title>Split the Bill</title>\n");
+    let posted = post_in(&daemon, &a, "Build a bill splitter web page in index.html").await;
+    assert_eq!(posted["workflow"], "coding", "{posted}");
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    for m in [
+        "let me think",
+        "show me the error",
+        "can you list the files?",
+        "could you give me a summary?",
+        "ok, keep that in mind",
+        "list the files",
+        "try again",
+        "use the second option",
+        "That would be great, thanks!",
+        "It would be nice to know",
+    ] {
+        stays_chat!(a.clone(), m);
+    }
+
+    // Greeting-prefixed follow-up edits still continue coding.
+    for (m, marker) in [
+        ("Hi, it should include tax and tip", "Tax and tip"),
+        ("Hey, add a reset button", "Reset"),
+    ] {
+        push_index_html_change(
+            &model,
+            &format!("<title>Split the Bill</title>\n<p>{marker}</p>\n"),
+        );
+        let posted = post_in(&daemon, &a, m).await;
+        assert_eq!(posted["workflow"], "coding", "{m}: {posted}");
+        let run_id = posted["run"].as_str().unwrap().to_string();
+        let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+        assert_eq!(run["state"], "success", "{m}: {run}");
+        assert!(workflow_started(&root, &a, &run_id), "{m}");
+        assert!(
+            std::fs::read_to_string(a_dir.join("index.html"))
+                .unwrap()
+                .contains(marker),
+            "{m}"
+        );
+    }
+
+    // --- B: no coding run yet; a question naming a file doesn't ask to edit. ---
+    let c = daemon.client();
+    let b = blocking(move || c.create_conversation().unwrap()).await;
+    let b_dir = root.join("workspaces").join(&b);
+    std::fs::write(b_dir.join("index.html"), "<title>Mine</title>").unwrap();
+    stays_chat!(b.clone(), "What does index.html do?");
+    stays_chat!(b.clone(), "That would be great, thanks!");
+
+    // A greeting-prefixed unclear edit with a page there asks first (denied: chat).
+    model
+        .script
+        .push(MockReply::text("I'd change the background colour to blue."));
+    let posted = post_in(&daemon, &b, "Hi, make it blue").await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let approval = edit_approval(&daemon, &run_id).await;
+    assert_eq!(approval["state"], "pending");
+    let id = approval["id"].as_str().unwrap().to_string();
+    let c = daemon.client();
+    blocking(move || {
+        c.call("POST", &format!("/v1/approvals/{id}/deny"), None)
+            .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(!workflow_started(&root, &b, &run_id));
+
+    // --- C: coding in the isolated folder, then attach a project: no carry-over. ---
+    std::fs::write(shared.join("index.html"), "<title>Project</title>").unwrap();
+    let c = daemon.client();
+    let shared_s = shared.display().to_string();
+    let a_put = a.clone();
+    blocking(move || {
+        c.call(
+            "PUT",
+            &format!("/v1/conversations/{a_put}/workspace"),
+            Some(&json!({"project": shared_s})),
+        )
+        .unwrap()
+    })
+    .await;
+    let trace = validate_and_read_trace(&root, &a);
+    // The latest coding run's folder is kept, and it is the isolated one, not the project.
+    let meta: Value = serde_json::from_slice(
+        &std::fs::read(root.join("sessions").join(&a).join("meta.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        meta["coding_folder"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("workspaces/{a}")),
+        "{meta}"
+    );
+    assert!(trace.iter().any(|e| e["type"] == "workflow.start"));
+    // The refinement now asks first instead of coding in the project unasked.
+    model
+        .script
+        .push(MockReply::text("I'd add tax and tip to the total."));
+    let posted = post_in(&daemon, &a, "It should include tax and tip").await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let approval = edit_approval(&daemon, &run_id).await;
+    assert_eq!(approval["state"], "pending");
+    let id = approval["id"].as_str().unwrap().to_string();
+    let c = daemon.client();
+    blocking(move || {
+        c.call("POST", &format!("/v1/approvals/{id}/deny"), None)
+            .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(!workflow_started(&root, &a, &run_id));
+    assert_eq!(
+        std::fs::read_to_string(shared.join("index.html")).unwrap(),
+        "<title>Project</title>"
+    );
 
     daemon.stop().await;
 }

@@ -671,6 +671,12 @@
           "hash": {
             "type": "string",
             "pattern": "^[0-9a-f]{16,128}$"
+          },
+          "root": {
+            "enum": [
+              "project"
+            ],
+            "description": "PROPOSED: \"project\" when path is relative to the project folder (a project file a tool call wrote); absent when it is relative to the planloop home (plan files)."
           }
         }
       }

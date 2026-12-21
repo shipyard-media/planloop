@@ -315,6 +315,7 @@ pub(crate) struct CallNotes {
 
 pub struct Engine {
     pub paths: Paths,
+    #[allow(dead_code)]
     pub(crate) home: Option<std::path::PathBuf>,
     pub(crate) devices: Arc<crate::devices::Devices>,
     pub(crate) profile_updates: Mutex<()>,
@@ -337,8 +338,6 @@ pub struct Engine {
     /// ends, and they would be reported as expired. The newest few hundred are kept.
     answered_approvals: Mutex<std::collections::VecDeque<(String, &'static str)>>,
     exeat_lock: tokio::sync::Mutex<()>,
-    host_agy_lock: tokio::sync::Mutex<()>,
-    host_agy_cache: tokio::sync::Mutex<crate::agy::HostAgyCache>,
     /// Held while a conversation's name or the list's order is read and written back.
     lists: Mutex<()>,
     /// Conversations whose name is being asked of the model right now.
@@ -350,6 +349,9 @@ pub struct Engine {
     pub schedule: crate::schedule::Schedule,
     /// Each conversation's time zone (IANA), as its app last said with a message.
     zones: Mutex<HashMap<String, String>>,
+    /// What each conversation's inspector already lists, so `assets.updated` only reports
+    /// what is new (`crate::assets`). Filled from the trace the first time it is needed.
+    assets: Mutex<HashMap<String, crate::assets::Seen>>,
 }
 
 /// A sign-in method's id, such as `xai` or `grok-account`.
@@ -556,6 +558,7 @@ impl Engine {
             previews,
             schedule,
             zones: Mutex::new(HashMap::new()),
+            assets: Mutex::new(HashMap::new()),
             paths,
             home,
             index: Mutex::new(index),
@@ -569,8 +572,6 @@ impl Engine {
             ended_approvals: Mutex::new(std::collections::VecDeque::new()),
             answered_approvals: Mutex::new(std::collections::VecDeque::new()),
             exeat_lock: tokio::sync::Mutex::new(()),
-            host_agy_lock: tokio::sync::Mutex::new(()),
-            host_agy_cache: tokio::sync::Mutex::new(crate::agy::HostAgyCache::default()),
             lists: Mutex::new(()),
             titling: Mutex::new(HashSet::new()),
             shutdown: CancellationToken::new(),
@@ -613,8 +614,16 @@ impl Engine {
         let plan_rel = (ty == "file.change")
             .then(|| fields["path"].as_str().map(str::to_string))
             .flatten()
-            .filter(|p| p.starts_with("plans/"));
-        let r = lock(&t).append(run, ty, fields);
+            .filter(|p| p.starts_with("plans/") && fields["root"].is_null());
+        let r = {
+            let mut trace = lock(&t);
+            let r = trace.append(run, ty, fields);
+            // Under the trace's lock, so the conversation's events are told in trace order.
+            if let Ok(ev) = &r {
+                self.note_assets(conv, run, ev);
+            }
+            r
+        };
         if let Err(e) = &r {
             eprintln!("planloopd: trace {conv}: {e}");
         }
@@ -622,6 +631,104 @@ impl Engine {
             self.emit_plan(conv, run, &rel);
         }
         r
+    }
+
+    /// `assets.updated`: the media, files and links `ev` adds to the conversation's inspector
+    /// (`GET /v1/conversations/{id}/assets`), in the same shapes, when it adds any. What the
+    /// inspector already lists is not sent again.
+    fn note_assets(&self, conv: &str, run: &str, ev: &Value) {
+        if !crate::assets::may_hold_assets(ev) {
+            return;
+        }
+        let ctx = self.assets_ctx(conv);
+        let (files, links) = {
+            let mut all = lock(&self.assets);
+            let seen = all.entry(conv.to_string()).or_insert_with(|| {
+                let seq = ev["seq"].as_u64().unwrap_or(u64::MAX);
+                let before: Vec<Value> = read_trace(&self.paths, conv)
+                    .into_iter()
+                    .filter(|e| e["seq"].as_u64().is_some_and(|s| s < seq))
+                    .collect();
+                crate::assets::collect(&before, &ctx).seen()
+            });
+            seen.add(ev, &ctx)
+        };
+        if files.is_empty() && links.is_empty() {
+            return;
+        }
+        let mut out = json!({
+            "type": "assets.updated",
+            "conversation_id": conv,
+            "conv": conv,
+            "added_media_and_files": files,
+            "added_links": links,
+        });
+        if !run.is_empty() {
+            out["run"] = json!(run);
+        }
+        self.emit(conv, run, out);
+    }
+
+    fn assets_ctx<'a>(&'a self, conv: &'a str) -> crate::assets::Ctx<'a> {
+        // The conversation's own workspace (#104): its isolated folder, an attached project,
+        // or the shared folder for conversations from before workspaces.
+        let project =
+            self.load_config()
+                .ok()
+                .and_then(|c| match workspace::resolve(&self.paths, &c, conv) {
+                    Ok(ws) => ws.map(|w| w.root().to_path_buf()),
+                    Err(_) => None,
+                });
+        crate::assets::Ctx {
+            paths: &self.paths,
+            conv,
+            project,
+        }
+    }
+
+    /// `GET /v1/conversations/{id}/assets`: the conversation's media, files and links, newest
+    /// first (see `crate::assets` for the sources, ids and deduplication). `kind` is one of
+    /// `image`, `pdf`, `file` (files of that kind only) or `link` (links only); `q` keeps what
+    /// contains it, in any case.
+    pub fn conversation_assets(
+        &self,
+        conv: &str,
+        kind: Option<&str>,
+        q: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
+            return Err(ApiError::new(404, format!("unknown conversation {conv}")));
+        }
+        if kind.is_some_and(|k| !matches!(k, "image" | "pdf" | "file" | "link")) {
+            return Err(ApiError::new(
+                400,
+                "`kind` must be one of image, pdf, file, link",
+            ));
+        }
+        let q = q.map(str::to_lowercase).filter(|q| !q.is_empty());
+        let trace = read_trace(&self.paths, conv);
+        let all = crate::assets::collect(&trace, &self.assets_ctx(conv));
+        let files: Vec<Value> = match kind {
+            Some("link") => Vec::new(),
+            k => all
+                .files
+                .into_iter()
+                .map(|f| f.json)
+                .filter(|f| crate::assets::file_matches(f, k, q.as_deref()))
+                .take(crate::assets::MAX_ITEMS)
+                .collect(),
+        };
+        let links: Vec<Value> = match kind {
+            None | Some("link") => all
+                .links
+                .into_iter()
+                .map(|l| l.json)
+                .filter(|l| crate::assets::link_matches(l, q.as_deref()))
+                .take(crate::assets::MAX_ITEMS)
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok(json!({"conversation_id": conv, "media_and_files": files, "links": links}))
     }
 
     /// Send the apps the conversation's checklist: `{"type": "plan", conv, run, plan}`, where
@@ -960,33 +1067,13 @@ impl Engine {
     }
 
     /// Signed-in subscription coding agents (`claude`, `codex`, `grok`, `agy`) currently
-    /// usable through exeat, supplemented by the unmodified host `agy` CLI (`agy -p`) when
-    /// exeat does not configure `agy`.
+    /// usable through exeat. Subscription agents always run inside exeat containers, so a
+    /// host `agy` binary on `PATH` is never consulted (#101).
     pub(crate) async fn subscription_agents(&self) -> Vec<exeat::SubscriptionAgentInfo> {
-        let (mut agents, agy_disabled_by_setup) = match exeat::Client::from_env() {
-            Some(c) => c.subscription_agents_with_agy_policy().await,
-            None => (vec![], false),
-        };
-        let has_agy = agents.iter().any(|a| a.id == "agy");
-        if !has_agy && !agy_disabled_by_setup {
-            if let Some(host_agy) = self.discover_host_agy_cached().await {
-                agents.push(host_agy);
-            }
+        match exeat::Client::from_env() {
+            Some(c) => c.subscription_agents().await,
+            None => vec![],
         }
-        agents
-    }
-
-    async fn discover_host_agy_cached(&self) -> Option<exeat::SubscriptionAgentInfo> {
-        {
-            let cache = self.host_agy_cache.lock().await;
-            if let Some(hit) = cache.get() {
-                return hit;
-            }
-        }
-        let discovered = crate::agy::discover_host_agent().await;
-        let mut cache = self.host_agy_cache.lock().await;
-        cache.set(discovered.clone());
-        discovered
     }
 
     /// Fetch raw upstream model IDs for every active egress provider in parallel.
@@ -2029,16 +2116,14 @@ impl Engine {
             .filter_map(|e| e["plan"].as_str().map(str::to_string))
             .collect();
         let pictures = conversations::preview_pictures(&self.paths, &trace);
-        // Only a folder of its own goes with it; a project or the shared folder never does.
-        let isolated = conversations::read_meta(&self.paths, conv).workspace
-            == Some(conversations::WorkspaceMeta::Isolated);
         let _g = lock(&self.lists);
         lock(&self.traces).remove(conv);
         fs::remove_dir_all(self.paths.conv_dir(conv)).map_err(err500)?;
-        if isolated {
-            if let Err(e) = workspace::remove_isolated(&self.paths, conv) {
-                eprintln!("planloopd: delete the folder of {conv}: {e}");
-            }
+        // The conversation's own folder goes with it, even when it later attached a project;
+        // a project or the shared folder never does (`remove_isolated` only ever removes
+        // `workspaces/<conv>`).
+        if let Err(e) = workspace::remove_isolated(&self.paths, conv) {
+            eprintln!("planloopd: delete the folder of {conv}: {e}");
         }
         for p in conversations::own_plan_files(&self.paths, &plans)
             .into_iter()
@@ -2054,6 +2139,7 @@ impl Engine {
         lock(&self.queued).remove(conv);
         lock(&self.runs).retain(|_, r| r.conv != conv);
         lock(&self.zones).remove(conv);
+        lock(&self.assets).remove(conv);
         for item in self.schedule.cancel_conv(conv) {
             self.emit_schedule("cancelled", &item, "");
         }
@@ -2712,7 +2798,13 @@ impl Engine {
         let has_git_project = ws.as_ref().is_some_and(|w| w.coding_capable(&cfg));
         // An earlier coding run in this conversation makes a refinement ("It should include
         // tax and tip") a follow-up to it, not a chat turn that can't write.
-        let prior_coding = crate::workflow::had_coding_run(&read_trace(&self.paths, conv));
+        let prior_coding = crate::workflow::had_coding_run(
+            &read_trace(&self.paths, conv),
+            conversations::read_meta(&self.paths, conv)
+                .coding_folder
+                .as_deref(),
+            project_dir.as_deref(),
+        );
 
         // Check whether we should enter the built-in coding workflow.
         // Standalone rule: only enter coding workflow when exeat is reachable AND a git project
@@ -2795,13 +2887,29 @@ impl Engine {
                 prior_coding,
             ) {
                 Ok(crate::workflow::Decision::Code) => Some(false),
+                // After a coding run, a follow-up that may or may not ask for a change
+                // ("show the amount per person") and names a file there asks first too.
                 _ if cfg.workflows.coding.enabled == config::WorkflowEnabled::Auto
-                    && !prior_coding
+                    && prior_coding
+                    && crate::workflow::maybe_continues_coding(content)
+                    && crate::workflow::may_ask_to_edit(content)
+                    && project_dir
+                        .as_deref()
+                        .is_some_and(|d| workspace::names_workspace_file(d, content)) =>
+                {
+                    match crate::workflow::edit_approval_policy(&cfg) {
+                        config::Policy::Allow => Some(false),
+                        config::Policy::Ask => Some(true),
+                        config::Policy::Deny => None,
+                    }
+                }
+                _ if cfg.workflows.coding.enabled == config::WorkflowEnabled::Auto
                     && project_dir.as_deref().is_some_and(|d| {
                         // Only when there is something to edit: an empty folder has nothing an
                         // "it" or "the page" could be.
                         (crate::workflow::asks_to_edit(content) && workspace::has_files(d))
-                            || workspace::names_workspace_file(d, content)
+                            || (workspace::names_workspace_file(d, content)
+                                && crate::workflow::may_ask_to_edit(content))
                     }) =>
                 {
                     match crate::workflow::edit_approval_policy(&cfg) {
@@ -3215,6 +3323,7 @@ impl Engine {
         let alias = roles.planner.clone();
         let err500 = |e: String| ApiError::new(500, e);
         self.ready_for_coding(&project_dir).map_err(err500)?;
+        crate::workflow::record_coding_folder(&self.paths, conv, &project_dir);
 
         let last_plan = read_trace(&self.paths, conv)
             .iter()
@@ -5512,6 +5621,11 @@ impl Engine {
                     self.memory_events(conv, run, server, short, &args, &res, toolbox)
                         .await;
                 }
+                // exeat's own file tools (write, edit, web_screenshot) are where most project
+                // writes happen; its exec names no file, so it is left out.
+                let exeat_write =
+                    server != "exeat" || matches!(short, "write" | "edit" | "web_screenshot");
+                let wrote = !is_error && exeat_write && !toolbox.is_read_only(&call.name);
                 finish(
                     !is_error,
                     if text.is_empty() {
@@ -5521,6 +5635,9 @@ impl Engine {
                     },
                     json!({}),
                 );
+                if wrote {
+                    self.note_project_write(conv, run, &args, cfg).await;
+                }
                 let mut text = text;
                 if text.len() > MAX_TOOL_TEXT {
                     let mut cut = MAX_TOOL_TEXT;
@@ -5541,6 +5658,92 @@ impl Engine {
                 finish(false, &e, json!({}));
                 (format!("Error calling {tool}: {e}"), false)
             }
+        }
+    }
+
+    /// After a tool that may write answered without an error: when its arguments name a plain
+    /// file in the project folder (`path`, `file_path`, `file` or `filename`; relative, under
+    /// `/work/`, or the folder's own absolute path), trace `file.change` `{path, hash, root:
+    /// "project"}` with the path relative to the project folder. `root` tells these apart from
+    /// planloopd's own plan files, whose paths are relative to the planloop home. This is the
+    /// record of what the conversation wrote in the shared folder (`crate::assets`).
+    async fn note_project_write(
+        &self,
+        conv: &str,
+        run: &str,
+        args: &Value,
+        cfg: Option<&config::Config>,
+    ) {
+        let Some(project) = cfg.and_then(|c| c.exeat.project_folder()) else {
+            return;
+        };
+        let Some(raw) = ["path", "file_path", "file", "filename"]
+            .iter()
+            .find_map(|k| args[*k].as_str())
+            .map(str::trim)
+        else {
+            return;
+        };
+        let prefix = format!("{}/", project.trim_end_matches('/'));
+        let rest = raw
+            .strip_prefix(prefix.as_str())
+            .or_else(|| raw.strip_prefix("/work/"))
+            .unwrap_or(raw);
+        let parts: Vec<&str> = rest
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        if parts.is_empty()
+            || rest.starts_with('/')
+            || rest.starts_with('~')
+            || parts
+                .iter()
+                .any(|p| *p == ".." || p.contains('\\') || p.contains('\0'))
+        {
+            return;
+        }
+        let rel = parts.join("/");
+        let abs = std::path::Path::new(&project).join(&rel);
+        let rel_check = rel.clone();
+        let hash = tokio::task::spawn_blocking(move || {
+            let meta =
+                crate::assets::plain_project_file(std::path::Path::new(&project), &rel_check)?;
+            if meta.len() > attachments::MAX_VIDEO_BYTES as u64 {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                return Some(fnv_hex(format!("{}:{mtime}", meta.len()).as_bytes()));
+            }
+            // Hashed in chunks, so a large file is never read into memory whole.
+            use std::io::Read;
+            let mut file = fs::File::open(&abs).ok()?;
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                for &b in &buf[..n] {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            Some(format!("{h:016x}"))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(hash) = hash {
+            let _ = self.append(
+                conv,
+                run,
+                "file.change",
+                json!({"path": rel, "hash": hash, "root": "project"}),
+            );
         }
     }
 
@@ -5944,35 +6147,9 @@ impl Engine {
         mode: SubscriptionAgentMode,
         cancel: &CancellationToken,
     ) -> Result<(String, String, u64), ModelError> {
-        // For Antigravity (agy), prefer exeat when exeat reports agy available & signed in,
-        // and fall back to the unmodified host `agy -p` CLI otherwise (never proxying OAuth).
+        // Every subscription agent CLI (including consumer-subscription `agy` and `claude`)
+        // runs inside an exeat container, never directly on the host (#101, exeat#45).
         let client_opt = exeat::Client::from_env();
-        if agent == "agy" {
-            let (exeat_has_agy, agy_disabled_by_setup) = match client_opt.as_ref() {
-                Some(c) => {
-                    let (list, disabled) = c.subscription_agents_with_agy_policy().await;
-                    (list.iter().any(|a| a.id == "agy"), disabled)
-                }
-                None => (false, false),
-            };
-            if !exeat_has_agy && !agy_disabled_by_setup && crate::agy::find_binary().is_some() {
-                return self
-                    .run_host_agy_turn(
-                        conv,
-                        run,
-                        alias,
-                        model,
-                        history,
-                        cfg,
-                        toolbox,
-                        plan_view,
-                        schedule_caps,
-                        mode,
-                        cancel,
-                    )
-                    .await;
-            }
-        }
 
         let Some(client) = client_opt else {
             return Err(ModelError::Connect(
@@ -5992,9 +6169,20 @@ impl Engine {
         let tz = crate::schedule::zone(&tz_name).unwrap_or_else(jiff::tz::TimeZone::system);
         let now = jiff::Zoned::now().with_time_zone(tz);
 
+        // `agy` and `claude` subscription turns run in exeat containers; exeat mounts the
+        // bridge socket and (for agy) writes the container MCP config itself (#101).
+        let container_subscription = matches!(agent, "agy" | "claude");
+        // One capability probe per turn (GET /v1/health + GET /v1/setup once each). A probe
+        // failure (transport, timeout, non-2xx) fails the turn instead of silently falling
+        // back to legacy/API-key mode; a legacy exeat answering 200 without the new fields
+        // reports both capabilities false (Bosun review on PR #102).
+        let exeat_caps = match client.probe_capabilities(agent).await {
+            Ok(caps) => caps,
+            Err(e) => return Err(ModelError::Connect(redact_secrets(&e))),
+        };
         let can_mcp_bridge = !toolbox.is_empty()
-            && crate::mcp_bridge::CliMcpConfig::is_supported(agent)
-            && client.supports_mcp_bridge().await;
+            && (crate::mcp_bridge::CliMcpConfig::is_supported(agent) || container_subscription)
+            && exeat_caps.mcp_bridge;
         if can_mcp_bridge {
             toolbox.remove_tool(EXEAT_RUN);
         }
@@ -6022,13 +6210,49 @@ impl Engine {
                 mode == SubscriptionAgentMode::Default,
             )
         };
-        let prompt = Self::format_subscription_prompt_with_context(
+        let mut prompt = Self::format_subscription_prompt_with_context(
             history,
             Some(&preamble),
             crate::tools::MAX_TASK_BYTES,
         );
         if prompt.trim().is_empty() {
             return Err(ModelError::Stream("empty prompt".into()));
+        }
+
+        // Attachments for containerized subscription turns: stage copies into a per-turn
+        // host dir mounted read-only at `/attachments`, and point the prompt there so the
+        // in-container CLI can read them without any host path (#101).
+        let mut mounts: Vec<Value> = Vec::new();
+        let staged_images = if container_subscription {
+            crate::attachments::stage_agy_images(&self.paths, history)
+        } else {
+            crate::attachments::StagedAgyImages::none()
+        };
+        if let Some(dir) = staged_images.dir() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+            let mut note = String::from(
+                "
+
+[Attached images available read-only in the container — inspect them directly if relevant:
+",
+            );
+            for (_, path) in &staged_images.files {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    note.push_str(&format!(
+                        "- /attachments/{name}
+"
+                    ));
+                }
+            }
+            note.push(']');
+            prompt.push_str(&note);
+            mounts.push(json!({
+                "source": dir.display().to_string(),
+                "target": "/attachments",
+                "readonly": true,
+            }));
         }
 
         // One exeat run at a time per planloopd keeps approval attribution safe.
@@ -6051,9 +6275,13 @@ impl Engine {
         let mut extra_args = subscription_agent_command_args(agent, mode);
         let mut bridge: Option<crate::mcp_bridge::McpBridgeServer> = None;
         let mut cli_mcp_cfg: Option<crate::mcp_bridge::CliMcpConfig> = None;
+        let mut claude_relay_cfg: Option<crate::mcp_bridge::ContainerClaudeMcpConfig> = None;
         if use_mcp_bridge {
-            let bridge_bin =
-                crate::mcp_bridge::resolve_bridge_binary().map_err(ModelError::Connect)?;
+            let bridge_bin = if container_subscription {
+                std::path::PathBuf::new()
+            } else {
+                crate::mcp_bridge::resolve_bridge_binary().map_err(ModelError::Connect)?
+            };
             let server = crate::mcp_bridge::McpBridgeServer::start(
                 Arc::clone(self),
                 conv.to_string(),
@@ -6064,19 +6292,42 @@ impl Engine {
                 cancel.clone(),
             )
             .map_err(ModelError::Connect)?;
-            match crate::mcp_bridge::CliMcpConfig::build(
-                agent,
-                &bridge_bin,
-                server.socket_path(),
-                mode,
-            ) {
+            let built = if container_subscription {
+                if agent == "claude" {
+                    match crate::mcp_bridge::ContainerClaudeMcpConfig::new(mode) {
+                        Ok(c) => {
+                            extra_args.extend(c.args());
+                            mounts.push(json!({
+                                "source": c.dir().display().to_string(),
+                                "target": crate::mcp_bridge::CONTAINER_MCP_CONFIG_DIR,
+                                "readonly": true,
+                            }));
+                            claude_relay_cfg = Some(c);
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    // agy: exeat writes the container MCP config when mcp_bridge_socket and
+                    // mcp_bridge_name are set.
+                    Ok(None)
+                }
+            } else {
+                crate::mcp_bridge::CliMcpConfig::build(
+                    agent,
+                    &bridge_bin,
+                    server.socket_path(),
+                    mode,
+                )
+            };
+            match built {
                 Ok(Some(c)) => {
                     extra_args.extend(c.args());
                     cli_mcp_cfg = Some(c);
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    let (tb, _) = server.stop().await;
+                    let (tb, _, _) = server.stop().await;
                     *toolbox = tb;
                     return Err(ModelError::Connect(e));
                 }
@@ -6106,12 +6357,31 @@ impl Engine {
                 "agent": agent,
                 "prompt": prompt,
             });
+            // Older exeat daemons reject "auth": "subscription" with 400, so send it only
+            // when exeat advertises subscription/bridge support (#101).
+            if container_subscription && exeat_caps.subscription_auth {
+                body["auth"] = json!("subscription");
+            }
+            if container_subscription && use_mcp_bridge {
+                if let Some(b) = bridge.as_ref() {
+                    body["mcp_bridge_socket"] = json!(b.socket_path().display().to_string());
+                    body["mcp_bridge_name"] = json!("planloop");
+                }
+            }
+            if !mounts.is_empty() {
+                body["mounts"] = json!(mounts);
+            }
             if !extra_args.is_empty() {
                 body["command"] = json!(extra_args);
             }
             // `agent/<cli>/<model_id>`: ask exeat to run the CLI with `--model <model_id>`.
-            // A bare `agent/<cli>` sends no model, so the CLI runs its own default.
-            if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+            // A bare `agent/agy` uses the per-stage default model; other bare agents send no
+            // model, so the CLI runs its own default.
+            let model = model
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .or_else(|| (agent == "agy").then(|| mode.default_agy_model()));
+            if let Some(m) = model {
                 body["model"] = json!(m);
             }
             let started = match client.request("POST", "/v1/sessions", Some(&body)).await {
@@ -6404,9 +6674,10 @@ impl Engine {
         .await;
 
         drop(cli_mcp_cfg);
+        drop(claude_relay_cfg);
+        drop(staged_images);
         let (bridged_calls, bridged_writes) = if let Some(b) = bridge {
-            let writes = b.write_calls();
-            let (tb, n) = b.stop().await;
+            let (tb, n, writes) = b.stop().await;
             *toolbox = tb;
             (n, writes)
         } else {
@@ -6534,381 +6805,6 @@ impl Engine {
             reply
         };
         Ok((reply, alias.to_string()))
-    }
-
-    /// Run a headless turn through the unmodified host `agy -p` CLI without proxying OAuth.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_host_agy_turn(
-        self: &Arc<Self>,
-        conv: &str,
-        run: &str,
-        alias: &str,
-        model: Option<&str>,
-        history: &[Value],
-        cfg: Option<&config::Config>,
-        toolbox: &mut Toolbox,
-        plan_view: Option<PlanView>,
-        schedule_caps: crate::schedule::SubscriptionScheduleCaps,
-        mode: SubscriptionAgentMode,
-        cancel: &CancellationToken,
-    ) -> Result<(String, String, u64), ModelError> {
-        // Use host_agy_lock instead of exeat_lock so bridged exeat.run calls never deadlock.
-        let _host_agy_guard = tokio::select! {
-            g = self.host_agy_lock.lock() => g,
-            _ = cancel.cancelled() => return Err(ModelError::Cancelled),
-        };
-        if cancel.is_cancelled() {
-            return Err(ModelError::Cancelled);
-        }
-
-        // The conversation's own folder (#104).
-        let ws_root = self.turn_root(cfg, conv);
-        let before_html = if mode == SubscriptionAgentMode::Default {
-            match ws_root.as_deref().and_then(canonical_dir) {
-                Some(root) => {
-                    let snap = crate::preview::snapshot_html_files_async(root.clone()).await;
-                    Some((root, snap))
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
-
-        let agent_name = agent_display_name("agy");
-        let tc = new_id("tc_");
-        let max = std::time::Duration::from_secs(
-            60 * cfg
-                .and_then(|c| c.exeat.max_minutes)
-                .unwrap_or(60)
-                .clamp(1, 1440),
-        );
-        // The conversation's own folder. A conversation from before workspaces with no shared
-        // folder configured runs in an empty tempdir instead of sessions/<conv> so daemon
-        // trace/meta files are never exposed.
-        let _isolated_cwd;
-        let effective_project: String =
-            if let Some(proj) = ws_root.as_ref().map(|p| p.display().to_string()) {
-                _isolated_cwd = None;
-                proj
-            } else {
-                let tmp = tempfile::Builder::new()
-                    .prefix("planloop-agy-chat-")
-                    .tempdir()
-                    .map_err(|e| {
-                        ModelError::Connect(format!("failed to create isolated tempdir: {e}"))
-                    })?;
-                let p = tmp.path().display().to_string();
-                _isolated_cwd = Some(tmp);
-                p
-            };
-
-        let tz_name = self.time_zone_for(conv);
-        let tz = crate::schedule::zone(&tz_name).unwrap_or_else(jiff::tz::TimeZone::system);
-        let now = jiff::Zoned::now().with_time_zone(tz);
-
-        let use_mcp_bridge = !toolbox.is_empty();
-        let lockdown = match mode {
-            SubscriptionAgentMode::Default | SubscriptionAgentMode::PlanOrReview => Some(
-                crate::mcp_bridge::AgyLockdownSettings::new(use_mcp_bridge)
-                    .map_err(ModelError::Connect)?,
-            ),
-            SubscriptionAgentMode::CodingWrite => None,
-        };
-        let mut bridge: Option<crate::mcp_bridge::McpBridgeServer> = None;
-        let mut mcp_guard: Option<crate::mcp_bridge::AgyMcpConfigGuard> = None;
-        let preamble = if use_mcp_bridge {
-            let bridge_bin =
-                crate::mcp_bridge::resolve_bridge_binary().map_err(ModelError::Connect)?;
-            let home = self
-                .home
-                .clone()
-                .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
-                .ok_or_else(|| {
-                    ModelError::Connect("cannot determine HOME directory for agy MCP config".into())
-                })?;
-            let preamble = crate::schedule::subscription_mcp_preamble_for(
-                &tz_name,
-                &now,
-                &toolbox.tool_names(),
-                &toolbox.instructions,
-                mode == SubscriptionAgentMode::Default,
-            );
-            let server = crate::mcp_bridge::McpBridgeServer::start(
-                Arc::clone(self),
-                conv.to_string(),
-                run.to_string(),
-                toolbox,
-                plan_view,
-                cfg.cloned(),
-                cancel.clone(),
-            )
-            .map_err(ModelError::Connect)?;
-            let guard = match crate::mcp_bridge::AgyMcpConfigGuard::install(
-                &home,
-                &bridge_bin,
-                server.socket_path(),
-            ) {
-                Ok(g) => g,
-                Err(e) => {
-                    let (tb, _) = server.stop().await;
-                    *toolbox = tb;
-                    return Err(ModelError::Connect(e));
-                }
-            };
-            bridge = Some(server);
-            mcp_guard = Some(guard);
-            preamble
-        } else {
-            let active_items = if schedule_caps.list.offered() || schedule_caps.cancel.offered() {
-                self.schedule.list(None, false)
-            } else {
-                Vec::new()
-            };
-            crate::schedule::subscription_preamble_for(
-                &tz_name,
-                &now,
-                &active_items,
-                schedule_caps,
-                mode == SubscriptionAgentMode::Default,
-            )
-        };
-
-        let prompt = Self::format_subscription_prompt_with_context(
-            history,
-            Some(&preamble),
-            crate::tools::MAX_TASK_BYTES,
-        );
-        if prompt.trim().is_empty() {
-            drop(mcp_guard);
-            drop(lockdown);
-            if let Some(b) = bridge {
-                let (tb, _) = b.stop().await;
-                *toolbox = tb;
-            }
-            return Err(ModelError::Stream("empty prompt".into()));
-        }
-
-        // A chat turn's reply is the agent's own text, not the output of a tool call. Any
-        // `tool` event closes the streaming reply segment in clients, so a `tool: done`
-        // between the streamed deltas and the final `message` content would make the final
-        // content start a second copy of the reply (issue #84). Chat turns therefore stream
-        // like normal model turns (deltas, then one final content) with no tool events;
-        // coding workflow stages keep the `agent.agy` progress events.
-        let emit_tool_events = mode != SubscriptionAgentMode::Default;
-        if emit_tool_events {
-            self.emit(
-                conv,
-                run,
-                json!({
-                    "type": "tool",
-                    "conv": conv,
-                    "run": run,
-                    "tc": tc,
-                    "tool": "agent.agy",
-                    "state": "running",
-                    "agent": "agy",
-                    "agent_name": agent_name,
-                    "via": "host-cli",
-                }),
-            );
-        }
-
-        let effective_caps = if use_mcp_bridge {
-            crate::schedule::SubscriptionScheduleCaps::default()
-        } else {
-            schedule_caps
-        };
-
-        let mut sanitizer = StreamSanitizer::default();
-        let mut directive_filter = effective_caps
-            .any()
-            .then(crate::schedule::SubscriptionDirectiveStreamFilter::default);
-        let rewrite_links = mode == SubscriptionAgentMode::Default;
-        let link_filter =
-            std::sync::Mutex::new(rewrite_links.then(crate::links::FileLinkStreamFilter::default));
-
-        let effective_model = model
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .or_else(|| Some(mode.default_agy_model()));
-        let staged_images = crate::attachments::stage_agy_images(&self.paths, history);
-        let full_prompt = if staged_images.files.is_empty() {
-            prompt
-        } else {
-            let mut note = String::from(
-                "\n\n[Attached images available on disk — inspect them directly if relevant:\n",
-            );
-            for (name, path) in &staged_images.files {
-                note.push_str(&format!("- {name}: {}\n", path.display()));
-            }
-            note.push(']');
-            format!("{prompt}{note}")
-        };
-
-        let print_opts = crate::agy::PrintTurnOptions {
-            model: effective_model,
-            coding_write: mode == SubscriptionAgentMode::CodingWrite,
-            extra_dirs: &staged_images.extra_dirs,
-            no_server: true,
-            lockdown_settings: lockdown.as_ref().map(|s| s.path()),
-        };
-
-        let res = crate::agy::run_print_turn(
-            &effective_project,
-            &full_prompt,
-            &print_opts,
-            max,
-            cancel,
-            |raw| {
-                let delta = sanitizer.push(raw);
-                if delta.is_empty() {
-                    return;
-                }
-                let filtered;
-                let to_send = if let Some(f) = directive_filter.as_mut() {
-                    filtered = f.push(&delta);
-                    filtered.as_str()
-                } else {
-                    delta.as_str()
-                };
-                let linked;
-                let to_send = if let Some(f) = link_filter.lock().unwrap().as_mut() {
-                    linked = f.push(to_send);
-                    linked.as_str()
-                } else {
-                    to_send
-                };
-                if to_send.is_empty() {
-                    return;
-                }
-                self.emit(
-                    conv,
-                    run,
-                    json!({
-                        "type": "message",
-                        "conv": conv,
-                        "run": run,
-                        "role": "assistant",
-                        "delta": to_send,
-                    }),
-                );
-            },
-        )
-        .await;
-
-        // Always restore mcp_config.json, drop lockdown settings, and stop the MCP bridge
-        // cleanly before checking `res`, so guards & child servers never leak on error/cancel.
-        drop(mcp_guard);
-        drop(lockdown);
-        let (bridged_calls, bridged_writes) = if let Some(b) = bridge {
-            let writes = b.write_calls();
-            let (tb, n) = b.stop().await;
-            *toolbox = tb;
-            (n, writes)
-        } else {
-            (0, 0)
-        };
-        drop(_host_agy_guard);
-
-        // Only flush trailing buffered bytes when the turn succeeded; on cancel/timeout/error
-        // we must not call sanitizer.finish(), which could leak a truncated partial secret.
-        if res.is_ok() {
-            let tail_delta = sanitizer.finish();
-            if !tail_delta.is_empty() {
-                let filtered;
-                let to_send = if let Some(f) = directive_filter.as_mut() {
-                    filtered = f.push(&tail_delta);
-                    filtered.as_str()
-                } else {
-                    tail_delta.as_str()
-                };
-                let linked;
-                let to_send = if let Some(f) = link_filter.lock().unwrap().as_mut() {
-                    linked = f.push(to_send);
-                    linked.as_str()
-                } else {
-                    to_send
-                };
-                if !to_send.is_empty() {
-                    self.emit(
-                        conv,
-                        run,
-                        json!({
-                            "type": "message",
-                            "conv": conv,
-                            "run": run,
-                            "role": "assistant",
-                            "delta": to_send,
-                        }),
-                    );
-                }
-            }
-            let mut tail = String::new();
-            if let Some(f) = directive_filter.as_mut() {
-                tail.push_str(&f.finish());
-            }
-            if let Some(f) = link_filter.lock().unwrap().as_mut() {
-                let mut linked = f.push(&tail);
-                linked.push_str(&f.finish());
-                tail = linked;
-            }
-            if !tail.is_empty() {
-                self.emit(
-                    conv,
-                    run,
-                    json!({
-                        "type": "message",
-                        "conv": conv,
-                        "run": run,
-                        "role": "assistant",
-                        "delta": tail,
-                    }),
-                );
-            }
-        }
-
-        let ok = res.is_ok();
-        if emit_tool_events {
-            self.emit(
-                conv,
-                run,
-                json!({
-                    "type": "tool",
-                    "conv": conv,
-                    "run": run,
-                    "tc": tc,
-                    "tool": "agent.agy",
-                    "state": "done",
-                    "ok": ok,
-                    "agent": "agy",
-                    "agent_name": agent_name,
-                    "via": "host-cli",
-                }),
-            );
-        }
-
-        res?;
-        let changed_html = auto_preview_candidates(before_html, bridged_writes).await;
-        let final_output = sanitizer.emitted().to_string();
-        let reply = self
-            .finish_subscription_reply(
-                conv,
-                run,
-                &agent_name,
-                alias,
-                &final_output,
-                cfg,
-                effective_caps,
-                cancel,
-                mode == SubscriptionAgentMode::Default,
-            )
-            .await;
-        if let (true, Some((root, changed))) = (reply.is_ok(), &changed_html) {
-            self.emit_auto_html_previews(conv, run, root, changed, cancel)
-                .await;
-        }
-        reply.map(|(text, used_alias)| (text, used_alias, bridged_calls))
     }
 
     /// M3: `exeat.run`. Checks the arguments, starts the run with `POST /v1/runs`, forwards
@@ -7829,6 +7725,14 @@ impl SubscriptionAgentMode {
     }
 }
 
+/// Session settings for read-only agy turns (chat, plan, review): deny shell commands and
+/// file writes. Passed inline with `--settings`, so no host file is needed in the container.
+pub(crate) const AGY_READ_ONLY_SETTINGS: &str =
+    r#"{"permissions":{"deny":["command(*)","write_file(*)"]}}"#;
+
+/// Tools a read-only claude turn (chat, plan, review) may not use.
+pub(crate) const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,MultiEdit,NotebookEdit";
+
 /// Extra CLI arguments appended to exeat's `POST /v1/sessions` (`body.command`) for a
 /// subscription agent. `POST /v1/sessions` (the `exeat run` endpoint) is used instead of
 /// `POST /v1/runs` (the Mac app's Start button), whose `RunBody` has no `command` field and
@@ -7849,6 +7753,37 @@ pub(crate) fn subscription_agent_command_args(
         ("claude", SubscriptionAgentMode::CodingWrite) => vec![
             "--allowedTools".to_string(),
             "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit".to_string(),
+        ],
+        // Containerized `agy`: headless text I/O. exeat starts agy as
+        // `agy --dangerously-skip-permissions`, so chat and plan/review turns must be made
+        // read-only by planloop's own args. `--mode=plan` is not enough: it only works while
+        // slash-command expansion is on, and then a `/goal` in the prompt (for example
+        // `User: /goal ...`) starts agy's goal runner, which wrote files into /work (live test,
+        // agy 1.6.1). Instead, keep `--disable-slash-commands` (no `/goal` expansion) and pass
+        // session permission deny rules for shell commands and file writes. Deny rules hold
+        // even after `--dangerously-skip-permissions` (verified live: `/goal`, edit, write and
+        // shell requests were all refused, while file reads still worked). Only code/revise
+        // stages accept edits.
+        ("agy", SubscriptionAgentMode::CodingWrite) => vec![
+            "--input-format=text".to_string(),
+            "--output-format=text".to_string(),
+            "--disable-slash-commands".to_string(),
+            "--mode=accept-edits".to_string(),
+        ],
+        ("agy", _) => vec![
+            "--input-format=text".to_string(),
+            "--output-format=text".to_string(),
+            "--disable-slash-commands".to_string(),
+            "--settings".to_string(),
+            AGY_READ_ONLY_SETTINGS.to_string(),
+        ],
+        // exeat's claude profile appends `--permission-mode acceptEdits` after planloop's
+        // args, and a later `--permission-mode plan` would be needed to win. Deny rules win
+        // over the permission mode (verified live with claude 2.1.337), so chat and
+        // plan/review turns disallow every writing tool.
+        ("claude", _) => vec![
+            "--disallowedTools".to_string(),
+            crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
         ],
         _ => Vec::new(),
     }
@@ -9660,7 +9595,7 @@ mod subscription_agent_command_args_tests {
     use super::{subscription_agent_command_args, SubscriptionAgentMode};
 
     #[test]
-    fn subscription_agent_command_args_enables_claude_writes_only_in_coding_mode() {
+    fn subscription_agent_command_args_enable_writes_only_in_coding_mode() {
         let coding = subscription_agent_command_args("claude", SubscriptionAgentMode::CodingWrite);
         assert_eq!(
             coding,
@@ -9682,16 +9617,56 @@ mod subscription_agent_command_args_tests {
             "must not pass root-incompatible bypass flags: {coding:?}"
         );
 
-        assert!(
-            subscription_agent_command_args("claude", SubscriptionAgentMode::Default).is_empty(),
-            "read-only/main-chat mode must not pass write-enabling flags"
-        );
+        for mode in [
+            SubscriptionAgentMode::Default,
+            SubscriptionAgentMode::PlanOrReview,
+        ] {
+            let args = subscription_agent_command_args("claude", mode);
+            assert_eq!(
+                args,
+                vec![
+                    "--disallowedTools".to_string(),
+                    crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
+                ],
+                "claude chat and plan/review must deny writing tools (exeat appends acceptEdits)"
+            );
+        }
         assert!(
             subscription_agent_command_args("codex", SubscriptionAgentMode::CodingWrite).is_empty(),
             "non-claude agents must not receive claude-specific flags"
         );
+        // #101: containerized agy accepts edits only in code/revise stages, and never gets
+        // host lockdown settings.
+        let agy_code = subscription_agent_command_args("agy", SubscriptionAgentMode::CodingWrite);
         assert!(
-            subscription_agent_command_args("agy", SubscriptionAgentMode::CodingWrite).is_empty()
+            agy_code.iter().any(|a| a == "--mode=accept-edits"),
+            "{agy_code:?}"
+        );
+        for mode in [
+            SubscriptionAgentMode::Default,
+            SubscriptionAgentMode::PlanOrReview,
+        ] {
+            let args = subscription_agent_command_args("agy", mode);
+            assert_eq!(
+                args,
+                vec![
+                    "--input-format=text".to_string(),
+                    "--output-format=text".to_string(),
+                    "--disable-slash-commands".to_string(),
+                    "--settings".to_string(),
+                    crate::engine::AGY_READ_ONLY_SETTINGS.to_string(),
+                ],
+                "agy chat and plan/review must disable slash commands (/goal) and deny shell + file writes"
+            );
+        }
+        assert_eq!(
+            agy_code,
+            vec![
+                "--input-format=text".to_string(),
+                "--output-format=text".to_string(),
+                "--disable-slash-commands".to_string(),
+                "--mode=accept-edits".to_string(),
+            ]
         );
     }
 }

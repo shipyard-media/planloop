@@ -197,23 +197,102 @@ pub fn edit_approval_policy(cfg: &Config) -> config::Policy {
     }
 }
 
-/// Whether the conversation's trace has a coding workflow run.
-pub fn had_coding_run(trace: &[Value]) -> bool {
-    trace.iter().any(|e| e["type"] == "workflow.start")
+/// Whether the conversation had a coding workflow run in the folder it works in now.
+/// `coding_folder` is the folder its latest coding run used (`meta.json`); when it names
+/// another folder, because the person attached or detached a project since, that coding
+/// doesn't make a later message a follow-up here, so an edit-sounding message asks the
+/// person first instead of writing unasked. Without it (coding from before it was kept),
+/// any earlier coding run counts, as before.
+pub fn had_coding_run(
+    trace: &[Value],
+    coding_folder: Option<&str>,
+    current: Option<&std::path::Path>,
+) -> bool {
+    if !trace.iter().any(|e| e["type"] == "workflow.start") {
+        return false;
+    }
+    match (coding_folder, current) {
+        (Some(coded), Some(now)) => same_folder(std::path::Path::new(coded), now),
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
 }
 
-/// Whether a message, after a coding run in the same conversation, continues that work: it asks
-/// for a change ([`asks_to_edit`], or opens with an edit verb such as "add", "show", "use"), is
-/// not a question or small talk, and doesn't ask for a new project.
+fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    real(a) == real(b)
+}
+
+/// Records the folder a coding workflow is about to run in (`meta.json`).
+pub fn record_coding_folder(paths: &crate::paths::Paths, conv: &str, folder: &std::path::Path) {
+    let mut meta = crate::conversations::read_meta(paths, conv);
+    let real = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    meta.coding_folder = Some(real.display().to_string());
+    if let Err(e) = crate::conversations::write_meta(paths, conv, &meta) {
+        eprintln!("planloopd: record the coding folder of {conv}: {e}");
+    }
+}
+
+/// Whether a message, after a coding run in the same conversation and folder, continues that
+/// work: it asks for a change ([`asks_to_edit`], or opens with an edit verb such as "add" or
+/// "make"), is not a question or small talk, and doesn't ask for a new project. A follow-up
+/// that only reads, asks or remarks ("show me the error", "can you list the files?", "try
+/// again", "let me think") is not one: it stays in chat.
 pub fn continues_coding(content: &str) -> bool {
     let lower = normalize_intent(content);
-    if lower.is_empty() || is_question(&lower) || is_small_talk(&lower) {
+    let body = strip_greeting(&lower);
+    if body.is_empty() || is_question(body) || is_small_talk(body) || greeting_only(&lower) {
         return false;
     }
     if crate::coding::asks_for_new_project(content) {
         return false;
     }
-    asks_to_edit(content) || opens_with_edit_verb(&lower)
+    asks_to_edit(content) || opens_with_edit_verb(body)
+}
+
+/// Whether a message may be asking to change files, for the edit approval in a conversation
+/// with no coding run yet: questions ("What does index.html do?"), small talk and negated
+/// or "leave it" phrases never are.
+pub fn may_ask_to_edit(content: &str) -> bool {
+    let lower = normalize_intent(content);
+    let body = strip_greeting(&lower);
+    if body.is_empty() || is_question(body) || is_small_talk(body) {
+        return false;
+    }
+    let words: Vec<&str> = body
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    !words
+        .iter()
+        .any(|w| matches!(*w, "don't" | "dont" | "not" | "never" | "without" | "leave"))
+}
+
+/// After a coding run, a follow-up that opens with a verb which may or may not change
+/// something ("show the totals on the page") and names a file in the workspace: not clearly
+/// coding, so the person is asked first.
+pub fn maybe_continues_coding(content: &str) -> bool {
+    let lower = normalize_intent(content);
+    let body = strip_greeting(&lower);
+    if body.is_empty() || is_question(body) || is_small_talk(body) {
+        return false;
+    }
+    if crate::coding::asks_for_new_project(content) {
+        return false;
+    }
+    let Some(v) = lead_verb(body) else {
+        return false;
+    };
+    if !MAYBE_EDIT_LEAD_VERBS.contains(&v) {
+        return false;
+    }
+    // "show me …", "give me …": asking to see something, not to change it.
+    let words: Vec<&str> = body.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    let after = words
+        .iter()
+        .position(|w| *w == v)
+        .and_then(|i| words.get(i + 1).copied());
+    !matches!(after, Some("me" | "us"))
 }
 
 /// Wording that asks to change something that already exists: "it should include tax and
@@ -222,7 +301,8 @@ pub fn continues_coding(content: &str) -> bool {
 /// phrases ("don't change it") are not.
 pub fn asks_to_edit(content: &str) -> bool {
     let lower = normalize_intent(content);
-    if lower.is_empty() || is_question(&lower) || is_small_talk(&lower) {
+    let body = strip_greeting(&lower);
+    if body.is_empty() || is_question(body) || is_small_talk(body) {
         return false;
     }
     let words: Vec<&str> = lower
@@ -242,7 +322,9 @@ pub fn asks_to_edit(content: &str) -> bool {
             let next = at(i + 1);
             matches!(next, "should" | "must" | "needs")
                 || (next == "has" && at(i + 2) == "to")
-                || (next == "would" && matches!(at(i + 2), "look" | "be"))
+                // "it would look better in blue" asks for a change; "that would be great"
+                // and "it would be nice to know" are remarks.
+                || (next == "would" && at(i + 2) == "look")
         }) || (EDIT_OBJECT_VERBS.contains(&w)
             && matches!(
                 at(i + 1),
@@ -305,20 +387,20 @@ const EDIT_OBJECT_VERBS: &[&str] = &[
     "align", "shorten", "lengthen", "simplify", "swap", "turn",
 ];
 
-/// Verbs that open a follow-up instruction: "add a tip field", "show the total per person".
+/// Verbs that open a follow-up instruction that changes what was built: "add a tip field",
+/// "make the button green". Reading, asking and remarking verbs ("show", "list", "give",
+/// "use", "try", "let", "keep", "display") are left out: after a coding run they open
+/// ordinary follow-ups ("show me the error", "list the files", "try again") that stay chat.
 const EDIT_LEAD_VERBS: &[&str] = &[
     "add",
     "make",
     "change",
-    "show",
-    "use",
     "put",
     "set",
     "include",
     "remove",
     "increase",
     "decrease",
-    "display",
     "round",
     "sort",
     "rename",
@@ -333,27 +415,76 @@ const EDIT_LEAD_VERBS: &[&str] = &[
     "colour",
     "style",
     "replace",
-    "let",
-    "allow",
-    "support",
-    "split",
-    "calculate",
-    "compute",
-    "format",
-    "list",
     "highlight",
     "drop",
     "delete",
     "swap",
-    "try",
-    "give",
-    "keep",
     "switch",
     "convert",
     "translate",
-    "limit",
-    "default",
+    "edit",
+    "adjust",
+    "tweak",
+    "resize",
+    "restyle",
+    "redesign",
 ];
+
+/// Follow-up verbs that may or may not change something ("show the amount per person" vs
+/// "show me the error"). After a coding run they don't start coding by themselves.
+const MAYBE_EDIT_LEAD_VERBS: &[&str] = &["show", "display", "support", "allow", "limit", "default"];
+
+/// A greeting at the start of a message removed, with what follows it: "hi, add a button" ->
+/// "add a button", "hey there!" -> "". Only leading greeting words go.
+fn strip_greeting(lower: &str) -> &str {
+    const GREETINGS: &[&str] = &[
+        "hi",
+        "hello",
+        "hey",
+        "howdy",
+        "yo",
+        "hiya",
+        "morning",
+        "greetings",
+    ];
+    let sep = |c: char| c.is_whitespace() || matches!(c, ',' | '!' | '.' | ':' | ';' | '-');
+    let s = lower.trim_start();
+    let word_end = s
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(s.len());
+    let mut first = &s[..word_end];
+    let mut rest = &s[word_end..];
+    if first == "good" {
+        let r = rest.trim_start();
+        let e = r
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(r.len());
+        if &r[..e] == "morning" {
+            first = "morning";
+            rest = &r[e..];
+        }
+    }
+    if !GREETINGS.contains(&first) {
+        return s;
+    }
+    // A greeting must end the word ("history" isn't "hi").
+    if !rest.is_empty() && !rest.starts_with(sep) {
+        return s;
+    }
+    let mut rest = rest.trim_start_matches(sep);
+    if let Some(r) = rest.strip_prefix("there") {
+        if r.is_empty() || r.starts_with(sep) {
+            rest = r.trim_start_matches(sep);
+        }
+    }
+    rest
+}
+
+/// Whether the message is nothing but a greeting.
+fn greeting_only(lower: &str) -> bool {
+    let s = lower.trim();
+    !s.is_empty() && strip_greeting(s).is_empty()
+}
 
 fn normalize_intent(content: &str) -> String {
     content
@@ -379,36 +510,38 @@ fn is_question(lower: &str) -> bool {
         .filter(|w| !w.is_empty());
     let first = it.next().unwrap_or("");
     let second = it.next().unwrap_or("");
-    let request =
-        matches!(first, "can" | "could" | "would" | "will") && matches!(second, "you" | "u");
-    !request
-        && matches!(
-            first,
-            "does"
-                | "do"
-                | "did"
-                | "is"
-                | "are"
-                | "was"
-                | "were"
-                | "can"
-                | "could"
-                | "would"
-                | "will"
-                | "should"
-                | "has"
-                | "have"
-                | "who"
-                | "when"
-                | "which"
-                | "how"
-                | "what"
-                | "why"
-                | "where"
-                | "isn't"
-                | "doesn't"
-                | "won't"
-        )
+    // "can you make the button green?" asks for a change; "can you list the files?" asks
+    // to read. Only an edit verb after "you" makes it a request.
+    if matches!(first, "can" | "could" | "would" | "will") && matches!(second, "you" | "u") {
+        return !opens_with_edit_verb(lower);
+    }
+    matches!(
+        first,
+        "does"
+            | "do"
+            | "did"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "can"
+            | "could"
+            | "would"
+            | "will"
+            | "should"
+            | "has"
+            | "have"
+            | "who"
+            | "when"
+            | "which"
+            | "how"
+            | "what"
+            | "why"
+            | "where"
+            | "isn't"
+            | "doesn't"
+            | "won't"
+    )
 }
 
 /// Greetings, thanks and one-word replies: never a request to change anything.
@@ -450,13 +583,15 @@ fn is_small_talk(lower: &str) -> bool {
         "done",
         "got",
     ];
-    const GREETINGS: &[&str] = &["hi", "hello", "hey", "howdy", "yo", "hiya", "morning"];
-    (words.len() <= 3 && ONLY.contains(first))
-        || (GREETINGS.contains(first)
-            && !words.iter().skip(1).any(|w| EDIT_OBJECT_VERBS.contains(w)))
+    words.len() <= 3 && ONLY.contains(first)
 }
 
 fn opens_with_edit_verb(lower: &str) -> bool {
+    lead_verb(lower).is_some_and(|v| EDIT_LEAD_VERBS.contains(&v))
+}
+
+/// The verb a follow-up opens with, after "also", "please", "can you" and the like.
+fn lead_verb(lower: &str) -> Option<&str> {
     let words: Vec<&str> = lower
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
         .filter(|w| !w.is_empty())
@@ -478,7 +613,7 @@ fn opens_with_edit_verb(lower: &str) -> bool {
             i += 1;
         }
     }
-    words.get(i).is_some_and(|w| EDIT_LEAD_VERBS.contains(w))
+    words.get(i).copied()
 }
 
 const QUESTION_ONLY_PREFIXES: &[&str] = &[
@@ -3366,7 +3501,8 @@ mod tests {
         // The issue's follow-up, after a coding run.
         assert!(asks_to_edit("It should include tax and tip"));
         assert!(continues_coding("It should include tax and tip"));
-        assert!(continues_coding("Also show the amount per person"));
+        // "show" may only ask to see something ("show me the error"), so it isn't clearly coding.
+        assert!(!continues_coding("Also show the amount per person"));
         assert!(continues_coding("can you make the button green"));
         assert!(continues_coding("add a reset button"));
         // Greetings, thanks and questions never are.
@@ -3402,6 +3538,111 @@ mod tests {
         ] {
             assert!(!asks_to_edit(m), "{m}");
         }
+    }
+
+    #[test]
+    fn bosun_review_ordinary_follow_ups_after_coding_stay_chat() {
+        // Bosun's probe cases: none of these may start coding after a coding run.
+        for m in [
+            "let me think",
+            "show me the error",
+            "can you list the files?",
+            "could you give me a summary?",
+            "ok, keep that in mind",
+            "list the files",
+            "try again",
+            "use the second option",
+            "That would be great, thanks!",
+            "It would be nice to know",
+        ] {
+            assert!(!continues_coding(m), "{m}");
+            assert!(!asks_to_edit(m), "{m}");
+        }
+        // Real follow-up edits still continue.
+        for m in [
+            "It should include tax and tip",
+            "can you make the button green?",
+            "add a reset button",
+            "please fix the footer",
+            "it would look better in blue",
+        ] {
+            assert!(continues_coding(m), "{m}");
+        }
+        // A "show" follow-up is not clearly coding.
+        assert!(!continues_coding("Also show the amount per person"));
+        assert!(maybe_continues_coding("Also show the amount per person"));
+        assert!(!maybe_continues_coding("show me the error?"));
+    }
+
+    #[test]
+    fn bosun_review_compliments_are_not_edits() {
+        for m in [
+            "That would be great, thanks!",
+            "It would be nice to know",
+            "This would be awesome",
+            "that would be great",
+        ] {
+            assert!(!asks_to_edit(m), "{m}");
+            assert!(!continues_coding(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn bosun_review_greeting_prefixed_edits_are_edits() {
+        for m in [
+            "Hi, it should include tax and tip",
+            "Hey, add a reset button",
+            "hello! make it blue",
+            "Good morning, the page needs a footer",
+            "hey there, change the title to Split the Bill",
+        ] {
+            assert!(asks_to_edit(m) || continues_coding(m), "{m}");
+            assert!(continues_coding(m), "{m}");
+        }
+        assert!(asks_to_edit("Hi, it should include tax and tip"));
+        // Greetings alone, and greeting small talk, still aren't.
+        for m in ["hi", "hi, how's it?", "hey there!", "Hello!", "hi, thanks"] {
+            assert!(!asks_to_edit(m), "{m}");
+            assert!(!continues_coding(m), "{m}");
+        }
+        assert_eq!(strip_greeting("history of rome"), "history of rome");
+    }
+
+    #[test]
+    fn bosun_review_questions_naming_a_file_do_not_ask_to_edit() {
+        for m in [
+            "What does index.html do?",
+            "what does index.html do?",
+            "can you explain index.html?",
+            "don't change index.html",
+            "hi",
+        ] {
+            assert!(!may_ask_to_edit(m), "{m}");
+        }
+        for m in [
+            "tweak index.html please",
+            "make index.html blue",
+            "Hi, update index.html",
+        ] {
+            assert!(may_ask_to_edit(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn bosun_review_coding_before_a_workspace_switch_is_not_a_follow_up() {
+        let d = tempfile::tempdir().unwrap();
+        let iso = d.path().join("isolated");
+        let project = d.path().join("project");
+        std::fs::create_dir_all(&iso).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let trace = vec![serde_json::json!({"type": "workflow.start", "run": "run_1"})];
+        let coded = iso.display().to_string();
+        // Same folder: a follow-up.
+        assert!(had_coding_run(&trace, Some(&coded), Some(&iso)));
+        // Attached a project since: coding in the isolated folder doesn't carry over.
+        assert!(!had_coding_run(&trace, Some(&coded), Some(&project)));
+        // Coding from before the folder was recorded still counts.
+        assert!(had_coding_run(&trace, None, Some(&project)));
     }
 
     #[test]
@@ -3443,8 +3684,8 @@ mod tests {
             serde_json::json!({"type": "run.start", "run": "run_1"}),
             serde_json::json!({"type": "workflow.start", "run": "run_1"}),
         ];
-        assert!(had_coding_run(&trace));
-        assert!(!had_coding_run(&trace[..1]));
+        assert!(had_coding_run(&trace, None, None));
+        assert!(!had_coding_run(&trace[..1], None, None));
     }
 
     #[test]

@@ -1641,11 +1641,12 @@ pub async fn snapshot_html_files_async(root: PathBuf) -> HtmlSnapshot {
 
 /// Returns relative paths of newly created or modified HTML files, preferring shallower paths and
 /// index.html, capped at MAX_AUTO_PREVIEWS. A file whose signature changed since `before` always
-/// counts. A file `before` lacks counts as new only when neither scan was truncated: after a
-/// truncated scan, "missing before" may just mean "not reached", and a file that was there all
-/// along must never be shown as something this turn made.
+/// counts. A file `before` lacks counts as new only when the `before` scan was complete: if
+/// `before` was truncated, "missing before" may just mean "not reached", and a file that was
+/// there all along must never be shown as something this turn made. A truncated `after` scan
+/// doesn't hide a new page it did reach.
 pub fn diff_html_snapshots(before: &HtmlSnapshot, after: &HtmlSnapshot) -> Vec<String> {
-    let complete = !before.truncated && !after.truncated;
+    let complete = !before.truncated;
     let mut changed: Vec<String> = after
         .files
         .iter()
@@ -2116,9 +2117,17 @@ mod tests {
         partial.files.remove("z/old.html");
         partial.truncated = true;
         assert!(diff_html_snapshots(&partial, &after).is_empty());
+        // A truncated `after` scan still reports a page it reached that a complete `before`
+        // didn't have: that page is new.
         let mut cut_after = after.clone();
         cut_after.truncated = true;
         let mut empty_before = HtmlSnapshot::default();
+        assert_eq!(
+            diff_html_snapshots(&empty_before, &cut_after),
+            vec!["z/old.html"]
+        );
+        // …unless `before` was truncated too.
+        empty_before.truncated = true;
         assert!(diff_html_snapshots(&empty_before, &cut_after).is_empty());
         // …but a page whose contents changed since `before` still counts.
         let mut changed = cut_after.clone();

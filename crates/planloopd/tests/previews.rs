@@ -605,6 +605,120 @@ async fn without_the_mac_a_page_is_shown_unchecked_and_the_agent_is_told() {
     d.stop().await;
 }
 
+// Mock of exeat running the unmodified `agy` CLI inside a container (#101): when
+// `PLANLOOP_AGY_BIN` names an executable, the mock runs it in `body.project` with
+// `body.command` plus `--model=<body.model>`, feeding `body.prompt` on stdin, and records
+// the request so tests can assert the container contract.
+use tokio::io::AsyncWriteExt as _;
+
+fn mock_container_agy_bin() -> Option<std::path::PathBuf> {
+    let raw = std::env::var_os("PLANLOOP_AGY_BIN")?;
+    let p = std::path::PathBuf::from(raw);
+    (p.is_absolute() && p.is_file()).then_some(p)
+}
+
+async fn run_mock_container_agy(bin: &Path, body: &Value) -> (String, i32) {
+    let mut cmd = tokio::process::Command::new(bin);
+    if let Some(args) = body["command"].as_array() {
+        for a in args.iter().filter_map(|a| a.as_str()) {
+            cmd.arg(a);
+        }
+    }
+    if let Some(m) = body["model"].as_str().filter(|m| !m.is_empty()) {
+        cmd.arg(format!("--model={m}"));
+    }
+    if let Some(p) = body["project"].as_str() {
+        cmd.current_dir(p);
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (format!("mock container agy failed to start: {e}"), 127i32),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin
+            .write_all(body["prompt"].as_str().unwrap_or("").as_bytes())
+            .await;
+    }
+    match child.wait_with_output().await {
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if !out.status.success() {
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            (text, out.status.code().unwrap_or(1))
+        }
+        Err(e) => (format!("mock container agy failed: {e}"), 127i32),
+    }
+}
+
+#[derive(Clone, Default)]
+struct PreviewMockExeat {
+    list: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn start_preview_mock_exeat(sock: &Path) -> oneshot::Sender<()> {
+    use axum::routing::get;
+    let _ = std::fs::remove_file(sock);
+    let st = PreviewMockExeat::default();
+    let app = Router::new()
+        .route("/v1/health", get(|| async { axum::Json(json!({"ok": true, "capabilities": ["mcp_bridge"]})) }))
+        .route("/v1/setup", get(|| async {
+            axum::Json(json!({"ready": true, "mcp_bridge": true, "agents": [
+                {"name": "agy", "available": false, "auth": "none", "subscription_signed_in": true}
+            ]}))
+        }))
+        .route("/v1/addons", get(|| async { axum::Json(json!({"agents": []})) }))
+        .route("/v1/events", get(|| async {
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(stream::pending::<Result<Bytes, Infallible>>()))
+                .unwrap()
+        }))
+        .route("/v1/sessions", get(|State(st): State<PreviewMockExeat>| async move {
+            let rows = st.list.lock().unwrap().clone();
+            axum::Json(json!({"sessions": rows}))
+        }).post(|State(st): State<PreviewMockExeat>, axum::Json(body): axum::Json<Value>| async move {
+            let sbx = {
+                let mut l = st.list.lock().unwrap();
+                let id = format!("sbx_pv{:04}", l.len() + 1);
+                l.push(json!({"id": id, "status": "running", "exit_code": null, "last_line": ""}));
+                id
+            };
+            let (text, code) = match mock_container_agy_bin() {
+                Some(bin) => run_mock_container_agy(&bin, &body).await,
+                None => (String::new(), 127),
+            };
+            let mut l = st.list.lock().unwrap();
+            if let Some(r) = l.iter_mut().find(|r| r["id"] == sbx.as_str()) {
+                r["status"] = json!("exited");
+                r["exit_code"] = json!(code);
+                r["last_line"] = json!(text);
+                r["log"] = json!(text);
+            }
+            axum::Json(json!({"id": sbx, "status": "running"}))
+        }))
+        .route("/v1/sessions/{id}/log", get(|State(st): State<PreviewMockExeat>, axum::extract::Path(id): axum::extract::Path<String>| async move {
+            let text = st.list.lock().unwrap().iter().find(|r| r["id"] == id.as_str()).and_then(|r| r["log"].as_str().map(str::to_string)).unwrap_or_default();
+            ([("content-type", "text/plain")], text)
+        }))
+        .route("/v1/sessions/{id}/stop", post(|| async { axum::Json(json!({"ok": true})) }))
+        .with_state(st);
+    let listener = tokio::net::UnixListener::bind(sock).unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    tx
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_agy_chat_turn_works_in_its_own_folder_and_foreign_writes_get_no_card() {
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -651,6 +765,10 @@ printf 'Built your interactive bill splitter.\n'
     }
     let _agy_guard = AgyEnvGuard(std::env::var_os("PLANLOOP_AGY_BIN"));
     std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+    // #101: the subscription agy turn runs in an exeat container (mock exeat here).
+    let exeat_sock = dir.path().join("mock-exeat.sock");
+    let _exeat_stop = start_preview_mock_exeat(&exeat_sock).await;
+    std::env::set_var("EXEAT_SOCKET", &exeat_sock);
 
     let d = Daemon::start(dir.path()).await;
 
@@ -1131,8 +1249,21 @@ printf 'Hi! entries=%s\n' "$(ls -A | wc -l | tr -d ' ')"
     )
     .unwrap();
     std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let prev = std::env::var_os("PLANLOOP_AGY_BIN");
+    struct AgyEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for AgyEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+                None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+            }
+        }
+    }
+    let _agy_guard = AgyEnvGuard(std::env::var_os("PLANLOOP_AGY_BIN"));
     std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+    // #101: the subscription agy turn runs in an exeat container (mock exeat here).
+    let exeat_sock = dir.path().join("mock-exeat.sock");
+    let _exeat_stop = start_preview_mock_exeat(&exeat_sock).await;
+    std::env::set_var("EXEAT_SOCKET", &exeat_sock);
 
     let d = Daemon::start(dir.path()).await;
     // An old conversation still uses the shared folder.
@@ -1167,10 +1298,6 @@ printf 'Hi! entries=%s\n' "$(ls -A | wc -l | tr -d ' ')"
         .unwrap();
     assert!(posted["workflow"].is_null(), "{posted}");
     let state = d.wait_run(posted["run"].as_str().unwrap()).await;
-    match prev {
-        Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
-        None => std::env::remove_var("PLANLOOP_AGY_BIN"),
-    }
     assert_eq!(state["state"], "success", "{state}");
 
     let trace = std::fs::read_to_string(d.paths.trace(&b)).unwrap();
@@ -1235,4 +1362,39 @@ fn no_real_exeat() {
             std::env::set_var("EXEAT_SOCKET", sock);
         }
     });
+}
+
+/// Bosun's review of #108: a conversation that started in its own folder and later attached a
+/// project still loses its own folder when deleted; the project stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bosun_review_delete_after_attaching_a_project_removes_the_isolated_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let c: Value = d.new_conv(json!({})).await.json().await.unwrap();
+    let c = c["id"].as_str().unwrap().to_string();
+    let own = d.paths.conv_workspace(&c);
+    std::fs::write(own.join("mine.txt"), "x").unwrap();
+    let r = d
+        .req(
+            &d.phone,
+            Method::PUT,
+            &format!("/v1/conversations/{c}/workspace"),
+        )
+        .json(&json!({"project": d.project}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(own.is_dir());
+    assert_eq!(
+        d.status(Method::DELETE, &format!("/v1/conversations/{c}"))
+            .await,
+        200
+    );
+    assert!(!own.exists(), "the isolated folder is gone");
+    assert!(
+        d.project.join("demo/index.html").is_file(),
+        "the project stays"
+    );
+    d.stop().await;
 }

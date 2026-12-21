@@ -31,6 +31,15 @@ added when it is tagged.
   folder to edit, asks the person first (`workflow.code`, default ask in `tools.approvals`),
   and answers in chat when denied. Chat turns are told they are read-only and never to ask for
   file permissions.
+- Edit-intent routing for conversation workspaces no longer starts coding on ordinary
+  follow-ups or compliments ("let me think", "show me the error", "can you list the files?",
+  "That would be great, thanks!"), and greeting-prefixed edits ("Hi, it should include tax and
+  tip") still reach coding. Questions that name a file ("What does index.html do?") don't ask
+  to edit. Coding done before a project was attached or detached doesn't make a later message
+  a follow-up in the new folder. Deleting a conversation removes its own folder even after it
+  attached a project. A new page is still previewed when only the later HTML scan hit its cap,
+  and automatic preview cards count only successful calls to tools that can write files. The
+  conversation inspector lists files from the conversation's own workspace.
 
 - A date format that a step names (`month/day/year`, `mm/dd/yyyy`, `YYYY/MM/DD`) no longer decides which write satisfies the step (fixes #13). `step_targets` still lists it, as on main, so a reply step that names one stays a write; the check of a write step now uses the targets without date formats. "Write the corrected dates to out/dates.txt, dates formatted as mm/dd/yyyy" is satisfied by the write to out/dates.txt, and a write step whose only target is a date format takes any landed write since the step began instead of waiting for a write to a path called mm/dd/yyyy.
 - The guard that ends a run after plan.done refuses the same step four times in a row for the same reason counts on the step and the reason without the list of places the writes so far went to (fixes #15). That list changed after every write to another path, which reset the count.
@@ -44,6 +53,13 @@ added when it is tagged.
 
 ### Added
 
+- Conversation inspector for the apps. `GET /v1/conversations/{id}/assets` lists a
+  conversation's photos, PDFs and files (uploads, files the agent sent or showed, project files
+  its tools wrote) and the links in its messages and tool results, newest first and
+  deduplicated, with `?kind=image|pdf|file|link` and `?q=` filters. `assets.updated` on the
+  event stream carries what is new. A tool call that writes a project file now records
+  `file.change` with `root: "project"`, so each conversation knows what it wrote in the shared
+  project folder.
 - Any paired device or the local socket can read the owner profile with `GET /v1/profile` and set or clear its shared display name with `PUT /v1/profile`. The `profile` event delivers name changes to connected clients.
 
 - Daily usage limit for the apps. `GET /v1/usage` shows today's model tokens against the
