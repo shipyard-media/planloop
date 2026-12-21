@@ -3118,6 +3118,7 @@ Do not modify any files in the repository during planning; output only the markd
                     &sub_msgs,
                     Some(&ctx.cfg),
                     crate::schedule::SubscriptionScheduleCaps::default(),
+                    crate::engine::SubscriptionAgentMode::Default,
                     &ctx.cancel,
                 )
                 .await?;
@@ -3269,6 +3270,7 @@ Do not modify any files in the repository during planning; output only the markd
                         &synthetic_history,
                         Some(&ctx.cfg),
                         crate::schedule::SubscriptionScheduleCaps::default(),
+                        crate::engine::SubscriptionAgentMode::CodingWrite,
                         &ctx.cancel,
                     )
                     .await

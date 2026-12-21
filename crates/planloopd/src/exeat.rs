@@ -29,6 +29,8 @@ pub struct SubscriptionAgentInfo {
     /// Models this CLI can run, when exeat's `/v1/setup` or `/v1/addons` lists them
     /// (`models: [...]`). Empty when exeat doesn't say; planloop then uses its curated list.
     pub models: Vec<SubscriptionModelInfo>,
+    /// How planloopd invokes this subscription agent (`"exeat-agent"` or `"host-cli"`).
+    pub via: &'static str,
 }
 
 /// One model a subscription CLI can run.
@@ -453,13 +455,30 @@ impl Client {
     /// usable through exeat. Checks `GET /v1/setup` (active policy + auth status) and
     /// supplements/falls back with `GET /v1/addons` when available.
     pub async fn subscription_agents(&self) -> Vec<SubscriptionAgentInfo> {
+        self.subscription_agents_with_agy_policy().await.0
+    }
+
+    /// Returns signed-in subscription agents from exeat plus whether exeat's `/v1/setup`
+    /// explicitly listed `agy` as unavailable or unsigned (so host `agy` discovery respects
+    /// an explicit exeat policy refusal).
+    pub async fn subscription_agents_with_agy_policy(&self) -> (Vec<SubscriptionAgentInfo>, bool) {
         let (setup_res, addons_res) = tokio::join!(
             self.request_within("GET", "/v1/setup", None, Duration::from_secs(2)),
             self.request_within("GET", "/v1/addons", None, Duration::from_secs(2)),
         );
         let setup = setup_res.ok().filter(Response::ok).map(|r| r.json());
         let addons = addons_res.ok().filter(Response::ok).map(|r| r.json());
-        parse_subscription_agents(setup.as_ref(), addons.as_ref())
+        let agents = parse_subscription_agents(setup.as_ref(), addons.as_ref());
+        let agy_disabled_by_setup = setup
+            .as_ref()
+            .and_then(|s| s["agents"].as_array())
+            .and_then(|arr| arr.iter().find(|r| r["name"].as_str() == Some("agy")))
+            .is_some_and(|row| {
+                let avail = row["available"].as_bool() == Some(true);
+                let auth = row["auth"].as_str().unwrap_or("").trim();
+                !avail || auth.is_empty() || auth == "none"
+            });
+        (agents, agy_disabled_by_setup)
     }
 
     /// E1 discovery: the providers exeat's egress serves. `GET /v1/health` must list the
@@ -676,6 +695,7 @@ pub fn parse_subscription_agents(
             auth,
             description,
             models,
+            via: "exeat-agent",
         });
     }
     out

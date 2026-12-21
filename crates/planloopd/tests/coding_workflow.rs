@@ -390,11 +390,19 @@ async fn exeat_egress_chat(
 struct MockExeatGuard {
     _stop: oneshot::Sender<()>,
     socket: PathBuf,
+    prev_agy: Option<std::ffi::OsString>,
+    set_agy: bool,
 }
 
 impl Drop for MockExeatGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket);
+        if self.set_agy {
+            match &self.prev_agy {
+                Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+                None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+            }
+        }
     }
 }
 
@@ -441,10 +449,17 @@ async fn start_mock_exeat_with_agents(
             .await;
     });
     std::env::set_var("EXEAT_SOCKET", &sock);
+    let prev_agy = std::env::var_os("PLANLOOP_AGY_BIN");
+    let set_agy = prev_agy.is_none();
+    if set_agy {
+        std::env::set_var("PLANLOOP_AGY_BIN", "none");
+    }
     (
         MockExeatGuard {
             _stop: tx,
             socket: sock,
+            prev_agy,
+            set_agy,
         },
         state,
     )
@@ -3598,4 +3613,157 @@ workflows:
         ws.join("other-app").join("todo.js").exists() || ws.join("other-app").join(".git").exists()
     );
     daemon.stop().await;
+}
+
+#[tokio::test]
+async fn host_agy_coding_workflow_passes_accept_edits_only_in_code_stage() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let argv_log = tmp.path().join("agy-argv.log");
+    let mock_agy = tmp.path().join("mock-agy");
+    let script = format!(
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${{1:-}}" = "models" ]; then
+  printf 'gemini-4-neon-high\tGemini Neon (High)\n'
+  printf 'gemini-4-hydrogen-high\tGemini Hydrogen (High)\n'
+  exit 0
+fi
+printf 'ARGS:' >> "{argv_log}"
+for a in "$@"; do
+  printf ' [%s]' "$a" >> "{argv_log}"
+done
+printf '\n' >> "{argv_log}"
+
+HAS_ACCEPT_EDITS=0
+for a in "$@"; do
+  if [ "$a" = "accept-edits" ]; then
+    HAS_ACCEPT_EDITS=1
+  fi
+done
+
+if [ "$HAS_ACCEPT_EDITS" = "1" ]; then
+  mkdir -p src && printf 'pub fn answer() -> i32 {{ 42 }}\n' > src/lib.rs
+  printf 'Updated src/lib.rs to return 42.\n'
+else
+  printf '## Plan\n1. Update src/lib.rs to return 42.\n\n## Deliverables\n- src/lib.rs\n\n## Verify\n- grep -q 42 src/lib.rs\n\n## Required tests\n- src/lib.rs\n'
+fi
+"#,
+        argv_log = argv_log.display(),
+    );
+    std::fs::write(&mock_agy, script).unwrap();
+    std::fs::set_permissions(
+        &mock_agy,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+
+    struct AgyEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for AgyEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+                None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+            }
+        }
+    }
+    let _agy_guard = AgyEnvGuard(std::env::var_os("PLANLOOP_AGY_BIN"));
+    std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Clean change.","blockers":[]}"#,
+    ));
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    // Mock exeat has no agy agent (matching policies/default.yaml), so host agy -p runs.
+    let (_exeat_guard, _exeat) = start_mock_exeat_with_agents(tmp.path(), vec![], vec![]).await;
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "mock-reviewer" }}
+conversations:
+  auto_title: false
+exeat:
+  projects: ["{}"]
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    roles:
+      planner: [agent/agy/gemini-4-neon-high]
+      coder: [agent/agy/gemini-4-hydrogen-high]
+      reviewer: [local/m]
+    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(
+        std::fs::read_to_string(proj.join("src/lib.rs"))
+            .unwrap()
+            .contains("42"),
+        "host agy coder must have written src/lib.rs"
+    );
+
+    let wf_logged = std::fs::read_to_string(&argv_log).unwrap();
+    let lines: Vec<&str> = wf_logged
+        .lines()
+        .filter(|l| l.starts_with("ARGS:"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected plan + code agy calls: {wf_logged}"
+    );
+    assert!(
+        lines[0].contains("[--model] [gemini-4-neon-high]") && !lines[0].contains("[--mode]"),
+        "plan stage must omit --mode (never --mode plan): {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("[--model] [gemini-4-hydrogen-high]")
+            && lines[1].contains("[--mode] [accept-edits]")
+            && !lines[1].contains("dangerously-skip-permissions"),
+        "code stage must pass --mode accept-edits without bypass flags: {}",
+        lines[1]
+    );
+
+    let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+
+    drop(_agy_guard);
 }
