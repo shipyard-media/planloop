@@ -591,6 +591,209 @@ async fn without_the_mac_a_page_is_shown_unchecked_and_the_agent_is_told() {
     d.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_preview_from_host_agy_turn_serves_html_and_rejects_escapes() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret_html = outside.path().join("secret.html");
+    std::fs::write(&secret_html, "<title>Outside Secret</title>").unwrap();
+
+    let mock_agy = dir.path().join("mock-agy");
+    let script = format!(
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${{1:-}}" = "models" ]; then
+  printf 'gemini-4-neon-medium\tGemini Neon (Medium)\n'
+  exit 0
+fi
+cat > bill-splitter.html <<'HTML'
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Bill Splitter</title></head>
+<body><h1>Split the Bill</h1><script>window.ok = true;</script></body>
+</html>
+HTML
+ln -sf "{secret}" evil.html
+mkdir -p .hidden
+printf '<title>Hidden</title>' > .hidden/leak.html
+printf 'Built your interactive bill splitter.\n'
+"#,
+        secret = secret_html.display(),
+    );
+    std::fs::write(&mock_agy, script).unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    struct AgyEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for AgyEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+                None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+            }
+        }
+    }
+    let _agy_guard = AgyEnvGuard(std::env::var_os("PLANLOOP_AGY_BIN"));
+    std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+
+    let d = Daemon::start(dir.path()).await;
+    let _ = symlink(&secret_html, d.project.join("escape_link.html"));
+
+    let conv: Value = d
+        .req(&d.phone, Method::POST, "/v1/conversations")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv = conv["id"].as_str().unwrap().to_string();
+
+    let set_model = d
+        .req(
+            &d.phone,
+            Method::PUT,
+            &format!("/v1/conversations/{conv}/model"),
+        )
+        .json(&json!({"alias": "agent/agy"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_model.status(), 200);
+
+    let sse_resp = d
+        .req(&d.phone, Method::GET, &format!("/v1/events?conv={conv}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    let sse_task = tokio::spawn(async move {
+        use futures_util::StreamExt;
+        let mut stream = sse_resp.bytes_stream();
+        let mut buf = String::new();
+        let mut preview_events: Vec<Value> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
+            let Some(Ok(bytes)) = chunk.ok().flatten() else {
+                break;
+            };
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = buf.find("\n\n") {
+                let frame = buf[..pos].to_string();
+                buf = buf[pos + 2..].to_string();
+                for line in frame.lines() {
+                    if let Some(payload) = line.strip_prefix("data: ") {
+                        if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                            if v["type"] == "preview" {
+                                preview_events.push(v);
+                            } else if v["type"] == "run.end" {
+                                return preview_events;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        preview_events
+    });
+
+    let posted = d
+        .req(
+            &d.phone,
+            Method::POST,
+            &format!("/v1/conversations/{conv}/messages"),
+        )
+        .json(&json!({"content": "Make a bill splitter HTML page"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(posted.status(), 202);
+    let run = posted.json::<Value>().await.unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut state = Value::Null;
+    for _ in 0..400 {
+        state = d
+            .req(&d.phone, Method::GET, &format!("/v1/runs/{run}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if state["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state["state"], "success", "{state}");
+
+    let sse_previews = tokio::time::timeout(Duration::from_secs(5), sse_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sse_previews.len(), 1, "sse previews: {sse_previews:?}");
+    assert_eq!(sse_previews[0]["preview"]["path"], "bill-splitter.html");
+    assert_eq!(sse_previews[0]["preview"]["title"], "Bill Splitter");
+    assert_eq!(sse_previews[0]["preview"]["kind"], "page");
+
+    let history: Value = d
+        .req(
+            &d.phone,
+            Method::GET,
+            &format!("/v1/conversations/{conv}/messages"),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let previews = history["previews"].as_array().expect("previews array");
+    assert_eq!(previews.len(), 1, "history previews: {previews:?}");
+    assert_eq!(previews[0]["path"], "bill-splitter.html");
+    assert_eq!(previews[0]["title"], "Bill Splitter");
+    assert_eq!(previews[0]["kind"], "page");
+
+    let fetched = d
+        .req(&d.phone, Method::GET, "/v1/files/bill-splitter.html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetched.status(), 200);
+    assert_eq!(
+        fetched.headers()["content-type"],
+        "text/html; charset=utf-8"
+    );
+    assert!(fetched.text().await.unwrap().contains("Split the Bill"));
+
+    let unauth = d
+        .plain("/v1/files/bill-splitter.html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    for bad in [
+        "/v1/files/evil.html",
+        "/v1/files/escape_link.html",
+        "/v1/files/.hidden/leak.html",
+    ] {
+        let r = d.req(&d.phone, Method::GET, bad).send().await.unwrap();
+        assert_eq!(r.status(), 403, "{bad} should be refused");
+    }
+
+    let trace_raw = std::fs::read_to_string(d.paths.trace(&conv)).unwrap();
+    let violations = validate_trace_replay(&trace_raw);
+    assert!(violations.is_empty(), "trace violations: {violations:?}");
+
+    d.stop().await;
+}
+
 /// Never the real exeat on this computer: unless a test has already pointed `EXEAT_SOCKET` at
 /// its own mock, it points at a socket that doesn't exist, so no test here can reach a running
 /// exeat daemon (and hand it a test key) through `~/.exeat/exeat.sock`.

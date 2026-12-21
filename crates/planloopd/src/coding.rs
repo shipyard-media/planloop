@@ -2908,6 +2908,16 @@ impl Engine {
             final_error: None,
         };
 
+        // Snapshot existing HTML files so newly created or modified web pages are surfaced
+        // as tappable preview cards when the coding workflow finishes.
+        let before_html = match crate::preview::project_root(&ctx.cfg) {
+            Some(root) => {
+                let snap = crate::preview::snapshot_html_files_async(root.clone()).await;
+                Some((root, snap))
+            }
+            None => None,
+        };
+
         // Open toolbox once for exeat MCP tools (git, coding tools, verification).
         let mut toolbox = tokio::select! {
             tb = Toolbox::open(&ctx.cfg) => tb,
@@ -2960,6 +2970,20 @@ impl Engine {
         let ms = t0.elapsed().as_millis() as u64;
         let (run_status, run_error, final_reply) = match workflow_status {
             WorkflowStatus::Approved | WorkflowStatus::Escalated | WorkflowStatus::Stopped => {
+                if let Some((root, before)) = before_html {
+                    let after = crate::preview::snapshot_html_files_async(root).await;
+                    let changed = crate::preview::diff_html_snapshots(&before, &after);
+                    if !changed.is_empty() {
+                        self.emit_auto_html_previews(
+                            &ctx.conv,
+                            &ctx.run,
+                            Some(&ctx.cfg),
+                            &changed,
+                            &ctx.cancel,
+                        )
+                        .await;
+                    }
+                }
                 let summary = build_final_assistant_summary(&ctx, workflow_status);
                 let _ = self.append(
                     &ctx.conv,
