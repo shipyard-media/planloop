@@ -34,6 +34,7 @@ impl Default for FileLinkStreamFilter {
             prev: None,
             in_web_url: false,
             skip_bare_tail: false,
+            skip_link_tail: false,
             token_head: String::new(),
             at_token_start: true,
         }
@@ -52,6 +53,9 @@ pub struct FileLinkStreamFilter {
     /// Drop characters up to and including the next bare-URL terminator (the tail of a bare
     /// file:// URL that grew past the hold bound and was already replaced).
     skip_bare_tail: bool,
+    /// Like skip_bare_tail, for the tail of an unclosed "[label](file://..." link: also ends
+    /// at ")" or ">" so the link's closing characters are kept.
+    skip_link_tail: bool,
     /// Lowercased start of the current token (up to 8 bytes), to spot http:// and https://.
     token_head: String,
     at_token_start: bool,
@@ -81,6 +85,18 @@ impl FileLinkStreamFilter {
         while i < buf.len() {
             let rest = &buf[i..];
             let c = rest.chars().next().unwrap_or('\0');
+
+            if self.skip_link_tail {
+                if is_bare_terminator(c) || c == ')' || c == '>' {
+                    self.skip_link_tail = false;
+                    // Re-process this character normally.
+                    continue;
+                }
+                i += c.len_utf8();
+                self.prev = Some(c);
+                self.at_line_start = c == '\n';
+                continue;
+            }
 
             if self.skip_bare_tail {
                 if is_bare_terminator(c) {
@@ -151,12 +167,12 @@ impl FileLinkStreamFilter {
                         Step::Emit(display_name_from_file_url(hold_prefix(rest)), 0)
                     } else if c == '<' && is_file_url(&rest[1..]) {
                         self.skip_bare_tail = true;
-                        Step::Emit(display_name_from_file_url(&rest[1..]), 1)
+                        Step::Emit(display_name_from_file_url(hold_prefix(&rest[1..])), 1)
                     } else if let Some((text, n, tail_open)) = held_unclosed_link(rest, c) {
                         // Past the bound, an unfinished "[label](file://..." is treated as an
                         // unclosed link, exactly as it is once its destination passes the bound.
                         if tail_open && !eof {
-                            self.skip_bare_tail = true;
+                            self.skip_link_tail = true;
                         }
                         Step::Emit(text, n)
                     } else {
@@ -561,7 +577,7 @@ fn unclosed_link(s: &str) -> LinkMatch {
         }
     }
     LinkMatch::File {
-        text: display_for_label(label, display_src),
+        text: display_for_label(label, hold_prefix(display_src)),
         len: consumed,
     }
 }
@@ -584,7 +600,7 @@ fn try_autolink(s: &str, eof: bool) -> LinkMatch {
     if !is_file_url(inner) {
         return LinkMatch::No;
     }
-    let window = &inner[..inner.len().min(MAX_HOLD_BYTES)];
+    let window = hold_prefix(inner);
     let found = window
         .find(['>', '\n', ' ', '\t'])
         .or(if inner.len() > window.len() {
@@ -1068,6 +1084,36 @@ mod tests {
                 "most output should stream before finish: {before_finish} of {}",
                 got.len()
             );
+        }
+    }
+    #[test]
+    fn multibyte_chars_across_hold_bound_do_not_panic() {
+        let emoji = "😀".repeat(2000);
+        let accent = "é".repeat(3000);
+        let inputs = [
+            format!("<file:///x{emoji}"),
+            format!("<file:///x{emoji}>"),
+            format!("[label](file:///x{emoji}"),
+            format!("[label](file:///x{emoji})"),
+            format!("![](file:///x{emoji})"),
+            format!("see file:///x{emoji} end"),
+            format!("[ref]: file:///x{emoji}\n"),
+            format!("[ref]: file:///x{emoji}"),
+            // Shift by one or two bytes so the bound lands at every offset inside a char.
+            format!("<file:///xy{emoji}"),
+            format!("<file:///xyz{emoji}"),
+            format!("[label](file:///xy{emoji}"),
+            format!("file:///xy{emoji}"),
+            format!("[ref]: file:///xy{emoji}"),
+            format!("<file:///x{accent}"),
+        ];
+        for (n, text) in inputs.iter().enumerate() {
+            let full = rw(text);
+            for size in [1usize, 7, 64, 4093, 4096, 4097] {
+                let (got, _) = stream_chunks(text, size);
+                assert_eq!(&got, &full, "input {n} chunk size {size}");
+            }
+            assert!(!full.to_ascii_lowercase().contains("file://"), "leak");
         }
     }
 }
