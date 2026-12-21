@@ -1600,5 +1600,39 @@ workflows:
         .expect("workflow.end event");
     assert_eq!(wf_end["status"], "approved", "{wf_end}");
 
+    // Genuine coding prompt with a descriptive negation still enters the coding workflow.
+    let c6 = daemon.client();
+    let desc_conv = blocking(move || c6.create_conversation().unwrap()).await;
+    let c7 = daemon.client();
+    let desc_conv_id = desc_conv.clone();
+    let posted6 = blocking(move || {
+        c7.call(
+            "POST",
+            &format!("/v1/conversations/{desc_conv_id}/messages"),
+            Some(&json!({
+                "content": "No output is returned from src/db.rs. Please fix it."
+            })),
+        )
+        .unwrap()
+    })
+    .await;
+    assert!(posted6["run"].is_string(), "{posted6}");
+    // Routing decision only: wait for workflow.start in the trace, then stop the daemon.
+    let trace_path = root.join("sessions").join(&desc_conv).join("trace.jsonl");
+    let mut started = false;
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(&trace_path) {
+            if text.contains("workflow.start") {
+                started = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        started,
+        "coding prompt with descriptive negation should start the coding workflow"
+    );
+
     daemon.stop().await;
 }

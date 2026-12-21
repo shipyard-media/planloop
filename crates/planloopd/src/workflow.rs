@@ -5,7 +5,6 @@
 //! No daemon state, network calls, or subprocesses live here; the runner in `engine` drives
 //! I/O using the decisions and transitions computed by this module.
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
@@ -240,6 +239,7 @@ const CODE_VERBS: &[&str] = &[
     "enable",
     "disable",
     "introduce",
+    "deprecate",
 ];
 
 const CODE_NOUNS: &[&str] = &[
@@ -274,6 +274,7 @@ const CODE_NOUNS: &[&str] = &[
     "sql",
     "test",
     "tests",
+    "testing",
     "fixture",
     "fixtures",
     "spec",
@@ -397,36 +398,6 @@ const CODE_EXTENSIONS: &[&str] = &[
     ".sql", ".sh", ".c", ".h", ".cpp", ".hpp", ".java", ".kt", ".rb",
 ];
 
-/// Prohibitive negators. Descriptive/symptom negations ("cannot", "can't", "doesn't",
-/// "isn't", ...) are deliberately excluded: "it doesn't build, fix it" or
-/// "Fix 'no such file or directory' error" are genuine coding requests.
-const NEGATORS: &[&str] = &["never", "don't", "dont"];
-
-const NEGATION_CANCEL_WORDS: &[&str] = &[
-    "forget",
-    "hesitate",
-    "fail",
-    "neglect",
-    "skip",
-    "miss",
-    // Descriptive rather than prohibitive: "I don't know why the build fails, fix it".
-    "know",
-    "understand",
-];
-
-/// "without"/"avoid" negate only a following gerund ("without writing code", "avoid creating").
-const GERUND_NEGATORS: &[&str] = &["without", "avoid", "avoiding"];
-
-const NEGATION_ARTICLES: &[&str] = &["a", "an", "the", "any", "some"];
-
-const CLAUSE_RESET_WORDS: &[&str] = &[
-    "but", "however", "yet", "when", "while", "then", "instead", "and",
-];
-
-fn is_clause_punct(c: char) -> bool {
-    matches!(c, ',' | ';' | '!' | '?' | '(' | ')' | '[' | ']' | '—' | '–')
-}
-
 fn starts_with_phrase(lower: &str, phrase: &str) -> bool {
     let Some(rest) = lower.strip_prefix(phrase) else {
         return false;
@@ -460,247 +431,795 @@ fn token_looks_like_code_ref(raw_token: &str) -> bool {
         .any(|ext| t.ends_with(ext) && t.len() > ext.len())
 }
 
-#[derive(Default)]
-struct CodingScanState<'a> {
-    has_verb: bool,
-    has_noun: bool,
-    has_backticks: bool,
-    /// Inside a negated phrase ("do not create ...", "no web page"). A negated phrase runs to
-    /// the end of its clause, so long objects ("a nicely formatted standalone web page") stay
-    /// negated, and resets at clause punctuation or contrast words ("but", "then", ...).
-    negated: bool,
-    /// Saw "without"/"avoid"; negation starts only if the next content word is a gerund.
-    pending_gerund_negator: bool,
-    /// At the start of a clause (only whitespace/quotes so far), where a bare "no" prohibits.
-    at_clause_start: bool,
-    /// Noun/backtick signals suppressed by any negated phrase in this clause.
-    neg_held_noun: bool,
-    neg_held_backticks: bool,
-    /// Signals from a negated phrase that "and" joined to a following instruction; restored
-    /// only if that instruction has its own un-negated verb
-    /// ("don't change the API and implement caching").
-    and_stash_noun: bool,
-    and_stash_backticks: bool,
-    /// The active negation began with a bare "no" ("no code changes").
-    bare_no: bool,
-    /// Noun/backtick signals seen inside a bare-"no" phrase, held back until the clause ends.
-    no_held_noun: bool,
-    no_held_backticks: bool,
-    /// Content word right after the bare "no" (articles skipped).
-    no_first_word: Option<&'a str>,
-    /// Last content word of the bare-"no" phrase.
-    no_last_word: Option<&'a str>,
-    prev_word: Option<&'a str>,
+/// Prohibitive negations. Descriptive negations ("doesn't build", "can't compile",
+/// "cannot find", "we don't validate") are deliberately excluded.
+const NEGATION_CANCEL_WORDS: &[&str] = &[
+    "forget",
+    "hesitate",
+    "fail",
+    "neglect",
+    "skip",
+    "miss",
+    "afraid",
+    // Descriptive rather than prohibitive: "I don't know why the build fails, fix it".
+    "know",
+    "understand",
+    "think",
+];
+
+/// Words skipped between a negator and the action it governs ("do not just create").
+const NEGATION_FILLERS: &[&str] = &[
+    "please", "just", "ever", "really", "actually", "even", "you", "u", "be",
+];
+
+/// Words that may precede an imperative "do not"/"don't"/"never".
+const IMPERATIVE_PREFIXES: &[&str] = &["please", "just", "and", "also", "then", "so", "but"];
+
+/// Nouns/adjectives ending in "-ing" whose stem is a coding verb; not action gerunds.
+const ING_NOUNS: &[&str] = &[
+    "handling",
+    "parsing",
+    "testing",
+    "formatting",
+    "logging",
+    "string",
+    "strings",
+    "nothing",
+    "anything",
+    "something",
+    "warning",
+    "warnings",
+    "setting",
+    "settings",
+    "encoding",
+    "meaning",
+    "timing",
+    "naming",
+    "mapping",
+    "routing",
+    "caching",
+    "training",
+    "incoming",
+    "existing",
+];
+
+/// Action gerunds that are not derived from CODE_VERBS.
+const EXTRA_ACTION_GERUNDS: &[&str] = &[
+    "making",
+    "coding",
+    "rendering",
+    "producing",
+    "doing",
+    "outputting",
+    "sending",
+    "showing",
+    "displaying",
+    "returning",
+    "using",
+];
+
+const NEGATION_ARTICLES: &[&str] = &["a", "an", "the", "any", "some"];
+
+/// Output-artifact nouns. A sentence-initial "no <artifact>" ("no web page", "no html file")
+/// prohibits producing that artifact; "no output is returned from src/db.rs" describes a bug.
+const ARTIFACT_NOUNS: &[&str] = &[
+    "page",
+    "pages",
+    "webpage",
+    "webpages",
+    "site",
+    "website",
+    "app",
+    "apps",
+    "html",
+    "css",
+    "script",
+    "scripts",
+    "file",
+    "files",
+    "code",
+    "ui",
+    "chart",
+    "dashboard",
+    "mockup",
+];
+
+/// True for gerunds of coding verbs: "writing", "creating", "breaking", "splitting".
+/// Nouns ending in "-ing" ("allocations", "handling", "routing", "crashing") are not.
+fn is_coding_gerund(word: &str) -> bool {
+    if !word.is_ascii() || ING_NOUNS.contains(&word) {
+        return false;
+    }
+    if EXTRA_ACTION_GERUNDS.contains(&word) {
+        return true;
+    }
+    let Some(stem) = word.strip_suffix("ing") else {
+        return false;
+    };
+    if stem.len() < 2 {
+        return false;
+    }
+    let with_e = format!("{stem}e");
+    let undoubled = &stem[..stem.len() - 1];
+    CODE_VERBS.contains(&stem)
+        || CODE_VERBS.contains(&with_e.as_str())
+        || (stem.as_bytes()[stem.len() - 1] == stem.as_bytes()[stem.len() - 2]
+            && CODE_VERBS.contains(&undoubled))
 }
 
-impl<'a> CodingScanState<'a> {
-    /// A clause-initial bare-"no" phrase is a trailing constraint, not a prohibition, only in
-    /// the specific forms "no code change(s)" and "no test(s) needed/required"
-    /// ("update the README, no code changes"). "no code" or "no web page needed" prohibit.
-    fn no_phrase_is_constraint(&self) -> bool {
-        (self.no_first_word == Some("code")
-            && matches!(self.no_last_word, Some("change" | "changes" | "changed")))
-            || (matches!(self.no_first_word, Some("test" | "tests"))
-                && matches!(
-                    self.no_last_word,
-                    Some("need" | "needed" | "required" | "necessary")
-                ))
-    }
+fn is_clause_punct(c: char) -> bool {
+    matches!(c, ',' | ';' | '!' | '?' | '\u{2014}' | '\u{2013}')
+}
 
-    /// Release signals held by a bare-"no" phrase if that phrase was a constraint.
-    fn release_no_phrase(&mut self) {
-        if self.bare_no && self.no_phrase_is_constraint() {
-            self.has_noun |= self.no_held_noun;
-            self.has_backticks |= self.no_held_backticks;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NegKind {
+    /// "do not", "don't", "never": governs the next action and its object.
+    Action,
+    /// Sentence-initial "no ...": a prohibition only for output artifacts.
+    BareNo,
+    /// "instead of"/"rather than"/"without"/"avoid" followed by a coding gerund.
+    Gerund,
+}
+
+struct WordTok {
+    clause: usize,
+    negated: bool,
+    is_verb: bool,
+    is_noun: bool,
+    is_artifact: bool,
+}
+
+struct Scan {
+    words: Vec<WordTok>,
+    /// (clause, negated) for file/code references and backtick spans.
+    refs: Vec<(usize, bool)>,
+    clause: usize,
+    sentence_start: bool,
+    /// Words since the sentence start.
+    sentence_words: usize,
+    /// At the start of a clause (sentence start or right after clause punctuation).
+    clause_begin: bool,
+    /// Words since the clause start.
+    clause_words: usize,
+    neg: Option<NegKind>,
+    /// An action negation has already governed its verb.
+    neg_action_seen: bool,
+    pending_gerund: bool,
+    prev_word: Option<String>,
+    do_prev3: Option<String>,
+    /// Sentence starts with "don't we/you/i ..." and ends with "?": a question, not a prohibition.
+    negative_question: bool,
+    /// "why" appeared in the sentence: a following "and never ..." describes ("why it hangs and never parses").
+    why_seen: bool,
+    prev_prev_word: Option<String>,
+    bare_no_words: Vec<String>,
+    bare_no_active: bool,
+    bare_no_seen: bool,
+    /// Clauses where a bare "no <artifact>" prohibition was kept.
+    bare_no_prohibited: Vec<usize>,
+    bare_no_start: usize,
+    bare_no_clause: usize,
+    /// Previous word in the text, not cleared at clause boundaries ("please, no web page").
+    last_word: Option<String>,
+    /// Index of the current word.
+    next_index: usize,
+    /// (index, clause, is_write) of un-negated coding verbs that count as instructions.
+    verbs: Vec<(usize, usize, bool)>,
+    /// Write verbs with the word that follows them ("write it", "write a README").
+    writes: Vec<(usize, Option<String>)>,
+    awaiting_write_object: bool,
+    /// Index of the word before the last completed one, for "unit" checks.
+    word_texts: Vec<String>,
+    /// (index, clause, output artifact) of suppressed nouns/refs.
+    suppressed: Vec<(usize, usize, bool)>,
+    /// Refs recorded for the current raw segment, awaiting its words.
+    pending_refs: usize,
+    pending_ref_neg: bool,
+    pending_ref_slots: Vec<usize>,
+    action_pending: bool,
+    segment_next: Option<String>,
+    segment_words: Vec<String>,
+}
+
+impl Scan {
+    fn new() -> Self {
+        Self {
+            words: Vec::new(),
+            refs: Vec::new(),
+            clause: 0,
+            sentence_start: true,
+            sentence_words: 0,
+            clause_begin: true,
+            clause_words: 0,
+            neg: None,
+            neg_action_seen: false,
+            pending_gerund: false,
+            prev_word: None,
+            prev_prev_word: None,
+            do_prev3: None,
+            negative_question: false,
+            why_seen: false,
+            bare_no_words: Vec::new(),
+            bare_no_active: false,
+            bare_no_seen: false,
+            bare_no_prohibited: Vec::new(),
+            bare_no_start: 0,
+            bare_no_clause: 0,
+            last_word: None,
+            next_index: 0,
+            verbs: Vec::new(),
+            writes: Vec::new(),
+            awaiting_write_object: false,
+            word_texts: Vec::new(),
+            suppressed: Vec::new(),
+            pending_refs: 0,
+            pending_ref_neg: false,
+            pending_ref_slots: Vec::new(),
+            action_pending: false,
+            segment_next: None,
+            segment_words: Vec::new(),
         }
-        self.bare_no = false;
-        self.no_held_noun = false;
-        self.no_held_backticks = false;
-        self.no_first_word = None;
-        self.no_last_word = None;
     }
 
-    fn reset_clause(&mut self) {
-        self.release_no_phrase();
-        self.neg_held_noun = false;
-        self.neg_held_backticks = false;
-        self.and_stash_noun = false;
-        self.and_stash_backticks = false;
-        self.negated = false;
-        self.pending_gerund_negator = false;
-        self.at_clause_start = true;
+    fn end_clause(&mut self, sentence: bool) {
+        self.finish_bare_no();
+        self.clause += 1;
+        self.neg = None;
+        self.neg_action_seen = false;
+        self.pending_gerund = false;
         self.prev_word = None;
+        self.prev_prev_word = None;
+        self.clause_begin = true;
+        self.clause_words = 0;
+        if sentence {
+            self.sentence_start = true;
+            self.sentence_words = 0;
+            self.why_seen = false;
+        }
     }
 
-    fn start_negation(&mut self, bare_no: bool) {
-        self.release_no_phrase();
-        self.negated = true;
-        self.pending_gerund_negator = false;
-        self.bare_no = bare_no;
-    }
-
-    /// End negation at a contrast word without ending the clause.
-    fn end_negation(&mut self, joined_by_and: bool) {
-        if joined_by_and && self.negated {
-            self.and_stash_noun |= self.neg_held_noun;
-            self.and_stash_backticks |= self.neg_held_backticks;
-        }
-        self.neg_held_noun = false;
-        self.neg_held_backticks = false;
-        self.release_no_phrase();
-        self.negated = false;
-        self.pending_gerund_negator = false;
-    }
-
-    fn hold_if_bare_no(&mut self, seg: &str, words: &[&'a str]) {
-        if seg.contains('`') {
-            self.neg_held_backticks = true;
-        }
-        if token_looks_like_code_ref(seg) || words.iter().any(|w| CODE_NOUNS.contains(w)) {
-            self.neg_held_noun = true;
-        }
-        if !self.bare_no {
+    /// A sentence-initial "no ..." prohibits only when it names an output artifact
+    /// ("no web page", "no html or css") and is not a trailing constraint
+    /// ("no code changes please"). Otherwise it describes a problem and keeps its nouns.
+    fn finish_bare_no(&mut self) {
+        if !self.bare_no_active {
             return;
         }
-        if seg.contains('`') {
-            self.no_held_backticks = true;
+        self.bare_no_active = false;
+        let ws = std::mem::take(&mut self.bare_no_words);
+        let constraint = ws
+            .first()
+            .is_some_and(|w| ARTIFACT_NOUNS.contains(&w.as_str()))
+            && ws
+                .iter()
+                .any(|w| matches!(w.as_str(), "change" | "changes" | "changed"));
+        let artifact = ws.iter().any(|w| ARTIFACT_NOUNS.contains(&w.as_str()));
+        let descriptive = ws.iter().enumerate().any(|(i, w)| {
+            i > 0
+                && matches!(
+                    w.as_str(),
+                    "is" | "are"
+                        | "was"
+                        | "were"
+                        | "runs"
+                        | "works"
+                        | "loads"
+                        | "renders"
+                        | "exists"
+                        | "appears"
+                        | "gets"
+                        | "shows"
+                        | "happens"
+                        | "returned"
+                        | "found"
+                        | "generated"
+                        | "created"
+                )
+        });
+        let keep = artifact && !constraint && !descriptive;
+        if keep {
+            self.bare_no_prohibited.push(self.bare_no_clause);
         }
-        if token_looks_like_code_ref(seg) || words.iter().any(|w| CODE_NOUNS.contains(w)) {
-            self.no_held_noun = true;
+        if !keep && !self.bare_no_prohibited.contains(&self.bare_no_clause) {
+            let clause = self.bare_no_clause;
+            let start = self.bare_no_start.min(self.words.len());
+            for w in &mut self.words[start..] {
+                if w.clause == clause && w.negated {
+                    w.negated = false;
+                }
+            }
+            for r in &mut self.refs {
+                if r.0 == clause {
+                    r.1 = false;
+                }
+            }
         }
-        for word in words {
-            if NEGATION_ARTICLES.contains(word) || matches!(*word, "or" | "and") {
+        if self.neg == Some(NegKind::BareNo) {
+            self.neg = None;
+        }
+    }
+
+    fn start_neg(&mut self, kind: NegKind) {
+        self.finish_bare_no();
+        self.neg = Some(kind);
+        self.neg_action_seen = false;
+        if kind == NegKind::BareNo {
+            self.bare_no_active = true;
+            self.bare_no_seen = true;
+            self.bare_no_clause = self.clause;
+            self.bare_no_start = self.words.len();
+        }
+    }
+
+    /// True when "do" (the word before "not") is in imperative position: it starts the
+    /// sentence or clause, or follows a prefix such as "please".
+    /// "we also do not" / "they just do not": descriptive.
+    fn do_subject_descriptive(&self) -> bool {
+        let subj = |p: Option<&str>| {
+            p.is_some_and(|p| matches!(p, "we" | "i" | "they" | "it" | "you" | "he" | "she"))
+        };
+        let adv = |p: Option<&str>| {
+            p.is_some_and(|p| {
+                matches!(
+                    p,
+                    "also" | "just" | "still" | "currently" | "simply" | "only"
+                )
+            })
+        };
+        let pp = self.prev_prev_word.as_deref();
+        (adv(pp) && subj(self.do_prev3.as_deref())) || false
+    }
+
+    fn do_is_imperative(&self) -> bool {
+        // Counters include "do" itself.
+        if self.sentence_words <= 1 || self.clause_words <= 1 {
+            return true;
+        }
+        if self
+            .prev_prev_word
+            .as_deref()
+            .is_some_and(|w| matches!(w, "please" | "just"))
+        {
+            return true;
+        }
+        if self.clause_words > 3
+            && !self
+                .prev_prev_word
+                .as_deref()
+                .is_some_and(|w| matches!(w, "and" | "but" | "or"))
+        {
+            return false;
+        }
+        self.prev_prev_word
+            .as_deref()
+            .is_some_and(|w| IMPERATIVE_PREFIXES.contains(&w))
+    }
+
+    fn imperative_position(&self) -> bool {
+        if self.sentence_start
+            || self.sentence_words == 0
+            || self.clause_begin
+            || self.clause_words == 0
+        {
+            return true;
+        }
+        self.prev_word
+            .as_deref()
+            .is_some_and(|w| IMPERATIVE_PREFIXES.contains(&w))
+    }
+
+    /// Record one raw segment (whitespace-delimited, already split on clause punctuation).
+    fn process_raw(&mut self, raw: &str) {
+        let trimmed_end = raw.trim_end_matches(['`', '\'', '"', ')', ']']);
+        let ends_sentence = trimmed_end.ends_with('.')
+            && !matches!(
+                trimmed_end.trim_end_matches('.'),
+                "e.g" | "i.e" | "etc" | "vs" | "cf"
+            );
+
+        if raw.contains('`') {
+            self.pending_ref_slots.push(self.refs.len());
+            self.refs.push((self.clause, false));
+            if self.neg.is_some() || self.pending_gerund {
+                self.pending_ref_neg = true;
+            }
+        }
+        if token_looks_like_code_ref(raw) {
+            self.pending_ref_slots.push(self.refs.len());
+            self.refs.push((self.clause, false));
+            if self.neg.is_some() || self.pending_gerund {
+                self.pending_ref_neg = true;
+            }
+        }
+
+        // main's word split (apostrophes split words), keeping negator contractions intact.
+        let mut pieces: Vec<String> = Vec::new();
+        for part in
+            raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '\'')
+        {
+            let part = part.trim_matches('\'');
+            if part.is_empty() {
                 continue;
             }
-            if self.no_first_word.is_none() {
-                self.no_first_word = Some(word);
+            if part.contains('\'') && !matches!(part, "don't") {
+                pieces.extend(
+                    part.split('\'')
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string),
+                );
+            } else {
+                pieces.push(part.to_string());
             }
-            self.no_last_word = Some(word);
+        }
+        self.segment_words = pieces.clone();
+        let seg_word_start = self.words.len();
+        let cleaned: Vec<String> = pieces
+            .iter()
+            .map(|p| p.trim_matches('-').to_string())
+            .filter(|w| !w.is_empty())
+            .collect();
+        for (i, word) in cleaned.iter().enumerate() {
+            self.segment_next = cleaned.get(i + 1).cloned();
+            self.process_word(word.clone());
+        }
+        self.segment_next = None;
+
+        if !self.pending_ref_slots.is_empty() {
+            let any_neg_word = self.words[seg_word_start..].iter().any(|w| w.negated);
+            let neg = self.pending_ref_neg || any_neg_word;
+            for &slot in &self.pending_ref_slots {
+                self.refs[slot].1 = neg;
+                if neg {
+                    self.suppressed
+                        .push((self.next_index, self.refs[slot].0, false));
+                    self.pending_refs += 1;
+                }
+            }
+            self.pending_ref_slots.clear();
+            self.pending_ref_neg = false;
+        }
+        if self.pending_refs > 0 {
+            let artifact = !self.segment_words.is_empty()
+                && self.segment_words.iter().all(|w| {
+                    ARTIFACT_NOUNS.contains(&w.as_str()) || NEGATION_ARTICLES.contains(&w.as_str())
+                });
+            let n = self.suppressed.len();
+            for k in 0..self.pending_refs {
+                self.suppressed[n - 1 - k].2 = artifact;
+            }
+            self.pending_refs = 0;
+        }
+
+        if ends_sentence {
+            self.end_clause(true);
         }
     }
 
-    fn process_segment(&mut self, seg: &'a str) {
-        let trimmed_end = seg.trim_end_matches(['`', '\'', '"']);
-        // A trailing ':' introduces an object or list ("do not edit: src/config.rs"), so it
-        // does not end the clause.
-        let ends_clause = trimmed_end.ends_with('.');
+    fn remember(&mut self, word: String) {
+        self.last_word = Some(word.clone());
+        self.do_prev3 = self.prev_prev_word.clone();
+        self.prev_prev_word = self.prev_word.take();
+        self.prev_word = Some(word);
+        self.sentence_start = false;
+        self.sentence_words += 1;
+        self.clause_begin = false;
+        self.clause_words += 1;
+    }
 
-        let words: Vec<&'a str> = seg
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '\'')
-            .map(|w| w.trim_matches(|c| c == '-' || c == '\''))
-            .filter(|w| !w.is_empty())
-            .collect();
+    fn process_word(&mut self, word: String) {
+        let w = word.as_str();
+        let prev = self.prev_word.clone();
+        if w == "why" {
+            self.why_seen = true;
+        }
+        let prev = prev.as_deref();
+        let suggestion = prev == Some("why");
 
-        if words.is_empty() {
-            if ends_clause {
-                self.reset_clause();
-            }
+        // Contrast words end a negated phrase inside a clause.
+        if matches!(w, "but" | "however" | "yet") {
+            self.finish_bare_no();
+            self.neg = None;
+            self.pending_gerund = false;
+            self.remember(word);
+            return;
+        }
+        // "and" ends a negated action's object ("do not break tests and fix the bug") but
+        // keeps gerund/bare-"no" prohibitions going only until here.
+        if w == "and" && self.neg == Some(NegKind::BareNo) {
+            self.bare_no_words.push(word.clone());
+            self.remember(word);
+            return;
+        }
+        if w == "and" && self.neg.is_some() {
+            self.finish_bare_no();
+            self.neg = None;
+            self.remember(word);
             return;
         }
 
-        if words.len() == 1 {
-            self.process_single_word(seg, words[0]);
-            self.prev_word = Some(words[0]);
-        } else {
-            self.process_compound_segment(seg, &words);
-            self.prev_word = words.last().copied();
-        }
-
-        if ends_clause {
-            self.reset_clause();
-        }
-    }
-
-    fn process_single_word(&mut self, seg: &str, word: &'a str) {
-        let clause_start = self.at_clause_start;
-        self.at_clause_start = false;
-        // "why not fix ...?" / "why don't you fix ..." are suggestions, not prohibitions.
-        let suggestion = self.prev_word == Some("why");
-
-        if self.pending_gerund_negator {
-            self.pending_gerund_negator = false;
-            if word.ends_with("ing") {
-                self.start_negation(false);
+        if self.pending_gerund {
+            if NEGATION_ARTICLES.contains(&w) || matches!(w, "actually" | "just" | "even") {
+                self.remember(word);
+                return;
+            }
+            self.pending_gerund = false;
+            // "without a file extension" describes a property, not a prohibited output.
+            let property = ARTIFACT_NOUNS.contains(&w)
+                && matches!(
+                    self.segment_next.as_deref(),
+                    Some("extension" | "extensions")
+                );
+            if !property && (is_coding_gerund(w) || ARTIFACT_NOUNS.contains(&w)) {
+                self.start_neg(NegKind::Gerund);
+                self.push_word(&word, true);
+                self.remember(word);
                 return;
             }
         }
 
-        let prohibitive = (NEGATORS.contains(&word) && !suggestion)
-            || (word == "not" && self.prev_word == Some("do"))
-            // A bare "no" prohibits at the start of a clause ("..., no web page") but is a
-            // label or error text elsewhere ("line no 12", "'no such file'").
-            || (word == "no" && clause_start)
-            || (word == "of" && self.prev_word == Some("instead"))
-            || (word == "than" && self.prev_word == Some("rather"));
-        if prohibitive {
-            self.start_negation(word == "no");
+        let imperative = self.imperative_position();
+        let subject_before = prev.is_some_and(|p| {
+            matches!(
+                p,
+                "we" | "i"
+                    | "they"
+                    | "it"
+                    | "you"
+                    | "he"
+                    | "she"
+                    | "this"
+                    | "that"
+                    | "which"
+                    | "also"
+                    | "just"
+                    | "still"
+                    | "currently"
+                    | "simply"
+                    | "only"
+            )
+        }) && self.clause_words > 1
+            && !self.clause_begin;
+        let descriptive_neg = subject_before
+            && prev.is_some_and(|p| {
+                matches!(
+                    p,
+                    "we" | "i" | "they" | "it" | "you" | "he" | "she" | "this" | "that" | "which"
+                )
+            })
+            || (subject_before
+                && prev.is_some_and(|p| {
+                    matches!(
+                        p,
+                        "also" | "just" | "still" | "currently" | "simply" | "only"
+                    )
+                })
+                && self.prev_prev_word.as_deref().is_some_and(|p| {
+                    matches!(
+                        p,
+                        "we" | "i" | "they" | "it" | "you" | "he" | "she" | "this" | "that"
+                    )
+                }));
+        let action_neg = !suggestion
+            && !descriptive_neg
+            && !self.negative_question
+            && !(w == "never" && prev == Some("and") && self.why_seen)
+            && ((matches!(w, "don't" | "dont" | "never") && imperative)
+                || (w == "not"
+                    && prev == Some("do")
+                    && self.do_is_imperative()
+                    && !self.prev_prev_word.as_deref().is_some_and(|p| {
+                        self.clause_words > 2
+                            && matches!(p, "we" | "i" | "they" | "it" | "you" | "he" | "she")
+                    })
+                    && !self.do_subject_descriptive()));
+        let bare_no = w == "no"
+            && (self.sentence_start
+                || self.sentence_words == 0
+                || self.clause_begin
+                || self
+                    .last_word
+                    .as_deref()
+                    .is_some_and(|p| matches!(p, "please" | "with" | "and" | "but"))
+                // "or no ..." only prohibits at the start of a list of prohibitions
+                // ("no html or no css"), not inside a description ("empty or no files").
+                || (self.last_word.as_deref() == Some("or") && self.bare_no_seen));
+        let instead =
+            (w == "of" && prev == Some("instead")) || (w == "than" && prev == Some("rather"));
+
+        if action_neg || bare_no {
+            self.start_neg(if bare_no {
+                NegKind::BareNo
+            } else {
+                NegKind::Action
+            });
+            self.remember(word);
             return;
         }
-        if GERUND_NEGATORS.contains(&word) && !self.negated {
-            self.pending_gerund_negator = true;
-            return;
-        }
-        if self.negated && NEGATION_CANCEL_WORDS.contains(&word) {
-            self.end_negation(false);
-            return;
-        }
-        if CLAUSE_RESET_WORDS.contains(&word) {
-            // "instead of" begins with a reset word; keep prev_word for the pair.
-            self.end_negation(word == "and");
+        if instead || (matches!(w, "without" | "avoid") && self.neg.is_none()) {
+            self.pending_gerund = true;
+            self.remember(word);
             return;
         }
 
-        if self.negated {
-            self.hold_if_bare_no(seg, &[word]);
+        if self.neg == Some(NegKind::Action)
+            && !self.neg_action_seen
+            && NEGATION_CANCEL_WORDS.contains(&w)
+        {
+            self.neg = None;
+            self.remember(word);
             return;
         }
 
-        self.record_token_signals(seg, &[word]);
-        self.restore_and_stash_if_verb();
-    }
-
-    fn process_compound_segment(&mut self, seg: &str, words: &[&'a str]) {
-        self.at_clause_start = false;
-        self.pending_gerund_negator = false;
-        if self.negated {
-            self.hold_if_bare_no(seg, words);
-            return;
-        }
-        self.record_token_signals(seg, words);
-        self.restore_and_stash_if_verb();
-    }
-
-    fn restore_and_stash_if_verb(&mut self) {
-        if self.has_verb && !self.negated {
-            self.has_noun |= self.and_stash_noun;
-            self.has_backticks |= self.and_stash_backticks;
-            self.and_stash_noun = false;
-            self.and_stash_backticks = false;
-        }
-    }
-
-    fn record_token_signals(&mut self, seg: &str, words: &[&str]) {
-        if seg.contains('`') {
-            self.has_backticks = true;
-        }
-        if token_looks_like_code_ref(seg) {
-            self.has_noun = true;
-        }
-        for word in words {
-            if CODE_VERBS.contains(word) {
-                self.has_verb = true;
+        let mut negated = false;
+        self.action_pending = self.neg == Some(NegKind::Action) && !self.neg_action_seen;
+        match self.neg {
+            Some(NegKind::Action) => {
+                negated = true;
+                if !self.neg_action_seen && !NEGATION_FILLERS.contains(&w) {
+                    self.neg_action_seen = true;
+                }
             }
-            if CODE_NOUNS.contains(word) {
-                self.has_noun = true;
+            Some(NegKind::BareNo) => {
+                negated = true;
+                self.bare_no_words.push(word.clone());
+            }
+            Some(NegKind::Gerund) => negated = true,
+            None => {}
+        }
+        // A negated action only governs its verb; nouns after it in the same clause are the
+        // prohibited object and are suppressed too (handled by "negated" above).
+        self.push_word(&word, negated);
+        self.remember(word);
+    }
+
+    fn push_word(&mut self, word: &str, negated: bool) {
+        let idx = self.next_index;
+        self.next_index += 1;
+        if self.awaiting_write_object {
+            if let Some((_, obj)) = self.writes.last_mut() {
+                if obj.is_none() {
+                    *obj = Some(word.to_string());
+                }
+            }
+            if !matches!(word, "a" | "an" | "the" | "me" | "us" | "some") {
+                self.awaiting_write_object = false;
             }
         }
+        if word == "write" && !negated {
+            self.writes.push((idx, None));
+            self.awaiting_write_object = true;
+        }
+        self.word_texts.push(word.to_string());
+        if CODE_VERBS.contains(&word) && !negated {
+            self.verbs.push((idx, self.clause, word == "write"));
+        }
+        let negated_action_verb = self.neg == Some(NegKind::Action)
+            && CODE_VERBS.contains(&word)
+            && self.action_pending
+            && !NEGATION_FILLERS.contains(&word);
+        if CODE_NOUNS.contains(&word) && negated && !negated_action_verb {
+            self.suppressed
+                .push((idx, self.clause, ARTIFACT_NOUNS.contains(&word)));
+        }
+        self.words.push(WordTok {
+            clause: self.clause,
+            negated,
+            is_verb: CODE_VERBS.contains(&word),
+            is_noun: CODE_NOUNS.contains(&word),
+            is_artifact: ARTIFACT_NOUNS.contains(&word),
+        });
+    }
+
+    fn decide(&self) -> bool {
+        // Everyday "unit price"/"unit cost"/"unit of ..." is not a coding noun.
+        let mut noun_ok: Vec<bool> = self.words.iter().map(|w| w.is_noun).collect();
+        for i in 0..self.word_texts.len() {
+            if self.word_texts[i] == "unit"
+                && self.word_texts.get(i + 1).is_some_and(|n| {
+                    matches!(n.as_str(), "price" | "prices" | "cost" | "costs" | "of")
+                })
+            {
+                noun_ok[i] = false;
+            }
+        }
+        // "without a file extension" describes a property: "file" there is not negated.
+        let mut ext_fix: Vec<bool> = vec![false; self.words.len()];
+        for i in 0..self.word_texts.len() {
+            if self.word_texts[i] == "file"
+                && self
+                    .word_texts
+                    .get(i + 1)
+                    .is_some_and(|n| matches!(n.as_str(), "extension" | "extensions"))
+            {
+                ext_fix[i] = true;
+            }
+        }
+        let has_verb = !self.verbs.is_empty() || self.words.iter().any(|w| w.is_verb && !w.negated);
+        if !has_verb {
+            return false;
+        }
+        let unneg_noun = self
+            .words
+            .iter()
+            .zip(&noun_ok)
+            .enumerate()
+            .any(|(i, (w, ok))| *ok && (!w.negated || ext_fix[i]))
+            || self.refs.iter().any(|r| !r.1);
+        if unneg_noun {
+            return !self.verbs.is_empty() || self.words.iter().any(|w| w.is_verb && !w.negated);
+        }
+        if self.suppressed.is_empty() {
+            return false;
+        }
+        // A suppressed noun/path still counts when a coding instruction appears before it
+        // (a trailing constraint: "fix the bug without breaking tests") or in a later clause
+        // ("Don't break existing tests, rewrite it"). "write" is also a prose verb
+        // ("write a summary, no web page"), so an earlier "write" only restores when its
+        // object is a pronoun or a code noun ("write it without modifying config.toml").
+        self.suppressed.iter().any(|&(sidx, sclause, artifact)| {
+            self.verbs.iter().any(|&(vidx, vclause, is_write)| {
+                // A later clause restores a suppressed output artifact ("no web page") only
+                // when it points back at it with a pronoun ("fix it").
+                if artifact
+                    && vidx > sidx
+                    && !self.word_texts[vidx + 1..].iter().any(|w| {
+                        matches!(
+                            w.as_str(),
+                            "it" | "them" | "this" | "that" | "these" | "those"
+                        )
+                    })
+                {
+                    return false;
+                }
+                if vidx > sidx || vclause > sclause {
+                    return true;
+                }
+                if vidx >= sidx {
+                    return false;
+                }
+                // An earlier verb restores a suppressed output artifact only when the
+                // request before it already names code ("update the parser, no web page").
+                if artifact
+                    && !self.words[..sidx.min(self.words.len())]
+                        .iter()
+                        .zip(&noun_ok)
+                        .any(|(w, ok)| *ok && !w.negated && !w.is_artifact)
+                    && !self.refs.iter().any(|r| !r.1)
+                {
+                    return false;
+                }
+                if !is_write {
+                    return true;
+                }
+                self.writes
+                    .iter()
+                    .filter(|(i, _)| *i == vidx)
+                    .any(|(_, obj)| {
+                        obj.as_deref().is_some_and(|o| {
+                            matches!(
+                                o,
+                                "it" | "them"
+                                    | "this"
+                                    | "that"
+                                    | "these"
+                                    | "those"
+                                    | "me"
+                                    | "us"
+                                    | "something"
+                            ) || CODE_NOUNS.contains(&o)
+                        })
+                    })
+            })
+        })
     }
 }
 
 /// Heuristic classifier for whether a prompt asks to change code.
 ///
 /// Requires both an imperative code verb and a code noun (or file/code reference), and rejects
-/// question-only forms such as `"what is ..."`, `"explain ..."`, or `"why does ..."`.
+/// question-only forms such as "what is ...", "explain ...", or "why does ...". Prohibitive
+/// negations ("do not create a web page", "don't build an app", "no web page") suppress the
+/// coding action and artifact they govern, so chat requests stay in chat (#92).
 pub fn looks_like_coding(content: &str) -> bool {
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -713,36 +1232,52 @@ pub fn looks_like_coding(content: &str) -> bool {
     {
         return false;
     }
+    let normalized = lower.replace('\u{2019}', "'");
+    let mut scan = Scan::new();
+    {
+        let mut it = normalized.split_whitespace();
+        let first = it
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'');
+        let second = it.next().unwrap_or("");
+        scan.negative_question = normalized.trim_end().ends_with('?')
+            && matches!(first, "don't" | "dont")
+            && matches!(second, "we" | "you" | "i" | "they");
+    }
 
-    let normalized = if lower.contains('’') {
-        Cow::Owned(lower.replace('’', "'"))
-    } else {
-        Cow::Borrowed(lower.as_str())
-    };
-
-    let mut state = CodingScanState::default();
     for line in normalized.lines() {
-        state.reset_clause();
+        scan.end_clause(true);
         for raw in line.split_whitespace() {
+            let unquoted = raw.trim_start_matches(['"', '\'', '(', '[', '`']);
+            if unquoted.starts_with("http://") || unquoted.starts_with("https://") {
+                scan.process_raw(raw);
+                if raw.chars().last().is_some_and(is_clause_punct) {
+                    scan.end_clause(false);
+                }
+                continue;
+            }
             let mut start = 0;
+            let mut in_backtick = false;
             for (idx, ch) in raw.char_indices() {
-                if is_clause_punct(ch) {
+                if ch == '`' {
+                    in_backtick = !in_backtick;
+                }
+                if is_clause_punct(ch) && !in_backtick {
                     if idx > start {
-                        state.process_segment(&raw[start..idx]);
+                        scan.process_raw(&raw[start..idx]);
                     }
-                    state.reset_clause();
+                    scan.end_clause(false);
                     start = idx + ch.len_utf8();
                 }
             }
             if start < raw.len() {
-                state.process_segment(&raw[start..]);
+                scan.process_raw(&raw[start..]);
             }
         }
     }
-    // Close the final clause so a trailing bare-"no" constraint phrase is resolved.
-    state.reset_clause();
-
-    state.has_verb && (state.has_noun || state.has_backticks)
+    scan.end_clause(true);
+    scan.decide()
 }
 
 /// Model vendor / training family used to enforce cross-family review independence.
@@ -2746,6 +3281,370 @@ models:
         assert!(looks_like_coding("Can you fix the bug in parser.rs?"));
         assert!(looks_like_coding(
             "Please implement a function that parses JSON"
+        ));
+    }
+
+    #[test]
+    fn looks_like_coding_bosun_review_regressions_stay_coding() {
+        // 1. Possessive code nouns (straight and curly apostrophes).
+        assert!(looks_like_coding(
+            "Fix the parser's handling of empty input"
+        ));
+        assert!(looks_like_coding("Refactor the function's return value"));
+        assert!(looks_like_coding("Change the file's permissions"));
+        assert!(looks_like_coding(
+            "Fix the parser’s handling of empty input"
+        ));
+
+        // 2. Backtick spans without an alphanumeric word, and untagged fenced blocks.
+        assert!(looks_like_coding("Fix `==` precedence"));
+        assert!(looks_like_coding("Replace `!=` with `==`"));
+        assert!(looks_like_coding("Fix `()` handling"));
+        assert!(looks_like_coding("Fix this:\n```\nreturn a + b;\n```"));
+
+        // 3. Bracketed filenames.
+        assert!(looks_like_coding("Fix [id].tsx"));
+        assert!(looks_like_coding("Update (main).rs"));
+
+        // 4. Descriptive negations and constraints keep the only code noun or path.
+        assert!(looks_like_coding(
+            "No output is returned from src/db.rs. Please fix it."
+        ));
+        assert!(looks_like_coding("no tests exist for parser.rs, add some"));
+        assert!(looks_like_coding("no tests exist for parser.rs; add some"));
+        assert!(looks_like_coding("no tests exist for parser.rs. add some"));
+        assert!(looks_like_coding(
+            "No tests exist for the parser. Write them."
+        ));
+        assert!(looks_like_coding(
+            "no error handling in parser.rs, add some"
+        ));
+        assert!(looks_like_coding("Don't break existing tests, fix it"));
+        assert!(looks_like_coding("Don't change the API, implement caching"));
+        assert!(looks_like_coding("Don't change the API but refactor it"));
+        assert!(looks_like_coding("Fix why it never saves to config.toml"));
+        assert!(looks_like_coding("Fix why we don't validate json"));
+        assert!(looks_like_coding(
+            "I don't think parser.rs handles this, fix it"
+        ));
+        assert!(looks_like_coding("don't be afraid to refactor parser.rs"));
+        assert!(looks_like_coding(
+            "Update it to return 404 instead of 500 in api.rs"
+        ));
+        assert!(looks_like_coding(
+            "Refactor it to use iterators rather than loops in src/lib.rs"
+        ));
+        assert!(looks_like_coding("instead of parser.rs fix lexer.rs"));
+        assert!(looks_like_coding("rather than parser.rs fix lexer.rs"));
+        assert!(looks_like_coding(
+            "Update the README, no code changes please"
+        ));
+
+        // 5. "without"/"avoid" followed by non-action "-ing" words.
+        assert!(looks_like_coding(
+            "Update it to work without string allocations in parser.rs"
+        ));
+        assert!(looks_like_coding(
+            "Refactor to avoid routing issues in app.rs"
+        ));
+        assert!(looks_like_coding("Fix it to avoid crashing on empty json"));
+        assert!(looks_like_coding("Refactor to avoid blocking in server.rs"));
+
+        // 6. "unit testing".
+        assert!(looks_like_coding("add unit testing"));
+        assert!(looks_like_coding("implement unit testing"));
+    }
+
+    #[test]
+    fn looks_like_coding_issue_92_false_positives_stay_chat() {
+        // Chat-only prompts (issue #92 and review corpora) that main routes to coding but
+        // must stay out of the coding workflow.
+        for prompt in [
+            "plain text in chat only; do not create a web page, just list unit price",
+            "plain text in chat only; do not create a web page; list each item's unit price",
+            "don't build a website, just summarize this receipt",
+            "don’t build an app or write code",
+            "write a plain text summary, no html file",
+            "write a short note in chat, no web page",
+            "do not create a web page or write code",
+            "do not create a web page or build an app",
+            "write a summary, no html or css",
+            "write a summary instead of creating a script",
+            "never write code for this receipt",
+            "write a short summary in chat, do not edit `config.toml`",
+            "write a summary, do not edit crates/planloopd/src/config.rs",
+            "update the unit cost breakdown",
+            "update the unit price to $5",
+            "add the unit price for each item",
+            "change the unit of measurement",
+            "split the bill by unit price",
+            "Please do not create any files, just tell me the unit price of each item",
+            "Write a plain-text summary of the receipt. Do not build a web page.",
+            "Do not modify anything. Just list unit prices.",
+            "Give me the totals in chat; don't write a script or create a page",
+            "do not create or modify any files",
+            "do not create a web page and do not write code",
+            "write a summary, no code",
+            "write a plain text summary, no web page needed",
+            "write a summary, no script necessary",
+            "write a summary, do not edit: src/config.rs",
+            "write a summary, do not create: a web page",
+            "write a plain text summary rather than creating a web page",
+            "dont create a web page, just list unit price",
+            "write a summary, do not create a web page please or a script",
+            "write a summary and do not create a nicely formatted interactive standalone web page",
+            "list each item with its unit price and do not create a web page",
+            "don't build an app or write code, just summarize these items",
+            "write a plain text breakdown and update the unit price of the guacamole",
+            "do not create a web page",
+            "don't build an app",
+            "never write code",
+            "do not create any new standalone web page files, list unit price",
+            "write a summary and do not create a web page",
+            "do not create a webpage. list unit prices",
+            "Don't write code and update the unit price",
+            "Do not create an html file and write a plain text summary",
+            "Write a summary. Do not create an html file and do not write code.",
+            "Write a summary; do not create an html file and keep it short",
+            "Write a summary, no html and css",
+            "Write a summary; do not create a web page (html or css)",
+            "Write a plain text summary but no html file",
+            "Write a summary, please no html file",
+            "Write a summary without html",
+            "Do not change the API",
+            "Split the bill by unit price",
+            "Format the receipt as text with unit prices",
+            "Just list the items in chat, don't create a file",
+            "Reply in plain text only, do not build a webpage",
+            "Give me a plain text list; don't generate html",
+            "Do not fix parser.rs",
+            "Don't fix the bug",
+            "Never fix generated files",
+            "Do not add tests",
+            "Don't update the lock file",
+            "Please do not modify config.yaml",
+            "Do not delete the migration",
+            "Don't rename the function",
+            "plain text in chat only; do not create a web page; add the unit price for each item",
+            "Update the unit price to $5 in plain text, do not create a web page",
+            "Add the tip to the bill, no html file",
+            "Update the budget breakdown without writing code",
+            "Fix the typo in this paragraph; do not create any files",
+            "write a summary and don't create a web page",
+            "list each item with its unit price and don't create a web page",
+            "do not create a web page and don't write code",
+            "plain text in chat only please don't create a web page",
+            "please also don't create a web page",
+            "write a summary, but do not create a web page",
+            "write a summary, but don't create a web page",
+            "write a plain text summary, no code needed",
+            "write a summary, no code necessary",
+            "write a summary, no code required",
+            "write a summary, no web page and no script",
+            "write a summary with no code",
+            "write a summary rather than an html file",
+            "write a summary without code",
+            "write a summary, avoid html",
+            "write a summary instead of making a web page",
+            "write a summary without rendering html",
+            "write a summary instead of actually creating a web page",
+            "write a summary; do not create a web page that might fail to render html",
+            "write a summary; do not build a site even if you think it needs html",
+            "write a summary; do not create e.g. a web page",
+            "write a summary, do not output `a, b`",
+            "Do not build a web page. Write a plain-text summary of the receipt.",
+            "No web page please. Write a summary in chat.",
+            "Do not create a web page; write a plain text summary",
+            "Do not create a web page, just write plain text",
+            "Do not create a web page and write a summary",
+            "No html or css, just write a short note in chat",
+            "Instead of creating a script, write a plain text summary",
+            "plain text in chat only; do not create a web page; add the total for each item",
+            "plain text in chat only; do not create a web page; add up the prices",
+            "do not create a web page, just split the bill",
+            "split the bill in plain text, do not create a web page",
+            "format this receipt in plain text, no web page",
+            "clean up this text, no web page",
+            "update my grocery list in plain text, no web page",
+            "write a summary, no web page and no styling",
+            "write a summary, no web page and no charts",
+            "write a summary, no html file and no fuss",
+            "do not create a web page with no prices",
+            "don't write code with no explanation",
+            "write a summary instead of building a web page",
+            "write a summary without building an html page",
+            "write a plain text note rather than building a web page",
+            "write a summary; avoid building a web page",
+            "write a summary without `code`",
+            "write a summary rather than `page.html`",
+            "write a summary without html/css",
+            "write a summary instead of an `html` file",
+            "write a summary of (https://example.com/items?redirect=/prices)",
+            "write a summary, do not use `a,b`",
+            "write a summary, do not output `hello!`",
+            "write a summary, do not write `a, b`",
+            "write a summary, do not include `foo;bar`",
+            "plain text in chat only please do not create a web page",
+            "just summarize this receipt please do not build a web page",
+            "write a summary in chat please do not create an html file",
+            "plain text only just do not create a web page",
+        ] {
+            assert!(!looks_like_coding(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn looks_like_coding_gemini_review_regressions_stay_coding() {
+        for prompt in [
+            "Avoid modifying auth.rs and fix the login bug",
+            "Avoid changing the API and refactor the parser",
+            "Without changing the API and fix the bug",
+            "No file is generated and we need to fix it",
+            "No page is cached and we need to fix it",
+            "Check for empty or no files and parse them",
+            "No code runs when I build the project",
+            "No file is found when we parse the input",
+            "No script works to validate the config",
+            "No page loads when we run the test",
+            "No html renders when we test it",
+            "We also don't support yaml",
+            "We just don't parse json yet",
+            "We also never validate json",
+            "They just don't handle errors in parser.rs",
+            "We also do not support yaml",
+            "We just do not parse json yet",
+            "We also do not handle errors in parser.rs",
+            "Don't we need to fix parser.rs?",
+            "Don't you need to fix parser.rs?",
+            "Don't break existing tests, fix the unit price calculation",
+            "Refactor unit price rounding without changing the API",
+            "Update the unit cost formula without modifying config.toml",
+            "Don't modify src/pricing.rs, update unit prices elsewhere",
+            "Don't show the list in parser.rs, remove it",
+            "Don't list files in `src/`, delete them",
+            "Don't explain it in code comments, just fix it",
+            "From this list, fix it without changing the API",
+            "Show a progress bar and update it without modifying config.toml",
+            "Give me a fix without changing the API",
+            "Write it without modifying config.toml",
+            "Write it without changing the API",
+            "Write it without removing tests",
+            "Write it without editing src/lib.rs",
+            "Write it instead of patching parser.rs",
+            "Write it without using `unsafe`",
+            "Write it without using regex",
+            "Write it without returning null in parser.rs",
+            "Write a README, no file changes needed",
+            "Write a changelog, no script changes",
+            "Write something that runs with no config file",
+            "Write a check for empty or no files",
+            "Write a check, no file is created",
+            "Write a repro for why it hangs and never parses json",
+        ] {
+            assert!(looks_like_coding(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn looks_like_coding_review_followup_edge_cases() {
+        // Everyday "unit price" combined with repair verbs and negated artifacts stays chat.
+        assert!(!looks_like_coding(
+            "plain text in chat only; do not create a web page; add the unit price for each item"
+        ));
+        assert!(!looks_like_coding(
+            "Update the unit price to $5 in plain text, do not create a web page"
+        ));
+        assert!(!looks_like_coding(
+            "Don't write code and update the unit price"
+        ));
+
+        // Mid-clause "don't"/"never" after "and"/"but"/"please".
+        assert!(!looks_like_coding(
+            "write a summary and don't create a web page"
+        ));
+        assert!(!looks_like_coding(
+            "list each item with its unit price and don't create a web page"
+        ));
+        assert!(!looks_like_coding(
+            "do not create a web page and don't write code"
+        ));
+        assert!(!looks_like_coding(
+            "plain text in chat only please don't create a web page"
+        ));
+        assert!(!looks_like_coding(
+            "write a summary, but don't create a web page"
+        ));
+        assert!(!looks_like_coding(
+            "write a summary, no web page and no script"
+        ));
+        assert!(!looks_like_coding("write a summary with no code"));
+        assert!(!looks_like_coding(
+            "write a summary rather than an html file"
+        ));
+        assert!(!looks_like_coding("write a summary without code"));
+        assert!(!looks_like_coding(
+            "write a summary instead of making a web page"
+        ));
+
+        // URLs with query strings are not code references (as on main).
+        assert!(!looks_like_coding(
+            "write a summary of https://example.com/items?redirect=/prices"
+        ));
+
+        // Coding verbs outside the repair set keep nouns from a negated clause.
+        assert!(looks_like_coding("Don't break existing tests, rewrite it"));
+        assert!(looks_like_coding(
+            "Don't change the API, optimize the internals"
+        ));
+        assert!(looks_like_coding(
+            "Don't delete parser.rs, rename it instead"
+        ));
+        assert!(looks_like_coding("Don't remove the endpoint, disable it"));
+        assert!(looks_like_coding(
+            "Don't modify config.toml, migrate the rest"
+        ));
+        assert!(looks_like_coding("Don't break the build, bump the version"));
+        assert!(looks_like_coding("Rewrite it without changing the API"));
+        assert!(looks_like_coding("Optimize it without changing the API"));
+        assert!(looks_like_coding(
+            "Clean it up without modifying config.toml"
+        ));
+        assert!(looks_like_coding(
+            "Rename it instead of deleting src/foo.rs"
+        ));
+        assert!(looks_like_coding("Edit it without removing the tests"));
+        assert!(looks_like_coding(
+            "Replace it instead of patching parser.rs"
+        ));
+        assert!(looks_like_coding("No code exists yet, write it"));
+        assert!(looks_like_coding(
+            "No file is generated at src/out.rs, rewrite the exporter"
+        ));
+        assert!(looks_like_coding("No script runs on startup, enable it"));
+        assert!(looks_like_coding(
+            "No page renders on `/login`, handle this"
+        ));
+        assert!(looks_like_coding("Edit the README, no file changes needed"));
+
+        // "-ing" nouns after avoid/without are not action gerunds.
+        assert!(looks_like_coding(
+            "Change it to avoid handling errors in parser.rs"
+        ));
+        assert!(looks_like_coding("Optimize it to avoid parsing json twice"));
+        assert!(looks_like_coding(
+            "Rewrite it to avoid testing flakiness in src/lib.rs"
+        ));
+        assert!(looks_like_coding(
+            "Rewrite to avoid formatting diffs in src/lib.rs"
+        ));
+
+        // Descriptive mid-sentence "do not" and sentence ends before closing brackets.
+        assert!(looks_like_coding("We also do not support yaml, enable it"));
+        assert!(looks_like_coding(
+            "We just do not parse json yet, rewrite it"
+        ));
+        assert!(looks_like_coding(
+            "Don't break existing tests (see docs.) Fix parser.rs"
         ));
     }
 
