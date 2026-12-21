@@ -108,7 +108,7 @@ pub(crate) struct ToolLoopResult {
 /// The plan file as one plain-loop run knows it. The model is sent the plan once at the start
 /// of the run and again, as a new message, only when the file changed on disk since; the system
 /// prompt and earlier messages never change, so a server's prompt cache stays valid.
-struct PlanView {
+pub struct PlanView {
     rel: String,
     /// The run's own step: `plan.update` writes its checklist under it.
     step: String,
@@ -116,6 +116,17 @@ struct PlanView {
     shown: Option<String>,
     /// Step ids this run's `plan.update` wrote; the next call replaces them.
     items: Vec<String>,
+}
+
+impl PlanView {
+    pub fn new(rel: impl Into<String>, step: impl Into<String>) -> Self {
+        Self {
+            rel: rel.into(),
+            step: step.into(),
+            shown: None,
+            items: Vec::new(),
+        }
+    }
 }
 
 /// The plan as a message: at the start of a run, or after it changed on disk.
@@ -300,6 +311,7 @@ pub(crate) struct CallNotes {
 
 pub struct Engine {
     pub paths: Paths,
+    pub(crate) home: Option<std::path::PathBuf>,
     pub(crate) devices: Arc<crate::devices::Devices>,
     pub(crate) profile_updates: Mutex<()>,
     pub(crate) index: Mutex<Index>,
@@ -321,6 +333,7 @@ pub struct Engine {
     /// ends, and they would be reported as expired. The newest few hundred are kept.
     answered_approvals: Mutex<std::collections::VecDeque<(String, &'static str)>>,
     exeat_lock: tokio::sync::Mutex<()>,
+    host_agy_lock: tokio::sync::Mutex<()>,
     host_agy_cache: tokio::sync::Mutex<crate::agy::HostAgyCache>,
     /// Held while a conversation's name or the list's order is read and written back.
     lists: Mutex<()>,
@@ -494,6 +507,14 @@ fn subscription_models_for(sa: &exeat::SubscriptionAgentInfo) -> Vec<Subscriptio
 impl Engine {
     /// Prepare the root, recover interrupted runs, and bring the index up to date.
     pub fn open(paths: Paths) -> Result<Arc<Self>, String> {
+        Self::open_with_home(paths, None)
+    }
+
+    /// Like [`Engine::open`], also recording the user's `HOME` directory when known.
+    pub fn open_with_home(
+        paths: Paths,
+        home: Option<std::path::PathBuf>,
+    ) -> Result<Arc<Self>, String> {
         for d in [
             paths.home.clone(),
             paths.plans(),
@@ -532,6 +553,7 @@ impl Engine {
             schedule,
             zones: Mutex::new(HashMap::new()),
             paths,
+            home,
             index: Mutex::new(index),
             bus,
             runs: Mutex::new(HashMap::new()),
@@ -543,6 +565,7 @@ impl Engine {
             ended_approvals: Mutex::new(std::collections::VecDeque::new()),
             answered_approvals: Mutex::new(std::collections::VecDeque::new()),
             exeat_lock: tokio::sync::Mutex::new(()),
+            host_agy_lock: tokio::sync::Mutex::new(()),
             host_agy_cache: tokio::sync::Mutex::new(crate::agy::HostAgyCache::default()),
             lists: Mutex::new(()),
             titling: Mutex::new(HashSet::new()),
@@ -3375,17 +3398,12 @@ impl Engine {
         // config.yaml was valid a moment ago (post_message loaded it); a failure here only
         // means no tools for this run.
         let cfg = self.load_config().ok();
-        let is_subscription_agent = chain[0].subscription_agent.is_some();
-        let mut toolbox = if is_subscription_agent {
-            Toolbox::empty()
-        } else {
-            match &cfg {
-                Some(c) => tokio::select! {
-                    tb = Toolbox::open(c) => tb,
-                    _ = cancel.cancelled() => Toolbox::empty(),
-                },
-                None => Toolbox::empty(),
-            }
+        let mut toolbox = match &cfg {
+            Some(c) => tokio::select! {
+                tb = Toolbox::open(c) => tb,
+                _ = cancel.cancelled() => Toolbox::empty(),
+            },
+            None => Toolbox::empty(),
         };
         // Reminders and scheduled tasks: before the run's tool sets narrow what it gets.
         if let Some(c) = &cfg {
@@ -3437,7 +3455,8 @@ impl Engine {
                 // subscription_schedule_caps): ask needs the person's approval, and an
                 // unreadable config.yaml fails closed.
                 let schedule_caps = subscription_schedule_caps(cfg.as_ref());
-                let outcome = self
+                let plan_view = Some(PlanView::new(&plan_rel, &step));
+                match self
                     .run_subscription_agent_turn(
                         &conv,
                         &run,
@@ -3446,12 +3465,29 @@ impl Engine {
                         chain[0].subscription_model.as_deref(),
                         &history,
                         cfg.as_ref(),
+                        &mut toolbox,
+                        plan_view,
                         schedule_caps,
                         SubscriptionAgentMode::Default,
                         &cancel,
                     )
-                    .await;
-                (outcome, Totals::default(), Vec::new(), HashSet::new(), None)
+                    .await
+                {
+                    Ok((reply, used_alias, tool_calls)) => {
+                        let totals = Totals {
+                            tool_calls,
+                            ..Default::default()
+                        };
+                        (
+                            Ok((reply, used_alias)),
+                            totals,
+                            Vec::new(),
+                            HashSet::new(),
+                            None,
+                        )
+                    }
+                    Err(e) => (Err(e), Totals::default(), Vec::new(), HashSet::new(), None),
+                }
             } else {
                 // The enforced plan loop runs only when config turns it on (tools.plan_steps,
                 // default off) and there are tools to step through. Otherwise plain tool loop.
@@ -4802,7 +4838,7 @@ impl Engine {
     ) -> (String, bool, String) {
         let mut last_tc = tc.to_string();
         let (mut text, mut ok) = self
-            .exec_tool(conv, run, tc, call, toolbox, cfg, plan, cancel)
+            .exec_tool(conv, run, tc, call, toolbox, cfg, Some(plan), cancel)
             .await;
         // plan.update fails only on its own input or the plan file: asking again cannot help.
         let retryable = toolbox.resolve(&call.name).is_some_and(|t| {
@@ -4840,7 +4876,7 @@ impl Engine {
             }
             let retry_tc = new_id("tc_");
             (text, ok) = self
-                .exec_tool(conv, run, &retry_tc, call, toolbox, cfg, plan, cancel)
+                .exec_tool(conv, run, &retry_tc, call, toolbox, cfg, Some(plan), cancel)
                 .await;
             last_tc = retry_tc;
         }
@@ -4860,6 +4896,32 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Execute one MCP-bridged tool call through `Engine::exec_tool`, applying policy,
+    /// approvals, secret redaction, trace events, and product-voice error wording.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn exec_bridged_tool(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        call: &model::ToolCall,
+        toolbox: &mut Toolbox,
+        cfg: Option<&config::Config>,
+        plan: Option<&mut PlanView>,
+        cancel: &CancellationToken,
+    ) -> (String, bool) {
+        if cancel.is_cancelled() {
+            return ("Error: cancelled".to_string(), false);
+        }
+        let (mut text, ok) = self
+            .exec_tool(conv, run, tc, call, toolbox, cfg, plan, cancel)
+            .await;
+        if !ok {
+            text = self.voice_of(run).words(&text);
+        }
+        (text, ok)
+    }
+
     /// Run one tool call end to end: trace `tool.call`, apply the approval policy, call the
     /// tool, trace `tool.result` (and memory events). Returns the text the model sees.
     #[allow(clippy::too_many_arguments)]
@@ -4871,7 +4933,7 @@ impl Engine {
         call: &model::ToolCall,
         toolbox: &mut Toolbox,
         cfg: Option<&config::Config>,
-        plan: &mut PlanView,
+        plan: Option<&mut PlanView>,
         cancel: &CancellationToken,
     ) -> (String, bool) {
         let t0 = Instant::now();
@@ -4983,6 +5045,11 @@ impl Engine {
             return (model_text, ok);
         }
         if tool == PLAN_UPDATE {
+            let Some(plan) = plan else {
+                let msg = "Error: plan.update is not available in this mode.".to_string();
+                finish(false, &msg, json!({}));
+                return (msg, false);
+            };
             // Checked against the arguments as sent, not the redacted copy in the trace.
             let raw = parsed.as_ref().cloned().unwrap_or(Value::Null);
             let (ok, text) = self.plan_update(conv, run, &raw, plan);
@@ -5530,7 +5597,7 @@ impl Engine {
     /// tool/approval events verbatim.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_subscription_agent_turn(
-        &self,
+        self: &Arc<Self>,
         conv: &str,
         run: &str,
         agent: &str,
@@ -5538,33 +5605,12 @@ impl Engine {
         model: Option<&str>,
         history: &[Value],
         cfg: Option<&config::Config>,
+        toolbox: &mut Toolbox,
+        plan_view: Option<PlanView>,
         schedule_caps: crate::schedule::SubscriptionScheduleCaps,
         mode: SubscriptionAgentMode,
         cancel: &CancellationToken,
-    ) -> Result<(String, String), ModelError> {
-        let agent_name = agent_display_name(agent);
-        let project = cfg
-            .and_then(|c| c.exeat.project_folder())
-            .unwrap_or_else(|| self.paths.conv_dir(conv).display().to_string());
-        let tz_name = self.time_zone_for(conv);
-        let tz = crate::schedule::zone(&tz_name).unwrap_or_else(jiff::tz::TimeZone::system);
-        let now = jiff::Zoned::now().with_time_zone(tz);
-        let active_items = if schedule_caps.list.offered() || schedule_caps.cancel.offered() {
-            self.schedule.list(None, false)
-        } else {
-            Vec::new()
-        };
-        let preamble =
-            crate::schedule::subscription_preamble(&tz_name, &now, &active_items, schedule_caps);
-        let prompt = Self::format_subscription_prompt_with_context(
-            history,
-            Some(&preamble),
-            crate::tools::MAX_TASK_BYTES,
-        );
-        if prompt.trim().is_empty() {
-            return Err(ModelError::Stream("empty prompt".into()));
-        }
-
+    ) -> Result<(String, String, u64), ModelError> {
         // For Antigravity (agy), prefer exeat when exeat reports agy available & signed in,
         // and fall back to the unmodified host `agy -p` CLI otherwise (never proxying OAuth).
         let client_opt = exeat::Client::from_env();
@@ -5583,10 +5629,10 @@ impl Engine {
                         run,
                         alias,
                         model,
-                        &project,
-                        &prompt,
                         history,
                         cfg,
+                        toolbox,
+                        plan_view,
                         schedule_caps,
                         mode,
                         cancel,
@@ -5600,6 +5646,46 @@ impl Engine {
                 "no HOME and no EXEAT_SOCKET; cannot reach exeat".into(),
             ));
         };
+
+        let agent_name = agent_display_name(agent);
+        let project = cfg
+            .and_then(|c| c.exeat.project_folder())
+            .unwrap_or_else(|| self.paths.conv_dir(conv).display().to_string());
+        let tz_name = self.time_zone_for(conv);
+        let tz = crate::schedule::zone(&tz_name).unwrap_or_else(jiff::tz::TimeZone::system);
+        let now = jiff::Zoned::now().with_time_zone(tz);
+
+        let can_mcp_bridge = !toolbox.is_empty()
+            && crate::mcp_bridge::CliMcpConfig::is_supported(agent)
+            && client.supports_mcp_bridge().await;
+        if can_mcp_bridge {
+            toolbox.remove_tool(EXEAT_RUN);
+        }
+        let use_mcp_bridge = can_mcp_bridge && !toolbox.is_empty();
+
+        let preamble = if use_mcp_bridge {
+            crate::schedule::subscription_mcp_preamble(
+                &tz_name,
+                &now,
+                &toolbox.tool_names(),
+                &toolbox.instructions,
+            )
+        } else {
+            let active_items = if schedule_caps.list.offered() || schedule_caps.cancel.offered() {
+                self.schedule.list(None, false)
+            } else {
+                Vec::new()
+            };
+            crate::schedule::subscription_preamble(&tz_name, &now, &active_items, schedule_caps)
+        };
+        let prompt = Self::format_subscription_prompt_with_context(
+            history,
+            Some(&preamble),
+            crate::tools::MAX_TASK_BYTES,
+        );
+        if prompt.trim().is_empty() {
+            return Err(ModelError::Stream("empty prompt".into()));
+        }
 
         // One exeat run at a time per planloopd keeps approval attribution safe.
         let _one_at_a_time = tokio::select! {
@@ -5618,260 +5704,126 @@ impl Engine {
             None
         };
 
-        // Subscribe to exeat's event stream BEFORE starting the run so no approval or output
-        // event is missed, and abort immediately if cancelled while connecting.
-        let mut events = tokio::select! {
-            res = client.events() => res.map_err(|e| ModelError::Connect(redact_secrets(&e)))?,
-            _ = cancel.cancelled() => return Err(ModelError::Cancelled),
-        };
-        if cancel.is_cancelled() {
-            return Err(ModelError::Cancelled);
-        }
-
-        let mut body = json!({
-            "project": project,
-            "agent": agent,
-            "prompt": prompt,
-        });
-        let extra_args = subscription_agent_command_args(agent, mode);
-        if !extra_args.is_empty() {
-            body["command"] = json!(extra_args);
-        }
-        // `agent/<cli>/<model_id>`: ask exeat to run the CLI with `--model <model_id>`.
-        // A bare `agent/<cli>` sends no model, so the CLI runs its own default.
-        if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
-            body["model"] = json!(m);
-        }
-        let started = match client.request("POST", "/v1/sessions", Some(&body)).await {
-            Ok(r) if r.ok() => r.json(),
-            Ok(r) => {
-                return Err(ModelError::Status(
-                    r.status,
-                    format!("exeat refused the run: {}", redact_secrets(&r.error())),
-                ));
+        let mut extra_args = subscription_agent_command_args(agent, mode);
+        let mut bridge: Option<crate::mcp_bridge::McpBridgeServer> = None;
+        let mut cli_mcp_cfg: Option<crate::mcp_bridge::CliMcpConfig> = None;
+        if use_mcp_bridge {
+            let bridge_bin =
+                crate::mcp_bridge::resolve_bridge_binary().map_err(ModelError::Connect)?;
+            let server = crate::mcp_bridge::McpBridgeServer::start(
+                Arc::clone(self),
+                conv.to_string(),
+                run.to_string(),
+                toolbox,
+                plan_view,
+                cfg.cloned(),
+                cancel.clone(),
+            )
+            .map_err(ModelError::Connect)?;
+            match crate::mcp_bridge::CliMcpConfig::build(
+                agent,
+                &bridge_bin,
+                server.socket_path(),
+                mode,
+            ) {
+                Ok(Some(c)) => {
+                    extra_args.extend(c.args());
+                    cli_mcp_cfg = Some(c);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let (tb, _) = server.stop().await;
+                    *toolbox = tb;
+                    return Err(ModelError::Connect(e));
+                }
             }
-            Err(e) => return Err(ModelError::Connect(redact_secrets(&e))),
-        };
-        let Some(sbx) = started["id"]
-            .as_str()
-            .filter(|s| s.starts_with("sbx_"))
-            .map(str::to_string)
-        else {
-            return Err(ModelError::Stream("exeat's answer had no sbx_ id".into()));
+            bridge = Some(server);
+        }
+
+        let effective_caps = if use_mcp_bridge {
+            crate::schedule::SubscriptionScheduleCaps::default()
+        } else {
+            schedule_caps
         };
 
-        let tc = new_id("tc_");
-        let tool_label = format!("agent.{agent}");
-        let max = std::time::Duration::from_secs(
-            60 * cfg
-                .and_then(|c| c.exeat.max_minutes)
-                .unwrap_or(60)
-                .clamp(1, 1440),
-        );
-        let deadline = tokio::time::Instant::now() + max;
-        let mut open: Vec<String> = Vec::new();
-        let mut cancelled_by_user = false;
-        let mut timed_out: Option<String> = None;
-        let mut stop_sent: Option<std::time::Instant> = None;
-        let mut events_open = true;
-        let mut poll = tokio::time::interval(EXEAT_POLL);
-        let mut missing = 0u32;
-        let mut sanitizer = StreamSanitizer::default();
-        let mut recon = RawStreamReconciler::default();
-        let mut directive_filter = schedule_caps
-            .any()
-            .then(crate::schedule::SubscriptionDirectiveStreamFilter::default);
-
-        let mut emit_delta = |delta: &str| {
-            if delta.is_empty() {
-                return;
-            }
-            let filtered;
-            let to_send = if let Some(f) = directive_filter.as_mut() {
-                filtered = f.push(delta);
-                filtered.as_str()
-            } else {
-                delta
+        let session_res: Result<String, ModelError> = async {
+            // Subscribe to exeat's event stream BEFORE starting the run so no approval or output
+            // event is missed, and abort immediately if cancelled while connecting.
+            let mut events = tokio::select! {
+                res = client.events() => res.map_err(|e| ModelError::Connect(redact_secrets(&e)))?,
+                _ = cancel.cancelled() => return Err(ModelError::Cancelled),
             };
-            if to_send.is_empty() {
-                return;
+            if cancel.is_cancelled() {
+                return Err(ModelError::Cancelled);
             }
-            self.emit(
-                conv,
-                run,
-                json!({
-                    "type": "message",
-                    "conv": conv,
-                    "run": run,
-                    "role": "assistant",
-                    "delta": to_send,
-                }),
-            );
-        };
 
-        fn extract_output_chunk<'a>(ev: &'a Value, sbx: &str) -> Option<&'a str> {
-            let kind = ev["type"].as_str().unwrap_or("");
-            // Strict exact sandbox match: ignore foreign or unscoped events on shared /v1/events.
-            if ev["sandbox"].as_str() != Some(sbx) {
-                return None;
+            let mut body = json!({
+                "project": project,
+                "agent": agent,
+                "prompt": prompt,
+            });
+            if !extra_args.is_empty() {
+                body["command"] = json!(extra_args);
             }
-            if !matches!(kind, "output" | "log" | "delta") {
-                return None;
+            // `agent/<cli>/<model_id>`: ask exeat to run the CLI with `--model <model_id>`.
+            // A bare `agent/<cli>` sends no model, so the CLI runs its own default.
+            if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+                body["model"] = json!(m);
             }
-            ev["delta"]
-                .as_str()
-                .or_else(|| ev["text"].as_str())
-                .or_else(|| ev["chunk"].as_str())
-        }
-
-        let session = loop {
-            let stopping = cancelled_by_user || timed_out.is_some();
-            tokio::select! {
-                _ = cancel.cancelled(), if !stopping => {
-                    cancelled_by_user = true;
-                    // Revoke any pending approvals IMMEDIATELY — do not wait for exeat /stop.
-                    self.end_open_approvals(
-                        conv,
-                        run,
-                        std::mem::take(&mut open),
-                        "planloopd: the run was cancelled before this was answered",
-                    );
-                    let _ = client.stop(&sbx).await;
-                    stop_sent = Some(std::time::Instant::now());
-                }
-                _ = tokio::time::sleep_until(deadline), if !stopping => {
-                    timed_out = Some(format!(
-                        "{agent_name} stopped after {} minutes (exeat.max_minutes)",
-                        max.as_secs() / 60
+            let started = match client.request("POST", "/v1/sessions", Some(&body)).await {
+                Ok(r) if r.ok() => r.json(),
+                Ok(r) => {
+                    return Err(ModelError::Status(
+                        r.status,
+                        format!("exeat refused the run: {}", redact_secrets(&r.error())),
                     ));
-                    self.end_open_approvals(
-                        conv,
-                        run,
-                        std::mem::take(&mut open),
-                        "planloopd: the exeat run timed out before this was answered",
-                    );
-                    let _ = client.stop(&sbx).await;
-                    stop_sent = Some(std::time::Instant::now());
                 }
-                ev = events.recv(), if events_open => match ev {
-                    Some(ev) => {
-                        if !stopping {
-                            let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
-                            if let Some(raw) = extract_output_chunk(&ev, &sbx) {
-                                let delta = recon.sse_chunk(raw, &mut sanitizer);
-                                emit_delta(&delta);
-                            }
-                        }
-                    }
-                    None => events_open = false,
-                },
-                _ = poll.tick() => {
-                    // Poll the log on every tick: it is the only source before SSE delivers
-                    // anything, and it takes over again if the SSE stream closes or errors
-                    // mid-run. The reconciler drops whatever SSE already delivered.
-                    if !stopping {
-                        if let Some((tail, truncated)) = client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
-                            let delta = recon.log_snapshot(&tail, truncated, &mut sanitizer);
-                            emit_delta(&delta);
-                            // The 8 KiB window moved past what was fed (or starts without
-                            // context): read a larger window so the missing range lines up.
-                            if truncated && recon.has_gap() {
-                                if let Some((big, big_trunc)) =
-                                    client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
-                                {
-                                    let delta = recon.log_snapshot(&big, big_trunc, &mut sanitizer);
-                                    emit_delta(&delta);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(at) = stop_sent {
-                        if at.elapsed() > EXEAT_STOP_GRACE {
-                            break None;
-                        }
-                    }
-                    match client.sessions().await {
-                        Ok(list) => match list.into_iter().find(|s| s.id == sbx) {
-                            Some(s) if s.status != "running" && s.status != "starting" && s.status != "stopping" => {
-                                break Some(s);
-                            }
-                            Some(_) => missing = 0,
-                            None => {
-                                missing += 1;
-                                if missing >= 3 {
-                                    break None;
-                                }
-                            }
-                        },
-                        Err(_) if cancelled_by_user || timed_out.is_some() => break None,
-                        Err(_) => {}
-                    }
-                }
-            }
-        };
+                Err(e) => return Err(ModelError::Connect(redact_secrets(&e))),
+            };
+            let Some(sbx) = started["id"]
+                .as_str()
+                .filter(|s| s.starts_with("sbx_"))
+                .map(str::to_string)
+            else {
+                return Err(ModelError::Stream("exeat's answer had no sbx_ id".into()));
+            };
 
-        let stopping = cancelled_by_user || timed_out.is_some();
-        // Drain queued events: never accept new pending approvals after exit/cancel,
-        // only resolve already-open approvals (if not stopping) and drain queued output deltas.
-        while let Ok(ev) = events.try_recv() {
-            if !stopping && ev["type"] == "approval" {
-                let state = ev["approval"]["state"].as_str().unwrap_or("");
-                if matches!(state, "approved" | "denied" | "expired") {
-                    let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
-                }
-            }
-            if !stopping {
-                if let Some(raw) = extract_output_chunk(&ev, &sbx) {
-                    let delta = recon.sse_chunk(raw, &mut sanitizer);
-                    emit_delta(&delta);
-                }
-            }
-        }
-        self.end_open_approvals(
-            conv,
-            run,
-            open,
-            "planloopd: the exeat run ended before this was answered",
-        );
-        drop(events);
+            let tc = new_id("tc_");
+            let tool_label = format!("agent.{agent}");
+            let max = std::time::Duration::from_secs(
+                60 * cfg
+                    .and_then(|c| c.exeat.max_minutes)
+                    .unwrap_or(60)
+                    .clamp(1, 1440),
+            );
+            let deadline = tokio::time::Instant::now() + max;
+            let mut open: Vec<String> = Vec::new();
+            let mut cancelled_by_user = false;
+            let mut timed_out: Option<String> = None;
+            let mut stop_sent: Option<std::time::Instant> = None;
+            let mut events_open = true;
+            let mut poll = tokio::time::interval(EXEAT_POLL);
+            let mut missing = 0u32;
+            let mut sanitizer = StreamSanitizer::default();
+            let mut recon = RawStreamReconciler::default();
+            let mut directive_filter = effective_caps
+                .any()
+                .then(crate::schedule::SubscriptionDirectiveStreamFilter::default);
 
-        if cancelled_by_user {
-            return Err(ModelError::Cancelled);
-        }
-        if let Some(msg) = timed_out {
-            return Err(ModelError::Stream(msg));
-        }
-
-        // Always reconcile the final log against what was already fed, so a tail that only
-        // reached the log (for example after the SSE stream dropped) is still delivered. A
-        // final log that does not line up with the streamed text is ignored.
-        match client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
-            Some((t, truncated)) => {
-                let delta = recon.log_snapshot(&t, truncated, &mut sanitizer);
-                emit_delta(&delta);
-                if truncated && recon.has_gap() {
-                    if let Some((big, big_trunc)) = client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
-                    {
-                        let delta = recon.log_snapshot(&big, big_trunc, &mut sanitizer);
-                        emit_delta(&delta);
-                    }
+            let mut emit_delta = |delta: &str| {
+                if delta.is_empty() {
+                    return;
                 }
-            }
-            None if recon.is_empty() && !recon.has_gap() => {
-                if let Some(last) = session.as_ref().and_then(|s| s.last_line.clone()) {
-                    let delta =
-                        recon.log_snapshot(&exeat::strip_ansi(&last), false, &mut sanitizer);
-                    emit_delta(&delta);
+                let filtered;
+                let to_send = if let Some(f) = directive_filter.as_mut() {
+                    filtered = f.push(delta);
+                    filtered.as_str()
+                } else {
+                    delta
+                };
+                if to_send.is_empty() {
+                    return;
                 }
-            }
-            None => {}
-        }
-        let tail_delta = sanitizer.finish();
-        emit_delta(&tail_delta);
-        drop(emit_delta);
-        if let Some(f) = directive_filter.as_mut() {
-            let rem = f.finish();
-            if !rem.is_empty() {
                 self.emit(
                     conv,
                     run,
@@ -5880,62 +5832,252 @@ impl Engine {
                         "conv": conv,
                         "run": run,
                         "role": "assistant",
-                        "delta": rem,
+                        "delta": to_send,
                     }),
                 );
-            }
-        }
-        let final_output = sanitizer.emitted().to_string();
+            };
 
-        let exit_code = session.as_ref().and_then(|s| s.exit_code);
-        if exit_code == Some(0) && recon.has_gap() {
-            // Part of the log could not be lined up with what was delivered, so the reply may
-            // be missing text. Never report that as a complete, successful reply.
-            Err(ModelError::Stream(format!(
-                "{agent_name} finished, but part of its output could not be recovered from exeat's log, so the reply may be incomplete"
-            )))
-        } else if exit_code == Some(0) {
-            let changed_html = match before_html {
-                Some((root, before)) => {
-                    let after = crate::preview::snapshot_html_files_async(root).await;
-                    crate::preview::diff_html_snapshots(&before, &after)
+            fn extract_output_chunk<'a>(ev: &'a Value, sbx: &str) -> Option<&'a str> {
+                let kind = ev["type"].as_str().unwrap_or("");
+                // Strict exact sandbox match: ignore foreign or unscoped events on shared /v1/events.
+                if ev["sandbox"].as_str() != Some(sbx) {
+                    return None;
                 }
-                None => Vec::new(),
-            };
-            drop(_one_at_a_time);
-            let res = self
-                .finish_subscription_reply(
-                    conv,
-                    run,
-                    &agent_name,
-                    alias,
-                    &final_output,
-                    cfg,
-                    schedule_caps,
-                    cancel,
-                )
-                .await;
-            if res.is_ok() && !changed_html.is_empty() {
-                self.emit_auto_html_previews(conv, run, cfg, &changed_html, cancel)
-                    .await;
+                if !matches!(kind, "output" | "log" | "delta") {
+                    return None;
+                }
+                ev["delta"]
+                    .as_str()
+                    .or_else(|| ev["text"].as_str())
+                    .or_else(|| ev["chunk"].as_str())
             }
-            res
-        } else {
-            let last = final_output
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("")
-                .trim();
-            let why = match exit_code {
-                Some(c) if !last.is_empty() => {
-                    format!("{agent_name} exited with code {c}: {last}")
+
+            let session = loop {
+                let stopping = cancelled_by_user || timed_out.is_some();
+                tokio::select! {
+                    _ = cancel.cancelled(), if !stopping => {
+                        cancelled_by_user = true;
+                        // Revoke any pending approvals IMMEDIATELY — do not wait for exeat /stop.
+                        self.end_open_approvals(
+                            conv,
+                            run,
+                            std::mem::take(&mut open),
+                            "planloopd: the run was cancelled before this was answered",
+                        );
+                        let _ = client.stop(&sbx).await;
+                        stop_sent = Some(std::time::Instant::now());
+                    }
+                    _ = tokio::time::sleep_until(deadline), if !stopping => {
+                        timed_out = Some(format!(
+                            "{agent_name} stopped after {} minutes (exeat.max_minutes)",
+                            max.as_secs() / 60
+                        ));
+                        self.end_open_approvals(
+                            conv,
+                            run,
+                            std::mem::take(&mut open),
+                            "planloopd: the exeat run timed out before this was answered",
+                        );
+                        let _ = client.stop(&sbx).await;
+                        stop_sent = Some(std::time::Instant::now());
+                    }
+                    ev = events.recv(), if events_open => match ev {
+                        Some(ev) => {
+                            if !stopping {
+                                let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
+                                if let Some(raw) = extract_output_chunk(&ev, &sbx) {
+                                    let delta = recon.sse_chunk(raw, &mut sanitizer);
+                                    emit_delta(&delta);
+                                }
+                            }
+                        }
+                        None => events_open = false,
+                    },
+                    _ = poll.tick() => {
+                        // Poll the log on every tick: it is the only source before SSE delivers
+                        // anything, and it takes over again if the SSE stream closes or errors
+                        // mid-run. The reconciler drops whatever SSE already delivered.
+                        if !stopping {
+                            if let Some((tail, truncated)) = client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+                                let delta = recon.log_snapshot(&tail, truncated, &mut sanitizer);
+                                emit_delta(&delta);
+                                // The 8 KiB window moved past what was fed (or starts without
+                                // context): read a larger window so the missing range lines up.
+                                if truncated && recon.has_gap() {
+                                    if let Some((big, big_trunc)) =
+                                        client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
+                                    {
+                                        let delta = recon.log_snapshot(&big, big_trunc, &mut sanitizer);
+                                        emit_delta(&delta);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(at) = stop_sent {
+                            if at.elapsed() > EXEAT_STOP_GRACE {
+                                break None;
+                            }
+                        }
+                        match client.sessions().await {
+                            Ok(list) => match list.into_iter().find(|s| s.id == sbx) {
+                                Some(s) if s.status != "running" && s.status != "starting" && s.status != "stopping" => {
+                                    break Some(s);
+                                }
+                                Some(_) => missing = 0,
+                                None => {
+                                    missing += 1;
+                                    if missing >= 3 {
+                                        break None;
+                                    }
+                                }
+                            },
+                            Err(_) if cancelled_by_user || timed_out.is_some() => break None,
+                            Err(_) => {}
+                        }
+                    }
                 }
-                Some(c) => format!("{agent_name} exited with code {c}"),
-                None => format!("{agent_name} ended; exeat reported no exit code"),
             };
-            Err(ModelError::Stream(why))
+
+            let stopping = cancelled_by_user || timed_out.is_some();
+            // Drain queued events: never accept new pending approvals after exit/cancel,
+            // only resolve already-open approvals (if not stopping) and drain queued output deltas.
+            while let Ok(ev) = events.try_recv() {
+                if !stopping && ev["type"] == "approval" {
+                    let state = ev["approval"]["state"].as_str().unwrap_or("");
+                    if matches!(state, "approved" | "denied" | "expired") {
+                        let _ = self.exeat_event(conv, run, &tc, &tool_label, &sbx, &ev, &mut open);
+                    }
+                }
+                if !stopping {
+                    if let Some(raw) = extract_output_chunk(&ev, &sbx) {
+                        let delta = recon.sse_chunk(raw, &mut sanitizer);
+                        emit_delta(&delta);
+                    }
+                }
+            }
+            self.end_open_approvals(
+                conv,
+                run,
+                open,
+                "planloopd: the exeat run ended before this was answered",
+            );
+            drop(events);
+
+            if cancelled_by_user {
+                return Err(ModelError::Cancelled);
+            }
+            if let Some(msg) = timed_out {
+                return Err(ModelError::Stream(msg));
+            }
+
+            // Always reconcile the final log against what was already fed, so a tail that only
+            // reached the log (for example after the SSE stream dropped) is still delivered. A
+            // final log that does not line up with the streamed text is ignored.
+            match client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+                Some((t, truncated)) => {
+                    let delta = recon.log_snapshot(&t, truncated, &mut sanitizer);
+                    emit_delta(&delta);
+                    if truncated && recon.has_gap() {
+                        if let Some((big, big_trunc)) = client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
+                        {
+                            let delta = recon.log_snapshot(&big, big_trunc, &mut sanitizer);
+                            emit_delta(&delta);
+                        }
+                    }
+                }
+                None if recon.is_empty() && !recon.has_gap() => {
+                    if let Some(last) = session.as_ref().and_then(|s| s.last_line.clone()) {
+                        let delta =
+                            recon.log_snapshot(&exeat::strip_ansi(&last), false, &mut sanitizer);
+                        emit_delta(&delta);
+                    }
+                }
+                None => {}
+            }
+            let tail_delta = sanitizer.finish();
+            emit_delta(&tail_delta);
+            drop(emit_delta);
+            if let Some(f) = directive_filter.as_mut() {
+                let rem = f.finish();
+                if !rem.is_empty() {
+                    self.emit(
+                        conv,
+                        run,
+                        json!({
+                            "type": "message",
+                            "conv": conv,
+                            "run": run,
+                            "role": "assistant",
+                            "delta": rem,
+                        }),
+                    );
+                }
+            }
+            let final_output = sanitizer.emitted().to_string();
+
+            let exit_code = session.as_ref().and_then(|s| s.exit_code);
+            if exit_code == Some(0) && recon.has_gap() {
+                // Part of the log could not be lined up with what was delivered, so the reply may
+                // be missing text. Never report that as a complete, successful reply.
+                Err(ModelError::Stream(format!(
+                    "{agent_name} finished, but part of its output could not be recovered from exeat's log, so the reply may be incomplete"
+                )))
+            } else if exit_code == Some(0) {
+                Ok(final_output)
+            } else {
+                let last = final_output
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim();
+                let why = match exit_code {
+                    Some(c) if !last.is_empty() => {
+                        format!("{agent_name} exited with code {c}: {last}")
+                    }
+                    Some(c) => format!("{agent_name} exited with code {c}"),
+                    None => format!("{agent_name} ended; exeat reported no exit code"),
+                };
+                Err(ModelError::Stream(why))
+            }
         }
+        .await;
+
+        drop(cli_mcp_cfg);
+        let bridged_calls = if let Some(b) = bridge {
+            let (tb, n) = b.stop().await;
+            *toolbox = tb;
+            n
+        } else {
+            0
+        };
+        drop(_one_at_a_time);
+
+        let final_output = session_res?;
+        let changed_html = match before_html {
+            Some((root, before)) => {
+                let after = crate::preview::snapshot_html_files_async(root).await;
+                crate::preview::diff_html_snapshots(&before, &after)
+            }
+            None => Vec::new(),
+        };
+        let res = self
+            .finish_subscription_reply(
+                conv,
+                run,
+                &agent_name,
+                alias,
+                &final_output,
+                cfg,
+                effective_caps,
+                cancel,
+            )
+            .await;
+        if res.is_ok() && !changed_html.is_empty() {
+            self.emit_auto_html_previews(conv, run, cfg, &changed_html, cancel)
+                .await;
+        }
+        res.map(|(reply, used_alias)| (reply, used_alias, bridged_calls))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6031,21 +6173,22 @@ impl Engine {
     /// Run a headless turn through the unmodified host `agy -p` CLI without proxying OAuth.
     #[allow(clippy::too_many_arguments)]
     async fn run_host_agy_turn(
-        &self,
+        self: &Arc<Self>,
         conv: &str,
         run: &str,
         alias: &str,
         model: Option<&str>,
-        project: &str,
-        prompt: &str,
         history: &[Value],
         cfg: Option<&config::Config>,
+        toolbox: &mut Toolbox,
+        plan_view: Option<PlanView>,
         schedule_caps: crate::schedule::SubscriptionScheduleCaps,
         mode: SubscriptionAgentMode,
         cancel: &CancellationToken,
-    ) -> Result<(String, String), ModelError> {
-        let _one_at_a_time = tokio::select! {
-            g = self.exeat_lock.lock() => g,
+    ) -> Result<(String, String, u64), ModelError> {
+        // Use host_agy_lock instead of exeat_lock so bridged exeat.run calls never deadlock.
+        let _host_agy_guard = tokio::select! {
+            g = self.host_agy_lock.lock() => g,
             _ = cancel.cancelled() => return Err(ModelError::Cancelled),
         };
         if cancel.is_cancelled() {
@@ -6075,19 +6218,100 @@ impl Engine {
         // When no project folder is configured in cfg, run host agy in an isolated empty
         // tempdir instead of sessions/<conv> so daemon trace/meta files are never exposed.
         let _isolated_cwd;
-        let effective_project: String = if cfg.and_then(|c| c.exeat.project_folder()).is_some() {
-            project.to_string()
-        } else {
-            let tmp = tempfile::Builder::new()
-                .prefix("planloop-agy-chat-")
-                .tempdir()
-                .map_err(|e| {
-                    ModelError::Connect(format!("failed to create isolated tempdir: {e}"))
-                })?;
-            let p = tmp.path().display().to_string();
-            _isolated_cwd = Some(tmp);
-            p
+        let effective_project: String =
+            if let Some(proj) = cfg.and_then(|c| c.exeat.project_folder()) {
+                _isolated_cwd = None;
+                proj
+            } else {
+                let tmp = tempfile::Builder::new()
+                    .prefix("planloop-agy-chat-")
+                    .tempdir()
+                    .map_err(|e| {
+                        ModelError::Connect(format!("failed to create isolated tempdir: {e}"))
+                    })?;
+                let p = tmp.path().display().to_string();
+                _isolated_cwd = Some(tmp);
+                p
+            };
+
+        let tz_name = self.time_zone_for(conv);
+        let tz = crate::schedule::zone(&tz_name).unwrap_or_else(jiff::tz::TimeZone::system);
+        let now = jiff::Zoned::now().with_time_zone(tz);
+
+        let use_mcp_bridge = !toolbox.is_empty();
+        let lockdown = match mode {
+            SubscriptionAgentMode::Default | SubscriptionAgentMode::PlanOrReview => Some(
+                crate::mcp_bridge::AgyLockdownSettings::new(use_mcp_bridge)
+                    .map_err(ModelError::Connect)?,
+            ),
+            SubscriptionAgentMode::CodingWrite => None,
         };
+        let mut bridge: Option<crate::mcp_bridge::McpBridgeServer> = None;
+        let mut mcp_guard: Option<crate::mcp_bridge::AgyMcpConfigGuard> = None;
+        let preamble = if use_mcp_bridge {
+            let bridge_bin =
+                crate::mcp_bridge::resolve_bridge_binary().map_err(ModelError::Connect)?;
+            let home = self
+                .home
+                .clone()
+                .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+                .ok_or_else(|| {
+                    ModelError::Connect("cannot determine HOME directory for agy MCP config".into())
+                })?;
+            let preamble = crate::schedule::subscription_mcp_preamble(
+                &tz_name,
+                &now,
+                &toolbox.tool_names(),
+                &toolbox.instructions,
+            );
+            let server = crate::mcp_bridge::McpBridgeServer::start(
+                Arc::clone(self),
+                conv.to_string(),
+                run.to_string(),
+                toolbox,
+                plan_view,
+                cfg.cloned(),
+                cancel.clone(),
+            )
+            .map_err(ModelError::Connect)?;
+            let guard = match crate::mcp_bridge::AgyMcpConfigGuard::install(
+                &home,
+                &bridge_bin,
+                server.socket_path(),
+            ) {
+                Ok(g) => g,
+                Err(e) => {
+                    let (tb, _) = server.stop().await;
+                    *toolbox = tb;
+                    return Err(ModelError::Connect(e));
+                }
+            };
+            bridge = Some(server);
+            mcp_guard = Some(guard);
+            preamble
+        } else {
+            let active_items = if schedule_caps.list.offered() || schedule_caps.cancel.offered() {
+                self.schedule.list(None, false)
+            } else {
+                Vec::new()
+            };
+            crate::schedule::subscription_preamble(&tz_name, &now, &active_items, schedule_caps)
+        };
+
+        let prompt = Self::format_subscription_prompt_with_context(
+            history,
+            Some(&preamble),
+            crate::tools::MAX_TASK_BYTES,
+        );
+        if prompt.trim().is_empty() {
+            drop(mcp_guard);
+            drop(lockdown);
+            if let Some(b) = bridge {
+                let (tb, _) = b.stop().await;
+                *toolbox = tb;
+            }
+            return Err(ModelError::Stream("empty prompt".into()));
+        }
 
         // A chat turn's reply is the agent's own text, not the output of a tool call. Any
         // `tool` event closes the streaming reply segment in clients, so a `tool: done`
@@ -6114,8 +6338,14 @@ impl Engine {
             );
         }
 
+        let effective_caps = if use_mcp_bridge {
+            crate::schedule::SubscriptionScheduleCaps::default()
+        } else {
+            schedule_caps
+        };
+
         let mut sanitizer = StreamSanitizer::default();
-        let mut directive_filter = schedule_caps
+        let mut directive_filter = effective_caps
             .any()
             .then(crate::schedule::SubscriptionDirectiveStreamFilter::default);
 
@@ -6125,7 +6355,7 @@ impl Engine {
             .or_else(|| Some(mode.default_agy_model()));
         let staged_images = crate::attachments::stage_agy_images(&self.paths, history);
         let full_prompt = if staged_images.files.is_empty() {
-            prompt.to_string()
+            prompt
         } else {
             let mut note = String::from(
                 "\n\n[Attached images available on disk — inspect them directly if relevant:\n",
@@ -6137,12 +6367,18 @@ impl Engine {
             format!("{prompt}{note}")
         };
 
+        let print_opts = crate::agy::PrintTurnOptions {
+            model: effective_model,
+            coding_write: mode == SubscriptionAgentMode::CodingWrite,
+            extra_dirs: &staged_images.extra_dirs,
+            no_server: true,
+            lockdown_settings: lockdown.as_ref().map(|s| s.path()),
+        };
+
         let res = crate::agy::run_print_turn(
             &effective_project,
             &full_prompt,
-            effective_model,
-            mode == SubscriptionAgentMode::CodingWrite,
-            &staged_images.extra_dirs,
+            &print_opts,
             max,
             cancel,
             |raw| {
@@ -6174,6 +6410,19 @@ impl Engine {
             },
         )
         .await;
+
+        // Always restore mcp_config.json, drop lockdown settings, and stop the MCP bridge
+        // cleanly before checking `res`, so guards & child servers never leak on error/cancel.
+        drop(mcp_guard);
+        drop(lockdown);
+        let bridged_calls = if let Some(b) = bridge {
+            let (tb, n) = b.stop().await;
+            *toolbox = tb;
+            n
+        } else {
+            0
+        };
+        drop(_host_agy_guard);
 
         // Only flush trailing buffered bytes when the turn succeeded; on cancel/timeout/error
         // we must not call sanitizer.finish(), which could leak a truncated partial secret.
@@ -6247,7 +6496,6 @@ impl Engine {
             }
             None => Vec::new(),
         };
-        drop(_one_at_a_time);
         let final_output = sanitizer.emitted().to_string();
         let reply = self
             .finish_subscription_reply(
@@ -6257,7 +6505,7 @@ impl Engine {
                 alias,
                 &final_output,
                 cfg,
-                schedule_caps,
+                effective_caps,
                 cancel,
             )
             .await;
@@ -6265,7 +6513,7 @@ impl Engine {
             self.emit_auto_html_previews(conv, run, cfg, &changed_html, cancel)
                 .await;
         }
-        reply
+        reply.map(|(text, used_alias)| (text, used_alias, bridged_calls))
     }
 
     /// M3: `exeat.run`. Checks the arguments, starts the run with `POST /v1/runs`, forwards
@@ -6372,6 +6620,13 @@ impl Engine {
         let session = loop {
             tokio::select! {
                 _ = cancel.cancelled(), if stopped.is_none() => {
+                    // Revoke any pending approvals immediately before waiting for exeat /stop.
+                    self.end_open_approvals(
+                        conv,
+                        run,
+                        std::mem::take(&mut open),
+                        "cancelled",
+                    );
                     let _ = client.stop(&sbx).await;
                     stop_sent = Some(std::time::Instant::now());
                     stopped = Some("stopped: the Planloop run was cancelled".into());
@@ -7157,7 +7412,7 @@ fn subscription_schedule_caps(
 
 /// Execution mode for a subscription-backed CLI agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SubscriptionAgentMode {
+pub enum SubscriptionAgentMode {
     /// Conversational / main chat turn (read-only by default; bare `agent/agy` uses
     /// `gemini-4-neon-medium` for fast chat & vision/receipt handling).
     Default,

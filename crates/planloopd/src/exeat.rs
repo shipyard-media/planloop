@@ -527,6 +527,23 @@ impl Client {
             .unwrap_or_default()
     }
 
+    /// Whether exeat's `/v1/health` advertises the `mcp_bridge` or `mcp_bridge.v1` capability.
+    pub async fn supports_mcp_bridge(&self) -> bool {
+        let Ok(r) = self
+            .request_within("GET", "/v1/health", None, Duration::from_secs(2))
+            .await
+        else {
+            return false;
+        };
+        if !r.ok() {
+            return false;
+        }
+        let h = r.json();
+        h["capabilities"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| x == "mcp_bridge" || x == "mcp_bridge.v1"))
+    }
+
     /// A request whose body is read as it arrives (SSE from the egress). `headers` are extra
     /// request headers. The head is returned once it is in; `Stream::next` yields body bytes.
     pub async fn stream(

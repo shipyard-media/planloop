@@ -396,6 +396,16 @@ pub async fn discover_host_agent() -> Option<SubscriptionAgentInfo> {
     })
 }
 
+/// Options controlling a headless `agy` print turn.
+#[derive(Debug, Clone, Default)]
+pub struct PrintTurnOptions<'a> {
+    pub model: Option<&'a str>,
+    pub coding_write: bool,
+    pub extra_dirs: &'a [PathBuf],
+    pub no_server: bool,
+    pub lockdown_settings: Option<&'a Path>,
+}
+
 /// Build CLI arguments for invoking unmodified `agy` in non-interactive print mode with
 /// the prompt supplied over `stdin` (never as a positional/flag argument, preventing CLI
 /// flag injection for prompts starting with `-`).
@@ -404,21 +414,29 @@ pub async fn discover_host_agent() -> Option<SubscriptionAgentInfo> {
 /// - Validates `model` with `valid_subscription_model_id`.
 /// - Never passes `--mode=plan` (which writes `implementation_plan.md` instead of printing).
 /// - Never passes `--dangerously-skip-permissions` on the host.
+/// - When `no_server` is true, passes `--no-server`.
+/// - When `!coding_write` and `lockdown_settings` is `Some(p)`, passes `--sandbox` and
+///   `--settings=<path>`.
 /// - In coding/revise stages (`coding_write = true`), passes `--mode=accept-edits`.
-pub fn build_print_args(
-    model: Option<&str>,
-    coding_write: bool,
-    extra_dirs: &[PathBuf],
-) -> Result<Vec<String>, ModelError> {
+pub fn build_print_args(opts: &PrintTurnOptions<'_>) -> Result<Vec<String>, ModelError> {
     let mut args = vec![
         "--input-format=text".to_string(),
         "--output-format=text".to_string(),
         "--disable-slash-commands".to_string(),
     ];
-    if coding_write {
+    if opts.no_server {
+        args.push("--no-server".to_string());
+    }
+    if !opts.coding_write {
+        if let Some(p) = opts.lockdown_settings {
+            args.push("--sandbox".to_string());
+            args.push(format!("--settings={}", p.display()));
+        }
+    }
+    if opts.coding_write {
         args.push("--mode=accept-edits".to_string());
     }
-    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(m) = opts.model.map(str::trim).filter(|m| !m.is_empty()) {
         if !crate::config::valid_subscription_model_id(m) {
             return Err(ModelError::Connect(format!(
                 "invalid Antigravity model id: {}",
@@ -427,7 +445,7 @@ pub fn build_print_args(
         }
         args.push(format!("--model={m}"));
     }
-    for dir in extra_dirs {
+    for dir in opts.extra_dirs {
         args.push(format!("--add-dir={}", dir.display()));
     }
     Ok(args)
@@ -440,9 +458,7 @@ pub fn build_print_args(
 pub async fn run_print_turn<F>(
     project_dir: &str,
     prompt: &str,
-    model: Option<&str>,
-    coding_write: bool,
-    extra_dirs: &[PathBuf],
+    opts: &PrintTurnOptions<'_>,
     max_duration: Duration,
     cancel: &CancellationToken,
     mut on_chunk: F,
@@ -464,7 +480,7 @@ where
         )));
     }
 
-    let args = build_print_args(model, coding_write, extra_dirs)?;
+    let args = build_print_args(opts)?;
     let mut cmd = Command::new(&bin);
     apply_safe_env(&mut cmd);
     cmd.args(&args)
@@ -754,7 +770,11 @@ plain-model-id
 
     #[test]
     fn build_print_args_uses_stdin_and_equals_form_without_prompt_flag() {
-        let args = build_print_args(Some("gemini-4-neon-high"), false, &[]).unwrap();
+        let args = build_print_args(&PrintTurnOptions {
+            model: Some("gemini-4-neon-high"),
+            ..Default::default()
+        })
+        .unwrap();
         assert_eq!(
             args,
             vec![
@@ -773,12 +793,52 @@ plain-model-id
     }
 
     #[test]
+    fn build_print_args_applies_lockdown_on_default_and_plan_or_review() {
+        let settings = Path::new("/tmp/plm-agy-test/settings.json");
+        let args = build_print_args(&PrintTurnOptions {
+            model: Some("gemini-4-neon-medium"),
+            coding_write: false,
+            extra_dirs: &[],
+            no_server: true,
+            lockdown_settings: Some(settings),
+        })
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--input-format=text",
+                "--output-format=text",
+                "--disable-slash-commands",
+                "--no-server",
+                "--sandbox",
+                "--settings=/tmp/plm-agy-test/settings.json",
+                "--model=gemini-4-neon-medium",
+            ]
+        );
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("dangerously-skip-permissions")));
+        assert!(!args.iter().any(|a| a.contains("accept-edits")));
+    }
+
+    #[test]
     fn build_print_args_enables_accept_edits_and_add_dir_in_coding_write_mode() {
         let dir = PathBuf::from("/tmp/staged-images");
-        let args = build_print_args(Some("gemini-4-hydrogen-high"), true, &[dir]).unwrap();
+        let settings = Path::new("/tmp/ignored-in-coding-write/settings.json");
+        let args = build_print_args(&PrintTurnOptions {
+            model: Some("gemini-4-hydrogen-high"),
+            coding_write: true,
+            extra_dirs: &[dir],
+            no_server: true,
+            lockdown_settings: Some(settings),
+        })
+        .unwrap();
+        assert!(args.iter().any(|a| a == "--no-server"));
         assert!(args.iter().any(|a| a == "--mode=accept-edits"));
         assert!(args.iter().any(|a| a == "--model=gemini-4-hydrogen-high"));
         assert!(args.iter().any(|a| a == "--add-dir=/tmp/staged-images"));
+        assert!(!args.iter().any(|a| a == "--sandbox"));
+        assert!(!args.iter().any(|a| a.starts_with("--settings=")));
         assert!(!args
             .iter()
             .any(|a| a.contains("dangerously-skip-permissions")));
@@ -786,9 +846,22 @@ plain-model-id
 
     #[test]
     fn build_print_args_rejects_invalid_model_ids() {
-        assert!(build_print_args(Some("--dangerously-skip-permissions"), false, &[]).is_err());
-        assert!(build_print_args(Some("bad model!"), false, &[]).is_err());
-        assert!(build_print_args(Some("-flag"), true, &[]).is_err());
+        assert!(build_print_args(&PrintTurnOptions {
+            model: Some("--dangerously-skip-permissions"),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_print_args(&PrintTurnOptions {
+            model: Some("bad model!"),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_print_args(&PrintTurnOptions {
+            model: Some("-flag"),
+            coding_write: true,
+            ..Default::default()
+        })
+        .is_err());
     }
 
     #[test]

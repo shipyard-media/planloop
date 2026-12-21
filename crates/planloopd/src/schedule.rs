@@ -1074,6 +1074,48 @@ Always interpret, compute, and report all dates and times in {tz_name}, NEVER UT
     cap_preamble(out)
 }
 
+/// Build an MCP-aware `[Session context]` preamble for subscription CLI turns where `planloop`
+/// MCP tools are bridged directly. Preserves timezone and anti-ephemeral-timer guidance while
+/// advertising the bridged `planloop` MCP tools and toolbox instructions.
+pub fn subscription_mcp_preamble(
+    tz_name: &str,
+    now: &Zoned,
+    tool_names: &[String],
+    instructions: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let clock = format_local_clock(tz_name, now);
+    let mut out = format!(
+        "[Session context]\n\
+Current local time: {clock}\n\
+User timezone: {tz_name}\n\
+Always interpret, compute, and report all dates and times in {tz_name}, NEVER UTC. Ignore any container UTC clock.\n\n\
+Planloop MCP tools (server `planloop`):\n\
+- NEVER use built-in ephemeral or session-only timers/cron tools (such as CronCreate, ScheduleWakeup, sleep, or shell cron/at). They die when this headless turn exits and will never fire.\n\
+- Use the `planloop` MCP tools directly (do NOT output `[[planloop:...]]` text directives)."
+    );
+    if !tool_names.is_empty() {
+        let list = tool_names.join(", ");
+        out.push_str(&format!("\n- Available `planloop` MCP tools: {list}"));
+    }
+    const CLOSE: &str = "\n[/Session context]";
+    for (server, text) in instructions {
+        let note = format!("\n- {server}: {}", text.trim());
+        if out.len() + note.len() + CLOSE.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES {
+            out.push_str(&note);
+        } else {
+            let room = MAX_SUBSCRIPTION_PREAMBLE_BYTES
+                .saturating_sub(out.len() + CLOSE.len() + server.len() + 6);
+            if room >= 32 {
+                let clipped = clip_chars(text.trim(), room);
+                out.push_str(&format!("\n- {server}: {clipped}"));
+            }
+            break;
+        }
+    }
+    out.push_str(CLOSE);
+    cap_preamble(out)
+}
+
 fn show_active_slot(out: &str) -> bool {
     out.contains("\u{0}ACTIVE_ITEMS\u{0}")
 }
@@ -2228,5 +2270,25 @@ mod tests {
             assert!(p.ends_with("[/Session context]"), "{p}");
             assert!(p.contains("Active reminders/tasks:"), "{p}");
         }
+    }
+
+    #[test]
+    fn subscription_mcp_preamble_preserves_tz_anti_ephemeral_and_instructions() {
+        let now = at("2026-12-19T19:38:00");
+        let tools = vec![
+            "musterbook__memory__read".to_string(),
+            "schedule__add".to_string(),
+        ];
+        let mut instr = std::collections::BTreeMap::new();
+        instr.insert("musterbook".into(), "Use memory tools carefully.".into());
+        let p = subscription_mcp_preamble("America/Los_Angeles", &now, &tools, &instr);
+        assert!(p.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES);
+        assert!(p.contains("America/Los_Angeles"), "{p}");
+        assert!(p.contains("NEVER UTC"), "{p}");
+        assert!(p.contains("CronCreate"), "{p}");
+        assert!(p.contains("musterbook__memory__read"), "{p}");
+        assert!(p.contains("Use memory tools carefully."), "{p}");
+        assert!(p.contains("do NOT output `[[planloop:...]]`"), "{p}");
+        assert!(p.ends_with("[/Session context]"), "{p}");
     }
 }

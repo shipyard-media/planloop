@@ -16,6 +16,7 @@ pub mod evidence;
 pub mod exeat;
 pub mod index;
 pub mod mcp;
+pub mod mcp_bridge;
 pub mod model;
 pub use planloop_contract::paths;
 pub mod plan;
