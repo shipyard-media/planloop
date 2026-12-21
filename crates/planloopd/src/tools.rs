@@ -723,7 +723,7 @@ fn notify_spec() -> Value {
 fn send_file_spec() -> Value {
     json!({"type": "function", "function": {
         "name": function_name(USER_SEND),
-        "description": "Send the user a file from the project folder so it shows in their conversation: a screenshot, a picture or video you made or downloaded, a chart, a document. Pictures and videos show inline. Use it whenever the user asked to see something; describing it is not the same. Paths are relative to the project folder. Up to 20 MB for a picture, 100 MB for a video, 50 MB for anything else.",
+        "description": "Send the user a file from the project folder so it shows in their conversation: a screenshot, a picture or video you made or downloaded, a chart, a document. Pictures and videos show inline. For HTML web pages, prefer user__show so the user can open them directly as an interactive preview card. Use it whenever the user asked to see something; describing it is not the same. Paths are relative to the project folder. Up to 20 MB for a picture, 100 MB for a video, 50 MB for anything else.",
         "parameters": {
             "type": "object",
             "properties": {
