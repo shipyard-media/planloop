@@ -2404,44 +2404,132 @@ fn is_valid_role_alias(cfg: &Config, bare_egress: &[String], alias: &str) -> Res
     ))
 }
 
+/// Result of one git command: its exit status plus trimmed stdout and stderr.
+struct GitProbe {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// Run git and keep its exit status. Only transport failures (no exeat session, exec error,
+/// timeout, cancellation, no exit code) are errors, so callers can tell git's exit codes apart.
+async fn run_git_probe(
+    toolbox: &mut Toolbox,
+    scope: Option<&str>,
+    args: &[&str],
+    cancel: &CancellationToken,
+) -> Result<GitProbe, String> {
+    if !toolbox.has_session("exeat") {
+        return Err("exeat tools session is unavailable; refusing to run git on host".into());
+    }
+    let cmd = in_git_scope(scope, &build_safe_git_command(args));
+    let out = exec_framed(toolbox, &cmd, 30, cancel)
+        .await
+        .map_err(|e| format!("exeat git command failed: {e}"))?;
+    if out.timed_out {
+        return Err("exeat git command timed out".into());
+    }
+    match out.code {
+        Some(code) => Ok(GitProbe {
+            code,
+            stdout: out.stdout_text().trim().to_string(),
+            stderr: out.stderr.trim().to_string(),
+        }),
+        None => Err(format!("git reported no exit code: {}", out.stderr.trim())),
+    }
+}
+
+fn git_probe_error(what: &str, p: &GitProbe) -> String {
+    format!(
+        "cannot resolve base commit: {what} exited with status {}: {}",
+        p.code, p.stderr
+    )
+}
+
 /// Resolve the commit (or tree) that diffs and snapshots are taken against.
 ///
 /// Normally this is `HEAD`. On an unborn branch, a freshly initialized repository with no
 /// commits yet, `HEAD` names nothing: `git rev-parse HEAD` exits 128 but still prints the
 /// literal `HEAD`, and `git diff HEAD` fails with "ambiguous argument 'HEAD'". In that case
 /// the repository's empty tree is used instead, so every tracked file shows as added and the
-/// run proceeds normally. Nothing is committed on the user's behalf. A folder that is not a
-/// git repository at all still fails, as before.
+/// run proceeds normally. Nothing is committed on the user's behalf.
+///
+/// The empty tree is used only when `HEAD` is genuinely unborn, checked strictly:
+/// - `git rev-parse --verify --quiet HEAD` exits 1 (other failures, such as exit 128 outside
+///   a repository, a timeout, or an exeat error, are returned as errors);
+/// - `git rev-parse --is-inside-work-tree` exits 0 and prints `true` (bare repositories and
+///   the inside of `.git` print `false`);
+/// - `git symbolic-ref -q HEAD` exits 0 with a branch name (it fails on a detached or broken
+///   `HEAD`);
+/// - `git show-ref --verify --quiet <branch>` exits 1, meaning the branch does not exist yet.
+///
+/// Any other outcome returns an error instead of silently diffing the whole repository
+/// against the empty tree.
 async fn resolve_base_commit(
     toolbox: &mut Toolbox,
     scope: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
-    // `--verify --quiet` exits 1 with no output when HEAD is unborn, and 128 outside a repo.
-    if let Ok(head) = run_git_cmd(
+    let head = run_git_probe(
         toolbox,
         scope,
         &["rev-parse", "--verify", "--quiet", "HEAD"],
         cancel,
     )
-    .await
-    {
-        let head = head.trim().to_string();
-        if !head.is_empty() {
-            return Ok(head);
+    .await?;
+    if head.code == 0 {
+        if head.stdout.is_empty() {
+            return Err("failed to read base git commit via exeat: empty rev-parse output".into());
         }
+        return Ok(head.stdout);
     }
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
-    // Only treat the failure as an unborn HEAD inside a repository.
-    run_git_cmd(
+    if head.code != 1 {
+        return Err(git_probe_error(
+            "git rev-parse --verify --quiet HEAD",
+            &head,
+        ));
+    }
+
+    let inside = run_git_probe(
         toolbox,
         scope,
         &["rev-parse", "--is-inside-work-tree"],
         cancel,
     )
     .await?;
+    if inside.code != 0 || inside.stdout != "true" {
+        return Err(format!(
+            "cannot resolve base commit: HEAD does not resolve and this is not a git work tree (git rev-parse --is-inside-work-tree exited with status {} and printed {:?})",
+            inside.code, inside.stdout
+        ));
+    }
+
+    let symref = run_git_probe(toolbox, scope, &["symbolic-ref", "-q", "HEAD"], cancel).await?;
+    if symref.code != 0 || symref.stdout.is_empty() {
+        return Err(git_probe_error(
+            "HEAD does not resolve and is not a symbolic branch ref; git symbolic-ref -q HEAD",
+            &symref,
+        ));
+    }
+    let branch = symref.stdout;
+
+    let exists = run_git_probe(
+        toolbox,
+        scope,
+        &["show-ref", "--verify", "--quiet", &branch],
+        cancel,
+    )
+    .await?;
+    if exists.code != 1 {
+        return Err(format!(
+            "cannot resolve base commit: HEAD does not resolve but branch {branch} is not confirmed missing (git show-ref --verify --quiet exited with status {}): {}",
+            exists.code, exists.stderr
+        ));
+    }
+
     // The empty tree id depends on the object format (SHA-1 or SHA-256), so ask git.
     let empty = run_git_cmd(
         toolbox,
@@ -5299,5 +5387,152 @@ mod unborn_head_tests {
             code, 0,
             "a non-repo folder must not be treated as an unborn HEAD"
         );
+    }
+
+    const MOCK_EXEAT_PY: &str = r#"#!/usr/bin/env python3
+import json, subprocess, sys
+
+def respond(req_id, result):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        respond(req_id, {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "mock-exeat-mcp", "version": "0"}})
+    elif method == "tools/list":
+        respond(req_id, {"tools": [{"name": "exec", "description": "Run a shell command", "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}}}}]})
+    elif method == "tools/call":
+        cmd = msg.get("params", {}).get("arguments", {}).get("command", "")
+        p = subprocess.run(["sh", "-c", cmd], capture_output=True)
+        text = p.stdout.decode("utf-8", "surrogateescape")
+        respond(req_id, {"content": [{"type": "text", "text": text}], "isError": p.returncode != 0})
+"#;
+
+    async fn toolbox_with_mock_exeat(dir: &Path) -> Toolbox {
+        let script = dir.join("mock-exeat-mcp.py");
+        std::fs::write(&script, MOCK_EXEAT_PY).unwrap();
+        let server = crate::config::McpServer {
+            command: "python3".into(),
+            args: vec![script.display().to_string()],
+            trust: "host".into(),
+        };
+        let session = crate::mcp::Session::start("exeat", &server).await.unwrap();
+        let mut tb = Toolbox::empty();
+        tb.insert_session_for_test("exeat", session);
+        tb
+    }
+
+    async fn resolve_in(tb: &mut Toolbox, dir: &Path) -> Result<String, String> {
+        let scope = dir.display().to_string();
+        resolve_base_commit(tb, Some(&scope), &CancellationToken::new()).await
+    }
+
+    fn commit(dir: &Path) {
+        assert_eq!(
+            git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]).0,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_base_commit_direct_unborn_and_normal_repos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tb = toolbox_with_mock_exeat(tmp.path()).await;
+
+        let unborn = tmp.path().join("unborn");
+        std::fs::create_dir_all(&unborn).unwrap();
+        assert_eq!(git(&unborn, &["init", "-q", "-b", "main"]).0, 0);
+        assert_eq!(
+            resolve_in(&mut tb, &unborn).await.unwrap(),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        );
+        // Nothing was committed on the user's behalf.
+        assert_ne!(
+            git(&unborn, &["rev-parse", "--verify", "--quiet", "HEAD"]).0,
+            0
+        );
+
+        // An orphan branch in a repo that has commits is unborn too.
+        assert_eq!(
+            git(&unborn, &["commit", "-q", "--allow-empty", "-m", "c"]).0,
+            0
+        );
+        assert_eq!(git(&unborn, &["checkout", "-q", "--orphan", "other"]).0, 0);
+        assert_eq!(
+            resolve_in(&mut tb, &unborn).await.unwrap(),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        );
+
+        let normal = tmp.path().join("normal");
+        std::fs::create_dir_all(&normal).unwrap();
+        assert_eq!(git(&normal, &["init", "-q", "-b", "main"]).0, 0);
+        commit(&normal);
+        let head = git(&normal, &["rev-parse", "HEAD"]).1;
+        assert_eq!(resolve_in(&mut tb, &normal).await.unwrap(), head);
+
+        // Detached HEAD on a commit resolves to that commit.
+        assert_eq!(git(&normal, &["checkout", "-q", "--detach"]).0, 0);
+        assert_eq!(resolve_in(&mut tb, &normal).await.unwrap(), head);
+        tb.stop().await;
+    }
+
+    #[tokio::test]
+    async fn resolve_base_commit_direct_broken_branch_ref_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tb = toolbox_with_mock_exeat(tmp.path()).await;
+
+        // HEAD is a symref to refs/heads/main, whose ref file holds garbage: rev-parse
+        // --verify --quiet HEAD exits 1, but symbolic-ref fails, so this is not unborn.
+        let garbage = tmp.path().join("garbage");
+        std::fs::create_dir_all(&garbage).unwrap();
+        assert_eq!(git(&garbage, &["init", "-q", "-b", "main"]).0, 0);
+        commit(&garbage);
+        std::fs::write(garbage.join(".git/refs/heads/main"), "garbage\n").unwrap();
+        assert_eq!(
+            git(&garbage, &["rev-parse", "--verify", "--quiet", "HEAD"]).0,
+            1
+        );
+        let err = resolve_in(&mut tb, &garbage).await.unwrap_err();
+        assert!(err.contains("symbolic-ref"), "{err}");
+
+        // The branch ref names an object that does not exist: rev-parse still prints the
+        // bogus id, which is returned as before, and never the empty tree.
+        let bogus = tmp.path().join("bogus");
+        std::fs::create_dir_all(&bogus).unwrap();
+        assert_eq!(git(&bogus, &["init", "-q", "-b", "main"]).0, 0);
+        commit(&bogus);
+        std::fs::write(
+            bogus.join(".git/refs/heads/main"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
+        let got = resolve_in(&mut tb, &bogus).await.unwrap();
+        assert_ne!(got, "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+
+        tb.stop().await;
+    }
+
+    #[tokio::test]
+    async fn resolve_base_commit_direct_bare_repo_and_non_repo_are_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tb = toolbox_with_mock_exeat(tmp.path()).await;
+
+        let bare = tmp.path().join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert_eq!(git(&bare, &["init", "-q", "--bare", "-b", "main"]).0, 0);
+        let err = resolve_in(&mut tb, &bare).await.unwrap_err();
+        assert!(err.contains("not a git work tree"), "{err}");
+
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let err = resolve_in(&mut tb, &plain).await.unwrap_err();
+        assert!(err.contains("status 128"), "{err}");
+        tb.stop().await;
     }
 }
