@@ -3320,22 +3320,323 @@ fn destination_start(clause: &str, targets: &[Target]) -> Option<usize> {
     best.map(|(_, dest)| dest)
 }
 
-/// Where each target of the clause appears in its lowercased text.
+/// Where each target of the clause appears in its lowercased text. A table is located at a
+/// bare occurrence, preferably the one named as a table ("the json table", "table json"), and
+/// not at an occurrence that only gives a file's format ("the json file"). A schema-qualified
+/// occurrence ("public.users") counts as bare. A table with no bare occurrence in the clause
+/// (it only appears inside "config.json") has no position.
 fn target_positions(clause: &str, targets: &[Target]) -> Vec<(usize, Target)> {
     let lower = clause.to_lowercase();
+    let bytes = lower.as_bytes();
+    let in_word =
+        |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'/' || c == b'-';
+    let clean = |w: &str| {
+        w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
+            .to_string()
+    };
+    let word_after = |end: usize| -> String {
+        lower[end..]
+            .split_whitespace()
+            .next()
+            .map(clean)
+            .unwrap_or_default()
+    };
+    // The words before 'p', nearest first, with articles skipped.
+    let words_before = |p: usize| -> Vec<String> {
+        lower[..p]
+            .split_whitespace()
+            .rev()
+            .map(clean)
+            .filter(|w| !w.is_empty() && !matches!(w.as_str(), "the" | "a" | "an"))
+            .collect()
+    };
     targets
         .iter()
         .filter_map(|t| {
             let v = t.value.to_lowercase();
+            if v.is_empty() {
+                return None;
+            }
+            if t.kind == TargetKind::Table {
+                // Is the dotted token ending at 'end' a file, path or URL named in the clause
+                // ("config.json")? Then the part after the dot is its extension, not a table.
+                let dotted_token_is_location = |p: usize, end: usize| -> bool {
+                    let mut s = p - 1;
+                    while s > 0 && in_word(bytes[s - 1]) {
+                        s -= 1;
+                    }
+                    let mut e = end;
+                    while e < bytes.len() && in_word(bytes[e]) {
+                        e += 1;
+                    }
+                    if !lower.is_char_boundary(s) || !lower.is_char_boundary(e) {
+                        return false;
+                    }
+                    let token = lower[s..e].trim_matches('.');
+                    targets.iter().any(|loc| {
+                        matches!(
+                            loc.kind,
+                            TargetKind::File | TargetKind::Path | TargetKind::Url
+                        ) && {
+                            let lv = loc.value.to_lowercase();
+                            let base = lv.rsplit('/').next().unwrap_or(&lv);
+                            lv == token || base == token
+                        }
+                    })
+                };
+                let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+                let mut bare: Vec<usize> = Vec::new();
+                for (p, _) in lower.match_indices(&v) {
+                    let end = p + v.len();
+                    let before_ok = p == 0 || !in_word(bytes[p - 1]);
+                    let after_ok = end >= bytes.len() || !in_word(bytes[end]);
+                    // "public.users": a schema-qualified table, unless the dotted token is a
+                    // file whose extension is the name ("config.json" for Table "json").
+                    let schema_qualified = p >= 2
+                        && bytes[p - 1] == b'.'
+                        && ident(bytes[p - 2])
+                        && !dotted_token_is_location(p, end);
+                    if (before_ok || schema_qualified) && after_ok {
+                        bare.push(p);
+                    }
+                }
+                let named_as_table = |p: usize| {
+                    let next = word_after(p + v.len());
+                    let prev = words_before(p).first().cloned().unwrap_or_default();
+                    next == "table" || next == "tables" || prev == "table" || prev == "tables"
+                };
+                let format_word = |p: usize| FILE_NOUNS.contains(&word_after(p + v.len()).as_str());
+                let pick = bare
+                    .iter()
+                    .copied()
+                    .find(|p| named_as_table(*p))
+                    .or_else(|| bare.iter().copied().find(|p| !format_word(*p)))
+                    .or_else(|| bare.first().copied());
+                return pick.map(|p| (p, t.clone()));
+            }
             lower.find(&v).map(|p| (p, t.clone()))
         })
         .collect()
 }
 
-/// Is this table target really a piece of a file, path or URL target named in the same text?
-/// "Update config.json with new values": the table extractor reads "config.json" as
-/// "schema.table" and emits the extension "json" as a table.
-fn table_is_part_of_location(table: &Target, all: &[Target]) -> bool {
+/// Is the table mention at word 'i' excluded or left alone? "not the json table", "instead of
+/// the json table", "rather than the json table", "except the json table", "without the json
+/// table", "leaving the json table unchanged", "the json table untouched".
+fn table_mention_excluded(ws: &[String], i: usize) -> bool {
+    const ARTICLES: &[&str] = &["the", "a", "an"];
+    const UNCHANGED: &[&str] = &["unchanged", "untouched", "unmodified", "intact", "as-is"];
+    // "alone" excludes only as "leave/let ... alone": "leaving the json table alone". On its
+    // own it means "only": "Update the json table alone, not config.json".
+    const LEAVE_VERBS: &[&str] = &["leave", "leaving", "left", "let"];
+    // Nearest word before, looking past articles.
+    let mut j = i;
+    while j > 0 && ARTICLES.contains(&ws[j - 1].as_str()) {
+        j -= 1;
+    }
+    let prev = if j > 0 { ws[j - 1].as_str() } else { "" };
+    let prev2 = if j > 1 { ws[j - 2].as_str() } else { "" };
+    if matches!(prev, "not" | "except" | "excluding" | "without" | "besides")
+        && !(prev == "not" && prev2 == "why")
+    {
+        return true;
+    }
+    if (prev == "of" && matches!(prev2, "instead" | "apart"))
+        || (prev == "than" && matches!(prev2, "rather" | "other"))
+        || (prev == "for" && prev2 == "except")
+    {
+        return true;
+    }
+    // After the name, past "table"/"tables" and a linking verb: "the json table unchanged",
+    // "the json table is left untouched".
+    let mut k = i + 1;
+    if ws
+        .get(k)
+        .is_some_and(|w| matches!(w.as_str(), "table" | "tables"))
+    {
+        k += 1;
+    }
+    while ws.get(k).is_some_and(|w| {
+        matches!(
+            w.as_str(),
+            "is" | "are" | "be" | "left" | "kept" | "remain" | "remains" | "stay" | "stays"
+        )
+    }) {
+        k += 1;
+    }
+    let Some(after) = ws.get(k).map(String::as_str) else {
+        return false;
+    };
+    if UNCHANGED.contains(&after) {
+        return true;
+    }
+    if after == "alone" {
+        // "the json table is left alone": the leave verb sits between the name and "alone".
+        if ws[i + 1..k]
+            .iter()
+            .any(|w| LEAVE_VERBS.contains(&w.as_str()))
+        {
+            return true;
+        }
+        // "leaving the json table alone", "let the table json alone": nearest word before
+        // the mention, past articles and a leading "table".
+        let mut j = i;
+        while j > 0
+            && (ARTICLES.contains(&ws[j - 1].as_str())
+                || (j == i && matches!(ws[j - 1].as_str(), "table" | "tables")))
+        {
+            j -= 1;
+        }
+        return j > 0 && LEAVE_VERBS.contains(&ws[j - 1].as_str());
+    }
+    false
+}
+
+/// Nouns that make a preceding word a file's format or kind ("the json file", "the yaml
+/// config"), not a table name.
+const FILE_NOUNS: &[&str] = &[
+    "file",
+    "files",
+    "config",
+    "configs",
+    "configuration",
+    "configurations",
+    "document",
+    "documents",
+    "doc",
+    "docs",
+    "format",
+    "formats",
+    "payload",
+    "payloads",
+    "schema",
+    "schemas",
+    "blob",
+    "blobs",
+    "object",
+    "objects",
+    "output",
+    "outputs",
+    "data",
+    "text",
+    "texts",
+    "content",
+    "contents",
+    "export",
+    "exports",
+    "dump",
+    "backup",
+    "log",
+    "logs",
+    "report",
+    "reports",
+    "manifest",
+    "fixture",
+    "fixtures",
+    "input",
+    "inputs",
+];
+
+/// Does 'text' name 'name' as a table in its own right, not only as part of a file name?
+/// "the json table", "table json", "into json", "update json" and "delete ... from json"
+/// name a table; "config.json" does not, because the word there is the whole file name.
+fn names_table_explicitly(text: &str, name: &str) -> bool {
+    // Words keep their dots, so "config.json" stays one word and is never the bare name.
+    // (word, raw token starts with '('): "(data)" after a table is a SQL column list.
+    let toks: Vec<(String, bool)> = text
+        .to_lowercase()
+        .split_whitespace()
+        .map(|raw| {
+            let lead = raw.trim_start_matches(|c: char| {
+                !(c.is_alphanumeric() || c == '_' || c == '.' || c == '(')
+            });
+            let paren = lead.starts_with('(');
+            let w = raw
+                .trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                .trim_matches('.')
+                .to_string();
+            (w, paren)
+        })
+        .filter(|(w, _)| !w.is_empty())
+        .collect();
+    let ws: Vec<String> = toks.iter().map(|(w, _)| w.clone()).collect();
+    const ARTICLES: &[&str] = &["the", "a", "an"];
+    for (i, w) in ws.iter().enumerate() {
+        if w != name {
+            continue;
+        }
+        // "not the json table", "instead of the json table", "leaving the json table
+        // unchanged": an excluded mention does not name the table as something to write.
+        if table_mention_excluded(&ws, i) {
+            continue;
+        }
+        let next = ws.get(i + 1).map(String::as_str).unwrap_or("");
+        if next == "table" || next == "tables" {
+            return true;
+        }
+        // "the json file": this occurrence describes a file, unless the next token is a
+        // parenthesized SQL column list ("into json (data)").
+        let next_paren = toks.get(i + 1).is_some_and(|(_, paren)| *paren);
+        let describes_file = FILE_NOUNS.contains(&next) && !next_paren;
+        // The nearest word before, looking past articles.
+        let prev = ws[..i]
+            .iter()
+            .rev()
+            .find(|p| !ARTICLES.contains(&p.as_str()))
+            .map(String::as_str)
+            .unwrap_or("");
+        if matches!(prev, "table" | "tables") {
+            return true;
+        }
+        // "update the json file config.json": the name describes the file, not a table.
+        if matches!(prev, "into" | "update") && !describes_file {
+            return true;
+        }
+        if prev == "from"
+            && !describes_file
+            && ws[..i]
+                .iter()
+                .rev()
+                .take(6)
+                .any(|p| p == "delete" || p == "remove")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Is this table target really the extension of a file, path or URL target named in the same
+/// text? "Update config.json with new values": the table extractor reads "config.json" as
+/// "schema.table" and emits the extension "json" as a table. Only the dotted suffix counts: a
+/// separate file that shares the table's stem ("Delete old rows from the logs table and write
+/// out/logs.txt") does not make "logs" a piece of that file, and neither does a file whose
+/// extension is the table name when the text also names the table itself ("Delete rows from
+/// the json table and write config.json").
+fn table_is_part_of_location(table: &Target, all: &[Target], text: &str) -> bool {
+    if table.kind != TargetKind::Table {
+        return false;
+    }
+    let name = table.value.to_lowercase();
+    let is_extension_of_location = all
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.kind,
+                TargetKind::File | TargetKind::Path | TargetKind::Url
+            )
+        })
+        .any(|t| {
+            let loc = t.value.to_lowercase();
+            let base = loc.rsplit('/').next().unwrap_or(&loc);
+            base.rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && ext == name)
+        });
+    is_extension_of_location && !names_table_explicitly(text, &name)
+}
+
+/// Is this table target the extension of a file, path or URL target, whether or not the text
+/// also names it as a table?
+fn table_is_extension_of_location(table: &Target, all: &[Target]) -> bool {
     if table.kind != TargetKind::Table {
         return false;
     }
@@ -3348,10 +3649,10 @@ fn table_is_part_of_location(table: &Target, all: &[Target]) -> bool {
             )
         })
         .any(|t| {
-            t.value
-                .to_lowercase()
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .any(|part| part == name)
+            let loc = t.value.to_lowercase();
+            let base = loc.rsplit('/').next().unwrap_or(&loc);
+            base.rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && ext == name)
         })
 }
 
@@ -3370,8 +3671,20 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
         return Vec::new();
     }
     let sql = has_sql_cue(goal, &all_targets);
-    let keep = |t: &Target| {
-        (t.kind != TargetKind::Table || sql) && !table_is_part_of_location(t, &all_targets)
+    // Explicit table naming is judged per clause, so a table named in another clause, a
+    // negated part, or a read clause does not keep an extension misread in this clause.
+    let keep = |t: &Target, clause: &str| {
+        if t.kind == TargetKind::Table && !sql {
+            return false;
+        }
+        if table_is_part_of_location(t, &all_targets, clause) {
+            return false;
+        }
+        // A clause that asks for no write ("Read the json table", "Based on the json table")
+        // does not make an extension-named table a requirement.
+        !(t.kind == TargetKind::Table
+            && !clause_needs_write(clause)
+            && table_is_extension_of_location(t, &all_targets))
     };
     let mut out = Vec::new();
     for clause in goal_clauses(goal) {
@@ -3382,7 +3695,10 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
             continue;
         }
         let clause = strip_negated_tail(clause);
-        let targets: Vec<Target> = branch_targets(clause).into_iter().filter(keep).collect();
+        let targets: Vec<Target> = branch_targets(clause)
+            .into_iter()
+            .filter(|t| keep(t, clause))
+            .collect();
         if targets.is_empty() {
             continue;
         }
@@ -8288,6 +8604,349 @@ mod declared_kinds {
         ] {
             assert_eq!(targets(g), vec![tb(table)], "{g:?}");
             assert_eq!(writes(g), vec![table.to_string()], "{g:?}");
+        }
+    }
+
+    #[test]
+    fn goal_coverage_table_sharing_a_file_stem_is_kept() {
+        let targets = |g: &str| -> Vec<(TargetKind, String)> {
+            let mut v: Vec<(TargetKind, String)> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.targets.iter().map(|t| (t.kind, t.value.clone())))
+                .collect();
+            v.sort_by(|a, b| a.1.cmp(&b.1));
+            v.dedup();
+            v
+        };
+        let writes = |g: &str| -> Vec<String> {
+            let mut w: Vec<String> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.write_targets.iter().map(|t| t.value.clone()))
+                .collect();
+            w.sort();
+            w.dedup();
+            w
+        };
+        let f = |v: &str| (TargetKind::File, v.to_string());
+        let tb = |v: &str| (TargetKind::Table, v.to_string());
+
+        // A separate file that shares the table's stem does not drop the table.
+        let g = "Delete old rows from the logs table and write out/logs.txt";
+        assert_eq!(targets(g), vec![tb("logs"), f("out/logs.txt")]);
+        assert!(writes(g).contains(&"logs".to_string()), "{:?}", writes(g));
+        assert!(
+            writes(g).contains(&"out/logs.txt".to_string()),
+            "{:?}",
+            writes(g)
+        );
+
+        // A table named in its own right is kept even when a file has that extension.
+        for g in [
+            "Delete rows from the json table and write config.json",
+            "Delete rows from json and write config.json",
+            "Update the json table and write config.json",
+        ] {
+            assert!(targets(g).contains(&tb("json")), "{g:?}: {:?}", targets(g));
+            assert!(
+                targets(g).contains(&f("config.json")),
+                "{g:?}: {:?}",
+                targets(g)
+            );
+        }
+
+        // The extension misread is still dropped.
+        for g in [
+            "Update config.json with new values",
+            "Update config.json and out/b.txt with new values",
+            "Update config.yaml and out/b.txt with new values",
+        ] {
+            assert!(
+                !targets(g).iter().any(|(k, _)| *k == TargetKind::Table),
+                "{g:?}: {:?}",
+                targets(g)
+            );
+        }
+    }
+
+    #[test]
+    fn goal_coverage_review_6433430708_extension_tables_named_as_files_or_sources() {
+        let targets = |g: &str| -> Vec<(TargetKind, String)> {
+            let mut v: Vec<(TargetKind, String)> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.targets.iter().map(|t| (t.kind, t.value.clone())))
+                .collect();
+            v.sort_by(|a, b| a.1.cmp(&b.1));
+            v.dedup();
+            v
+        };
+        let writes = |g: &str| -> Vec<String> {
+            let mut w: Vec<String> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.write_targets.iter().map(|t| t.value.clone()))
+                .collect();
+            w.sort();
+            w.dedup();
+            w
+        };
+
+        // "json file" describes the file: "json" is not a table.
+        for g in [
+            "Update the json file config.json with new values",
+            "Update the json config config.json with new values",
+            "Update the yaml file config.yaml with new values",
+        ] {
+            assert!(
+                !targets(g).iter().any(|(k, _)| *k == TargetKind::Table),
+                "{g:?}: {:?}",
+                targets(g)
+            );
+            assert!(!writes(g).contains(&"json".to_string()), "{g:?}");
+            assert!(!writes(g).contains(&"yaml".to_string()), "{g:?}");
+        }
+        assert_eq!(
+            writes("Update the json file config.json with new values"),
+            vec!["config.json".to_string()]
+        );
+
+        // A table named only as a source or reference is not a write target.
+        for g in [
+            "Update config.json with values from the json table",
+            "Update config.json according to the json table",
+            "Update config.json using the json table",
+            "Update config.json based on the json table",
+        ] {
+            assert_eq!(writes(g), vec!["config.json".to_string()], "{g:?}");
+            assert!(!writes(g).contains(&"json".to_string()), "{g:?}");
+        }
+
+        // Tables that are written are still required.
+        assert!(
+            writes("Delete old rows from the logs table and write out/logs.txt")
+                .contains(&"logs".to_string())
+        );
+        assert!(
+            writes("Delete rows from the json table and write config.json")
+                .contains(&"json".to_string())
+        );
+        assert_eq!(
+            writes("Update the json table with new values"),
+            vec!["json".to_string()]
+        );
+    }
+
+    #[test]
+    fn goal_coverage_review_6433636058_utf8_clauses_sources_and_file_nouns() {
+        let writes = |g: &str| -> Vec<String> {
+            let mut w: Vec<String> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.write_targets.iter().map(|t| t.value.clone()))
+                .collect();
+            w.sort();
+            w.dedup();
+            w
+        };
+        let has_table_write = |g: &str, name: &str| {
+            goal_target_requirements(g).iter().any(|c| {
+                c.write_targets
+                    .iter()
+                    .any(|t| t.kind == TargetKind::Table && t.value == name)
+            })
+        };
+
+        // 1. Multi-byte table names do not panic.
+        for g in [
+            "Update foo-über using the über table",
+            "Update sub/über.txt using the über table",
+        ] {
+            let _ = goal_target_requirements(g);
+        }
+        assert!(!has_table_write(
+            "Update sub/über.txt using the über table",
+            "über"
+        ));
+
+        // 2. A table named in another clause, a negated part, or a read clause does not make
+        // the extension misread of a file a table write.
+        for g in [
+            "Do not modify the json table. Update config.json with new values.",
+            "Update config.json with new values, but do not touch the json table",
+            "Read the json table and update config.json with new values",
+            "Read the json table. Update config.json with new values",
+            "Based on the json table, update config.json with new values",
+        ] {
+            assert!(!has_table_write(g, "json"), "{g:?}: {:?}", writes(g));
+            assert!(writes(g).contains(&"config.json".to_string()), "{g:?}");
+        }
+
+        // 3. Format wording plus a source table in one clause.
+        assert!(!has_table_write(
+            "Update the json file config.json with values from the json table",
+            "json"
+        ));
+        assert_eq!(
+            writes("Update the json file config.json with values from the json table"),
+            vec!["config.json".to_string()]
+        );
+        assert!(!has_table_write(
+            "Update the yaml config config.yaml based on the yaml table",
+            "yaml"
+        ));
+
+        // 4. "from the json file" is a file; a parenthesized column list is SQL.
+        assert!(!has_table_write(
+            "Delete old rows from the json file and write config.json",
+            "json"
+        ));
+        assert!(has_table_write(
+            "INSERT INTO json (data) VALUES ('{}') and write config.json",
+            "json"
+        ));
+
+        // Earlier cases still hold.
+        assert!(has_table_write(
+            "Delete old rows from the logs table and write out/logs.txt",
+            "logs"
+        ));
+        assert!(has_table_write(
+            "Delete rows from the json table and write config.json",
+            "json"
+        ));
+        assert_eq!(
+            writes("Update the json table with new values"),
+            vec!["json".to_string()]
+        );
+        assert_eq!(
+            writes("Update config.json with values from the json table"),
+            vec!["config.json".to_string()]
+        );
+    }
+
+    #[test]
+    fn goal_coverage_review_6433916300_schema_tables_and_excluded_mentions() {
+        let writes = |g: &str| -> Vec<String> {
+            let mut w: Vec<String> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.write_targets.iter().map(|t| t.value.clone()))
+                .collect();
+            w.sort();
+            w.dedup();
+            w
+        };
+        let has_table_write = |g: &str, name: &str| {
+            goal_target_requirements(g).iter().any(|c| {
+                c.write_targets
+                    .iter()
+                    .any(|t| t.kind == TargetKind::Table && t.value == name)
+            })
+        };
+
+        // 1. A schema-qualified table keeps its position, so a file after "from" is a source.
+        assert_eq!(
+            writes("Update public.users with values from input.csv"),
+            vec!["users".to_string()]
+        );
+        assert!(has_table_write(
+            "Update public.users with values from input.csv",
+            "users"
+        ));
+        assert_eq!(
+            writes("Insert into public.users values from input.csv"),
+            vec!["users".to_string()]
+        );
+        assert_eq!(
+            writes("Update schema.logs with values from logs.txt"),
+            vec!["logs".to_string()]
+        );
+        assert_eq!(
+            writes("Update app.users with values from data/users.csv"),
+            vec!["users".to_string()]
+        );
+        // A file extension is still not a table position.
+        assert_eq!(
+            writes("Update config.json with new values"),
+            vec!["config.json".to_string()]
+        );
+        let pos = target_positions(
+            "update config.json with new values",
+            &branch_targets("update config.json with new values"),
+        );
+        assert!(
+            !pos.iter().any(|(_, t)| t.kind == TargetKind::Table),
+            "{pos:?}"
+        );
+        let pos = target_positions(
+            "update public.users with values from input.csv",
+            &branch_targets("update public.users with values from input.csv"),
+        );
+        assert!(
+            pos.iter()
+                .any(|(p, t)| t.kind == TargetKind::Table && *p == "update public.".len()),
+            "{pos:?}"
+        );
+
+        // 2. An excluded or left-alone table mention is not a required write.
+        for g in [
+            "Update config.json, not the json table",
+            "Update config.json, but not the json table",
+            "Update config.json instead of the json table",
+            "Update config.json rather than the json table",
+            "Update config.json except the json table",
+            "Update config.json, leaving the json table unchanged",
+            "Update config.json, keeping the json table unchanged",
+        ] {
+            assert!(!has_table_write(g, "json"), "{g:?}: {:?}", writes(g));
+            assert_eq!(writes(g), vec!["config.json".to_string()], "{g:?}");
+        }
+
+        // "alone" after the table excludes it only as "leave/let ... alone".
+        for g in [
+            "Update config.json, leaving the json table alone",
+            "Update config.json and leave the json table alone",
+            "Update config.json; the json table is left alone",
+        ] {
+            assert!(!has_table_write(g, "json"), "{g:?}: {:?}", writes(g));
+            assert_eq!(writes(g), vec!["config.json".to_string()], "{g:?}");
+        }
+        // "alone" meaning "only" keeps the table as a required write.
+        for g in [
+            "Update the json table alone, not config.json",
+            "Update the json table alone and write config.json",
+        ] {
+            assert!(has_table_write(g, "json"), "{g:?}: {:?}", writes(g));
+        }
+        for g in [
+            "leave the json table alone",
+            "left the json table alone",
+            "let the json table alone",
+        ] {
+            let ws = clause_words(g);
+            let i = ws.iter().position(|w| w == "json").unwrap();
+            assert!(table_mention_excluded(&ws, i), "{g:?}");
+        }
+        let ws = clause_words("update the json table alone");
+        assert!(!table_mention_excluded(&ws, 2));
+
+        // Tables that are written are still required.
+        assert!(has_table_write(
+            "Delete rows from the json table and write config.json",
+            "json"
+        ));
+        assert!(has_table_write(
+            "Update the json table and write config.json",
+            "json"
+        ));
+        assert_eq!(
+            writes("Update the json table with new values"),
+            vec!["json".to_string()]
+        );
+        // Earlier review fixes still hold.
+        for g in [
+            "Do not modify the json table. Update config.json with new values.",
+            "Update config.json with new values, but do not touch the json table",
+            "Read the json table and update config.json with new values",
+            "Update config.json with values from the json table",
+        ] {
+            assert!(!has_table_write(g, "json"), "{g:?}: {:?}", writes(g));
         }
     }
 }

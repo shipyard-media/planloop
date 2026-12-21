@@ -191,7 +191,7 @@ impl ExeatHarness {
             .route("/v1/addons", get(addons))
             .route("/v1/events", get(events_sse))
             .route("/v1/runs", post(start_run))
-            .route("/v1/sessions", get(sessions))
+            .route("/v1/sessions", get(sessions).post(start_run))
             .route("/v1/sandboxes/{id}/log", get(log_tail))
             .route("/v1/sandboxes/{id}/stop", post(stop_sandbox))
             .with_state(state.clone());

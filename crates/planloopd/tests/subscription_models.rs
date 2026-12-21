@@ -157,7 +157,7 @@ async fn start_mock_exeat(sock: &Path) -> MockExeat {
         .route("/v1/egress/{provider}/v1/models", get(egress_models))
         .route("/v1/events", get(events_sse))
         .route("/v1/runs", post(start_run))
-        .route("/v1/sessions", get(list_sessions))
+        .route("/v1/sessions", get(list_sessions).post(start_run))
         .route("/v1/sessions/{id}/log", get(session_log))
         .route("/v1/sessions/{id}/stop", post(ok))
         .with_state(st.clone());

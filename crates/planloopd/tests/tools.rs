@@ -8811,3 +8811,400 @@ async fn review71e_file_extension_is_not_a_table_write_target() {
         assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
     }
 }
+
+// ---------- Follow-up on #20: a table that shares a file's stem ----------
+
+/// A table is dropped only when it is the extension misread of a file name. A separate file
+/// that shares the table's stem ("out/logs.txt" next to "the logs table") does not drop it,
+/// so writing only the file fails closed until the table is written too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followup20_table_sharing_a_file_stem_is_still_required() {
+    const GOAL: &str = "Delete old rows from the logs table and write out/logs.txt";
+    const PLAN: &str = "- Delete old rows from the logs table\n- Write out/logs.txt";
+
+    // Both the table and the file written: succeeds.
+    let (dir, r) = run_task(
+        GOAL,
+        PLAN,
+        "",
+        vec![
+            call(
+                "task__sql_query",
+                json!({"sql": "DELETE FROM logs WHERE old = 1"}),
+            ),
+            call(
+                "task__fs_write",
+                json!({"path": "out/logs.txt", "content": "done"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    // Only the file written: the logs table is still required.
+    let (dir, r) = run_task(
+        GOAL,
+        "- Write out/logs.txt\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "out/logs.txt", "content": "done"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+
+    // Only the table written: the file is still required.
+    let (dir, r) = run_task(
+        GOAL,
+        "- Delete old rows from the logs table\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__sql_query",
+                json!({"sql": "DELETE FROM logs WHERE old = 1"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+/// A table named in its own right ("the json table") is kept even though a file in the same
+/// goal has that extension ("config.json"): writing only the file fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followup20_explicit_table_named_like_an_extension_is_kept() {
+    const GOAL: &str = "Delete rows from the json table and write config.json";
+
+    let (dir, r) = run_task(
+        GOAL,
+        "- Delete rows from the json table\n- Write config.json",
+        "",
+        vec![
+            call(
+                "task__sql_query",
+                json!({"sql": "DELETE FROM json WHERE stale = 1"}),
+            ),
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "{}"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    let (dir, r) = run_task(
+        GOAL,
+        "- Write config.json\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "{}"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+// ---------- Bosun review 6433430708 on PR #74 ----------
+
+/// "json file" names the file's format, not a table: writing config.json succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review74_json_file_is_not_a_table_write_target() {
+    let (dir, r) = run_task(
+        "Update the json file config.json with new values",
+        "- Update config.json",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "port = 8080"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    let (dir, r) = run_task(
+        "Update the json file config.json with new values",
+        "- Reply with the result",
+        "",
+        vec![Turn::Text("Done.")],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+/// A table named only as a source or reference ("from the json table", "according to the json
+/// table") is not a write target: writing config.json succeeds without a SQL write to json.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review74_table_named_as_source_or_reference_is_not_a_write_target() {
+    for goal in [
+        "Update config.json with values from the json table",
+        "Update config.json according to the json table",
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            "- Read the json table\n- Update config.json",
+            "",
+            vec![
+                call("task__sql_query", json!({"sql": "SELECT * FROM json"})),
+                call(
+                    "task__fs_write",
+                    json!({"path": "config.json", "content": "port = 8080"}),
+                ),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{goal:?}");
+
+        // Writing config.json alone, without reading the table, also succeeds.
+        let (dir, r) = run_task(
+            goal,
+            "- Update config.json",
+            "",
+            vec![
+                call(
+                    "task__fs_write",
+                    json!({"path": "config.json", "content": "port = 8080"}),
+                ),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+
+        // Writing nothing fails closed.
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![Turn::Text("Done.")],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+}
+
+// ---------- Bosun review 6433636058 on PR #74 ----------
+
+/// Multi-byte table names must not panic while locating targets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review74b_utf8_table_names_do_not_panic() {
+    let (dir, r) = run_task(
+        "Update sub/über.txt using the über table",
+        "- Update sub/über.txt",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "sub/über.txt", "content": "x"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+
+    let (_dir, r) = run_task(
+        "Update foo-über using the über table",
+        "- Reply with the result",
+        "",
+        vec![Turn::Text("Done.")],
+        8,
+    )
+    .await;
+    assert!(
+        matches!(r.state.as_str(), "success" | "error"),
+        "{:?}",
+        r.state
+    );
+}
+
+/// A table named in another clause, a negated part, or a read clause, and a table named only
+/// as a source next to format wording, is not a table to write: writing config.json succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review74b_table_mentions_elsewhere_do_not_require_a_table_write() {
+    for goal in [
+        "Do not modify the json table. Update config.json with new values.",
+        "Update config.json with new values, but do not touch the json table",
+        "Read the json table and update config.json with new values",
+        "Read the json table. Update config.json with new values",
+        "Based on the json table, update config.json with new values",
+        "Update the json file config.json with values from the json table",
+        "Delete old rows from the json file and write config.json",
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            "- Update config.json",
+            "",
+            vec![
+                call(
+                    "task__fs_write",
+                    json!({"path": "config.json", "content": "port = 8080"}),
+                ),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![Turn::Text("Done.")],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+
+    // The yaml variant of the combined format + source case.
+    let (dir, r) = run_task(
+        "Update the yaml config config.yaml based on the yaml table",
+        "- Update config.yaml",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "config.yaml", "content": "port: 8080"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+}
+
+/// "INSERT INTO json (data)": the parenthesized column list is SQL, so the json table is a
+/// real write target and writing only config.json fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review74b_insert_into_table_with_column_list_is_a_table_write() {
+    const GOAL: &str = "INSERT INTO json (data) VALUES ('{}') and write config.json";
+    let (dir, r) = run_task(
+        GOAL,
+        "- Insert into json\n- Write config.json",
+        "",
+        vec![
+            call(
+                "task__sql_query",
+                json!({"sql": "INSERT INTO json (data) VALUES ('{}')"}),
+            ),
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "{}"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+
+    let (dir, r) = run_task(
+        GOAL,
+        "- Write config.json\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "{}"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}

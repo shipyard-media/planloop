@@ -373,7 +373,7 @@ async fn start_mock_exeat(sock: &Path) -> MockExeat {
         .route("/v1/addons", get(addons))
         .route("/v1/events", get(events_sse))
         .route("/v1/runs", post(start_run))
-        .route("/v1/sessions", get(list_sessions))
+        .route("/v1/sessions", get(list_sessions).post(start_run))
         .route("/v1/sessions/{id}/log", get(session_log))
         .route("/v1/sessions/{id}/stop", post(stop_session))
         .route("/v1/approvals/{id}/approve", post(approve_exeat))
@@ -653,6 +653,15 @@ models:
     assert_eq!(final_run["state"], "success", "{final_run}");
     assert_eq!(final_run["alias"], "agent/claude");
     assert_eq!(ex.approved_ids.lock().unwrap().as_slice(), ["ap_deadbeef"]);
+    {
+        let reqs = ex.run_requests.lock().unwrap();
+        assert_eq!(reqs[0]["agent"], "claude");
+        assert!(
+            reqs[0].get("command").is_none(),
+            "main-chat agent/claude turn must not pass coding-stage write flags: {}",
+            reqs[0]
+        );
+    }
 
     let trace_path = root.join("sessions").join(&conv_id).join("trace.jsonl");
     let trace_text = std::fs::read_to_string(&trace_path).unwrap();
