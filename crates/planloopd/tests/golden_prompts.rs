@@ -1378,3 +1378,261 @@ workflows:
 
     daemon.stop().await;
 }
+
+// ============================================================================
+// Workflow 5: Negated coding phrases and everyday "unit" stay out of workflow
+// ============================================================================
+
+#[tokio::test]
+async fn golden_negated_coding_stays_out_of_workflow_and_positive_enters() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&ws);
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![], vec![]).await;
+    let model = start_local_model().await;
+
+    // Turn 1 (receipt repro chat) + Turn 2 (negated coding chat) + Turn 3 (everyday "unit")
+    model.script.push(MockReply::text(
+        "1. Fish Tacos — unit price $4.50\n2. Guacamole — unit price $3.00",
+    ));
+    model
+        .script
+        .push(MockReply::text("Two food items totaling $7.50 before tax."));
+    model
+        .script
+        .push(MockReply::text("Updated: Guacamole unit price is $3.25."));
+
+    // Turn 3 in a new conversation (genuine coding with negated constraint):
+    // Planner -> Coder write -> Coder summary -> Reviewer approve
+    model.script.push(MockReply::text(
+        "## Goal\nFix the bug in src/parser.rs without breaking existing tests.\n\n\
+         ## Deliverables\n- `src/parser.rs`\n\n\
+         ## Required tests\n- `src/parser.rs`\n\n\
+         ## Verify\n- `true`\n\n\
+         ## Steps\n- [ ] Fix the bug in `src/parser.rs`\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/parser.rs", "content": "pub fn parse() -> bool { true }\n"}),
+    ));
+    model
+        .script
+        .push(MockReply::text("Fixed the bug in `src/parser.rs`."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Fixed bug in src/parser.rs.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: auto
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        ws.display(),
+        mcp.display(),
+    );
+    std::fs::write(root.join("config.yaml"), yaml).unwrap();
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let chat_conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    // Turn 1: receipt repro prompt ("do not create a web page" + "unit price") must stay in chat.
+    let c1 = daemon.client();
+    let conv1 = chat_conv.clone();
+    let posted1 = blocking(move || {
+        c1.call(
+            "POST",
+            &format!("/v1/conversations/{conv1}/messages"),
+            Some(&json!({
+                "content": "plain text in chat only; do not create a web page; list each item's unit price"
+            })),
+        )
+        .unwrap()
+    })
+    .await;
+    let run1 = wait_for_run_end(
+        daemon.socket.clone(),
+        posted1["run"].as_str().unwrap().into(),
+    )
+    .await;
+    assert_eq!(run1["state"], "success", "{run1}");
+    assert!(
+        run1["workflow"].is_null(),
+        "receipt repro prompt should not enter coding workflow: {run1}"
+    );
+
+    // Turn 2: coordinated negated coding request must stay in chat.
+    let c2 = daemon.client();
+    let conv2 = chat_conv.clone();
+    let posted2 = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({
+                "content": "don't build an app or write code, just summarize these items"
+            })),
+        )
+        .unwrap()
+    })
+    .await;
+    let run2 = wait_for_run_end(
+        daemon.socket.clone(),
+        posted2["run"].as_str().unwrap().into(),
+    )
+    .await;
+    assert_eq!(run2["state"], "success", "{run2}");
+    assert!(
+        run2["workflow"].is_null(),
+        "negated coding request should not enter coding workflow: {run2}"
+    );
+
+    // Chat trace is valid and contains zero coding-workflow events.
+    let chat_trace = validate_and_read_trace(&root, &chat_conv);
+    assert!(
+        !chat_trace.iter().any(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("workflow.start" | "workflow.stage" | "workflow.end")
+            )
+        }),
+        "negated chat conversation must not start coding workflow"
+    );
+
+    // Workspace remains clean after the negated chat turns.
+    let git_status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    assert!(git_status.status.success());
+    assert!(
+        git_status.stdout.is_empty(),
+        "negated chat must not touch workspace: {}",
+        String::from_utf8_lossy(&git_status.stdout)
+    );
+
+    // Turn 3: everyday "unit price" with a positive verb ("update") stays in chat.
+    let c5 = daemon.client();
+    let conv5 = chat_conv.clone();
+    let posted5 = blocking(move || {
+        c5.call(
+            "POST",
+            &format!("/v1/conversations/{conv5}/messages"),
+            Some(&json!({
+                "content": "write a plain text breakdown and update the unit price of the guacamole"
+            })),
+        )
+        .unwrap()
+    })
+    .await;
+    let run5 = wait_for_run_end(
+        daemon.socket.clone(),
+        posted5["run"].as_str().unwrap().into(),
+    )
+    .await;
+    assert_eq!(run5["state"], "success", "{run5}");
+    assert!(
+        run5["workflow"].is_null(),
+        "everyday 'unit price' request should not enter coding workflow: {run5}"
+    );
+
+    // Each chat turn completes in exactly one model request (no write nudges).
+    assert_eq!(
+        model.script.requests().len(),
+        3,
+        "negated/everyday chat turns should each complete in 1 model turn"
+    );
+
+    // Genuine coding prompt with negated constraint still enters coding workflow.
+    let c3 = daemon.client();
+    let code_conv = blocking(move || c3.create_conversation().unwrap()).await;
+    let c4 = daemon.client();
+    let code_conv_id = code_conv.clone();
+    let posted3 = blocking(move || {
+        c4.call(
+            "POST",
+            &format!("/v1/conversations/{code_conv_id}/messages"),
+            Some(&json!({
+                "content": "do not break existing tests, fix the bug in src/parser.rs"
+            })),
+        )
+        .unwrap()
+    })
+    .await;
+    let run3 = wait_for_run_end(
+        daemon.socket.clone(),
+        posted3["run"].as_str().unwrap().into(),
+    )
+    .await;
+    assert_eq!(run3["state"], "success", "{run3}");
+    assert!(
+        run3["workflow"].is_object(),
+        "genuine coding prompt with negation constraint should enter coding workflow: {run3}"
+    );
+
+    let code_trace = validate_and_read_trace(&root, &code_conv);
+    assert!(code_trace.iter().any(|e| e["type"] == "workflow.start"));
+    let wf_end = code_trace
+        .iter()
+        .find(|e| e["type"] == "workflow.end")
+        .expect("workflow.end event");
+    assert_eq!(wf_end["status"], "approved", "{wf_end}");
+
+    // Genuine coding prompt with a descriptive negation still enters the coding workflow.
+    let c6 = daemon.client();
+    let desc_conv = blocking(move || c6.create_conversation().unwrap()).await;
+    let c7 = daemon.client();
+    let desc_conv_id = desc_conv.clone();
+    let posted6 = blocking(move || {
+        c7.call(
+            "POST",
+            &format!("/v1/conversations/{desc_conv_id}/messages"),
+            Some(&json!({
+                "content": "No output is returned from src/db.rs. Please fix it."
+            })),
+        )
+        .unwrap()
+    })
+    .await;
+    assert!(posted6["run"].is_string(), "{posted6}");
+    // Routing decision only: wait for workflow.start in the trace, then stop the daemon.
+    let trace_path = root.join("sessions").join(&desc_conv).join("trace.jsonl");
+    let mut started = false;
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(&trace_path) {
+            if text.contains("workflow.start") {
+                started = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        started,
+        "coding prompt with descriptive negation should start the coding workflow"
+    );
+
+    daemon.stop().await;
+}
