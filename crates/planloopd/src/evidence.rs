@@ -3424,14 +3424,10 @@ fn target_positions(clause: &str, targets: &[Target]) -> Vec<(usize, Target)> {
 /// table", "leaving the json table unchanged", "the json table untouched".
 fn table_mention_excluded(ws: &[String], i: usize) -> bool {
     const ARTICLES: &[&str] = &["the", "a", "an"];
-    const UNCHANGED: &[&str] = &[
-        "unchanged",
-        "untouched",
-        "unmodified",
-        "intact",
-        "alone",
-        "as-is",
-    ];
+    const UNCHANGED: &[&str] = &["unchanged", "untouched", "unmodified", "intact", "as-is"];
+    // "alone" excludes only as "leave/let ... alone": "leaving the json table alone". On its
+    // own it means "only": "Update the json table alone, not config.json".
+    const LEAVE_VERBS: &[&str] = &["leave", "leaving", "left", "let"];
     // Nearest word before, looking past articles.
     let mut j = i;
     while j > 0 && ARTICLES.contains(&ws[j - 1].as_str()) {
@@ -3467,7 +3463,32 @@ fn table_mention_excluded(ws: &[String], i: usize) -> bool {
     }) {
         k += 1;
     }
-    ws.get(k).is_some_and(|w| UNCHANGED.contains(&w.as_str()))
+    let Some(after) = ws.get(k).map(String::as_str) else {
+        return false;
+    };
+    if UNCHANGED.contains(&after) {
+        return true;
+    }
+    if after == "alone" {
+        // "the json table is left alone": the leave verb sits between the name and "alone".
+        if ws[i + 1..k]
+            .iter()
+            .any(|w| LEAVE_VERBS.contains(&w.as_str()))
+        {
+            return true;
+        }
+        // "leaving the json table alone", "let the table json alone": nearest word before
+        // the mention, past articles and a leading "table".
+        let mut j = i;
+        while j > 0
+            && (ARTICLES.contains(&ws[j - 1].as_str())
+                || (j == i && matches!(ws[j - 1].as_str(), "table" | "tables")))
+        {
+            j -= 1;
+        }
+        return j > 0 && LEAVE_VERBS.contains(&ws[j - 1].as_str());
+    }
+    false
 }
 
 /// Nouns that make a preceding word a file's format or kind ("the json file", "the yaml
@@ -8876,6 +8897,34 @@ mod declared_kinds {
             assert!(!has_table_write(g, "json"), "{g:?}: {:?}", writes(g));
             assert_eq!(writes(g), vec!["config.json".to_string()], "{g:?}");
         }
+
+        // "alone" after the table excludes it only as "leave/let ... alone".
+        for g in [
+            "Update config.json, leaving the json table alone",
+            "Update config.json and leave the json table alone",
+            "Update config.json; the json table is left alone",
+        ] {
+            assert!(!has_table_write(g, "json"), "{g:?}: {:?}", writes(g));
+            assert_eq!(writes(g), vec!["config.json".to_string()], "{g:?}");
+        }
+        // "alone" meaning "only" keeps the table as a required write.
+        for g in [
+            "Update the json table alone, not config.json",
+            "Update the json table alone and write config.json",
+        ] {
+            assert!(has_table_write(g, "json"), "{g:?}: {:?}", writes(g));
+        }
+        for g in [
+            "leave the json table alone",
+            "left the json table alone",
+            "let the json table alone",
+        ] {
+            let ws = clause_words(g);
+            let i = ws.iter().position(|w| w == "json").unwrap();
+            assert!(table_mention_excluded(&ws, i), "{g:?}");
+        }
+        let ws = clause_words("update the json table alone");
+        assert!(!table_mention_excluded(&ws, 2));
 
         // Tables that are written are still required.
         assert!(has_table_write(
