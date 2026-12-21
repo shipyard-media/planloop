@@ -903,6 +903,21 @@ async fn claude_coding_stage_flags_reach_the_process_real_exeat_spawns() {
                 .map(|d| d.join("exeat"))
                 .unwrap_or_default()
         });
+    // CI builds only the rig from the pinned checkout, so build the exeat binary here when
+    // it is missing (or set EXEAT_E2E_BIN).
+    if !exeat_bin.is_file() && std::env::var_os("EXEAT_E2E_BIN").is_none() {
+        if let Some(root) = exeat_bin
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+        {
+            let status = Command::new("cargo")
+                .args(["build", "-p", "exeat-cli"])
+                .current_dir(root)
+                .status();
+            eprintln!("built exeat-cli in {}: {status:?}", root.display());
+        }
+    }
     assert!(
         exeat_bin.is_file(),
         "real exeat binary not found at {} (build it with `cargo build -p exeat-cli` in the pinned exeat checkout, or set EXEAT_E2E_BIN)",
@@ -1038,19 +1053,34 @@ workflows:
         .filter(|(_, a)| a.as_str() == "--permission-mode")
         .map(|(i, _)| i)
         .collect();
-    assert_eq!(
-        modes.len(),
-        1,
-        "--permission-mode must appear exactly once\n{context}"
-    );
-    assert_eq!(
-        argv.get(modes[0] + 1).map(String::as_str),
-        Some("acceptEdits"),
-        "{context}"
-    );
+    // exeat adds --permission-mode acceptEdits from the Claude policy's prompt_args, but only
+    // since exeat e071409 (after the 65d84eb pin). Check it when the policy supplies it, and
+    // always check planloop did not add a duplicate.
+    let policy_text = std::fs::read_to_string(&policy_src).unwrap();
+    if policy_text.contains("--permission-mode") && policy_text.contains("acceptEdits") {
+        assert_eq!(
+            modes.len(),
+            1,
+            "--permission-mode acceptEdits must come from exeat exactly once\n{context}"
+        );
+        assert_eq!(
+            argv.get(modes[0] + 1).map(String::as_str),
+            Some("acceptEdits"),
+            "{context}"
+        );
+    } else {
+        assert!(
+            modes.is_empty(),
+            "planloop must not send --permission-mode itself\n{context}"
+        );
+        eprintln!(
+            "note: {} does not add --permission-mode acceptEdits; checked that planloop sends none",
+            policy_src.display()
+        );
+    }
     let p = argv.iter().position(|a| a == "-p").expect("-p");
     assert!(
-        tools < p && modes[0] < p,
+        tools < p && modes.iter().all(|m| *m < p),
         "flags must precede -p\n{context}"
     );
     daemon.stop().await;
