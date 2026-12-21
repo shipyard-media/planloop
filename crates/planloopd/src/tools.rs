@@ -515,6 +515,12 @@ impl Toolbox {
         self.sessions.get_mut(server)
     }
 
+    /// Attach an already started session under `name`, for tests.
+    #[cfg(test)]
+    pub(crate) fn insert_session_for_test(&mut self, name: &str, session: mcp::Session) {
+        self.sessions.insert(name.to_string(), session);
+    }
+
     pub fn has_session(&self, server: &str) -> bool {
         self.sessions.contains_key(server)
     }
