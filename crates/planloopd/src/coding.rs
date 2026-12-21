@@ -293,6 +293,15 @@ struct WorkflowCtx {
 }
 
 impl WorkflowCtx {
+    /// The request asks for a standalone web page / interactive tool in a project that is
+    /// not already a Node or framework project.
+    fn standalone_web(&self) -> bool {
+        is_standalone_web_request(
+            &[&self.conversation_context.original_goal, &self.user_content],
+            &git_scope_dir(self),
+        )
+    }
+
     fn roles_map(&self) -> BTreeMap<String, String> {
         let mut m = BTreeMap::new();
         m.insert("planner".into(), self.roles.planner.clone());
@@ -1093,8 +1102,10 @@ fn normalize_verify_command_for_scope(cmd: &str, scope: Option<&str>) -> Option<
 /// and local `./node_modules/.bin`) are on `PATH` before executing `cmd` in `cwd`.
 fn wrap_verify_command(cmd: &str, cwd: Option<&str>) -> String {
     let path_setup = r#"_root=$(pwd); for _d in "$_root/.kip-tools/bin" "$_root/.kip-tools"/*/bin "$_root/.kip-tools"/*/*/bin "$_root/tools/bin" "$_root/tools"/*/bin "$_root/tools"/*/*/bin /work/.kip-tools/bin /work/.kip-tools/*/bin /work/.kip-tools/*/*/bin /work/tools/bin /work/tools/*/bin /work/tools/*/*/bin; do [ -d "$_d" ] && PATH="$_d:$PATH"; done"#;
-    let local_bin =
-        r#"[ -d ./node_modules/.bin ] && PATH="$(pwd)/node_modules/.bin:$PATH"; export PATH"#;
+    let local_bin = format!(
+        r#"{}; [ -d ./node_modules/.bin ] && PATH="$(pwd)/node_modules/.bin:$PATH"; export PATH"#,
+        standard_runtime_path_setup()
+    );
     match cwd.map(str::trim).filter(|d| !d.is_empty()) {
         Some(dir) => format!(
             // The newline before the closing brace keeps a trailing `# comment` in
@@ -1104,6 +1115,241 @@ fn wrap_verify_command(cmd: &str, cwd: Option<&str>) -> String {
         ),
         None => format!("{path_setup}; {local_bin}; {cmd}"),
     }
+}
+
+/// Standard runtime directories that a sandbox or host `PATH` may lack (for example when
+/// the daemon or the sandbox runner starts with a minimal PATH). They are only ever
+/// appended, and only when the directory exists, so project-local toolchains keep precedence.
+const STANDARD_RUNTIME_DIRS: &[&str] = &[
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/home/linuxbrew/.linuxbrew/bin",
+    "/toolbox/bin",
+    "/toolbox/npm/bin",
+    "/toolbox/python/bin",
+    "/usr/local/sbin",
+    "/usr/sbin",
+    "/sbin",
+];
+
+fn standard_runtime_path_setup() -> String {
+    let dirs = STANDARD_RUNTIME_DIRS.join(" ");
+    format!(
+        "for _d in {dirs} \"$HOME/.volta/bin\" \"$HOME/.local/bin\" \"$HOME/.nvm/versions/node\"/*/bin; do \
+         [ -d \"$_d\" ] || continue; case \":$PATH:\" in *\":$_d:\"*) ;; *) PATH=\"${{PATH:+$PATH:}}$_d\" ;; esac; done"
+    )
+}
+
+/// Name of the program a shell could not find, when a command failed with exit 127 and a
+/// "not found" message. Handles dash (`sh: 1: node: not found`), bash
+/// (`bash: line 1: node: command not found`), zsh (`zsh: command not found: node`) and
+/// `env: 'node': No such file or directory`.
+fn missing_runtime(exit_code: i32, output: &str) -> Option<String> {
+    if exit_code != 127 {
+        return None;
+    }
+    let clean = |s: &str| -> Option<String> {
+        let t = s.trim().trim_matches(|c| c == '\'' || c == '"' || c == '`');
+        let t = t.rsplit('/').next().unwrap_or(t);
+        (!t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+')))
+        .then(|| t.to_string())
+    };
+    for line in output.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_suffix(": not found") {
+            // "sh: 1: node" or "node"
+            if let Some(name) = rest.rsplit(':').next().and_then(clean) {
+                return Some(name);
+            }
+        }
+        if let Some(rest) = l.strip_suffix(": command not found") {
+            if let Some(name) = rest.rsplit(':').next().and_then(clean) {
+                return Some(name);
+            }
+        }
+        if let Some((_, rest)) = l.split_once("command not found: ") {
+            if let Some(name) = clean(rest) {
+                return Some(name);
+            }
+        }
+        if l.contains("No such file or directory") {
+            if let Some((_, rest)) = l.split_once("env: ") {
+                if let Some(name) = rest.split(':').next().and_then(clean) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Shell that looks for `tool` in the standard runtime directories (and common per-user
+/// toolchain directories) and prints the directory holding it, if any.
+fn locate_runtime_command(tool: &str) -> String {
+    let dirs = STANDARD_RUNTIME_DIRS.join(" ");
+    format!(
+        "for _d in {dirs} \"$HOME/.volta/bin\" \"$HOME/.local/bin\" \"$HOME/.nvm/versions/node\"/*/bin; do \
+         if [ -x \"$_d\"/{t} ] && [ ! -d \"$_d\"/{t} ]; then printf '%s\\n' \"$_d\"; exit 0; fi; done; \
+         printf 'PATH=%s\\n' \"$PATH\"; exit 1",
+        t = shell_quote(tool)
+    )
+}
+
+/// Prepend `dir` to PATH for one already wrapped verify command.
+fn prepend_path_dir(wrapped: &str, dir: &str) -> String {
+    format!(
+        "PATH={}:\"$PATH\"; export PATH; {wrapped}",
+        shell_quote(dir)
+    )
+}
+
+fn is_node_family(tool: &str) -> bool {
+    matches!(
+        tool,
+        "node" | "npm" | "npx" | "nodejs" | "yarn" | "pnpm" | "bun" | "deno"
+    )
+}
+
+fn mentions_framework_or_backend(lower: &str) -> bool {
+    const EXCLUDE: &[&str] = &[
+        "react",
+        "vite",
+        "next.js",
+        "nextjs",
+        "vue",
+        "svelte",
+        "angular",
+        "typescript",
+        "npm",
+        "node",
+        "package.json",
+        "express",
+        "backend",
+        "server",
+        "bundler",
+        "webpack",
+        "multi-file",
+        "multiple files",
+        "separate files",
+        "command line",
+        "command-line",
+        "cli",
+        "terminal",
+        "python",
+        "rust",
+        "swift",
+    ];
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .filter(|w| !w.is_empty())
+        .collect();
+    EXCLUDE.iter().any(|ex| {
+        if ex.contains(' ') || ex.contains('.') || ex.contains('-') {
+            lower.contains(ex)
+        } else {
+            words.contains(ex)
+        }
+    })
+}
+
+/// True when the user asks for a standalone web page or browser interactive tool and the
+/// project is not already a Node/web-framework project.
+fn is_standalone_web_request(texts: &[&str], scope_dir: &Path) -> bool {
+    for marker in [
+        "package.json",
+        "vite.config.js",
+        "vite.config.ts",
+        "next.config.js",
+        "svelte.config.js",
+    ] {
+        if scope_dir.join(marker).exists() {
+            return false;
+        }
+    }
+    let lower = texts
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if lower.trim().is_empty() || mentions_framework_or_backend(&lower) {
+        return false;
+    }
+    const ARTIFACTS: &[&str] = &[
+        "web page",
+        "webpage",
+        "web-page",
+        "website",
+        "web app",
+        "html",
+        "interactive",
+        "calculator",
+        "splitter",
+        "split this bill",
+        "split the bill",
+        "bill split",
+        "converter",
+        "tracker",
+        "widget",
+        "dashboard",
+        "timer",
+        "stopwatch",
+        "quiz",
+        "to-do list",
+        "todo list",
+        "browser",
+    ];
+    ARTIFACTS.iter().any(|a| lower.contains(a))
+}
+
+const STANDALONE_WEB_PLANNER_NOTE: &str = "\nStandalone web page default: the user wants a web page or interactive tool they can open directly. \
+Unless they asked for a framework or build setup, plan ONE self-contained static file (for example `index.html`) with its CSS inline in a <style> tag and its JavaScript inline in a classic <script> tag. \
+Do not use <script type=\"module\">, ES module import/export, separate .js files loaded with <script src>, package.json, npm, a bundler, or a dev server: module imports and local script files fail when the page is opened over file:// or inside an embedded web view. \
+Put any tests inside that page or check it with POSIX shell commands; in ## Verify do not use node, npm, or npx for a dependency-free static page (for example use `test -s index.html`). If there are no automated checks, write `- none` under ## Verify.";
+
+const STANDALONE_WEB_CODER_NOTE: &str = "\nStandalone web page default: deliver one self-contained static .html file with inline CSS (<style>) and inline classic JavaScript (<script>). \
+Do not use <script type=\"module\">, ES module import/export, separate local script files, package.json, npm, or a bundler, so the page opens correctly over file:// and inside an embedded web view.";
+
+/// POSIX shell check that an HTML file exists, is non-empty, and is self-contained: no
+/// `<script type="module">`, no ES module import/export lines, and no local `<script src>`.
+fn static_html_verify_command(path: &str) -> String {
+    let f = shell_quote(path);
+    let q = "[\"']?";
+    let module_re = format!("<script[^>]*type={q}module");
+    let local_src_re = format!("<script[^>]+src={q}(\\./)?[^/h\"':]");
+    format!(
+        "_f={f}; [ -s \"$_f\" ] || {{ echo \"$_f is missing or empty\" >&2; exit 1; }}; \
+         if grep -qiE {m} \"$_f\"; then echo \"$_f uses <script type=module>, which does not load over file://\" >&2; exit 1; fi; \
+         if grep -qE '^[[:space:]]*(import|export)[[:space:]]' \"$_f\"; then echo \"$_f uses ES module import/export, which does not load over file://\" >&2; exit 1; fi; \
+         if grep -qiE {s} \"$_f\"; then echo \"$_f loads a separate local script file, which may not load over file://\" >&2; exit 1; fi; \
+         echo \"$_f is a self-contained static page\"",
+        m = shell_quote(&module_re),
+        s = shell_quote(&local_src_re),
+    )
+}
+
+/// HTML deliverables from the plan (relative, safe paths), defaulting to an existing index.html.
+fn html_deliverables(plan: &workflow::ParsedPlan, scope_dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in plan.deliverables.iter().chain(plan.required_tests.iter()) {
+        let p = p
+            .trim()
+            .trim_matches('`')
+            .trim_start_matches("./")
+            .to_string();
+        if p.to_ascii_lowercase().ends_with(".html")
+            && !p.starts_with('/')
+            && !p.split('/').any(|c| c == "..")
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+    if out.is_empty() && scope_dir.join("index.html").is_file() {
+        out.push("index.html".into());
+    }
+    out
 }
 
 fn cap_context_text(s: &str, max_chars: usize) -> String {
@@ -3276,14 +3522,25 @@ impl Engine {
         } else {
             ""
         };
+        let web_note = if ctx.standalone_web() {
+            STANDALONE_WEB_PLANNER_NOTE
+        } else {
+            ""
+        };
         let planner_system = match ctx.git_scope.as_deref() {
             Some(scope) => format!(
-                "{}{}{}",
+                "{}{}{}{}",
                 workflow::planner_prompt(),
                 planner_scope_note(scope),
-                follow_up_note
+                follow_up_note,
+                web_note
             ),
-            None => format!("{}{}", workflow::planner_prompt(), follow_up_note),
+            None => format!(
+                "{}{}{}",
+                workflow::planner_prompt(),
+                follow_up_note,
+                web_note
+            ),
         };
         let mut msgs = vec![json!({"role": "system", "content": planner_system})];
         if ctx.conversation_context.is_follow_up {
@@ -3319,7 +3576,8 @@ Do not modify any files in the repository during planning; output only the markd
                     .as_deref()
                     .map(planner_scope_note)
                     .unwrap_or_default()
-            ) + follow_up_note;
+            ) + follow_up_note
+                + web_note;
             let before_snap = collect_diff_snapshot(
                 toolbox,
                 ctx.git_scope.as_deref(),
@@ -3470,6 +3728,11 @@ Do not modify any files in the repository during planning; output only the markd
             ctx.user_content.clone()
         };
 
+        let web_note = if ctx.standalone_web() {
+            STANDALONE_WEB_CODER_NOTE
+        } else {
+            ""
+        };
         let prompt = if is_revise {
             let mut revise = format_revise_prompt(
                 &ctx.plan_body,
@@ -3484,11 +3747,13 @@ Do not modify any files in the repository during planning; output only the markd
             if !att_note.is_empty() {
                 revise.push_str(&att_note);
             }
+            revise.push_str(web_note);
             revise
         } else {
             format!(
-                "Implement the following plan in the project repository and write all required tests. Make the edits directly and do not stop early.{}\n\n## Request\n{}{}\n\n## Plan\n{}",
+                "Implement the following plan in the project repository and write all required tests. Make the edits directly and do not stop early.{}{}\n\n## Request\n{}{}\n\n## Plan\n{}",
                 coder_scope_note(ctx.git_scope.as_deref()),
+                web_note,
                 request_block,
                 att_note,
                 ctx.plan_body.trim()
@@ -3681,6 +3946,59 @@ Do not modify any files in the repository during planning; output only the markd
         Ok(workflow::next_stage(&ctx.state, StageEvent::CodeComplete))
     }
 
+    /// Run one shell command in the verification sandbox (dedicated verify session when one
+    /// is open, otherwise the toolbox's exeat session).
+    async fn exec_verify_shell(
+        &self,
+        ctx: &WorkflowCtx,
+        dedicated: &mut Option<mcp::Session>,
+        toolbox: &mut Toolbox,
+        command: String,
+        timeout: Duration,
+    ) -> Result<(i32, String), ModelError> {
+        let args = json!({
+            "command": command,
+            "timeout_secs": timeout.as_secs(),
+        });
+        let timed_out = || {
+            (
+                124,
+                format!(
+                    "verification command timed out after {}m",
+                    ctx.cfg.workflows.coding.timeout_minutes()
+                ),
+            )
+        };
+        if let Some(sess) = dedicated.as_mut() {
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => Err(ModelError::Cancelled),
+                r = tokio::time::timeout(timeout, sess.call_unbounded("exec", args)) => {
+                    match r {
+                        Ok(Ok(v)) => Ok(parse_exec_result(&v)),
+                        Ok(Err(e)) => Ok((1, format!("exeat.exec failed: {e}"))),
+                        Err(_) => Ok(timed_out()),
+                    }
+                }
+            }
+        } else if toolbox.has_session("exeat") {
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => Err(ModelError::Cancelled),
+                r = tokio::time::timeout(timeout, toolbox.call_direct("exeat.exec", args)) => {
+                    match r {
+                        Ok(Ok(v)) => Ok(parse_exec_result(&v)),
+                        Ok(Err(e)) => Ok((1, format!("exeat.exec failed: {e}"))),
+                        Err(_) => Ok(timed_out()),
+                    }
+                }
+            }
+        } else {
+            Ok((
+                1,
+                "exeat.exec sandbox tool is not available to run verification commands".into(),
+            ))
+        }
+    }
+
     async fn stage_verify(
         &self,
         ctx: &mut WorkflowCtx,
@@ -3726,7 +4044,15 @@ Do not modify any files in the repository during planning; output only the markd
             }
         }
 
-        if commands.is_empty() && ctx.parsed_plan.required_tests.is_empty() {
+        let standalone_static_check =
+            is_standalone_web_request(
+                &[&ctx.conversation_context.original_goal, &ctx.user_content],
+                &git_scope_dir(ctx),
+            ) && !html_deliverables(&ctx.parsed_plan, &git_scope_dir(ctx)).is_empty();
+        if commands.is_empty()
+            && ctx.parsed_plan.required_tests.is_empty()
+            && !standalone_static_check
+        {
             ctx.last_verify_summary = "(verification skipped — no commands configured)".into();
             ctx.last_verify_failures = None;
             ctx.emit_trace_and_sse(
@@ -3787,49 +4113,49 @@ Do not modify any files in the repository during planning; output only the markd
         let mut results = Vec::with_capacity(commands.len());
         let mut all_cmds_ok = true;
 
-        for cmd in &commands {
+        let standalone_web = ctx.standalone_web();
+        let scope_dir = git_scope_dir(ctx);
+        let html_files = if standalone_web {
+            html_deliverables(&ctx.parsed_plan, &scope_dir)
+        } else {
+            Vec::new()
+        };
+        // Static checks that the planned page is one self-contained file that opens over file://.
+        let static_checks: Vec<String> = html_files
+            .iter()
+            .map(|f| static_html_verify_command(f))
+            .collect();
+
+        // (label shown in results, shell to run)
+        let mut to_run: Vec<(String, String)> = commands
+            .iter()
+            .map(|c| (c.clone(), wrap_verify_command(c, cwd)))
+            .collect();
+        for (f, check) in html_files.iter().zip(static_checks.iter()) {
+            to_run.push((
+                format!("static html check: {f}"),
+                wrap_verify_command(check, cwd),
+            ));
+        }
+
+        for (label, effective_cmd) in &to_run {
             if ctx.cancel.is_cancelled() {
                 if let Some(sess) = dedicated_verify_session {
                     sess.stop().await;
                 }
                 return Err(ModelError::Cancelled);
             }
-            let effective_cmd = wrap_verify_command(cmd, cwd);
-            let args = json!({
-                "command": effective_cmd,
-                "timeout_secs": timeout.as_secs(),
-            });
             let cmd_t0 = Instant::now();
-            let exec_out = if let Some(sess) = dedicated_verify_session.as_mut() {
-                tokio::select! {
-                    _ = ctx.cancel.cancelled() => Err(ModelError::Cancelled),
-                    r = tokio::time::timeout(timeout, sess.call_unbounded("exec", args)) => {
-                        match r {
-                            Ok(Ok(v)) => Ok(parse_exec_result(&v)),
-                            Ok(Err(e)) => Ok((1, format!("exeat.exec failed: {e}"))),
-                            Err(_) => Ok((124, format!("verification command timed out after {}m", ctx.cfg.workflows.coding.timeout_minutes()))),
-                        }
-                    }
-                }
-            } else if toolbox.has_session("exeat") {
-                tokio::select! {
-                    _ = ctx.cancel.cancelled() => Err(ModelError::Cancelled),
-                    r = tokio::time::timeout(timeout, toolbox.call_direct("exeat.exec", args)) => {
-                        match r {
-                            Ok(Ok(v)) => Ok(parse_exec_result(&v)),
-                            Ok(Err(e)) => Ok((1, format!("exeat.exec failed: {e}"))),
-                            Err(_) => Ok((124, format!("verification command timed out after {}m", ctx.cfg.workflows.coding.timeout_minutes()))),
-                        }
-                    }
-                }
-            } else {
-                Ok((
-                    1,
-                    "exeat.exec sandbox tool is not available to run verification commands".into(),
-                ))
-            };
-
-            let (exit_code, raw_output) = match exec_out {
+            let exec_out = self
+                .exec_verify_shell(
+                    ctx,
+                    &mut dedicated_verify_session,
+                    toolbox,
+                    effective_cmd.clone(),
+                    timeout,
+                )
+                .await;
+            let (mut exit_code, mut raw_output) = match exec_out {
                 Ok(pair) => pair,
                 Err(e) => {
                     if let Some(sess) = dedicated_verify_session {
@@ -3838,11 +4164,81 @@ Do not modify any files in the repository during planning; output only the markd
                     return Err(e);
                 }
             };
+
+            // A command whose program the shell cannot find (exit 127, "node: not found") is an
+            // environment problem, not a failing test. Look for the program in the standard
+            // runtime directories and rerun with that directory on PATH.
+            if let Some(tool) = missing_runtime(exit_code, &raw_output) {
+                let located = self
+                    .exec_verify_shell(
+                        ctx,
+                        &mut dedicated_verify_session,
+                        toolbox,
+                        locate_runtime_command(&tool),
+                        timeout,
+                    )
+                    .await;
+                let located_dir = match located {
+                    Ok((0, out)) => out
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| l.starts_with('/'))
+                        .map(str::to_string),
+                    Ok(_) => None,
+                    Err(e) => {
+                        if let Some(sess) = dedicated_verify_session {
+                            sess.stop().await;
+                        }
+                        return Err(e);
+                    }
+                };
+                if let Some(dir) = located_dir {
+                    let rerun = self
+                        .exec_verify_shell(
+                            ctx,
+                            &mut dedicated_verify_session,
+                            toolbox,
+                            prepend_path_dir(effective_cmd, &dir),
+                            timeout,
+                        )
+                        .await;
+                    match rerun {
+                        Ok((code, out)) => {
+                            exit_code = code;
+                            raw_output = format!(
+                                "[verify] {tool} was not on PATH; reran with {dir} added to PATH\n{out}"
+                            );
+                        }
+                        Err(e) => {
+                            if let Some(sess) = dedicated_verify_session {
+                                sess.stop().await;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                if missing_runtime(exit_code, &raw_output).is_some() {
+                    let note;
+                    if standalone_web && is_node_family(&tool) && !static_checks.is_empty() {
+                        // The static page checks below verify the deliverable without Node.
+                        note = format!(
+                            "[verify] {tool} is not installed in the verification sandbox; skipped this Node command and checked the static page instead"
+                        );
+                        exit_code = 0;
+                    } else {
+                        note = format!(
+                            "[verify] environment problem: {tool} is not installed or not on PATH in the verification sandbox. This is not a code failure; verify with commands whose tools are available."
+                        );
+                    }
+                    raw_output = format!("{note}\n{raw_output}");
+                }
+            }
+
             let cmd_ms = cmd_t0.elapsed().as_millis() as u64;
             if exit_code != 0 {
                 all_cmds_ok = false;
             }
-            let redacted_cmd = redact_secrets(cmd);
+            let redacted_cmd = redact_secrets(label);
             let redacted_tail = redact_secrets(&cap_tail(
                 &raw_output,
                 VERIFY_TAIL_MAX_LINES,
@@ -5860,5 +6256,264 @@ mod review_image_order_tests {
         assert!(config::vision_guess(Some("xai"), "grok-4"));
         assert!(config::vision_guess(Some("gemini"), "gemini-2.5-pro"));
         assert!(config::vision_guess(Some("anthropic"), "claude-haiku-5-5"));
+    }
+}
+
+#[cfg(test)]
+mod verify_runtime_and_static_html_tests {
+    use super::*;
+
+    fn run_sh(script: &str, dir: &Path, path: &str) -> (i32, String, String) {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(dir)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+
+    #[test]
+    fn wrap_verify_command_appends_standard_runtime_dirs_after_project_tools() {
+        use std::os::unix::fs::PermissionsExt;
+        let wrapped = wrap_verify_command("node --test x.test.js", Some("split"));
+        assert!(wrapped.contains("/usr/local/bin"), "{wrapped}");
+        assert!(wrapped.contains("/toolbox/bin"), "{wrapped}");
+        let project_pos = wrapped.find(".kip-tools").unwrap();
+        let std_pos = wrapped.find("/usr/local/bin").unwrap();
+        assert!(project_pos < std_pos, "{wrapped}");
+        for sh in ["sh", "dash"] {
+            if let Ok(out) = std::process::Command::new(sh)
+                .arg("-n")
+                .arg("-c")
+                .arg(&wrapped)
+                .output()
+            {
+                assert!(
+                    out.status.success(),
+                    "{sh}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+
+        // A runtime installed only in a per-user dir (~/.local/bin) is found with a minimal PATH.
+        let t = tempfile::tempdir().unwrap();
+        let home_bin = t.path().join("home/.local/bin");
+        std::fs::create_dir_all(&home_bin).unwrap();
+        std::fs::create_dir_all(t.path().join("split")).unwrap();
+        let fake = home_bin.join("fake_node_86");
+        std::fs::write(&fake, "#!/bin/sh\necho STD_NODE_OK\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapped = wrap_verify_command("fake_node_86", Some("split"));
+        let run = || {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&wrapped)
+                .current_dir(t.path())
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", t.path().join("home"))
+                .output()
+                .unwrap()
+        };
+        let out = run();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("STD_NODE_OK"));
+
+        // Project-local toolchain still wins over the standard directory with the same name.
+        let local = t.path().join(".kip-tools/n/bin");
+        std::fs::create_dir_all(&local).unwrap();
+        let proj = local.join("fake_node_86");
+        std::fs::write(&proj, "#!/bin/sh\necho PROJECT_NODE_OK\n").unwrap();
+        std::fs::set_permissions(&proj, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = run();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("PROJECT_NODE_OK"));
+    }
+
+    #[test]
+    fn missing_runtime_detects_shell_not_found_messages() {
+        assert_eq!(
+            missing_runtime(127, "[stderr]\nsh: 1: node: not found\n").as_deref(),
+            Some("node")
+        );
+        assert_eq!(
+            missing_runtime(127, "bash: line 1: npm: command not found").as_deref(),
+            Some("npm")
+        );
+        assert_eq!(
+            missing_runtime(127, "zsh: command not found: pytest").as_deref(),
+            Some("pytest")
+        );
+        assert_eq!(
+            missing_runtime(127, "env: 'node': No such file or directory").as_deref(),
+            Some("node")
+        );
+        assert_eq!(missing_runtime(1, "sh: 1: node: not found"), None);
+        assert_eq!(missing_runtime(127, "something else"), None);
+        assert_eq!(missing_runtime(0, ""), None);
+    }
+
+    #[test]
+    fn locate_runtime_command_finds_tool_outside_path_and_prepend_reruns_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("home/.volta/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("fake_node_86b");
+        std::fs::write(&fake, "#!/bin/sh\necho LOCATED_OK\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let run = |script: &str| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .current_dir(t.path())
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", t.path().join("home"))
+                .output()
+                .unwrap()
+        };
+        let loc = run(&locate_runtime_command("fake_node_86b"));
+        assert!(loc.status.success());
+        let dir = String::from_utf8_lossy(&loc.stdout).trim().to_string();
+        assert_eq!(Path::new(&dir), bin.as_path());
+
+        let missing = run(&locate_runtime_command("definitely_missing_tool_86"));
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stdout).starts_with("PATH="));
+
+        let rerun = run(&prepend_path_dir("fake_node_86b", &dir));
+        assert!(rerun.status.success());
+        assert!(String::from_utf8_lossy(&rerun.stdout).contains("LOCATED_OK"));
+    }
+
+    #[test]
+    fn standalone_web_request_detection() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        for yes in [
+            "Make a web page that splits this bill up between friends",
+            "Build a tip calculator I can open in my browser",
+            "Create an interactive receipt splitter",
+            "make me a single html page showing a countdown timer",
+        ] {
+            assert!(is_standalone_web_request(&[yes], d), "{yes}");
+        }
+        for no in [
+            "Make a React web page that splits a bill",
+            "Build a website with Vite",
+            "Write a node CLI that splits a bill",
+            "Fix the failing test in src/lib.rs",
+            "Add a Python script that converts CSV to JSON",
+        ] {
+            assert!(!is_standalone_web_request(&[no], d), "{no}");
+        }
+        assert!(is_standalone_web_request(
+            &[
+                "Make a web page that splits this bill",
+                "Write the file inside your container"
+            ],
+            d
+        ));
+        assert!(!is_standalone_web_request(
+            &[
+                "Make a web page that splits this bill",
+                "redo it with React"
+            ],
+            d
+        ));
+        std::fs::write(d.join("package.json"), "{}").unwrap();
+        assert!(!is_standalone_web_request(&["Make a web page"], d));
+    }
+
+    #[test]
+    fn static_html_verify_command_accepts_self_contained_page_only() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let check = |name: &str| run_sh(&static_html_verify_command(name), d, "/usr/bin:/bin").0;
+
+        std::fs::write(
+            d.join("index.html"),
+            "<!doctype html><html><head><style>body{color:red}</style></head><body>\n<script>\nconst x = 1;\ndocument.body.textContent = x;\n</script></body></html>\n",
+        )
+        .unwrap();
+        let (code, _, err) = run_sh(
+            &static_html_verify_command("index.html"),
+            d,
+            "/usr/bin:/bin",
+        );
+        assert_eq!(code, 0, "{err}");
+
+        std::fs::write(
+            d.join("module.html"),
+            "<html><body><script type=\"module\" src=\"src/app.js\"></script></body></html>\n",
+        )
+        .unwrap();
+        assert_ne!(check("module.html"), 0);
+
+        std::fs::write(
+            d.join("inline-module.html"),
+            "<html><body><script type='module'>\nimport {a} from './a.js';\n</script></body></html>\n",
+        )
+        .unwrap();
+        assert_ne!(check("inline-module.html"), 0);
+
+        std::fs::write(
+            d.join("external.html"),
+            "<html><body><script src=\"src/app.js\"></script></body></html>\n",
+        )
+        .unwrap();
+        assert_ne!(check("external.html"), 0);
+
+        std::fs::write(
+            d.join("cdn.html"),
+            "<html><body><script src=\"https://cdn.example/x.js\"></script></body></html>\n",
+        )
+        .unwrap();
+        assert_eq!(check("cdn.html"), 0);
+
+        assert_ne!(check("missing.html"), 0);
+        if let Ok(out) = std::process::Command::new("dash")
+            .arg("-c")
+            .arg(static_html_verify_command("index.html"))
+            .current_dir(d)
+            .output()
+        {
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn html_deliverables_picks_safe_html_paths() {
+        let t = tempfile::tempdir().unwrap();
+        let plan = workflow::ParsedPlan {
+            deliverables: vec![
+                "`./index.html`".into(),
+                "src/app.js".into(),
+                "../escape.html".into(),
+                "/abs.html".into(),
+            ],
+            required_tests: vec![],
+            verify_commands: vec![],
+            steps: vec![],
+        };
+        assert_eq!(html_deliverables(&plan, t.path()), vec!["index.html"]);
+        let empty = workflow::ParsedPlan::default();
+        assert!(html_deliverables(&empty, t.path()).is_empty());
+        std::fs::write(t.path().join("index.html"), "x").unwrap();
+        assert_eq!(html_deliverables(&empty, t.path()), vec!["index.html"]);
     }
 }

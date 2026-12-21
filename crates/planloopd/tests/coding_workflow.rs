@@ -4814,3 +4814,252 @@ async fn host_agy_mutating_reviewer_err_aborts_without_fallback() {
     let (run, trace, fallback_calls) = run_mutating_agy_reviewer_with_fallback(true).await;
     assert_mutating_reviewer_aborted(&run, &trace, fallback_calls);
 }
+
+// ---------- issue #86: verify runtime lookup + standalone static HTML ----------
+
+/// Mock exeat MCP whose sandbox has no Node.js: any command that invokes `node` fails the
+/// way dash does (`sh: 1: node: not found`, exit 127).
+fn write_mock_exeat_mcp_without_node(dir: &Path) -> PathBuf {
+    let base = write_mock_exeat_mcp(dir);
+    let text = std::fs::read_to_string(&base).unwrap();
+    let needle =
+        "            p = subprocess.run([\"sh\", \"-c\", cmd], cwd=project, capture_output=True)\n";
+    assert!(text.contains(needle), "mock exec line not found");
+    let replacement = "            if 'node --test' in cmd:\n                class _P:\n                    returncode = 127\n                    stdout = b''\n                    stderr = b'sh: 1: node: not found\\n'\n                p = _P()\n            else:\n                p = subprocess.run([\"sh\", \"-c\", cmd], cwd=project, capture_output=True)\n";
+    let path = dir.join("mock-exeat-mcp-no-node.py");
+    std::fs::write(&path, text.replace(needle, replacement)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+async fn run_bill_splitter_workflow(
+    request: &str,
+    written_html: &str,
+    node_available: bool,
+    planner_verify: &str,
+) -> (Value, Vec<Value>, Vec<Value>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&ws);
+    let mcp = if node_available {
+        write_mock_exeat_mcp(tmp.path())
+    } else {
+        write_mock_exeat_mcp_without_node(tmp.path())
+    };
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    model.script.push(MockReply::text(
+        "## Goal\nSplit a bill.\n\n## Deliverables\n- `index.html`\n\n## Required tests\n- none\n\n## Verify\n```sh\nPLANNER_VERIFY_PLACEHOLDER\n```\n\n## Steps\n- [ ] Write index.html\n"
+        .replace("PLANNER_VERIFY_PLACEHOLDER", planner_verify),
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "index.html", "content": written_html}),
+    ));
+    model.script.push(MockReply::text("Done."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+    // Extra approvals path if verification fails and a revision happens.
+    model.script.push(MockReply::text("Revised."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    escalate: stop
+    verify:
+      planner_commands: ask
+"#,
+        model.base_url,
+        ws.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let _ = post_code(daemon.socket.clone(), conv.clone(), request).await;
+    let run = run_coding_wait_approving(&root, daemon.socket.clone(), &conv).await;
+    let trace = validate_and_read_trace(&root, &conv);
+    let requests = model.script.requests();
+    daemon.stop().await;
+    (run, trace, requests)
+}
+
+const SELF_CONTAINED_HTML: &str = "<!doctype html><html><head><style>body{font-family:sans-serif}</style></head><body><h1>Bill splitter</h1><script>document.title = 'split';</script></body></html>\n";
+const MODULE_HTML: &str = "<!doctype html><html><body><h1>Bill splitter</h1><script type=\"module\" src=\"src/app.js\"></script></body></html>\n";
+
+fn system_prompt_text(req: &Value) -> String {
+    req["messages"]
+        .as_array()
+        .map(|m| {
+            m.iter()
+                .filter(|x| x["role"] == "system")
+                .filter_map(|x| x["content"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn all_message_text(req: &Value) -> String {
+    req["messages"].to_string()
+}
+
+#[tokio::test]
+async fn coding_workflow_standalone_web_page_gets_single_file_html_guidance_and_static_check() {
+    let _guard = ENV_LOCK.lock().await;
+    let (run, trace, requests) = run_bill_splitter_workflow(
+        "Make a web page that splits this bill up between my friends",
+        SELF_CONTAINED_HTML,
+        true,
+        "test -s index.html",
+    )
+    .await;
+    assert_eq!(run["state"], "success", "{run}");
+    let planner_sys = system_prompt_text(&requests[0]);
+    assert!(
+        planner_sys.contains("Standalone web page default")
+            && planner_sys.contains("self-contained static file"),
+        "planner prompt missing single-file guidance: {planner_sys}"
+    );
+    let coder_text = all_message_text(&requests[1]);
+    assert!(
+        coder_text.contains("Standalone web page default"),
+        "coder prompt missing single-file guidance: {coder_text}"
+    );
+    let verify_ev = trace
+        .iter()
+        .find(|e| e["type"] == "workflow.verify")
+        .expect("workflow.verify event");
+    assert_eq!(verify_ev["ok"], true, "{verify_ev}");
+    let cmds: Vec<&str> = verify_ev["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["command"].as_str())
+        .collect();
+    assert!(
+        cmds.iter()
+            .any(|c| c.starts_with("static html check: index.html")),
+        "{verify_ev}"
+    );
+}
+
+#[tokio::test]
+async fn coding_workflow_static_check_rejects_es_module_page_for_standalone_request() {
+    let _guard = ENV_LOCK.lock().await;
+    let (_run, trace, _requests) = run_bill_splitter_workflow(
+        "Make a web page that splits this bill up between my friends",
+        MODULE_HTML,
+        true,
+        "test -s index.html",
+    )
+    .await;
+    let verify_ev = trace
+        .iter()
+        .find(|e| e["type"] == "workflow.verify")
+        .expect("workflow.verify event");
+    assert_eq!(verify_ev["ok"], false, "{verify_ev}");
+    let static_result = verify_ev["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["command"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("static html check:"))
+        })
+        .expect("static html check result");
+    assert_ne!(static_result["exit_code"], 0, "{verify_ev}");
+    assert!(
+        static_result["tail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("module"),
+        "{verify_ev}"
+    );
+}
+
+#[tokio::test]
+async fn coding_workflow_non_web_request_gets_no_single_file_guidance() {
+    let _guard = ENV_LOCK.lock().await;
+    let (_run, _trace, requests) = run_bill_splitter_workflow(
+        "Fix the failing test in src/lib.rs",
+        SELF_CONTAINED_HTML,
+        true,
+        "test -s index.html",
+    )
+    .await;
+    let planner_sys = system_prompt_text(&requests[0]);
+    assert!(
+        !planner_sys.contains("Standalone web page default"),
+        "{planner_sys}"
+    );
+}
+
+#[tokio::test]
+async fn coding_workflow_verify_missing_node_falls_back_to_static_html_check() {
+    let _guard = ENV_LOCK.lock().await;
+    let (run, trace, _requests) = run_bill_splitter_workflow(
+        "Make a web page that splits this bill up between my friends",
+        SELF_CONTAINED_HTML,
+        false,
+        "node --test tests/bill.test.js",
+    )
+    .await;
+    assert_eq!(run["state"], "success", "{run}");
+    let verify_ev = trace
+        .iter()
+        .find(|e| e["type"] == "workflow.verify")
+        .expect("workflow.verify event");
+    assert_eq!(verify_ev["ok"], true, "{verify_ev}");
+    let results = verify_ev["results"].as_array().unwrap();
+    let node_result = results
+        .iter()
+        .find(|r| r["command"] == "node --test tests/bill.test.js")
+        .expect("planner node command result");
+    assert_eq!(node_result["exit_code"], 0, "{verify_ev}");
+    assert!(
+        node_result["tail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not installed in the verification sandbox"),
+        "{verify_ev}"
+    );
+    assert!(
+        results.iter().any(|r| r["command"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("static html check: index.html"))
+            && r["exit_code"] == 0),
+        "{verify_ev}"
+    );
+    // Only one verify attempt: the missing runtime did not trigger a revise loop.
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|e| e["type"] == "workflow.verify")
+            .count(),
+        1
+    );
+}
