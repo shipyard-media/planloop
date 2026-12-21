@@ -547,6 +547,35 @@ impl Client {
         health_ok || setup_ok
     }
 
+    /// Whether exeat understands `"auth": "subscription"` for `agent` on `POST /v1/sessions`
+    /// (#101). exeat builds before subscription profiles reject that value with 400, so it is
+    /// sent only when exeat advertises the new support: `/v1/setup` has `"mcp_bridge": true`
+    /// or a boolean `subscription_signed_in` on this agent's row, or `/v1/health` lists the
+    /// `mcp_bridge` capability. Otherwise the field is omitted and exeat picks its default
+    /// credential.
+    pub async fn supports_subscription_auth(&self, agent: &str) -> bool {
+        let (health, setup) = tokio::join!(
+            self.request_within("GET", "/v1/health", None, Duration::from_secs(2)),
+            self.request_within("GET", "/v1/setup", None, Duration::from_secs(2)),
+        );
+        let health_ok = health.as_ref().ok().filter(|r| r.ok()).is_some_and(|r| {
+            r.json()["capabilities"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|x| x == "mcp_bridge" || x == "mcp_bridge.v1"))
+        });
+        let setup_ok = setup.as_ref().ok().filter(|r| r.ok()).is_some_and(|r| {
+            let s = r.json();
+            s["mcp_bridge"].as_bool() == Some(true)
+                || s["agents"].as_array().is_some_and(|arr| {
+                    arr.iter().any(|row| {
+                        row["name"].as_str() == Some(agent)
+                            && row["subscription_signed_in"].is_boolean()
+                    })
+                })
+        });
+        health_ok || setup_ok
+    }
+
     /// A request whose body is read as it arrives (SSE from the egress). `headers` are extra
     /// request headers. The head is returned once it is in; `Stream::next` yields body bytes.
     pub async fn stream(

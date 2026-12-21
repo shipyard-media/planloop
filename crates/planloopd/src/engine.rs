@@ -5786,7 +5786,9 @@ impl Engine {
                 "agent": agent,
                 "prompt": prompt,
             });
-            if container_subscription {
+            // Older exeat daemons reject "auth": "subscription" with 400, so send it only
+            // when exeat advertises subscription/bridge support (#101).
+            if container_subscription && client.supports_subscription_auth(agent).await {
                 body["auth"] = json!("subscription");
             }
             if container_subscription && use_mcp_bridge {

@@ -66,6 +66,8 @@ impl MockExeat {
 
 static HEALTH_CAPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SETUP_BRIDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Pre-subscription-profile exeat: no subscription_signed_in field anywhere.
+static LEGACY_SETUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Claude MCP config captured while the turn runs (the temp dir is removed afterwards).
 static CLAUDE_CFG: Mutex<Option<Value>> = Mutex::new(None);
 
@@ -85,10 +87,18 @@ async fn setup() -> Response {
     axum::Json(json!({
         "ready": true,
         "agents": [
-            {"name": "claude", "description": "Claude Code CLI", "available": true, "auth": "subscription"},
+            if LEGACY_SETUP.load(std::sync::atomic::Ordering::SeqCst) {
+                json!({"name": "claude", "description": "Claude Code CLI", "available": true, "auth": "subscription"})
+            } else {
+                json!({"name": "claude", "description": "Claude Code CLI", "available": true, "auth": "subscription", "subscription_signed_in": true})
+            },
             {"name": "codex", "description": "OpenAI Codex CLI", "available": true, "auth": "subscription"},
             {"name": "grok", "description": "Grok Build", "available": true, "auth": "none"},
-            {"name": "agy", "description": "Antigravity", "available": false, "auth": "none", "subscription_signed_in": true}
+            if LEGACY_SETUP.load(std::sync::atomic::Ordering::SeqCst) {
+                json!({"name": "agy", "description": "Antigravity", "available": true, "auth": "subscription"})
+            } else {
+                json!({"name": "agy", "description": "Antigravity", "available": false, "auth": "none", "subscription_signed_in": true})
+            }
         ],
         "mcp_bridge": SETUP_BRIDGE.load(std::sync::atomic::Ordering::SeqCst)
     }))
@@ -558,6 +568,7 @@ echo trap\n",
 #[tokio::test]
 async fn subscription_container_contract_chat_turns() {
     let _g = ENV_LOCK.lock().await;
+    LEGACY_SETUP.store(false, std::sync::atomic::Ordering::SeqCst);
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let exeat_sock = root.join("exeat.sock");
@@ -707,6 +718,7 @@ async fn subscription_container_contract_chat_turns() {
 #[tokio::test]
 async fn mcp_bridge_detected_from_health_capability_only() {
     let _g = ENV_LOCK.lock().await;
+    LEGACY_SETUP.store(false, std::sync::atomic::Ordering::SeqCst);
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let exeat_sock = root.join("exeat.sock");
@@ -732,5 +744,64 @@ async fn mcp_bridge_detected_from_health_capability_only() {
     let reqs = ex.run_requests.lock().unwrap().clone();
     assert!(reqs[1].get("mcp_bridge_socket").is_none(), "{reqs:?}");
     assert_eq!(reqs[1]["auth"], "subscription", "{reqs:?}");
+    d.stop().await;
+}
+
+/// Backward compatibility (#101): "auth": "subscription" is sent only when exeat advertises
+/// subscription/bridge support. Older exeat rejects it with 400, so pre-profile exeat gets no
+/// auth field.
+#[tokio::test]
+async fn auth_subscription_only_when_exeat_advertises_support() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _g = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let exeat_sock = root.join("exeat.sock");
+    let ex = start_mock_exeat(&exeat_sock).await;
+    *ex.require_approval.lock().unwrap() = false;
+    unsafe {
+        std::env::set_var("EXEAT_SOCKET", &exeat_sock);
+    }
+    write_cfg(&root, "agent/claude");
+    let d = Daemon::start(&root).await;
+
+    // Pre-profile exeat: available, no subscription_signed_in, no mcp_bridge.
+    LEGACY_SETUP.store(true, SeqCst);
+    SETUP_BRIDGE.store(false, SeqCst);
+    HEALTH_CAPS.lock().unwrap().clear();
+    let conv = new_conv(d.socket.clone(), "agent/claude").await;
+    let fin = post_and_wait(d.socket.clone(), &conv, json!({"content": "legacy"})).await;
+    assert_eq!(fin["state"], "success", "{fin}");
+    let conv_a = new_conv(d.socket.clone(), "agent/agy").await;
+    let fin = post_and_wait(d.socket.clone(), &conv_a, json!({"content": "legacy agy"})).await;
+    assert_eq!(fin["state"], "success", "{fin}");
+    let reqs = ex.run_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    for r in &reqs {
+        assert!(
+            r.get("auth").is_none(),
+            "pre-profile exeat must not receive auth: {r}"
+        );
+    }
+
+    // Post-profile exeat: subscription_signed_in present.
+    LEGACY_SETUP.store(false, SeqCst);
+    let fin = post_and_wait(d.socket.clone(), &conv, json!({"content": "new"})).await;
+    assert_eq!(fin["state"], "success", "{fin}");
+    // Only /v1/setup mcp_bridge: true.
+    LEGACY_SETUP.store(true, SeqCst);
+    SETUP_BRIDGE.store(true, SeqCst);
+    let fin = post_and_wait(d.socket.clone(), &conv, json!({"content": "setup bridge"})).await;
+    assert_eq!(fin["state"], "success", "{fin}");
+    // Only /v1/health mcp_bridge capability.
+    SETUP_BRIDGE.store(false, SeqCst);
+    *HEALTH_CAPS.lock().unwrap() = vec!["mcp_bridge".to_string()];
+    let fin = post_and_wait(d.socket.clone(), &conv, json!({"content": "health bridge"})).await;
+    assert_eq!(fin["state"], "success", "{fin}");
+    let reqs = ex.run_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 5, "{reqs:?}");
+    for r in &reqs[2..] {
+        assert_eq!(r["auth"], "subscription", "{r}");
+    }
     d.stop().await;
 }
