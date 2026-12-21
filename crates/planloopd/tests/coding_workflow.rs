@@ -4430,10 +4430,21 @@ workflows:
         assert_eq!(r["auth"], "subscription", "{r}");
         let cmd = r["command"].to_string();
         assert!(
-            !cmd.contains("settings") && !cmd.contains("strict") && !cmd.contains("sandbox"),
+            !cmd.contains("strict") && !cmd.contains("sandbox"),
             "coding stages must not carry the chat-turn host lockdown: {r}"
         );
     }
+    // Plan stage is read-only: slash commands (/goal) disabled and shell + file writes denied.
+    let plan_cmd = stage_reqs[0]["command"].to_string();
+    assert!(
+        plan_cmd.contains("--disable-slash-commands") && plan_cmd.contains("write_file(*)"),
+        "plan stage must be read-only: {plan_cmd}"
+    );
+    assert!(
+        !stage_reqs[1]["command"].to_string().contains("settings"),
+        "code stage must not carry read-only settings: {}",
+        stage_reqs[1]
+    );
     assert_eq!(
         stage_reqs[0]["model"], "gemini-4-neon-high",
         "{stage_reqs:?}"
@@ -4456,9 +4467,10 @@ workflows:
     );
     assert!(
         lines[0].contains("[--model=gemini-4-neon-high]")
-            && lines[0].contains("[--mode=plan]")
-            && !lines[0].contains("--disable-slash-commands"),
-        "plan stage must run read-only --mode=plan: {}",
+            && lines[0].contains("[--disable-slash-commands]")
+            && lines[0].contains("write_file(*)")
+            && !lines[0].contains("--mode="),
+        "plan stage must run read-only deny rules: {}",
         lines[0]
     );
     assert!(
@@ -4608,9 +4620,10 @@ workflows:
     );
     assert!(
         lines[0].contains("[--model=gemini-4-neon-high]")
-            && lines[0].contains("[--mode=plan]")
-            && !lines[0].contains("--disable-slash-commands"),
-        "plan stage must use gemini-4-neon-high in read-only --mode=plan: {}",
+            && lines[0].contains("[--disable-slash-commands]")
+            && lines[0].contains("write_file(*)")
+            && !lines[0].contains("--mode="),
+        "plan stage must use gemini-4-neon-high in read-only deny rules: {}",
         lines[0]
     );
     assert!(
@@ -4621,9 +4634,10 @@ workflows:
     );
     assert!(
         lines[2].contains("[--model=gemini-4-neon-high]")
-            && lines[2].contains("[--mode=plan]")
-            && !lines[2].contains("--disable-slash-commands"),
-        "review stage must use gemini-4-neon-high in read-only --mode=plan: {}",
+            && lines[2].contains("[--disable-slash-commands]")
+            && lines[2].contains("write_file(*)")
+            && !lines[2].contains("--mode="),
+        "review stage must use gemini-4-neon-high in read-only deny rules: {}",
         lines[2]
     );
 
@@ -5398,8 +5412,9 @@ async fn conversation_agy_model_runs_coding_workflow_on_agy_issue_85() {
         );
         assert!(
             lines[0].contains("[--model=gemini-4-neon-high]")
-                && lines[0].contains("[--mode=plan]")
-                && !lines[0].contains("--disable-slash-commands"),
+                && lines[0].contains("[--disable-slash-commands]")
+                && lines[0].contains("write_file(*)")
+                && !lines[0].contains("--mode="),
             "{}",
             lines[0]
         );
@@ -5411,8 +5426,9 @@ async fn conversation_agy_model_runs_coding_workflow_on_agy_issue_85() {
         );
         assert!(
             lines[2].contains("[--model=gemini-4-neon-high]")
-                && lines[2].contains("[--mode=plan]")
-                && !lines[2].contains("--disable-slash-commands"),
+                && lines[2].contains("[--disable-slash-commands]")
+                && lines[2].contains("write_file(*)")
+                && !lines[2].contains("--mode="),
             "{}",
             lines[2]
         );

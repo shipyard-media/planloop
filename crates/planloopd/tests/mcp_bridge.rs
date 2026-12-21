@@ -829,10 +829,17 @@ tools:
     assert_eq!(rec["bridge"]["server_name"], "planloop", "{rec}");
     let cmd = req["command"].as_array().cloned().unwrap_or_default();
     assert!(
-        !cmd.iter().any(|a| a
-            .as_str()
-            .is_some_and(|s| s.contains("settings") || s.contains("strict"))),
-        "container chat turns must not pass host lockdown settings: {cmd:?}"
+        !cmd.iter()
+            .any(|a| a.as_str().is_some_and(|s| s.contains("strict"))),
+        "container chat turns must not pass host strict lockdown settings: {cmd:?}"
+    );
+    assert!(
+        cmd.iter()
+            .any(|a| a.as_str() == Some("--disable-slash-commands"))
+            && cmd.iter().any(|a| a
+                .as_str()
+                .is_some_and(|s| s.contains("write_file(*)") && s.contains("command(*)"))),
+        "container agy chat turns must disable slash commands and deny writes/shell: {cmd:?}"
     );
 
     // planloopd never edits the host agy MCP config any more.

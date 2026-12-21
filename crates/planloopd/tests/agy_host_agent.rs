@@ -550,12 +550,16 @@ workflows:
     let logged = std::fs::read_to_string(&argv_log).unwrap();
     assert!(logged.contains("[--input-format=text]"), "{logged}");
     assert!(logged.contains("[--output-format=text]"), "{logged}");
-    assert!(!logged.contains("[--disable-slash-commands]"), "{logged}");
+    assert!(logged.contains("[--disable-slash-commands]"), "{logged}");
     assert!(logged.contains("[--model=gemini-4-neon-high]"), "{logged}");
     assert!(!logged.contains("[-p]"), "must not pass -p: {logged}");
     assert!(
-        logged.contains("[--mode=plan]"),
-        "chat must run in read-only plan mode: {logged}"
+        !logged.contains("--mode="),
+        "chat must not rely on --mode: {logged}"
+    );
+    assert!(
+        logged.contains("write_file(*)") && logged.contains("command(*)"),
+        "chat must deny file writes and shell commands: {logged}"
     );
     assert!(
         !logged.contains("dangerously-skip-permissions"),

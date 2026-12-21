@@ -657,9 +657,12 @@ async fn subscription_container_contract_chat_turns() {
         "bare agent/agy chat default: {req}"
     );
     let cmd = req["command"].to_string();
+    assert!(!cmd.contains("strict") && !cmd.contains("sandbox"), "{req}");
     assert!(
-        !cmd.contains("settings") && !cmd.contains("strict") && !cmd.contains("sandbox"),
-        "{req}"
+        cmd.contains("--disable-slash-commands")
+            && cmd.contains("write_file(*)")
+            && cmd.contains("command(*)"),
+        "agy chat turns must disable slash commands (/goal) and deny writes/shell: {req}"
     );
     assert!(!marker.exists(), "host agy must never be spawned");
 

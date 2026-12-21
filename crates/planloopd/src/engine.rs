@@ -7168,6 +7168,11 @@ impl SubscriptionAgentMode {
     }
 }
 
+/// Session settings for read-only agy turns (chat, plan, review): deny shell commands and
+/// file writes. Passed inline with `--settings`, so no host file is needed in the container.
+pub(crate) const AGY_READ_ONLY_SETTINGS: &str =
+    r#"{"permissions":{"deny":["command(*)","write_file(*)"]}}"#;
+
 /// Tools a read-only claude turn (chat, plan, review) may not use.
 pub(crate) const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,MultiEdit,NotebookEdit";
 
@@ -7193,13 +7198,15 @@ pub(crate) fn subscription_agent_command_args(
             "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit".to_string(),
         ],
         // Containerized `agy`: headless text I/O. exeat starts agy as
-        // `agy --dangerously-skip-permissions`, so chat and plan/review turns must ask for
-        // agy's plan mode explicitly: live test (agy 1.6.1) showed `--mode=plan` after
-        // `--dangerously-skip-permissions` blocks file edits and shell commands, but only
-        // while slash-command expansion is enabled (`--disable-slash-commands` makes agy
-        // ignore `--mode plan`). Only code/revise stages accept edits. No host
-        // `toolPermission: strict` settings are passed: the container already isolates the
-        // host, and strict mode blocks agy's reads of its MCP schemas and /attachments.
+        // `agy --dangerously-skip-permissions`, so chat and plan/review turns must be made
+        // read-only by planloop's own args. `--mode=plan` is not enough: it only works while
+        // slash-command expansion is on, and then a `/goal` in the prompt (for example
+        // `User: /goal ...`) starts agy's goal runner, which wrote files into /work (live test,
+        // agy 1.6.1). Instead, keep `--disable-slash-commands` (no `/goal` expansion) and pass
+        // session permission deny rules for shell commands and file writes. Deny rules hold
+        // even after `--dangerously-skip-permissions` (verified live: `/goal`, edit, write and
+        // shell requests were all refused, while file reads still worked). Only code/revise
+        // stages accept edits.
         ("agy", SubscriptionAgentMode::CodingWrite) => vec![
             "--input-format=text".to_string(),
             "--output-format=text".to_string(),
@@ -7209,7 +7216,9 @@ pub(crate) fn subscription_agent_command_args(
         ("agy", _) => vec![
             "--input-format=text".to_string(),
             "--output-format=text".to_string(),
-            "--mode=plan".to_string(),
+            "--disable-slash-commands".to_string(),
+            "--settings".to_string(),
+            AGY_READ_ONLY_SETTINGS.to_string(),
         ],
         // exeat's claude profile appends `--permission-mode acceptEdits` after planloop's
         // args, and a later `--permission-mode plan` would be needed to win. Deny rules win
@@ -9065,9 +9074,11 @@ mod subscription_agent_command_args_tests {
                 vec![
                     "--input-format=text".to_string(),
                     "--output-format=text".to_string(),
-                    "--mode=plan".to_string(),
+                    "--disable-slash-commands".to_string(),
+                    "--settings".to_string(),
+                    crate::engine::AGY_READ_ONLY_SETTINGS.to_string(),
                 ],
-                "agy chat and plan/review must run in plan mode without --disable-slash-commands"
+                "agy chat and plan/review must disable slash commands (/goal) and deny shell + file writes"
             );
         }
         assert_eq!(
