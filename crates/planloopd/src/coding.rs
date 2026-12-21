@@ -978,6 +978,10 @@ fn detect_write_permission_refusal(reply: &str) -> Option<&'static str> {
         "cannot write to",
         "unable to write to",
         "permission denied",
+        "need your approval",
+        "needs your approval",
+        "it hasn't been given",
+        "every write was blocked",
     ];
     PATTERNS.iter().copied().find(|p| lower.contains(p))
 }
@@ -3118,6 +3122,7 @@ Do not modify any files in the repository during planning; output only the markd
                     &sub_msgs,
                     Some(&ctx.cfg),
                     crate::schedule::SubscriptionScheduleCaps::default(),
+                    crate::engine::SubscriptionAgentMode::Default,
                     &ctx.cancel,
                 )
                 .await?;
@@ -3269,6 +3274,7 @@ Do not modify any files in the repository during planning; output only the markd
                         &synthetic_history,
                         Some(&ctx.cfg),
                         crate::schedule::SubscriptionScheduleCaps::default(),
+                        crate::engine::SubscriptionAgentMode::CodingWrite,
                         &ctx.cancel,
                     )
                     .await
@@ -4788,6 +4794,10 @@ mod project_git_scope_tests {
         assert!(
             detect_write_permission_refusal("Permission denied when creating index.html").is_some()
         );
+        assert!(detect_write_permission_refusal(
+            "Every write was blocked: creating the bill-splitter/ and tests/ folders and writing the three files all need your approval, and it hasn't been given."
+        )
+        .is_some());
         assert!(
             detect_write_permission_refusal("Implemented split/index.html and ran tests.")
                 .is_none()

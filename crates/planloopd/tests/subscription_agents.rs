@@ -653,6 +653,15 @@ models:
     assert_eq!(final_run["state"], "success", "{final_run}");
     assert_eq!(final_run["alias"], "agent/claude");
     assert_eq!(ex.approved_ids.lock().unwrap().as_slice(), ["ap_deadbeef"]);
+    {
+        let reqs = ex.run_requests.lock().unwrap();
+        assert_eq!(reqs[0]["agent"], "claude");
+        assert!(
+            reqs[0].get("command").is_none(),
+            "main-chat agent/claude turn must not pass coding-stage write flags: {}",
+            reqs[0]
+        );
+    }
 
     let trace_path = root.join("sessions").join(&conv_id).join("trace.jsonl");
     let trace_text = std::fs::read_to_string(&trace_path).unwrap();

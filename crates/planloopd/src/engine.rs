@@ -3398,6 +3398,7 @@ impl Engine {
                         &history,
                         cfg.as_ref(),
                         schedule_caps,
+                        SubscriptionAgentMode::Default,
                         &cancel,
                     )
                     .await;
@@ -5448,6 +5449,7 @@ impl Engine {
         history: &[Value],
         cfg: Option<&config::Config>,
         schedule_caps: crate::schedule::SubscriptionScheduleCaps,
+        mode: SubscriptionAgentMode,
         cancel: &CancellationToken,
     ) -> Result<(String, String), ModelError> {
         let Some(client) = exeat::Client::from_env() else {
@@ -5499,6 +5501,10 @@ impl Engine {
             "agent": agent,
             "prompt": prompt,
         });
+        let extra_args = subscription_agent_command_args(agent, mode);
+        if !extra_args.is_empty() {
+            body["command"] = json!(extra_args);
+        }
         // `agent/<cli>/<model_id>`: ask exeat to run the CLI with `--model <model_id>`.
         // A bare `agent/<cli>` sends no model, so the CLI runs its own default.
         if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
@@ -6739,6 +6745,41 @@ fn subscription_schedule_caps(
         add: access(crate::schedule::SCHEDULE_ADD),
         list: access(crate::schedule::SCHEDULE_LIST),
         cancel: access(crate::schedule::SCHEDULE_CANCEL),
+    }
+}
+
+/// Execution mode for a subscription-backed CLI agent inside exeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubscriptionAgentMode {
+    /// Default non-coding or read-only turn (main chat, workflow planner).
+    /// Sends no extra permission-escalating CLI flags.
+    Default,
+    /// Sandboxed coding workflow implementation/revision stage (`code` / `revise`).
+    /// Grants non-interactive file-write and shell-tool permissions inside the
+    /// exeat container, which already enforces project mount, network, and secret boundaries.
+    CodingWrite,
+}
+
+/// Extra CLI arguments appended to `POST /v1/runs` (`body.command`) for a subscription agent.
+///
+/// Inside `exeat-claude:local`, `claude -p` runs headless as `uid=0(root)`:
+/// - Default permission mode denies every `Write`/`Edit`/`Bash` call without an interactive handler.
+/// - `--permission-mode bypassPermissions` / `--dangerously-skip-permissions` is rejected by
+///   Claude Code when running as root.
+/// - `--permission-mode acceptEdits --allowedTools ...` works cleanly as root and enables
+///   non-interactive file edits and shell commands (`mkdir`, tests) during coding/revise stages.
+pub(crate) fn subscription_agent_command_args(
+    agent: &str,
+    mode: SubscriptionAgentMode,
+) -> Vec<String> {
+    match (agent, mode) {
+        ("claude", SubscriptionAgentMode::CodingWrite) => vec![
+            "--permission-mode".to_string(),
+            "acceptEdits".to_string(),
+            "--allowedTools".to_string(),
+            "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit".to_string(),
+        ],
+        _ => Vec::new(),
     }
 }
 
@@ -8519,5 +8560,42 @@ mod bosun_review_6421722589_tests {
         ]);
         assert_eq!(out, "log-only prefix divergent sse ");
         assert!(gap, "divergent SSE must not clear gap");
+    }
+}
+
+#[cfg(test)]
+mod subscription_agent_command_args_tests {
+    use super::{subscription_agent_command_args, SubscriptionAgentMode};
+
+    #[test]
+    fn subscription_agent_command_args_enables_claude_writes_only_in_coding_mode() {
+        let coding = subscription_agent_command_args("claude", SubscriptionAgentMode::CodingWrite);
+        assert_eq!(
+            coding,
+            vec![
+                "--permission-mode",
+                "acceptEdits",
+                "--allowedTools",
+                "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit",
+            ]
+        );
+        assert!(
+            !coding
+                .iter()
+                .any(|a| a.contains("bypassPermissions") || a.contains("dangerously-skip")),
+            "must not pass root-incompatible bypass flags: {coding:?}"
+        );
+
+        assert!(
+            subscription_agent_command_args("claude", SubscriptionAgentMode::Default).is_empty(),
+            "read-only/main-chat mode must not pass write-enabling flags"
+        );
+        assert!(
+            subscription_agent_command_args("codex", SubscriptionAgentMode::CodingWrite).is_empty(),
+            "non-claude agents must not receive claude-specific flags"
+        );
+        assert!(
+            subscription_agent_command_args("agy", SubscriptionAgentMode::CodingWrite).is_empty()
+        );
     }
 }
