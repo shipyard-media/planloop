@@ -5,6 +5,7 @@
 //! No daemon state, network calls, or subprocesses live here; the runner in `engine` drives
 //! I/O using the decisions and transitions computed by this module.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
@@ -273,7 +274,6 @@ const CODE_NOUNS: &[&str] = &[
     "sql",
     "test",
     "tests",
-    "unit",
     "fixture",
     "fixtures",
     "spec",
@@ -397,6 +397,36 @@ const CODE_EXTENSIONS: &[&str] = &[
     ".sql", ".sh", ".c", ".h", ".cpp", ".hpp", ".java", ".kt", ".rb",
 ];
 
+/// Prohibitive negators. Descriptive/symptom negations ("cannot", "can't", "doesn't",
+/// "isn't", ...) are deliberately excluded: "it doesn't build, fix it" or
+/// "Fix 'no such file or directory' error" are genuine coding requests.
+const NEGATORS: &[&str] = &["never", "don't", "dont"];
+
+const NEGATION_CANCEL_WORDS: &[&str] = &[
+    "forget",
+    "hesitate",
+    "fail",
+    "neglect",
+    "skip",
+    "miss",
+    // Descriptive rather than prohibitive: "I don't know why the build fails, fix it".
+    "know",
+    "understand",
+];
+
+/// "without"/"avoid" negate only a following gerund ("without writing code", "avoid creating").
+const GERUND_NEGATORS: &[&str] = &["without", "avoid", "avoiding"];
+
+const NEGATION_ARTICLES: &[&str] = &["a", "an", "the", "any", "some"];
+
+const CLAUSE_RESET_WORDS: &[&str] = &[
+    "but", "however", "yet", "when", "while", "then", "instead", "and",
+];
+
+fn is_clause_punct(c: char) -> bool {
+    matches!(c, ',' | ';' | '!' | '?' | '(' | ')' | '[' | ']' | '—' | '–')
+}
+
 fn starts_with_phrase(lower: &str, phrase: &str) -> bool {
     let Some(rest) = lower.strip_prefix(phrase) else {
         return false;
@@ -409,7 +439,14 @@ fn starts_with_phrase(lower: &str, phrase: &str) -> bool {
 }
 
 fn token_looks_like_code_ref(raw_token: &str) -> bool {
-    let t = raw_token.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | ';' | ':' | ')'));
+    let t = raw_token
+        .trim_start_matches(['`', '\'', '"', '(', '[', '—'])
+        .trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '\'' | '"' | ',' | ';' | ':' | ')' | ']' | '.' | '!' | '?' | '—'
+            )
+        });
     if t.is_empty() {
         return false;
     }
@@ -421,6 +458,243 @@ fn token_looks_like_code_ref(raw_token: &str) -> bool {
     CODE_EXTENSIONS
         .iter()
         .any(|ext| t.ends_with(ext) && t.len() > ext.len())
+}
+
+#[derive(Default)]
+struct CodingScanState<'a> {
+    has_verb: bool,
+    has_noun: bool,
+    has_backticks: bool,
+    /// Inside a negated phrase ("do not create ...", "no web page"). A negated phrase runs to
+    /// the end of its clause, so long objects ("a nicely formatted standalone web page") stay
+    /// negated, and resets at clause punctuation or contrast words ("but", "then", ...).
+    negated: bool,
+    /// Saw "without"/"avoid"; negation starts only if the next content word is a gerund.
+    pending_gerund_negator: bool,
+    /// At the start of a clause (only whitespace/quotes so far), where a bare "no" prohibits.
+    at_clause_start: bool,
+    /// Noun/backtick signals suppressed by any negated phrase in this clause.
+    neg_held_noun: bool,
+    neg_held_backticks: bool,
+    /// Signals from a negated phrase that "and" joined to a following instruction; restored
+    /// only if that instruction has its own un-negated verb
+    /// ("don't change the API and implement caching").
+    and_stash_noun: bool,
+    and_stash_backticks: bool,
+    /// The active negation began with a bare "no" ("no code changes").
+    bare_no: bool,
+    /// Noun/backtick signals seen inside a bare-"no" phrase, held back until the clause ends.
+    no_held_noun: bool,
+    no_held_backticks: bool,
+    /// Content word right after the bare "no" (articles skipped).
+    no_first_word: Option<&'a str>,
+    /// Last content word of the bare-"no" phrase.
+    no_last_word: Option<&'a str>,
+    prev_word: Option<&'a str>,
+}
+
+impl<'a> CodingScanState<'a> {
+    /// A clause-initial bare-"no" phrase is a trailing constraint, not a prohibition, only in
+    /// the specific forms "no code change(s)" and "no test(s) needed/required"
+    /// ("update the README, no code changes"). "no code" or "no web page needed" prohibit.
+    fn no_phrase_is_constraint(&self) -> bool {
+        (self.no_first_word == Some("code")
+            && matches!(self.no_last_word, Some("change" | "changes" | "changed")))
+            || (matches!(self.no_first_word, Some("test" | "tests"))
+                && matches!(
+                    self.no_last_word,
+                    Some("need" | "needed" | "required" | "necessary")
+                ))
+    }
+
+    /// Release signals held by a bare-"no" phrase if that phrase was a constraint.
+    fn release_no_phrase(&mut self) {
+        if self.bare_no && self.no_phrase_is_constraint() {
+            self.has_noun |= self.no_held_noun;
+            self.has_backticks |= self.no_held_backticks;
+        }
+        self.bare_no = false;
+        self.no_held_noun = false;
+        self.no_held_backticks = false;
+        self.no_first_word = None;
+        self.no_last_word = None;
+    }
+
+    fn reset_clause(&mut self) {
+        self.release_no_phrase();
+        self.neg_held_noun = false;
+        self.neg_held_backticks = false;
+        self.and_stash_noun = false;
+        self.and_stash_backticks = false;
+        self.negated = false;
+        self.pending_gerund_negator = false;
+        self.at_clause_start = true;
+        self.prev_word = None;
+    }
+
+    fn start_negation(&mut self, bare_no: bool) {
+        self.release_no_phrase();
+        self.negated = true;
+        self.pending_gerund_negator = false;
+        self.bare_no = bare_no;
+    }
+
+    /// End negation at a contrast word without ending the clause.
+    fn end_negation(&mut self, joined_by_and: bool) {
+        if joined_by_and && self.negated {
+            self.and_stash_noun |= self.neg_held_noun;
+            self.and_stash_backticks |= self.neg_held_backticks;
+        }
+        self.neg_held_noun = false;
+        self.neg_held_backticks = false;
+        self.release_no_phrase();
+        self.negated = false;
+        self.pending_gerund_negator = false;
+    }
+
+    fn hold_if_bare_no(&mut self, seg: &str, words: &[&'a str]) {
+        if seg.contains('`') {
+            self.neg_held_backticks = true;
+        }
+        if token_looks_like_code_ref(seg) || words.iter().any(|w| CODE_NOUNS.contains(w)) {
+            self.neg_held_noun = true;
+        }
+        if !self.bare_no {
+            return;
+        }
+        if seg.contains('`') {
+            self.no_held_backticks = true;
+        }
+        if token_looks_like_code_ref(seg) || words.iter().any(|w| CODE_NOUNS.contains(w)) {
+            self.no_held_noun = true;
+        }
+        for word in words {
+            if NEGATION_ARTICLES.contains(word) || matches!(*word, "or" | "and") {
+                continue;
+            }
+            if self.no_first_word.is_none() {
+                self.no_first_word = Some(word);
+            }
+            self.no_last_word = Some(word);
+        }
+    }
+
+    fn process_segment(&mut self, seg: &'a str) {
+        let trimmed_end = seg.trim_end_matches(['`', '\'', '"']);
+        // A trailing ':' introduces an object or list ("do not edit: src/config.rs"), so it
+        // does not end the clause.
+        let ends_clause = trimmed_end.ends_with('.');
+
+        let words: Vec<&'a str> = seg
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '\'')
+            .map(|w| w.trim_matches(|c| c == '-' || c == '\''))
+            .filter(|w| !w.is_empty())
+            .collect();
+
+        if words.is_empty() {
+            if ends_clause {
+                self.reset_clause();
+            }
+            return;
+        }
+
+        if words.len() == 1 {
+            self.process_single_word(seg, words[0]);
+            self.prev_word = Some(words[0]);
+        } else {
+            self.process_compound_segment(seg, &words);
+            self.prev_word = words.last().copied();
+        }
+
+        if ends_clause {
+            self.reset_clause();
+        }
+    }
+
+    fn process_single_word(&mut self, seg: &str, word: &'a str) {
+        let clause_start = self.at_clause_start;
+        self.at_clause_start = false;
+        // "why not fix ...?" / "why don't you fix ..." are suggestions, not prohibitions.
+        let suggestion = self.prev_word == Some("why");
+
+        if self.pending_gerund_negator {
+            self.pending_gerund_negator = false;
+            if word.ends_with("ing") {
+                self.start_negation(false);
+                return;
+            }
+        }
+
+        let prohibitive = (NEGATORS.contains(&word) && !suggestion)
+            || (word == "not" && self.prev_word == Some("do"))
+            // A bare "no" prohibits at the start of a clause ("..., no web page") but is a
+            // label or error text elsewhere ("line no 12", "'no such file'").
+            || (word == "no" && clause_start)
+            || (word == "of" && self.prev_word == Some("instead"))
+            || (word == "than" && self.prev_word == Some("rather"));
+        if prohibitive {
+            self.start_negation(word == "no");
+            return;
+        }
+        if GERUND_NEGATORS.contains(&word) && !self.negated {
+            self.pending_gerund_negator = true;
+            return;
+        }
+        if self.negated && NEGATION_CANCEL_WORDS.contains(&word) {
+            self.end_negation(false);
+            return;
+        }
+        if CLAUSE_RESET_WORDS.contains(&word) {
+            // "instead of" begins with a reset word; keep prev_word for the pair.
+            self.end_negation(word == "and");
+            return;
+        }
+
+        if self.negated {
+            self.hold_if_bare_no(seg, &[word]);
+            return;
+        }
+
+        self.record_token_signals(seg, &[word]);
+        self.restore_and_stash_if_verb();
+    }
+
+    fn process_compound_segment(&mut self, seg: &str, words: &[&'a str]) {
+        self.at_clause_start = false;
+        self.pending_gerund_negator = false;
+        if self.negated {
+            self.hold_if_bare_no(seg, words);
+            return;
+        }
+        self.record_token_signals(seg, words);
+        self.restore_and_stash_if_verb();
+    }
+
+    fn restore_and_stash_if_verb(&mut self) {
+        if self.has_verb && !self.negated {
+            self.has_noun |= self.and_stash_noun;
+            self.has_backticks |= self.and_stash_backticks;
+            self.and_stash_noun = false;
+            self.and_stash_backticks = false;
+        }
+    }
+
+    fn record_token_signals(&mut self, seg: &str, words: &[&str]) {
+        if seg.contains('`') {
+            self.has_backticks = true;
+        }
+        if token_looks_like_code_ref(seg) {
+            self.has_noun = true;
+        }
+        for word in words {
+            if CODE_VERBS.contains(word) {
+                self.has_verb = true;
+            }
+            if CODE_NOUNS.contains(word) {
+                self.has_noun = true;
+            }
+        }
+    }
 }
 
 /// Heuristic classifier for whether a prompt asks to change code.
@@ -440,29 +714,35 @@ pub fn looks_like_coding(content: &str) -> bool {
         return false;
     }
 
-    let mut has_verb = false;
-    let mut has_noun = false;
-    let has_backticks = trimmed.contains('`');
+    let normalized = if lower.contains('’') {
+        Cow::Owned(lower.replace('’', "'"))
+    } else {
+        Cow::Borrowed(lower.as_str())
+    };
 
-    for raw in lower.split_whitespace() {
-        if token_looks_like_code_ref(raw) {
-            has_noun = true;
-        }
-        for word in raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
-            let word = word.trim_matches('-');
-            if word.is_empty() {
-                continue;
+    let mut state = CodingScanState::default();
+    for line in normalized.lines() {
+        state.reset_clause();
+        for raw in line.split_whitespace() {
+            let mut start = 0;
+            for (idx, ch) in raw.char_indices() {
+                if is_clause_punct(ch) {
+                    if idx > start {
+                        state.process_segment(&raw[start..idx]);
+                    }
+                    state.reset_clause();
+                    start = idx + ch.len_utf8();
+                }
             }
-            if CODE_VERBS.contains(&word) {
-                has_verb = true;
-            }
-            if CODE_NOUNS.contains(&word) {
-                has_noun = true;
+            if start < raw.len() {
+                state.process_segment(&raw[start..]);
             }
         }
     }
+    // Close the final clause so a trailing bare-"no" constraint phrase is resolved.
+    state.reset_clause();
 
-    has_verb && (has_noun || has_backticks)
+    state.has_verb && (state.has_noun || state.has_backticks)
 }
 
 /// Model vendor / training family used to enforce cross-family review independence.
@@ -2267,6 +2547,206 @@ models:
         assert!(!looks_like_coding("Add milk to my shopping list"));
         assert!(!looks_like_coding("Hello there!"));
         assert!(!looks_like_coding(""));
+    }
+
+    #[test]
+    fn looks_like_coding_ignores_negated_phrases_and_everyday_unit() {
+        // Exact issue repro prompts.
+        assert!(!looks_like_coding(
+            "plain text in chat only; do not create a web page, just list unit price"
+        ));
+        assert!(!looks_like_coding(
+            "plain text in chat only; do not create a web page; list each item's unit price"
+        ));
+
+        // Contraction negation (ASCII and curly apostrophes).
+        assert!(!looks_like_coding(
+            "don't build a website, just summarize this receipt"
+        ));
+        assert!(!looks_like_coding("don’t build an app or write code"));
+
+        // Negated coding nouns alongside a positive prose verb.
+        assert!(!looks_like_coding(
+            "write a plain text summary, no html file"
+        ));
+        assert!(!looks_like_coding(
+            "write a short note in chat, no web page"
+        ));
+
+        // Coordinated negation ("or").
+        assert!(!looks_like_coding("do not create a web page or write code"));
+        assert!(!looks_like_coding(
+            "do not create a web page or build an app"
+        ));
+        assert!(!looks_like_coding("write a summary, no html or css"));
+
+        // "instead of", "without", "avoid", and "never".
+        assert!(!looks_like_coding(
+            "list the unit price in plain text instead of creating a script"
+        ));
+        assert!(!looks_like_coding(
+            "write a summary instead of creating a script"
+        ));
+        assert!(!looks_like_coding("read the receipt without writing code"));
+        assert!(!looks_like_coding("avoid creating a web page"));
+        assert!(!looks_like_coding("never write code for this receipt"));
+
+        // Negated backticked token and deep file path.
+        assert!(!looks_like_coding(
+            "write a short summary in chat, do not edit `config.toml`"
+        ));
+        assert!(!looks_like_coding(
+            "write a summary, do not edit crates/planloopd/src/config.rs"
+        ));
+
+        // Everyday "unit" prose stays out of coding workflow.
+        assert!(!looks_like_coding("calculate the unit price and total"));
+        assert!(!looks_like_coding("update the unit cost breakdown"));
+        assert!(!looks_like_coding("update the unit price to $5"));
+        assert!(!looks_like_coding("add the unit price for each item"));
+        assert!(!looks_like_coding("change the unit of measurement"));
+        assert!(!looks_like_coding("split the bill by unit price"));
+
+        // Other negated phrasings.
+        assert!(!looks_like_coding(
+            "no web page please, just list the unit price"
+        ));
+        assert!(!looks_like_coding(
+            "Please do not create any files, just tell me the unit price of each item"
+        ));
+        assert!(!looks_like_coding(
+            "Write a plain-text summary of the receipt. Do not build a web page."
+        ));
+        assert!(!looks_like_coding(
+            "Do not modify anything. Just list unit prices."
+        ));
+        assert!(!looks_like_coding(
+            "Give me the totals in chat; don't write a script or create a page"
+        ));
+        assert!(!looks_like_coding("do not create or modify any files"));
+        assert!(!looks_like_coding(
+            "do not create a web page and do not write code"
+        ));
+        // "and" joins a following instruction, as before this fix.
+        assert!(looks_like_coding("do not create a web page and write code"));
+        assert!(!looks_like_coding("write a summary, no code"));
+        assert!(!looks_like_coding(
+            "write a plain text summary, no web page needed"
+        ));
+        assert!(!looks_like_coding("write a summary, no script necessary"));
+        assert!(!looks_like_coding(
+            "write a summary, do not edit: src/config.rs"
+        ));
+        assert!(!looks_like_coding(
+            "write a summary, do not create: a web page"
+        ));
+        assert!(!looks_like_coding(
+            "write a plain text summary rather than creating a web page"
+        ));
+        assert!(!looks_like_coding(
+            "dont create a web page, just list unit price"
+        ));
+        assert!(!looks_like_coding(
+            "write a summary, do not create a web page please or a script"
+        ));
+
+        // Long negated objects joined with "and" stay negated to the end of the clause.
+        assert!(!looks_like_coding(
+            "write a summary and do not create a nicely formatted interactive standalone web page"
+        ));
+        assert!(!looks_like_coding(
+            "list each item with its unit price and do not create a web page"
+        ));
+    }
+
+    #[test]
+    fn looks_like_coding_preserves_positive_coding_with_negations() {
+        // Double-negation / reminder phrases.
+        assert!(looks_like_coding("don't forget to fix the config parser"));
+        assert!(looks_like_coding("do not hesitate to refactor parser.rs"));
+        assert!(looks_like_coding("never fail to fix the bug"));
+
+        // Negated clause followed by genuine coding intent.
+        assert!(looks_like_coding(
+            "do not break existing tests, fix the bug"
+        ));
+        assert!(looks_like_coding(
+            "do not break existing tests and fix the bug"
+        ));
+        assert!(looks_like_coding("do not break tests,fix the bug"));
+        assert!(looks_like_coding(
+            "don't touch auth.rs; refactor workflow.rs"
+        ));
+        assert!(looks_like_coding("don't build an app but fix the parser"));
+
+        // Coding clause followed by negated constraint.
+        assert!(looks_like_coding("fix the bug without breaking tests"));
+        assert!(looks_like_coding(
+            "fix the login bug without breaking existing tests"
+        ));
+        assert!(looks_like_coding(
+            "refactor parser.rs, don't change the API"
+        ));
+
+        // File-path detection with trailing sentence period and "unit test(s)".
+        assert!(looks_like_coding(
+            "Fix the nil pointer panic in src/server.rs."
+        ));
+        assert!(looks_like_coding("Fix parser.rs."));
+        assert!(looks_like_coding("Edit config.toml."));
+        assert!(looks_like_coding("Add unit tests for the config parser"));
+        assert!(looks_like_coding("Write a unit test for the parser"));
+
+        // "and <repair verb>" after a negated phrase resumes a real coding request.
+        assert!(looks_like_coding("do not break tests and fix the bug"));
+        assert!(looks_like_coding(
+            "don't change the API and fix the parser bug"
+        ));
+        assert!(looks_like_coding(
+            "don't change the API and implement caching"
+        ));
+        assert!(looks_like_coding(
+            "do not break existing tests and add a retry loop"
+        ));
+        assert!(looks_like_coding("do not break tests and just fix the bug"));
+
+        // Descriptive/symptom negation and suggestions are not prohibitions.
+        assert!(looks_like_coding("it doesn't build, fix it"));
+        assert!(looks_like_coding("I can't compile src/main.rs, fix it"));
+        assert!(looks_like_coding("Fix 'no such file or directory' error"));
+        assert!(looks_like_coding("Handle not found error in the API"));
+        assert!(looks_like_coding("Update it to work without a config file"));
+        assert!(looks_like_coding("Refactor to avoid global state"));
+        assert!(looks_like_coding("edit line no 12 in parser.rs"));
+        assert!(looks_like_coding(
+            "I don't know why the build fails, fix it in src/main.rs"
+        ));
+        assert!(looks_like_coding("why not fix the bug in parser.rs"));
+        assert!(looks_like_coding("why don't you fix the bug in parser.rs"));
+        assert!(looks_like_coding("it doesn't compile, fix the build"));
+
+        // Trailing "no ..." constraints keep their coding noun.
+        assert!(looks_like_coding("update the README, no code changes"));
+        assert!(looks_like_coding("add logging, no tests needed"));
+        assert!(looks_like_coding(
+            "Replace foo with bar in src/a.rs, no need to update tests"
+        ));
+
+        assert!(looks_like_coding("fix bug no 12 in parser.rs"));
+        assert!(looks_like_coding("Add a --no-color flag to the cli"));
+
+        // Other genuine coding prompts still trigger.
+        assert!(looks_like_coding(
+            "Build a bill-splitter web app in split/index.html for this receipt photo"
+        ));
+        assert!(looks_like_coding("Create index.html with a calculator"));
+        assert!(looks_like_coding(
+            "rename the variable `unit` in src/lib.rs"
+        ));
+        assert!(looks_like_coding("Can you fix the bug in parser.rs?"));
+        assert!(looks_like_coding(
+            "Please implement a function that parses JSON"
+        ));
     }
 
     #[test]
