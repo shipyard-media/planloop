@@ -982,6 +982,72 @@ pub fn select_roles(
     })
 }
 
+/// Whether `alias` names the unmodified `agy` subscription agent, bare (`agent/agy`) or with
+/// a model (`agent/agy/<model>`). A config.yaml alias that happens to be named `agent/agy...`
+/// is an ordinary model alias, not the agy CLI.
+pub fn is_agy_selection(cfg: &Config, alias: &str) -> bool {
+    !cfg.models.aliases.contains_key(alias)
+        && matches!(
+            config::parse_subscription_model_alias(alias.trim()),
+            Some(("agy", _))
+        )
+}
+
+/// The alias a coding stage uses for unmodified `agy` with its per-stage default model:
+/// `agent/agy/gemini-4-neon-high` for planning and review, `agent/agy/gemini-4-hydrogen-high`
+/// for implementation and revision.
+fn agy_stage_alias(model: &str) -> String {
+    config::subscription_model_alias("agy", model)
+}
+
+/// Config to select coding workflow roles from when the conversation's selected model is an
+/// `agent/agy` alias (#85).
+///
+/// The coding workflow otherwise picks roles only from `workflows.coding.roles` and its
+/// built-in defaults, so a conversation that chose `agent/agy/gemini-4-neon-medium` still ran
+/// `frontier/haiku`, `agent/claude` and `xai/grok-4`. When `selected` names agy and agy is
+/// available, every role that neither `config.yaml` nor the app settings (`PUT
+/// /v1/workflows/coding`) configured explicitly gets agy's per-stage default instead:
+/// planner, reviewer and rereviewer `agent/agy/gemini-4-neon-high`, coder
+/// `agent/agy/gemini-4-hydrogen-high`. Explicitly configured roles are kept as written.
+/// Reviewer and rereviewer are left alone under `cross_family: require`, which asks for a
+/// reviewer from another model family.
+///
+/// Returns `cfg` unchanged when `selected` is not an agy alias or agy is unavailable. The
+/// returned config is carried by the workflow run, so later reviewer re-selection after a
+/// coder fallback or escalation follows the same role choices.
+pub fn config_for_selected_model(
+    cfg: &Config,
+    selected: &str,
+    available_agents: &[String],
+) -> Config {
+    let mut out = cfg.clone();
+    if !is_agy_selection(cfg, selected)
+        || !is_candidate_available(cfg, "agent/agy", &[], available_agents)
+    {
+        return out;
+    }
+    let plan_review = agy_stage_alias(crate::agy::DEFAULT_PLAN_REVIEW_MODEL);
+    let code = agy_stage_alias(crate::agy::DEFAULT_CODE_MODEL);
+    let require_cross = cfg.workflows.coding.cross_family == config::CrossFamily::Require;
+    let roles = &mut out.workflows.coding.roles;
+    if roles.planner.is_empty() {
+        roles.planner = vec![plan_review.clone()];
+    }
+    if roles.coder.is_empty() {
+        roles.coder = vec![code];
+    }
+    if !require_cross {
+        if roles.reviewer.is_empty() {
+            roles.reviewer = vec![plan_review.clone()];
+        }
+        if roles.rereviewer.is_empty() {
+            roles.rereviewer = vec![plan_review];
+        }
+    }
+    out
+}
+
 /// Re-evaluate reviewer and rereviewer selection against the coder that actually ran
 /// (for example after quota overflow switches the coder to a fallback from another family).
 pub fn select_reviewer_for_coder(
@@ -3310,5 +3376,169 @@ $ node -e "require('./split.js')"
                 r#"node -e "require('./split.js')""#.to_string(),
             ]
         );
+    }
+
+    const AGY_LIVE_CFG: &str = r#"
+schema: 1
+models:
+  default: frontier/haiku
+  aliases:
+    frontier/haiku:
+      base_url: http://127.0.0.1:11434/v1
+      model: claude-haiku
+    xai/grok-4:
+      base_url: http://127.0.0.1:11434/v1
+      model: grok-4
+    xai/grok-4-fast:
+      base_url: http://127.0.0.1:11434/v1
+      model: grok-4-fast
+"#;
+
+    #[test]
+    fn selected_agy_model_drives_unconfigured_coding_roles_issue_85() {
+        let cfg = parse_cfg(AGY_LIVE_CFG);
+        let egress = vec!["xai".to_string()];
+        let agents = vec!["claude".to_string(), "agy".to_string()];
+
+        // Without the conversation's selection, the built-in defaults apply.
+        let base = select_roles(&cfg, &egress, &agents).unwrap();
+        assert_eq!(base.planner, "frontier/haiku");
+        assert_eq!(base.coder, "agent/claude");
+
+        for selected in ["agent/agy/gemini-4-neon-medium", "agent/agy"] {
+            let role_cfg = config_for_selected_model(&cfg, selected, &agents);
+            let roles = select_roles(&role_cfg, &egress, &agents).unwrap();
+            assert_eq!(roles.planner, "agent/agy/gemini-4-neon-high", "{selected}");
+            assert_eq!(
+                roles.coder, "agent/agy/gemini-4-hydrogen-high",
+                "{selected}"
+            );
+            assert_eq!(roles.reviewer, "agent/agy/gemini-4-neon-high", "{selected}");
+            assert_eq!(
+                roles.rereviewer, "agent/agy/gemini-4-neon-high",
+                "{selected}"
+            );
+            assert!(
+                roles.coder_fallbacks.is_empty(),
+                "{:?}",
+                roles.coder_fallbacks
+            );
+            assert!(
+                roles.reviewer_fallbacks.is_empty(),
+                "{:?}",
+                roles.reviewer_fallbacks
+            );
+
+            // Re-selection after a coder fallback or escalation stays on agy too.
+            let rev = select_reviewer_for_coder(
+                &role_cfg,
+                "agent/agy/gemini-4-neon-high",
+                &roles.planner,
+                &egress,
+                &agents,
+            )
+            .unwrap();
+            assert_eq!(rev.reviewer, "agent/agy/gemini-4-neon-high");
+            assert_eq!(rev.rereviewer, "agent/agy/gemini-4-neon-high");
+        }
+    }
+
+    #[test]
+    fn selected_agy_keeps_explicit_roles_and_other_models_unchanged_issue_85() {
+        let agents = vec!["claude".to_string(), "agy".to_string()];
+        let egress = vec!["xai".to_string()];
+
+        // Explicit roles win over the conversation's agy selection.
+        let explicit = parse_cfg(
+            r#"
+schema: 1
+models:
+  default: frontier/haiku
+  aliases:
+    frontier/haiku:
+      base_url: http://127.0.0.1:11434/v1
+      model: claude-haiku
+    local/review:
+      base_url: http://127.0.0.1:11434/v1
+      model: q
+workflows:
+  coding:
+    cross_family: off
+    roles:
+      planner: [frontier/haiku]
+      reviewer: [local/review]
+"#,
+        );
+        let role_cfg = config_for_selected_model(&explicit, "agent/agy", &agents);
+        let roles = select_roles(&role_cfg, &egress, &agents).unwrap();
+        assert_eq!(roles.planner, "frontier/haiku");
+        assert_eq!(roles.reviewer, "local/review");
+        // The unconfigured coder still follows the conversation's agy selection.
+        assert_eq!(roles.coder, "agent/agy/gemini-4-hydrogen-high");
+
+        // A conversation that selected something other than agy keeps the defaults.
+        let cfg = parse_cfg(AGY_LIVE_CFG);
+        for selected in [
+            "agent/claude",
+            "frontier/haiku",
+            "xai/grok-4",
+            "agent/codex",
+        ] {
+            let role_cfg = config_for_selected_model(&cfg, selected, &agents);
+            assert_eq!(
+                select_roles(&role_cfg, &egress, &agents).unwrap(),
+                select_roles(&cfg, &egress, &agents).unwrap(),
+                "{selected}"
+            );
+        }
+
+        // agy not available: unchanged.
+        let no_agy = vec!["claude".to_string()];
+        let role_cfg = config_for_selected_model(&cfg, "agent/agy", &no_agy);
+        assert_eq!(
+            select_roles(&role_cfg, &egress, &no_agy).unwrap(),
+            select_roles(&cfg, &egress, &no_agy).unwrap()
+        );
+    }
+
+    #[test]
+    fn selected_agy_leaves_reviewers_alone_under_cross_family_require_issue_85() {
+        let cfg = parse_cfg(
+            r#"
+schema: 1
+models:
+  default: local/review
+  aliases:
+    local/review:
+      base_url: http://127.0.0.1:11434/v1
+      model: q
+workflows:
+  coding:
+    cross_family: require
+"#,
+        );
+        let agents = vec!["agy".to_string()];
+        let role_cfg = config_for_selected_model(&cfg, "agent/agy", &agents);
+        assert!(role_cfg.workflows.coding.roles.reviewer.is_empty());
+        assert!(role_cfg.workflows.coding.roles.rereviewer.is_empty());
+        assert_eq!(
+            role_cfg.workflows.coding.roles.coder,
+            vec!["agent/agy/gemini-4-hydrogen-high".to_string()]
+        );
+        // Reviewers stay with the cross-family rules instead of being pinned to agy.
+        assert!(
+            role_cfg.workflows.coding.roles.planner
+                == vec!["agent/agy/gemini-4-neon-high".to_string()]
+        );
+    }
+
+    #[test]
+    fn agy_selection_detection_issue_85() {
+        let cfg = parse_cfg(AGY_LIVE_CFG);
+        assert!(is_agy_selection(&cfg, "agent/agy"));
+        assert!(is_agy_selection(&cfg, "agent/agy/gemini-4-neon-medium"));
+        assert!(!is_agy_selection(&cfg, "agent/claude"));
+        assert!(!is_agy_selection(&cfg, "agent/agyz"));
+        assert!(!is_agy_selection(&cfg, "frontier/haiku"));
     }
 }

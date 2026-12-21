@@ -2541,8 +2541,16 @@ impl Engine {
             avail_egress: Vec<String>,
             avail_agents: Vec<String>,
             proj_dir: std::path::PathBuf,
+            cfg: config::Config,
         }
         let mut coding_setup: Option<CodingSetup> = None;
+        // The model this conversation uses: the message's own alias, else its `model.json`,
+        // else the app-wide default. A conversation that selected `agent/agy` runs the coding
+        // workflow's unconfigured roles on agy (#85).
+        let selected_alias = alias
+            .map(str::to_string)
+            .or_else(|| settings::conv_alias(&self.paths, &cfg, conv))
+            .unwrap_or_else(|| settings::effective_default(&self.paths, &cfg));
 
         if workflow_override == crate::workflow::WorkflowOverride::Code {
             if cfg.workflows.coding.enabled == config::WorkflowEnabled::Never {
@@ -2573,7 +2581,9 @@ impl Engine {
                 .into_iter()
                 .map(|a| a.id)
                 .collect();
-            let roles = crate::workflow::select_roles(&cfg, &avail_egress, &avail_agents)
+            let role_cfg =
+                crate::workflow::config_for_selected_model(&cfg, &selected_alias, &avail_agents);
+            let roles = crate::workflow::select_roles(&role_cfg, &avail_egress, &avail_agents)
                 .map_err(|e| ApiError::new(409, e.to_string()))?;
             coding_setup = Some(CodingSetup {
                 roles,
@@ -2581,6 +2591,7 @@ impl Engine {
                 avail_egress,
                 avail_agents,
                 proj_dir: project_dir.clone().expect("checked has_git_project"),
+                cfg: role_cfg,
             });
         } else if workflow_override == crate::workflow::WorkflowOverride::Auto
             && has_git_project
@@ -2604,13 +2615,18 @@ impl Engine {
                 .into_iter()
                 .map(|a| a.id)
                 .collect();
-            if let Ok(roles) = crate::workflow::select_roles(&cfg, &avail_egress, &avail_agents) {
+            let role_cfg =
+                crate::workflow::config_for_selected_model(&cfg, &selected_alias, &avail_agents);
+            if let Ok(roles) =
+                crate::workflow::select_roles(&role_cfg, &avail_egress, &avail_agents)
+            {
                 coding_setup = Some(CodingSetup {
                     roles,
                     bare_egress,
                     avail_egress,
                     avail_agents,
                     proj_dir: project_dir.clone().expect("checked has_git_project"),
+                    cfg: role_cfg,
                 });
             }
         }
@@ -2621,8 +2637,10 @@ impl Engine {
             avail_egress,
             avail_agents,
             proj_dir,
+            cfg: role_cfg,
         }) = coding_setup
         {
+            let cfg = role_cfg;
             let atts = attachments::take(&self.paths, conv, &attachments)
                 .map_err(|(status, e)| ApiError::new(status, e))?;
             if lock(&self.active).get(conv).is_some_and(|r| r == DELETING) {
@@ -6034,21 +6052,30 @@ impl Engine {
             p
         };
 
-        self.emit(
-            conv,
-            run,
-            json!({
-                "type": "tool",
-                "conv": conv,
-                "run": run,
-                "tc": tc,
-                "tool": "agent.agy",
-                "state": "running",
-                "agent": "agy",
-                "agent_name": agent_name,
-                "via": "host-cli",
-            }),
-        );
+        // A chat turn's reply is the agent's own text, not the output of a tool call. Any
+        // `tool` event closes the streaming reply segment in clients, so a `tool: done`
+        // between the streamed deltas and the final `message` content would make the final
+        // content start a second copy of the reply (issue #84). Chat turns therefore stream
+        // like normal model turns (deltas, then one final content) with no tool events;
+        // coding workflow stages keep the `agent.agy` progress events.
+        let emit_tool_events = mode != SubscriptionAgentMode::Default;
+        if emit_tool_events {
+            self.emit(
+                conv,
+                run,
+                json!({
+                    "type": "tool",
+                    "conv": conv,
+                    "run": run,
+                    "tc": tc,
+                    "tool": "agent.agy",
+                    "state": "running",
+                    "agent": "agy",
+                    "agent_name": agent_name,
+                    "via": "host-cli",
+                }),
+            );
+        }
 
         let mut sanitizer = StreamSanitizer::default();
         let mut directive_filter = schedule_caps
@@ -6156,22 +6183,24 @@ impl Engine {
         }
 
         let ok = res.is_ok();
-        self.emit(
-            conv,
-            run,
-            json!({
-                "type": "tool",
-                "conv": conv,
-                "run": run,
-                "tc": tc,
-                "tool": "agent.agy",
-                "state": "done",
-                "ok": ok,
-                "agent": "agy",
-                "agent_name": agent_name,
-                "via": "host-cli",
-            }),
-        );
+        if emit_tool_events {
+            self.emit(
+                conv,
+                run,
+                json!({
+                    "type": "tool",
+                    "conv": conv,
+                    "run": run,
+                    "tc": tc,
+                    "tool": "agent.agy",
+                    "state": "done",
+                    "ok": ok,
+                    "agent": "agy",
+                    "agent_name": agent_name,
+                    "via": "host-cli",
+                }),
+            );
+        }
 
         res?;
         let final_output = sanitizer.emitted().to_string();

@@ -247,6 +247,7 @@ async fn start_mock_reviewer() -> (String, oneshot::Sender<()>) {
 
 #[tokio::test]
 async fn host_agy_cli_discovery_chat_coding_workflow_errors_and_cancel() {
+    let _env = ENV_LOCK.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("planloop");
     let proj = tmp.path().join("project");
@@ -719,5 +720,316 @@ workflows:
         std::env::remove_var("PLANLOOP_AGY_BIN");
         std::env::remove_var("EXEAT_SOCKET");
         std::env::remove_var("ANTHROPIC_API_KEY");
+    }
+}
+
+/// Serializes tests in this file that set process-wide env vars (EXEAT_SOCKET, PLANLOOP_AGY_BIN).
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Collects this run's SSE events from `/v1/events?conv=...` until its final `run` event
+/// (state no longer "running").
+fn collect_run_events(
+    sock: PathBuf,
+    conv: String,
+    subscribed: std::sync::mpsc::Sender<()>,
+) -> std::thread::JoinHandle<Vec<Value>> {
+    std::thread::spawn(move || {
+        let c = Client::new(sock);
+        let events = c.events(&format!("conv={conv}")).unwrap();
+        subscribed.send(()).unwrap();
+        let mut out = Vec::new();
+        for ev in events {
+            let ev = ev.unwrap();
+            let ended = ev["type"] == "run"
+                && !out.is_empty()
+                && ev["run"]["state"].as_str().is_some_and(|s| s != "running");
+            out.push(ev);
+            if ended {
+                return out;
+            }
+        }
+        out
+    })
+}
+
+/// A compact label for an SSE event, for sequence assertions and failure messages.
+fn event_label(ev: &Value) -> String {
+    match ev["type"].as_str().unwrap_or("") {
+        "message" if ev["delta"].is_string() => "message.delta".into(),
+        "message" if ev["role"] == "assistant" && ev["content"].is_string() => {
+            "message.content".into()
+        }
+        "message" => format!("message.{}", ev["role"].as_str().unwrap_or("?")),
+        "tool" => format!(
+            "tool:{}:{}",
+            ev["tool"].as_str().unwrap_or("?"),
+            ev["state"].as_str().unwrap_or("?")
+        ),
+        "run" => format!("run:{}", ev["run"]["state"].as_str().unwrap_or("?")),
+        other => other.to_string(),
+    }
+}
+
+/// Minimal model of Kip's `ChatStore` live SSE reducer (KipKit `ChatStore.receive`,
+/// `closeSegment`, and the `.tool` handler), so the test checks what the app renders:
+/// - deltas append to the run's streaming assistant message (or start one);
+/// - any `tool` event closes the streaming message (marks it sent);
+/// - a `content` event replaces the streaming message if one is open; otherwise (no
+///   `segment`) it appends a new assistant message unless one of the run already has
+///   exactly the same text.
+#[derive(Default)]
+struct KipReducer {
+    /// (text, streaming)
+    msgs: Vec<(String, bool)>,
+}
+
+impl KipReducer {
+    fn streaming(&self) -> Option<usize> {
+        self.msgs.iter().rposition(|(_, s)| *s)
+    }
+
+    fn close_segment(&mut self) {
+        if let Some(i) = self.streaming() {
+            if self.msgs[i].0.trim().is_empty() {
+                self.msgs.remove(i);
+            } else {
+                self.msgs[i].1 = false;
+            }
+        }
+    }
+
+    fn apply(&mut self, ev: &Value) {
+        match ev["type"].as_str().unwrap_or("") {
+            "tool" => self.close_segment(),
+            "message" if ev["role"] == "assistant" => {
+                if let Some(content) = ev["content"].as_str() {
+                    if let Some(i) = self.streaming() {
+                        self.msgs[i] = (content.to_string(), false);
+                    } else if !self.msgs.iter().any(|(t, _)| t == content) {
+                        self.msgs.push((content.to_string(), false));
+                    }
+                } else if let Some(delta) = ev["delta"].as_str() {
+                    if let Some(i) = self.streaming() {
+                        self.msgs[i].0.push_str(delta);
+                    } else {
+                        self.msgs.push((delta.to_string(), true));
+                    }
+                }
+            }
+            "run" if ev["run"]["state"].as_str().is_some_and(|s| s != "running") => {
+                for m in &mut self.msgs {
+                    m.1 = false;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Issue #84: a live host `agy` chat turn must stream like a normal model turn
+/// (`message` deltas, then exactly one final assistant `message` content), with no
+/// `tool` event between the deltas and the final content, so clients never render the
+/// reply twice. Coding workflow stages keep their `agent.agy` progress tool events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_agy_chat_sse_stream_never_duplicates_reply() {
+    let _env = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("planloop");
+    let proj = tmp.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let git = |args: &[&str]| {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(&proj)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(proj.join("README.md"), "# demo\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // Streams the reply in several chunks and ends with a trailing newline, like the real
+    // `agy -p`, so the streamed text differs from the trimmed final content.
+    let mock_agy = tmp.path().join("mock-agy");
+    write_executable(
+        &mock_agy,
+        r#"#!/usr/bin/env sh
+if [ "${1:-}" = "models" ]; then
+  printf 'gemini-4-neon-medium\tGemini Neon (Medium)\n'
+  printf 'gemini-4-neon-high\tGemini Neon (High)\n'
+  printf 'gemini-4-hydrogen-high\tGemini Hydrogen (High)\n'
+  exit 0
+fi
+cat > /dev/null
+printf 'Hello from '
+sleep 0.1
+printf '\033[1;32mGemini 4 Neon\033[0m. '
+sleep 0.1
+printf 'Here is your answer.\n'
+"#,
+    );
+
+    let setup_mode = Arc::new(AtomicUsize::new(3));
+    let exeat_sock = tmp.path().join("exeat.sock");
+    let _exeat_stop = start_mock_exeat(&exeat_sock, setup_mode.clone()).await;
+    unsafe {
+        std::env::set_var("EXEAT_SOCKET", &exeat_sock);
+        std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+    }
+
+    let (reviewer_url, _rev_stop) = start_mock_reviewer().await;
+    let cfg = format!(
+        r#"schema: 1
+models:
+  default: local/reviewer
+  aliases:
+    local/reviewer:
+      base_url: "{reviewer_url}"
+      model: mock-reviewer
+exeat:
+  projects:
+    - "{proj}"
+"#,
+        reviewer_url = reviewer_url,
+        proj = proj.display(),
+    );
+    std::fs::write(root.join("config.yaml"), cfg).unwrap();
+    let d = Daemon::start(&root).await;
+
+    let conv = call(&d, "POST", "/v1/conversations", Some(json!({}))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let collector = collect_run_events(d.sock.clone(), conv.clone(), tx);
+    rx.recv().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let started = call(
+        &d,
+        "POST",
+        &format!("/v1/conversations/{conv}/messages"),
+        Some(json!({
+            "content": "Say hi",
+            "alias": "agent/agy/gemini-4-neon-medium"
+        })),
+    )
+    .await;
+    let run_id = started["run"].as_str().unwrap().to_string();
+    let finished = wait_run(&d, &run_id).await;
+    assert_eq!(finished["state"], "success", "{finished}");
+    let events = tokio::task::spawn_blocking(move || collector.join().unwrap())
+        .await
+        .unwrap();
+    let events: Vec<Value> = events
+        .into_iter()
+        .filter(|e| e["run"].as_str() == Some(run_id.as_str()) || e["run"]["id"] == run_id)
+        .collect();
+    let labels: Vec<String> = events.iter().map(event_label).collect();
+
+    // No tool events at all on a chat turn.
+    assert!(
+        !events.iter().any(|e| e["type"] == "tool"),
+        "chat turn must not emit tool events: {labels:?}"
+    );
+
+    // Streamed deltas carry the reply, then exactly one final assistant content.
+    let deltas: String = events
+        .iter()
+        .filter(|e| e["type"] == "message")
+        .filter_map(|e| e["delta"].as_str())
+        .collect();
+    let reply = "Hello from Gemini 4 Neon. Here is your answer.";
+    assert_eq!(deltas.trim(), reply, "deltas={deltas:?} {labels:?}");
+    assert_ne!(
+        deltas, reply,
+        "the streamed text must differ from the trimmed final content (trailing newline), which is what defeated Kip's text dedupe"
+    );
+    assert!(
+        labels.iter().filter(|l| *l == "message.delta").count() >= 2,
+        "reply should stream in several deltas: {labels:?}"
+    );
+    let contents: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "message" && e["role"] == "assistant" && e["content"].is_string())
+        .collect();
+    assert_eq!(
+        contents.len(),
+        1,
+        "final content must be sent once: {labels:?}"
+    );
+    assert_eq!(contents[0]["content"], reply);
+
+    // Exact order: run running, deltas..., one content, run success.
+    let first_delta = labels
+        .iter()
+        .position(|l| l == "message.delta")
+        .expect("deltas");
+    let last_delta = labels.iter().rposition(|l| l == "message.delta").unwrap();
+    let content_at = labels.iter().position(|l| l == "message.content").unwrap();
+    assert!(
+        first_delta <= last_delta && last_delta < content_at,
+        "{labels:?}"
+    );
+    assert!(
+        labels[last_delta + 1..content_at]
+            .iter()
+            .all(|l| l != "message.delta"),
+        "{labels:?}"
+    );
+    assert_eq!(
+        labels.last().map(String::as_str),
+        Some("run:success"),
+        "{labels:?}"
+    );
+    assert!(
+        labels[content_at + 1..]
+            .iter()
+            .all(|l| !l.starts_with("message.") && !l.starts_with("tool:")),
+        "nothing may follow the final content except run/plan events: {labels:?}"
+    );
+
+    // The reply text is never duplicated across delta / content events.
+    let content_text = contents[0]["content"].as_str().unwrap();
+    assert_eq!(content_text.matches("Here is your answer.").count(), 1);
+
+    // Rendered through Kip's reducer rules: exactly one assistant message.
+    let mut kip = KipReducer::default();
+    for ev in &events {
+        kip.apply(ev);
+    }
+    assert_eq!(
+        kip.msgs.len(),
+        1,
+        "Kip must render the reply once: {:?}\n{labels:?}",
+        kip.msgs
+    );
+    assert_eq!(kip.msgs[0].0, reply);
+
+    // Persisted history holds the reply once too.
+    let msgs = call(
+        &d,
+        "GET",
+        &format!("/v1/conversations/{conv}/messages"),
+        None,
+    )
+    .await;
+    let assistant: Vec<&Value> = msgs["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .collect();
+    assert_eq!(assistant.len(), 1, "{msgs}");
+    assert_eq!(assistant[0]["content"], reply);
+
+    unsafe {
+        std::env::remove_var("PLANLOOP_AGY_BIN");
+        std::env::remove_var("EXEAT_SOCKET");
     }
 }
