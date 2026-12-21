@@ -3322,8 +3322,9 @@ fn destination_start(clause: &str, targets: &[Target]) -> Option<usize> {
 
 /// Where each target of the clause appears in its lowercased text. A table is located at a
 /// bare occurrence, preferably the one named as a table ("the json table", "table json"), and
-/// not at an occurrence that only gives a file's format ("the json file"). A table with no bare
-/// occurrence in the clause (it only appears inside "config.json") has no position.
+/// not at an occurrence that only gives a file's format ("the json file"). A schema-qualified
+/// occurrence ("public.users") counts as bare. A table with no bare occurrence in the clause
+/// (it only appears inside "config.json") has no position.
 fn target_positions(clause: &str, targets: &[Target]) -> Vec<(usize, Target)> {
     let lower = clause.to_lowercase();
     let bytes = lower.as_bytes();
@@ -3357,12 +3358,45 @@ fn target_positions(clause: &str, targets: &[Target]) -> Vec<(usize, Target)> {
                 return None;
             }
             if t.kind == TargetKind::Table {
+                // Is the dotted token ending at 'end' a file, path or URL named in the clause
+                // ("config.json")? Then the part after the dot is its extension, not a table.
+                let dotted_token_is_location = |p: usize, end: usize| -> bool {
+                    let mut s = p - 1;
+                    while s > 0 && in_word(bytes[s - 1]) {
+                        s -= 1;
+                    }
+                    let mut e = end;
+                    while e < bytes.len() && in_word(bytes[e]) {
+                        e += 1;
+                    }
+                    if !lower.is_char_boundary(s) || !lower.is_char_boundary(e) {
+                        return false;
+                    }
+                    let token = lower[s..e].trim_matches('.');
+                    targets.iter().any(|loc| {
+                        matches!(
+                            loc.kind,
+                            TargetKind::File | TargetKind::Path | TargetKind::Url
+                        ) && {
+                            let lv = loc.value.to_lowercase();
+                            let base = lv.rsplit('/').next().unwrap_or(&lv);
+                            lv == token || base == token
+                        }
+                    })
+                };
+                let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
                 let mut bare: Vec<usize> = Vec::new();
                 for (p, _) in lower.match_indices(&v) {
                     let end = p + v.len();
                     let before_ok = p == 0 || !in_word(bytes[p - 1]);
                     let after_ok = end >= bytes.len() || !in_word(bytes[end]);
-                    if before_ok && after_ok {
+                    // "public.users": a schema-qualified table, unless the dotted token is a
+                    // file whose extension is the name ("config.json" for Table "json").
+                    let schema_qualified = p >= 2
+                        && bytes[p - 1] == b'.'
+                        && ident(bytes[p - 2])
+                        && !dotted_token_is_location(p, end);
+                    if (before_ok || schema_qualified) && after_ok {
                         bare.push(p);
                     }
                 }
@@ -3383,6 +3417,57 @@ fn target_positions(clause: &str, targets: &[Target]) -> Vec<(usize, Target)> {
             lower.find(&v).map(|p| (p, t.clone()))
         })
         .collect()
+}
+
+/// Is the table mention at word 'i' excluded or left alone? "not the json table", "instead of
+/// the json table", "rather than the json table", "except the json table", "without the json
+/// table", "leaving the json table unchanged", "the json table untouched".
+fn table_mention_excluded(ws: &[String], i: usize) -> bool {
+    const ARTICLES: &[&str] = &["the", "a", "an"];
+    const UNCHANGED: &[&str] = &[
+        "unchanged",
+        "untouched",
+        "unmodified",
+        "intact",
+        "alone",
+        "as-is",
+    ];
+    // Nearest word before, looking past articles.
+    let mut j = i;
+    while j > 0 && ARTICLES.contains(&ws[j - 1].as_str()) {
+        j -= 1;
+    }
+    let prev = if j > 0 { ws[j - 1].as_str() } else { "" };
+    let prev2 = if j > 1 { ws[j - 2].as_str() } else { "" };
+    if matches!(prev, "not" | "except" | "excluding" | "without" | "besides")
+        && !(prev == "not" && prev2 == "why")
+    {
+        return true;
+    }
+    if (prev == "of" && matches!(prev2, "instead" | "apart"))
+        || (prev == "than" && matches!(prev2, "rather" | "other"))
+        || (prev == "for" && prev2 == "except")
+    {
+        return true;
+    }
+    // After the name, past "table"/"tables" and a linking verb: "the json table unchanged",
+    // "the json table is left untouched".
+    let mut k = i + 1;
+    if ws
+        .get(k)
+        .is_some_and(|w| matches!(w.as_str(), "table" | "tables"))
+    {
+        k += 1;
+    }
+    while ws.get(k).is_some_and(|w| {
+        matches!(
+            w.as_str(),
+            "is" | "are" | "be" | "left" | "kept" | "remain" | "remains" | "stay" | "stays"
+        )
+    }) {
+        k += 1;
+    }
+    ws.get(k).is_some_and(|w| UNCHANGED.contains(&w.as_str()))
 }
 
 /// Nouns that make a preceding word a file's format or kind ("the json file", "the yaml
@@ -3456,6 +3541,11 @@ fn names_table_explicitly(text: &str, name: &str) -> bool {
     const ARTICLES: &[&str] = &["the", "a", "an"];
     for (i, w) in ws.iter().enumerate() {
         if w != name {
+            continue;
+        }
+        // "not the json table", "instead of the json table", "leaving the json table
+        // unchanged": an excluded mention does not name the table as something to write.
+        if table_mention_excluded(&ws, i) {
             continue;
         }
         let next = ws.get(i + 1).map(String::as_str).unwrap_or("");
@@ -8708,5 +8798,106 @@ mod declared_kinds {
             writes("Update config.json with values from the json table"),
             vec!["config.json".to_string()]
         );
+    }
+
+    #[test]
+    fn goal_coverage_review_6433916300_schema_tables_and_excluded_mentions() {
+        let writes = |g: &str| -> Vec<String> {
+            let mut w: Vec<String> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.write_targets.iter().map(|t| t.value.clone()))
+                .collect();
+            w.sort();
+            w.dedup();
+            w
+        };
+        let has_table_write = |g: &str, name: &str| {
+            goal_target_requirements(g).iter().any(|c| {
+                c.write_targets
+                    .iter()
+                    .any(|t| t.kind == TargetKind::Table && t.value == name)
+            })
+        };
+
+        // 1. A schema-qualified table keeps its position, so a file after "from" is a source.
+        assert_eq!(
+            writes("Update public.users with values from input.csv"),
+            vec!["users".to_string()]
+        );
+        assert!(has_table_write(
+            "Update public.users with values from input.csv",
+            "users"
+        ));
+        assert_eq!(
+            writes("Insert into public.users values from input.csv"),
+            vec!["users".to_string()]
+        );
+        assert_eq!(
+            writes("Update schema.logs with values from logs.txt"),
+            vec!["logs".to_string()]
+        );
+        assert_eq!(
+            writes("Update app.users with values from data/users.csv"),
+            vec!["users".to_string()]
+        );
+        // A file extension is still not a table position.
+        assert_eq!(
+            writes("Update config.json with new values"),
+            vec!["config.json".to_string()]
+        );
+        let pos = target_positions(
+            "update config.json with new values",
+            &branch_targets("update config.json with new values"),
+        );
+        assert!(
+            !pos.iter().any(|(_, t)| t.kind == TargetKind::Table),
+            "{pos:?}"
+        );
+        let pos = target_positions(
+            "update public.users with values from input.csv",
+            &branch_targets("update public.users with values from input.csv"),
+        );
+        assert!(
+            pos.iter()
+                .any(|(p, t)| t.kind == TargetKind::Table && *p == "update public.".len()),
+            "{pos:?}"
+        );
+
+        // 2. An excluded or left-alone table mention is not a required write.
+        for g in [
+            "Update config.json, not the json table",
+            "Update config.json, but not the json table",
+            "Update config.json instead of the json table",
+            "Update config.json rather than the json table",
+            "Update config.json except the json table",
+            "Update config.json, leaving the json table unchanged",
+            "Update config.json, keeping the json table unchanged",
+        ] {
+            assert!(!has_table_write(g, "json"), "{g:?}: {:?}", writes(g));
+            assert_eq!(writes(g), vec!["config.json".to_string()], "{g:?}");
+        }
+
+        // Tables that are written are still required.
+        assert!(has_table_write(
+            "Delete rows from the json table and write config.json",
+            "json"
+        ));
+        assert!(has_table_write(
+            "Update the json table and write config.json",
+            "json"
+        ));
+        assert_eq!(
+            writes("Update the json table with new values"),
+            vec!["json".to_string()]
+        );
+        // Earlier review fixes still hold.
+        for g in [
+            "Do not modify the json table. Update config.json with new values.",
+            "Update config.json with new values, but do not touch the json table",
+            "Read the json table and update config.json with new values",
+            "Update config.json with values from the json table",
+        ] {
+            assert!(!has_table_write(g, "json"), "{g:?}: {:?}", writes(g));
+        }
     }
 }
