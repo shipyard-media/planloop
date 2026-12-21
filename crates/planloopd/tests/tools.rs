@@ -8937,3 +8937,112 @@ async fn followup20_explicit_table_named_like_an_extension_is_kept() {
     assert_eq!(r.state, "error", "{:?}", r.error);
     assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
 }
+
+// ---------- Bosun review 6433430708 on PR #74 ----------
+
+/// "json file" names the file's format, not a table: writing config.json succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review74_json_file_is_not_a_table_write_target() {
+    let (dir, r) = run_task(
+        "Update the json file config.json with new values",
+        "- Update config.json",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "port = 8080"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+    assert_eq!(coverage_nudges(&r), 0);
+
+    let (dir, r) = run_task(
+        "Update the json file config.json with new values",
+        "- Reply with the result",
+        "",
+        vec![Turn::Text("Done.")],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error");
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}
+
+/// A table named only as a source or reference ("from the json table", "according to the json
+/// table") is not a write target: writing config.json succeeds without a SQL write to json.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review74_table_named_as_source_or_reference_is_not_a_write_target() {
+    for goal in [
+        "Update config.json with values from the json table",
+        "Update config.json according to the json table",
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            "- Read the json table\n- Update config.json",
+            "",
+            vec![
+                call("task__sql_query", json!({"sql": "SELECT * FROM json"})),
+                call(
+                    "task__fs_write",
+                    json!({"path": "config.json", "content": "port = 8080"}),
+                ),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+        assert_eq!(coverage_nudges(&r), 0, "{goal:?}");
+
+        // Writing config.json alone, without reading the table, also succeeds.
+        let (dir, r) = run_task(
+            goal,
+            "- Update config.json",
+            "",
+            vec![
+                call(
+                    "task__fs_write",
+                    json!({"path": "config.json", "content": "port = 8080"}),
+                ),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+
+        // Writing nothing fails closed.
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![Turn::Text("Done.")],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+}

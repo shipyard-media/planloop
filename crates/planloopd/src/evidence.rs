@@ -3323,10 +3323,31 @@ fn destination_start(clause: &str, targets: &[Target]) -> Option<usize> {
 /// Where each target of the clause appears in its lowercased text.
 fn target_positions(clause: &str, targets: &[Target]) -> Vec<(usize, Target)> {
     let lower = clause.to_lowercase();
+    let bytes = lower.as_bytes();
+    let in_word =
+        |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'/' || c == b'-';
     targets
         .iter()
         .filter_map(|t| {
             let v = t.value.to_lowercase();
+            if v.is_empty() {
+                return None;
+            }
+            if t.kind == TargetKind::Table {
+                // A table name inside a file name ("json" in "config.json") is not where the
+                // table is named: prefer a bare occurrence ("the json table").
+                let mut from = 0;
+                while let Some(i) = lower[from..].find(&v) {
+                    let p = from + i;
+                    let end = p + v.len();
+                    let before_ok = p == 0 || !in_word(bytes[p - 1]);
+                    let after_ok = end >= bytes.len() || !in_word(bytes[end]);
+                    if before_ok && after_ok {
+                        return Some((p, t.clone()));
+                    }
+                    from = p + 1;
+                }
+            }
             lower.find(&v).map(|p| (p, t.clone()))
         })
         .collect()
@@ -3348,6 +3369,48 @@ fn names_table_explicitly(text: &str, name: &str) -> bool {
         .filter(|w| !w.is_empty())
         .collect();
     const ARTICLES: &[&str] = &["the", "a", "an"];
+    const FILE_NOUNS: &[&str] = &[
+        "file",
+        "files",
+        "config",
+        "configs",
+        "configuration",
+        "configurations",
+        "document",
+        "documents",
+        "doc",
+        "docs",
+        "format",
+        "formats",
+        "payload",
+        "payloads",
+        "schema",
+        "schemas",
+        "blob",
+        "blobs",
+        "object",
+        "objects",
+        "output",
+        "outputs",
+        "data",
+        "text",
+        "texts",
+        "content",
+        "contents",
+        "export",
+        "exports",
+        "dump",
+        "backup",
+        "log",
+        "logs",
+        "report",
+        "reports",
+        "manifest",
+        "fixture",
+        "fixtures",
+        "input",
+        "inputs",
+    ];
     for (i, w) in ws.iter().enumerate() {
         if w != name {
             continue;
@@ -3363,7 +3426,11 @@ fn names_table_explicitly(text: &str, name: &str) -> bool {
             .find(|p| !ARTICLES.contains(&p.as_str()))
             .map(String::as_str)
             .unwrap_or("");
-        if matches!(prev, "table" | "tables" | "into" | "update") {
+        if matches!(prev, "table" | "tables") {
+            return true;
+        }
+        // "update the json file config.json": the name describes the file, not a table.
+        if matches!(prev, "into" | "update") && !FILE_NOUNS.contains(&next) {
             return true;
         }
         if prev == "from"
@@ -8403,5 +8470,71 @@ mod declared_kinds {
                 targets(g)
             );
         }
+    }
+
+    #[test]
+    fn goal_coverage_review_6433430708_extension_tables_named_as_files_or_sources() {
+        let targets = |g: &str| -> Vec<(TargetKind, String)> {
+            let mut v: Vec<(TargetKind, String)> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.targets.iter().map(|t| (t.kind, t.value.clone())))
+                .collect();
+            v.sort_by(|a, b| a.1.cmp(&b.1));
+            v.dedup();
+            v
+        };
+        let writes = |g: &str| -> Vec<String> {
+            let mut w: Vec<String> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.write_targets.iter().map(|t| t.value.clone()))
+                .collect();
+            w.sort();
+            w.dedup();
+            w
+        };
+
+        // "json file" describes the file: "json" is not a table.
+        for g in [
+            "Update the json file config.json with new values",
+            "Update the json config config.json with new values",
+            "Update the yaml file config.yaml with new values",
+        ] {
+            assert!(
+                !targets(g).iter().any(|(k, _)| *k == TargetKind::Table),
+                "{g:?}: {:?}",
+                targets(g)
+            );
+            assert!(!writes(g).contains(&"json".to_string()), "{g:?}");
+            assert!(!writes(g).contains(&"yaml".to_string()), "{g:?}");
+        }
+        assert_eq!(
+            writes("Update the json file config.json with new values"),
+            vec!["config.json".to_string()]
+        );
+
+        // A table named only as a source or reference is not a write target.
+        for g in [
+            "Update config.json with values from the json table",
+            "Update config.json according to the json table",
+            "Update config.json using the json table",
+            "Update config.json based on the json table",
+        ] {
+            assert_eq!(writes(g), vec!["config.json".to_string()], "{g:?}");
+            assert!(!writes(g).contains(&"json".to_string()), "{g:?}");
+        }
+
+        // Tables that are written are still required.
+        assert!(
+            writes("Delete old rows from the logs table and write out/logs.txt")
+                .contains(&"logs".to_string())
+        );
+        assert!(
+            writes("Delete rows from the json table and write config.json")
+                .contains(&"json".to_string())
+        );
+        assert_eq!(
+            writes("Update the json table with new values"),
+            vec!["json".to_string()]
+        );
     }
 }
