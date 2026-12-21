@@ -459,6 +459,30 @@ fn is_quota_overflow(err: &ModelError) -> bool {
     }
 }
 
+/// The provider a reviewer alias talks to: the egress provider of a configured alias, or the
+/// provider prefix of an auto-discovered `<provider>/<model>` alias. `None` for local models.
+fn reviewer_provider(cfg: &Config, alias: &str) -> Option<String> {
+    if let Some(a) = cfg.models.aliases.get(alias) {
+        return a.egress_provider().map(str::to_string);
+    }
+    config::parse_discovered_alias(alias).map(|(p, _)| p.to_string())
+}
+
+/// Reviewers for a conversation with pictures: those that take pictures first, then the
+/// text-only ones, each group keeping its order. `vision` returns `None` for an alias that
+/// does not resolve, which keeps its place among the picture-capable ones so the existing
+/// "unavailable" handling still reports it.
+pub(crate) fn order_reviewers_for_images(
+    candidates: &[String],
+    vision: impl Fn(&str) -> Option<bool>,
+) -> Vec<String> {
+    let (blind, seeing): (Vec<String>, Vec<String>) = candidates
+        .iter()
+        .cloned()
+        .partition(|c| vision(c) == Some(false));
+    seeing.into_iter().chain(blind).collect()
+}
+
 fn resolve_single_alias(
     cfg: &Config,
     alias: &str,
@@ -3735,6 +3759,24 @@ Do not modify any files in the repository during planning; output only the markd
             }
         }
 
+        // A review of a conversation with pictures should be done by a reviewer that can see
+        // them. Text-only reviewers go after every reviewer that takes pictures (they stay as
+        // a last resort, since the plan and diff are text).
+        let has_images = ctx
+            .conversation_context
+            .all_attachments
+            .iter()
+            .any(|a| a["kind"] == "image");
+        if has_images {
+            candidates = order_reviewers_for_images(&candidates, |alias| {
+                resolve_single_alias(&ctx.cfg, alias, &ctx.bare_egress, &ctx.avail_agents)
+                    .ok()
+                    .map(|chain| chain[0].vision)
+            });
+        }
+        // Providers whose reviewer failed with pictures and again without them in this stage.
+        let mut failed_providers: BTreeSet<String> = BTreeSet::new();
+
         // Collect fresh diff snapshot (NO coder prose!).
         let snap = collect_diff_snapshot(
             toolbox,
@@ -3790,6 +3832,18 @@ Do not modify any files in the repository during planning; output only the markd
             if ctx.cancel.is_cancelled() {
                 return Err(ModelError::Cancelled);
             }
+            let provider = reviewer_provider(&ctx.cfg, cand_alias);
+            if provider
+                .as_ref()
+                .is_some_and(|p| failed_providers.contains(p))
+            {
+                let note = format!(
+                    "Skipping reviewer {cand_alias}: {} already failed this review with and without the pictures.",
+                    provider.as_deref().unwrap_or("its provider")
+                );
+                ctx.emit_trace_and_sse(self, "message", json!({"role": "system", "content": note}));
+                continue;
+            }
             let attempt = if is_rereview {
                 ctx.rereview_attempts += 1;
                 ctx.rereview_attempts
@@ -3826,13 +3880,24 @@ Do not modify any files in the repository during planning; output only the markd
             ];
             let mut stage_calls = Vec::new();
             let mut verdict_ok: Option<ReviewVerdict> = None;
+            let mut call_failed = false;
 
             for try_idx in 0..2 {
                 if ctx.cancel.is_cancelled() {
                     return Err(ModelError::Cancelled);
                 }
+                let mut notes = crate::engine::CallNotes::default();
                 let call_res = self
-                    .call_model(&ctx.conv, &ctx.run, &chain, &msgs, &[], &ctx.cancel, false)
+                    .call_model_noted(
+                        &ctx.conv,
+                        &ctx.run,
+                        &chain,
+                        &msgs,
+                        &[],
+                        &ctx.cancel,
+                        false,
+                        Some(&mut notes),
+                    )
                     .await
                     .map(|(out, target)| {
                         ctx.totals.input_tokens += out.input_tokens;
@@ -3853,6 +3918,12 @@ Do not modify any files in the repository during planning; output only the markd
                     Err(ModelError::Cancelled) => return Err(ModelError::Cancelled),
                     Err(e) => {
                         last_err = e.to_string();
+                        call_failed = true;
+                        if notes.failed_with_and_without_images {
+                            if let Some(p) = &provider {
+                                failed_providers.insert(p.clone());
+                            }
+                        }
                         break;
                     }
                 };
@@ -3898,6 +3969,18 @@ Do not modify any files in the repository during planning; output only the markd
                 parsed_verdict = Some((verdict, cand_alias.clone()));
                 break;
             } else {
+                // Say why this reviewer did not produce a verdict, so a failed fallback
+                // attempt can be diagnosed from the trace.
+                let why = if call_failed {
+                    format!("Reviewer {cand_alias} failed: {last_err}")
+                } else {
+                    format!("Reviewer {cand_alias} did not return a valid verdict: {last_err}")
+                };
+                ctx.emit_trace_and_sse(
+                    self,
+                    "message",
+                    json!({"role": "system", "content": redact_secrets(&why)}),
+                );
                 ctx.finish_stage(self, false, Some(stage_usage));
             }
         }
@@ -5161,5 +5244,68 @@ mod project_git_scope_tests {
         ] {
             assert!(asks_for_new_project(reset), "{reset:?} should start fresh");
         }
+    }
+}
+
+#[cfg(test)]
+mod review_image_order_tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn image_reviews_put_text_only_reviewers_last_issue_77() {
+        let candidates = v(&[
+            "xai/grok-4",
+            "xai/grok-4-fast",
+            "xai/grok-3",
+            "xai/grok-3-mini",
+            "gemini/gemini-2.5-pro",
+            "frontier/haiku",
+        ]);
+        let vision = |alias: &str| match alias {
+            "xai/grok-3" | "xai/grok-3-mini" => Some(false),
+            "missing/x" => None,
+            _ => Some(true),
+        };
+        assert_eq!(
+            order_reviewers_for_images(&candidates, vision),
+            v(&[
+                "xai/grok-4",
+                "xai/grok-4-fast",
+                "gemini/gemini-2.5-pro",
+                "frontier/haiku",
+                "xai/grok-3",
+                "xai/grok-3-mini",
+            ])
+        );
+    }
+
+    #[test]
+    fn image_review_order_keeps_unresolved_and_all_text_only_chains_issue_77() {
+        // An alias that does not resolve keeps its place; an all-text-only chain is unchanged.
+        let candidates = v(&["a/text", "missing/x", "b/sees"]);
+        let vision = |alias: &str| match alias {
+            "a/text" => Some(false),
+            "missing/x" => None,
+            _ => Some(true),
+        };
+        assert_eq!(
+            order_reviewers_for_images(&candidates, vision),
+            v(&["missing/x", "b/sees", "a/text"])
+        );
+        let blind = v(&["a/text", "b/text"]);
+        assert_eq!(order_reviewers_for_images(&blind, |_| Some(false)), blind);
+    }
+
+    #[test]
+    fn vision_guess_marks_grok_3_text_only_and_grok_4_and_gemini_seeing() {
+        assert!(!config::vision_guess(Some("xai"), "grok-3"));
+        assert!(!config::vision_guess(Some("xai"), "grok-3-mini"));
+        assert!(config::vision_guess(Some("xai"), "grok-4"));
+        assert!(config::vision_guess(Some("gemini"), "gemini-2.5-pro"));
+        assert!(config::vision_guess(Some("anthropic"), "claude-haiku-5-5"));
     }
 }

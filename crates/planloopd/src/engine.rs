@@ -290,6 +290,14 @@ struct QueuedMessage {
     ts: String,
 }
 
+/// Extra facts about a model call, filled by `Engine::call_model_noted`.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct CallNotes {
+    /// The request carried pictures and got 400/413/415/422, and the retry without the
+    /// pictures failed too.
+    pub failed_with_and_without_images: bool,
+}
+
 pub struct Engine {
     pub paths: Paths,
     pub(crate) devices: Arc<crate::devices::Devices>,
@@ -4272,6 +4280,24 @@ impl Engine {
         cancel: &CancellationToken,
         stream: bool,
     ) -> Result<(model::Outcome, Resolved), ModelError> {
+        self.call_model_noted(conv, run, chain, messages, tools, cancel, stream, None)
+            .await
+    }
+
+    /// `call_model`, also reporting in `notes` whether a request with pictures failed and the
+    /// retry without pictures failed too (so the pictures were not the cause).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn call_model_noted(
+        &self,
+        conv: &str,
+        run: &str,
+        chain: &[Resolved],
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &CancellationToken,
+        stream: bool,
+        mut notes: Option<&mut CallNotes>,
+    ) -> Result<(model::Outcome, Resolved), ModelError> {
         let mut result: Result<(model::Outcome, Resolved), ModelError> =
             Err(ModelError::Connect("no alias".into()));
         for (i, target) in chain.iter().enumerate() {
@@ -4305,15 +4331,38 @@ impl Engine {
                 model::stream_chat(&self.http, target, &sent, tools, cancel, on_delta).await;
             // A model that turns the pictures down (wrong guess in config, a format it doesn't
             // take) gets the same request once more with notes in place of the pictures.
+            // The 4xx alone does not prove the pictures were the cause, so the note says so
+            // only when the retry without pictures succeeds. When the retry fails too, the
+            // failure was not about pictures, and the note carries both errors.
             if with_images && matches!(out, Err(ModelError::Status(400 | 413 | 415 | 422, _))) {
+                let first = out
+                    .as_ref()
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+                let (plain, _) = attachments::for_model(&self.paths, messages, false);
+                out = model::stream_chat(&self.http, target, &plain, tools, cancel, on_delta).await;
+                let note = match &out {
+                    Ok(_) => format!(
+                        "{} refused the request with pictures; sent it again without them.",
+                        target.alias
+                    ),
+                    Err(e) => {
+                        if let Some(n) = notes.as_deref_mut() {
+                            n.failed_with_and_without_images = true;
+                        }
+                        format!(
+                            "{} failed with pictures ({first}), and the retry without them failed too ({e}); the pictures were not the cause.",
+                            target.alias
+                        )
+                    }
+                };
                 let _ = self.append(
                     conv,
                     run,
                     "message",
-                    json!({"role": "system", "content": format!("{} refused the request with pictures; sent it again without them.", target.alias)}),
+                    json!({"role": "system", "content": redact_secrets(&note)}),
                 );
-                let (plain, _) = attachments::for_model(&self.paths, messages, false);
-                out = model::stream_chat(&self.http, target, &plain, tools, cancel, on_delta).await;
             }
             match out {
                 Err(ModelError::Connect(e)) if i + 1 < chain.len() => {

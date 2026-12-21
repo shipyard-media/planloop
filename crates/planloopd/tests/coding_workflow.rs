@@ -3796,3 +3796,275 @@ workflows:
     );
     daemon.stop().await;
 }
+
+// ---------- issue #77: review fallback chain on image-bearing requests ----------
+
+/// Uploads a tiny PNG to the conversation and returns its attachment id.
+async fn upload_png(sock: PathBuf, conv: String) -> String {
+    blocking(move || {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n0000";
+        let mut s = UnixStream::connect(&sock).unwrap();
+        let req = format!(
+            "POST /v1/conversations/{conv}/attachments?name=receipt.png HTTP/1.1\r\nHost: localhost\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            png.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(png).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_slice(&raw[split + 4..]).unwrap();
+        body["id"].as_str().unwrap().to_string()
+    })
+    .await
+}
+
+fn review_fallback_yaml(local_url: &str, review_url: &str, proj: &Path, mcp: &Path) -> String {
+    format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{local_url}", model: "qwen2.5-coder:7b", vision: true }}
+    local/review: {{ base_url: "{review_url}", model: "llama3.3:70b", vision: true }}
+    xai/grok-3: {{ via: exeat, provider: xai, model: "grok-3" }}
+    xai/grok-3-mini: {{ via: exeat, provider: xai, model: "grok-3-mini" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    roles:
+      planner: [local/m]
+      coder: [local/m]
+      reviewer: [xai/grok-4, xai/grok-4-fast, xai/grok-3, xai/grok-3-mini, gemini/gemini-2.5-pro, gemini/gemini-2.5-flash, local/review]
+    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        proj.display(),
+        mcp.display(),
+    )
+}
+
+struct ReviewRun {
+    run: Value,
+    trace: Vec<Value>,
+    egress: Vec<(String, String, Value)>,
+    local_review: Vec<Value>,
+}
+
+/// One coding run: local planner and coder, then the review chain above served by mock egress.
+async fn run_review_fallback(with_image: bool, egress_replies: Vec<MockReply>) -> ReviewRun {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, exeat) = start_mock_exeat(tmp.path(), vec!["xai", "gemini"]).await;
+    let local = start_local_model().await;
+    let reviewer = start_local_model().await;
+    reviewer.script.push(approve());
+
+    local.script.push(MockReply::text(
+        "## Goal\nReturn 42 from answer().\n\n## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs to return 42\n",
+    ));
+    local.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+    ));
+    local
+        .script
+        .push(MockReply::text("Updated src/lib.rs to return 42."));
+    for reply in egress_replies {
+        exeat.models.push(reply);
+    }
+
+    write_cfg(
+        &root,
+        &review_fallback_yaml(&local.base_url, &reviewer.base_url, &proj, &mcp),
+    );
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    let mut body = json!({"content": "Return 42 in src/lib.rs", "workflow": "code"});
+    if with_image {
+        let att = upload_png(root.join(".run/planloop.sock"), conv.clone()).await;
+        body["attachments"] = json!([att]);
+    }
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&body),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = run_coding_wait_approving(
+        &root,
+        daemon.socket.clone(),
+        posted["conv"].as_str().unwrap_or(&conv),
+    )
+    .await;
+    let trace = validate_and_read_trace(&root, &conv);
+    let egress = exeat.egress_requests.lock().unwrap().clone();
+    daemon.stop().await;
+    let local_review = reviewer.script.requests();
+    ReviewRun {
+        run,
+        trace,
+        egress,
+        local_review,
+    }
+}
+
+fn review_attempts(trace: &[Value]) -> Vec<String> {
+    trace
+        .iter()
+        .filter(|e| {
+            e["type"] == "workflow.stage" && e["stage"] == "review" && e["state"] == "started"
+        })
+        .filter_map(|e| e["alias"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn system_notes(trace: &[Value]) -> Vec<String> {
+    trace
+        .iter()
+        .filter(|e| e["type"] == "message" && e["role"] == "system")
+        .filter_map(|e| e["content"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn approve() -> MockReply {
+    MockReply::text(r#"{"verdict":"approve","summary":"Returns 42.","blockers":[]}"#)
+}
+
+fn bad_request() -> MockReply {
+    MockReply::Status(400, "upstream said no".into())
+}
+
+#[tokio::test]
+async fn image_review_skips_text_only_and_same_provider_failures_issue_77() {
+    let _guard = ENV_LOCK.lock().await;
+    // grok-4: 400 with pictures, 400 without. gemini-2.5-pro: same. haiku approves.
+    let out = run_review_fallback(
+        true,
+        vec![bad_request(), bad_request(), bad_request(), bad_request()],
+    )
+    .await;
+    assert_eq!(out.run["state"], "success", "{}", out.run);
+    assert_eq!(
+        review_attempts(&out.trace),
+        vec!["xai/grok-4", "gemini/gemini-2.5-pro", "local/review"],
+        "notes: {:#?}",
+        system_notes(&out.trace)
+    );
+    // Four failed calls (two per failing reviewer) and the approving one.
+    let models: Vec<String> = out
+        .egress
+        .iter()
+        .filter(|(_, path, _)| path.contains("messages") || path.contains("completions"))
+        .map(|(p, _, b)| format!("{p}:{}", b["model"].as_str().unwrap_or("")))
+        .collect();
+    assert_eq!(
+        models,
+        vec![
+            "xai:grok-4",
+            "xai:grok-4",
+            "gemini:gemini-2.5-pro",
+            "gemini:gemini-2.5-pro",
+        ]
+    );
+    // The first call to each failing reviewer carried the picture.
+    assert!(out.egress[0]
+        .2
+        .to_string()
+        .contains("data:image/png;base64,"));
+    assert!(!out.egress[1]
+        .2
+        .to_string()
+        .contains("data:image/png;base64,"));
+    // The approving reviewer saw the picture.
+    assert_eq!(out.local_review.len(), 1);
+    assert!(out.local_review[0]
+        .to_string()
+        .contains("data:image/png;base64,"));
+
+    let notes = system_notes(&out.trace);
+    assert!(
+        !notes
+            .iter()
+            .any(|n| n.contains("refused the request with pictures")),
+        "a 400 whose retry also failed is not a picture refusal: {notes:#?}"
+    );
+    assert!(notes
+        .iter()
+        .any(|n| n.starts_with("xai/grok-4 failed with pictures")
+            && n.contains("failed too")
+            && n.contains("400")));
+    assert!(notes
+        .iter()
+        .any(|n| n.starts_with("Reviewer xai/grok-4 failed:") && n.contains("400")));
+    assert!(notes
+        .iter()
+        .any(|n| n.starts_with("Skipping reviewer xai/grok-4-fast: xai")));
+    // Text-only xAI reviewers were moved behind every reviewer that takes pictures, so the
+    // picture-capable local reviewer approved before they were reached.
+    let attempts = review_attempts(&out.trace);
+    assert!(!attempts
+        .iter()
+        .any(|a| a == "xai/grok-3" || a == "xai/grok-3-mini"));
+    assert!(notes
+        .iter()
+        .any(|n| n.starts_with("Skipping reviewer gemini/gemini-2.5-flash: gemini")));
+    let review = out
+        .trace
+        .iter()
+        .find(|e| e["type"] == "workflow.review")
+        .unwrap();
+    assert_eq!(review["alias"], "local/review");
+}
+
+#[tokio::test]
+async fn image_review_picture_refusal_retry_that_works_keeps_provider_issue_77() {
+    let _guard = ENV_LOCK.lock().await;
+    // grok-4 turns the pictures down (400) but answers without them.
+    let out = run_review_fallback(true, vec![bad_request(), approve()]).await;
+    assert_eq!(out.run["state"], "success", "{}", out.run);
+    assert_eq!(review_attempts(&out.trace), vec!["xai/grok-4"]);
+    let notes = system_notes(&out.trace);
+    assert!(notes
+        .iter()
+        .any(|n| n == "xai/grok-4 refused the request with pictures; sent it again without them."));
+    assert!(!notes.iter().any(|n| n.starts_with("Skipping reviewer")));
+}
+
+#[tokio::test]
+async fn review_without_images_keeps_configured_reviewer_order_issue_77() {
+    let _guard = ENV_LOCK.lock().await;
+    // No pictures: grok-4 fails once (no picture retry), grok-4-fast is still tried.
+    let out = run_review_fallback(false, vec![bad_request(), approve()]).await;
+    assert_eq!(out.run["state"], "success", "{}", out.run);
+    assert_eq!(
+        review_attempts(&out.trace),
+        vec!["xai/grok-4", "xai/grok-4-fast"]
+    );
+    let notes = system_notes(&out.trace);
+    assert!(notes
+        .iter()
+        .any(|n| n.starts_with("Reviewer xai/grok-4 failed:") && n.contains("400")));
+    assert!(!notes.iter().any(|n| n.starts_with("Skipping reviewer")));
+}
