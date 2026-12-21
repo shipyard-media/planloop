@@ -3435,7 +3435,7 @@ impl Engine {
     }
 
     async fn run_coding_body(
-        &self,
+        self: &Arc<Self>,
         ctx: &mut WorkflowCtx,
         toolbox: &mut Toolbox,
     ) -> Result<WorkflowStatus, ModelError> {
@@ -3597,7 +3597,7 @@ impl Engine {
     }
 
     async fn stage_plan(
-        &self,
+        self: &Arc<Self>,
         ctx: &mut WorkflowCtx,
         toolbox: &mut Toolbox,
     ) -> Result<Transition, ModelError> {
@@ -3688,6 +3688,7 @@ Do not modify any files in the repository during planning; output only the markd
             .await
             .map_err(|e| map_git_err(e, &ctx.cancel))?;
             let sub_msgs = subscription_stage_messages(&sub_role_prompt, &msgs);
+            let mut empty_tb = Toolbox::empty();
             let call_res = self
                 .run_subscription_agent_turn(
                     &ctx.conv,
@@ -3697,11 +3698,14 @@ Do not modify any files in the repository during planning; output only the markd
                     chain[0].subscription_model.as_deref(),
                     &sub_msgs,
                     Some(&ctx.cfg),
+                    &mut empty_tb,
+                    None,
                     crate::schedule::SubscriptionScheduleCaps::default(),
                     crate::engine::SubscriptionAgentMode::PlanOrReview,
                     &ctx.cancel,
                 )
                 .await;
+            empty_tb.stop().await;
             // Always verify the read-only planner left the repository untouched, even when
             // the agent call failed (timeout, non-zero exit, output cap).
             let after_snap = collect_diff_snapshot(
@@ -3721,7 +3725,7 @@ Do not modify any files in the repository during planning; output only the markd
                     "read-only planner `{planner_alias}` modified repository files during planning"
                 )));
             }
-            let (reply, _) = call_res?;
+            let (reply, _, _) = call_res?;
             (
                 redact_secrets(&reply),
                 ctx.usage_accum.record_subscription(),
@@ -3777,7 +3781,7 @@ Do not modify any files in the repository during planning; output only the markd
     }
 
     async fn stage_code_or_revise(
-        &self,
+        self: &Arc<Self>,
         ctx: &mut WorkflowCtx,
         toolbox: &mut Toolbox,
         explicit_revise: bool,
@@ -3867,7 +3871,8 @@ Do not modify any files in the repository during planning; output only the markd
         let run_result: Result<(Value, String), ModelError> =
             if let Some(agent) = chain[0].subscription_agent.clone() {
                 let synthetic_history = vec![json!({"role": "user", "content": prompt})];
-                match self
+                let mut empty_tb = Toolbox::empty();
+                let turn_res = self
                     .run_subscription_agent_turn(
                         &ctx.conv,
                         &ctx.run,
@@ -3876,13 +3881,19 @@ Do not modify any files in the repository during planning; output only the markd
                         chain[0].subscription_model.as_deref(),
                         &synthetic_history,
                         Some(&ctx.cfg),
+                        &mut empty_tb,
+                        None,
                         crate::schedule::SubscriptionScheduleCaps::default(),
                         crate::engine::SubscriptionAgentMode::CodingWrite,
                         &ctx.cancel,
                     )
-                    .await
-                {
-                    Ok((reply, _)) => Ok((ctx.usage_accum.record_subscription(), reply)),
+                    .await;
+                empty_tb.stop().await;
+                match turn_res {
+                    Ok((reply, _, tool_calls)) => {
+                        ctx.totals.tool_calls += tool_calls;
+                        Ok((ctx.usage_accum.record_subscription(), reply))
+                    }
                     Err(e) => Err(e),
                 }
             } else {
@@ -4437,7 +4448,7 @@ Do not modify any files in the repository during planning; output only the markd
     }
 
     async fn stage_review(
-        &self,
+        self: &Arc<Self>,
         ctx: &mut WorkflowCtx,
         toolbox: &mut Toolbox,
         is_rereview: bool,
@@ -4606,20 +4617,25 @@ Do not modify any files in the repository during planning; output only the markd
 Do not modify any files in the repository during review; return only the JSON verdict object."
                     );
                     let sub_msgs = subscription_stage_messages(&sub_role_prompt, &msgs);
-                    self.run_subscription_agent_turn(
-                        &ctx.conv,
-                        &ctx.run,
-                        &sub_agent,
-                        cand_alias,
-                        chain[0].subscription_model.as_deref(),
-                        &sub_msgs,
-                        Some(&ctx.cfg),
-                        crate::schedule::SubscriptionScheduleCaps::default(),
-                        crate::engine::SubscriptionAgentMode::PlanOrReview,
-                        &ctx.cancel,
-                    )
-                    .await
-                    .map(|(reply, _)| (reply, None))
+                    let mut empty_tb = Toolbox::empty();
+                    let turn_res = self
+                        .run_subscription_agent_turn(
+                            &ctx.conv,
+                            &ctx.run,
+                            &sub_agent,
+                            cand_alias,
+                            chain[0].subscription_model.as_deref(),
+                            &sub_msgs,
+                            Some(&ctx.cfg),
+                            &mut empty_tb,
+                            None,
+                            crate::schedule::SubscriptionScheduleCaps::default(),
+                            crate::engine::SubscriptionAgentMode::PlanOrReview,
+                            &ctx.cancel,
+                        )
+                        .await;
+                    empty_tb.stop().await;
+                    turn_res.map(|(reply, _, _)| (reply, None))
                 } else {
                     self.call_model_noted(
                         &ctx.conv,
