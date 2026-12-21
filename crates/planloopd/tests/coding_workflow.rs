@@ -4814,3 +4814,278 @@ async fn host_agy_mutating_reviewer_err_aborts_without_fallback() {
     let (run, trace, fallback_calls) = run_mutating_agy_reviewer_with_fallback(true).await;
     assert_mutating_reviewer_aborted(&run, &trace, fallback_calls);
 }
+
+/// Issue #85: a conversation whose selected model is `agent/agy...` runs every unconfigured
+/// coding workflow role on agy with the per-stage defaults, instead of the built-in
+/// `frontier/haiku` / `agent/claude` / `xai/grok-4` choices.
+async fn conversation_selected_agy_drives_coding_roles_issue_85(
+    selected: Option<&str>,
+    explicit_roles: bool,
+) -> (Value, String, Vec<Value>) {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let argv_log = tmp.path().join("agy-85-argv.log");
+    let mock_agy = tmp.path().join("mock-agy-85");
+    let script = format!(
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${{1:-}}" = "models" ]; then
+  printf 'gemini-4-neon-high\tGemini Neon (High)\n'
+  printf 'gemini-4-neon-medium\tGemini Neon (Medium)\n'
+  printf 'gemini-4-hydrogen-high\tGemini Hydrogen (High)\n'
+  exit 0
+fi
+printf 'ARGS:' >> "{argv_log}"
+for a in "$@"; do
+  printf ' [%s]' "$a" >> "{argv_log}"
+done
+printf '\n' >> "{argv_log}"
+
+HAS_ACCEPT_EDITS=0
+for a in "$@"; do
+  if [ "$a" = "--mode=accept-edits" ]; then
+    HAS_ACCEPT_EDITS=1
+  fi
+done
+PROMPT="$(cat)"
+
+if [ "$HAS_ACCEPT_EDITS" = "1" ]; then
+  mkdir -p src && printf 'pub fn answer() -> i32 {{ 42 }}\n' > src/lib.rs
+  printf 'Updated src/lib.rs to return 42.\n'
+elif printf '%s' "$PROMPT" | grep -q "JSON verdict object"; then
+  printf '{{"verdict":"approve","summary":"All agy review passed.","blockers":[]}}\n'
+else
+  printf '## Plan\n1. Update src/lib.rs to return 42.\n\n## Deliverables\n- src/lib.rs\n\n## Verify\n- grep -q 42 src/lib.rs\n\n## Required tests\n- src/lib.rs\n'
+fi
+"#,
+        argv_log = argv_log.display(),
+    );
+    std::fs::write(&mock_agy, script).unwrap();
+    std::fs::set_permissions(
+        &mock_agy,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+
+    struct AgyEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for AgyEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+                None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+            }
+        }
+    }
+    let _agy_guard = AgyEnvGuard(std::env::var_os("PLANLOOP_AGY_BIN"));
+    std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+
+    // Local endpoints standing in for the built-in planner/reviewer defaults. Any call here
+    // means a stage left agy.
+    let local = start_local_model().await;
+    for _ in 0..6 {
+        local.script.push(MockReply::text(
+            "## Plan\n1. Update src/lib.rs.\n\n## Deliverables\n- src/lib.rs\n",
+        ));
+    }
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    // Claude is signed in through exeat, as on the live Mac; agy comes from the host CLI.
+    let (_exeat_guard, exeat) =
+        start_mock_exeat_with_agents(tmp.path(), vec![], vec!["claude"]).await;
+
+    let roles_yaml = if explicit_roles {
+        "    roles:\n      planner: [frontier/haiku]\n"
+    } else {
+        ""
+    };
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: frontier/haiku
+  aliases:
+    frontier/haiku: {{ base_url: "{url}", model: "haiku-mock" }}
+    xai/grok-4: {{ base_url: "{url}", model: "grok-4-mock" }}
+    xai/grok-4-fast: {{ base_url: "{url}", model: "grok-4-fast-mock" }}
+conversations:
+  auto_title: false
+exeat:
+  projects: ["{proj}"]
+  tools:
+    project: "{proj}"
+    command: "{mcp}"
+workflows:
+  coding:
+    enabled: always
+{roles_yaml}    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        url = local.base_url,
+        proj = proj.display(),
+        mcp = mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    if let Some(sel) = selected {
+        let c1 = daemon.client();
+        let conv1 = conv.clone();
+        let sel = sel.to_string();
+        blocking(move || {
+            let r = c1
+                .call(
+                    "PUT",
+                    &format!("/v1/conversations/{conv1}/model"),
+                    Some(&json!({"alias": sel})),
+                )
+                .unwrap();
+            assert_eq!(r["alias"], sel.as_str(), "conversation model not set: {r}");
+        })
+        .await;
+    }
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    // Wait until the workflow has started and records its roles. Runs whose defaults pick
+    // non-agy stages may pause on a question, so only agy selections wait for the run to end.
+    let trace_path = root.join("sessions").join(&conv).join("trace.jsonl");
+    let mut wf_start = Value::Null;
+    for _ in 0..400 {
+        if let Ok(text) = std::fs::read_to_string(&trace_path) {
+            if let Some(ev) = text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|e| e["type"] == "workflow.start")
+            {
+                wf_start = ev;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let run = if selected.is_some() && !explicit_roles {
+        wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await
+    } else {
+        Value::Null
+    };
+    if !run.is_null() {
+        validate_and_read_trace(&root, &conv);
+    }
+    let argv = std::fs::read_to_string(&argv_log).unwrap_or_default();
+    let local_calls: Vec<Value> = local.script.requests();
+    let sub_runs: Vec<Value> = exeat.sub_run_requests.lock().unwrap().clone();
+    daemon.stop().await;
+    drop(_agy_guard);
+    (
+        wf_start,
+        argv,
+        vec![
+            run,
+            json!({"local_calls": local_calls.len()}),
+            json!({"subscription_runs": sub_runs.len()}),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn conversation_agy_model_runs_coding_workflow_on_agy_issue_85() {
+    for selected in ["agent/agy/gemini-4-neon-medium", "agent/agy"] {
+        let (wf_start, argv, summary) =
+            conversation_selected_agy_drives_coding_roles_issue_85(Some(selected), false).await;
+        let roles = &wf_start["roles"];
+        assert_eq!(
+            roles["planner"], "agent/agy/gemini-4-neon-high",
+            "{selected}: {wf_start} {summary:?}"
+        );
+        assert_eq!(
+            roles["coder"], "agent/agy/gemini-4-hydrogen-high",
+            "{selected}: {wf_start}"
+        );
+        assert_eq!(
+            roles["reviewer"], "agent/agy/gemini-4-neon-high",
+            "{selected}: {wf_start}"
+        );
+        assert_eq!(
+            roles["rereviewer"], "agent/agy/gemini-4-neon-high",
+            "{selected}: {wf_start}"
+        );
+        assert_eq!(
+            summary[0]["state"], "success",
+            "{selected}: {summary:?}\n{argv}"
+        );
+        assert_eq!(
+            summary[1]["local_calls"], 0,
+            "{selected}: planner/reviewer left agy"
+        );
+        assert_eq!(
+            summary[2]["subscription_runs"], 0,
+            "{selected}: coder left agy for claude"
+        );
+        let lines: Vec<&str> = argv.lines().filter(|l| l.starts_with("ARGS:")).collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "{selected}: expected plan + code + review agy calls: {argv}"
+        );
+        assert!(
+            lines[0].contains("[--model=gemini-4-neon-high]") && !lines[0].contains("--mode="),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("[--model=gemini-4-hydrogen-high]")
+                && lines[1].contains("[--mode=accept-edits]"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("[--model=gemini-4-neon-high]") && !lines[2].contains("--mode="),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            !argv.contains("neon-medium"),
+            "selected chat model must not be used for stages: {argv}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn conversation_without_agy_keeps_default_coding_roles_issue_85() {
+    let (wf_start, _argv, _summary) =
+        conversation_selected_agy_drives_coding_roles_issue_85(None, false).await;
+    let roles = &wf_start["roles"];
+    assert_eq!(roles["planner"], "frontier/haiku", "{wf_start}");
+    assert_eq!(roles["coder"], "agent/claude", "{wf_start}");
+}
+
+#[tokio::test]
+async fn conversation_agy_keeps_explicit_planner_role_issue_85() {
+    let (wf_start, _argv, _summary) =
+        conversation_selected_agy_drives_coding_roles_issue_85(Some("agent/agy"), true).await;
+    let roles = &wf_start["roles"];
+    assert_eq!(roles["planner"], "frontier/haiku", "{wf_start}");
+    assert_eq!(
+        roles["coder"], "agent/agy/gemini-4-hydrogen-high",
+        "{wf_start}"
+    );
+    assert_eq!(
+        roles["reviewer"], "agent/agy/gemini-4-neon-high",
+        "{wf_start}"
+    );
+}

@@ -2541,8 +2541,16 @@ impl Engine {
             avail_egress: Vec<String>,
             avail_agents: Vec<String>,
             proj_dir: std::path::PathBuf,
+            cfg: config::Config,
         }
         let mut coding_setup: Option<CodingSetup> = None;
+        // The model this conversation uses: the message's own alias, else its `model.json`,
+        // else the app-wide default. A conversation that selected `agent/agy` runs the coding
+        // workflow's unconfigured roles on agy (#85).
+        let selected_alias = alias
+            .map(str::to_string)
+            .or_else(|| settings::conv_alias(&self.paths, &cfg, conv))
+            .unwrap_or_else(|| settings::effective_default(&self.paths, &cfg));
 
         if workflow_override == crate::workflow::WorkflowOverride::Code {
             if cfg.workflows.coding.enabled == config::WorkflowEnabled::Never {
@@ -2573,7 +2581,9 @@ impl Engine {
                 .into_iter()
                 .map(|a| a.id)
                 .collect();
-            let roles = crate::workflow::select_roles(&cfg, &avail_egress, &avail_agents)
+            let role_cfg =
+                crate::workflow::config_for_selected_model(&cfg, &selected_alias, &avail_agents);
+            let roles = crate::workflow::select_roles(&role_cfg, &avail_egress, &avail_agents)
                 .map_err(|e| ApiError::new(409, e.to_string()))?;
             coding_setup = Some(CodingSetup {
                 roles,
@@ -2581,6 +2591,7 @@ impl Engine {
                 avail_egress,
                 avail_agents,
                 proj_dir: project_dir.clone().expect("checked has_git_project"),
+                cfg: role_cfg,
             });
         } else if workflow_override == crate::workflow::WorkflowOverride::Auto
             && has_git_project
@@ -2604,13 +2615,18 @@ impl Engine {
                 .into_iter()
                 .map(|a| a.id)
                 .collect();
-            if let Ok(roles) = crate::workflow::select_roles(&cfg, &avail_egress, &avail_agents) {
+            let role_cfg =
+                crate::workflow::config_for_selected_model(&cfg, &selected_alias, &avail_agents);
+            if let Ok(roles) =
+                crate::workflow::select_roles(&role_cfg, &avail_egress, &avail_agents)
+            {
                 coding_setup = Some(CodingSetup {
                     roles,
                     bare_egress,
                     avail_egress,
                     avail_agents,
                     proj_dir: project_dir.clone().expect("checked has_git_project"),
+                    cfg: role_cfg,
                 });
             }
         }
@@ -2621,8 +2637,10 @@ impl Engine {
             avail_egress,
             avail_agents,
             proj_dir,
+            cfg: role_cfg,
         }) = coding_setup
         {
+            let cfg = role_cfg;
             let atts = attachments::take(&self.paths, conv, &attachments)
                 .map_err(|(status, e)| ApiError::new(status, e))?;
             if lock(&self.active).get(conv).is_some_and(|r| r == DELETING) {
