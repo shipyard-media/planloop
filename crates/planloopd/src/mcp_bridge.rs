@@ -87,6 +87,8 @@ struct BridgeRuntime {
     cancel: CancellationToken,
     state: Mutex<Option<BridgeState>>,
     tool_calls: AtomicU64,
+    /// Calls to tools that didn't declare `readOnlyHint: true` (unknown tools count).
+    write_calls: AtomicU64,
 }
 
 /// Unix-socket MCP bridge server active for a single subscription agent turn.
@@ -173,6 +175,7 @@ impl McpBridgeServer {
                 plan_view,
             })),
             tool_calls: AtomicU64::new(0),
+            write_calls: AtomicU64::new(0),
         });
 
         let accept_task = tokio::spawn(run_accept_loop(
@@ -194,6 +197,11 @@ impl McpBridgeServer {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// How many calls so far went to a tool that may write (no `readOnlyHint: true`).
+    pub fn write_calls(&self) -> u64 {
+        self.runtime.write_calls.load(Ordering::Relaxed)
     }
 
     /// Stop the accept loop, drain active handlers cleanly (bounded), recover `(Toolbox,
@@ -440,6 +448,9 @@ async fn handle_connection(
                                     ("Error: cancelled".to_string(), false)
                                 } else if let Some(st) = guard.as_mut() {
                                     rt.tool_calls.fetch_add(1, Ordering::Relaxed);
+                                    if !st.toolbox.is_read_only(&call.name) {
+                                        rt.write_calls.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     rt.engine
                                         .exec_bridged_tool(
                                             &rt.conv,

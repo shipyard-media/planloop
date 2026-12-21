@@ -274,16 +274,19 @@ async fn a_photo_and_a_file_travel_to_the_model_the_project_and_back() {
         .unwrap()
         .starts_with("data:image/jpeg;base64,/9j/"));
 
-    // Copies in the project folder, kept out of git.
+    // Copies in the conversation's own folder, kept out of git (#104), and none in the shared
+    // project folder another conversation would see.
+    let own = s.root.join("workspaces").join(&conv);
     assert_eq!(
-        std::fs::read(s.project.join(".kip/uploads/IMG 1.jpg")).unwrap(),
+        std::fs::read(own.join(".kip/uploads/IMG 1.jpg")).unwrap(),
         JPEG
     );
     assert_eq!(
-        std::fs::read_to_string(s.project.join(".kip/uploads/notes.txt")).unwrap(),
+        std::fs::read_to_string(own.join(".kip/uploads/notes.txt")).unwrap(),
         "Buy milk\n"
     );
-    assert!(s.project.join(".kip/.gitignore").exists());
+    assert!(own.join(".kip/.gitignore").exists());
+    assert!(!s.project.join(".kip").exists());
 
     // The history the apps read back names the attachments; the bytes download as sent.
     let (c, conv2) = (Client::new(&sock), conv.clone());
@@ -472,7 +475,9 @@ async fn the_agent_sends_a_screenshot_back_and_it_stays_in_the_history() {
     *s.mock.send_file.lock().unwrap() = Some("/work/.kip/screenshots/page.png".into());
     let sock = s.socket.clone();
     let c = Client::new(&sock);
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    // The screenshot is in the configured project: the conversation works there.
+    let project = s.project.display().to_string();
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let (c, conv2) = (Client::new(&sock), conv.clone());
     let run = blocking(move || send(&c, &conv2, json!({"content": "Show me the page"}))).await;
     assert_eq!(run["state"], "success", "{run}");

@@ -150,6 +150,337 @@ pub fn decide(
     }
 }
 
+/// Like [`decide`], knowing whether this conversation already had a coding run: in Auto mode a
+/// follow-up to it ([`continues_coding`]) goes to the coding workflow too, so "It should include
+/// tax and tip" after a bill splitter was built edits it instead of hitting a read-only chat turn.
+pub fn decide_in_conversation(
+    cfg: &Config,
+    content: &str,
+    workflow_override: WorkflowOverride,
+    has_git_project: bool,
+    toolsets_allow_coding: bool,
+    prior_coding_run: bool,
+) -> Result<Decision, WorkflowDecisionError> {
+    let d = decide(
+        cfg,
+        content,
+        workflow_override,
+        has_git_project,
+        toolsets_allow_coding,
+    )?;
+    if d == Decision::Chat
+        && workflow_override == WorkflowOverride::Auto
+        && cfg.workflows.coding.enabled == WorkflowEnabled::Auto
+        && has_git_project
+        && toolsets_allow_coding
+        && prior_coding_run
+        && continues_coding(content)
+    {
+        return Ok(Decision::Code);
+    }
+    Ok(d)
+}
+
+/// The approval a message that only sounds like an edit needs before it may switch to the
+/// coding workflow.
+pub const EDIT_APPROVAL_TOOL: &str = "workflow.code";
+
+/// Policy for [`EDIT_APPROVAL_TOOL`]: `tools.approvals` (`workflow.code`, `workflow.*` or `*`)
+/// when it names one, else ask. Unlike other tools it never defaults to allow: an unclear
+/// message must not start writing files on its own.
+pub fn edit_approval_policy(cfg: &Config) -> config::Policy {
+    let a = &cfg.tools.approvals;
+    if a.contains_key(EDIT_APPROVAL_TOOL) || a.contains_key("workflow.*") || a.contains_key("*") {
+        cfg.tools.policy(EDIT_APPROVAL_TOOL)
+    } else {
+        config::Policy::Ask
+    }
+}
+
+/// Whether the conversation's trace has a coding workflow run.
+pub fn had_coding_run(trace: &[Value]) -> bool {
+    trace.iter().any(|e| e["type"] == "workflow.start")
+}
+
+/// Whether a message, after a coding run in the same conversation, continues that work: it asks
+/// for a change ([`asks_to_edit`], or opens with an edit verb such as "add", "show", "use"), is
+/// not a question or small talk, and doesn't ask for a new project.
+pub fn continues_coding(content: &str) -> bool {
+    let lower = normalize_intent(content);
+    if lower.is_empty() || is_question(&lower) || is_small_talk(&lower) {
+        return false;
+    }
+    if crate::coding::asks_for_new_project(content) {
+        return false;
+    }
+    asks_to_edit(content) || opens_with_edit_verb(&lower)
+}
+
+/// Wording that asks to change something that already exists: "it should include tax and
+/// tip", "make it blue", "change the title", "the page needs a footer", "get rid of the
+/// border". Questions ("does it include tax?"), small talk ("hi, how's it?") and negated
+/// phrases ("don't change it") are not.
+pub fn asks_to_edit(content: &str) -> bool {
+    let lower = normalize_intent(content);
+    if lower.is_empty() || is_question(&lower) || is_small_talk(&lower) {
+        return false;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let at = |i: usize| words.get(i).copied().unwrap_or("");
+    let negated = |i: usize| {
+        let start = i.saturating_sub(2);
+        words[start..i]
+            .iter()
+            .any(|w| matches!(*w, "don't" | "dont" | "not" | "never" | "no" | "without"))
+    };
+    for i in 0..words.len() {
+        let w = at(i);
+        let hit = (EDIT_SUBJECTS.contains(&w) && {
+            let next = at(i + 1);
+            matches!(next, "should" | "must" | "needs")
+                || (next == "has" && at(i + 2) == "to")
+                || (next == "would" && matches!(at(i + 2), "look" | "be"))
+        }) || (EDIT_OBJECT_VERBS.contains(&w)
+            && matches!(
+                at(i + 1),
+                "it" | "this" | "that" | "the" | "them" | "its" | "these"
+            ))
+            || (w == "get" && at(i + 1) == "rid" && at(i + 2) == "of")
+            || (w == "add"
+                && words[i + 1..]
+                    .windows(2)
+                    .any(|p| p[0] == "to" && matches!(p[1], "it" | "this" | "that" | "the")));
+        if hit && !negated(i) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Things a refinement talks about: "it should …", "the page needs …".
+const EDIT_SUBJECTS: &[&str] = &[
+    "it",
+    "this",
+    "that",
+    "they",
+    "these",
+    "those",
+    "page",
+    "app",
+    "site",
+    "website",
+    "game",
+    "button",
+    "buttons",
+    "form",
+    "title",
+    "header",
+    "footer",
+    "layout",
+    "design",
+    "text",
+    "background",
+    "menu",
+    "table",
+    "list",
+    "chart",
+    "total",
+    "calculator",
+    "splitter",
+    "script",
+    "style",
+    "styles",
+    "colors",
+    "colours",
+    "font",
+];
+
+/// Verbs that change a thing already named: "make it …", "change the …".
+const EDIT_OBJECT_VERBS: &[&str] = &[
+    "make", "change", "fix", "update", "remove", "rename", "replace", "edit", "tweak", "adjust",
+    "move", "resize", "recolor", "recolour", "restyle", "redesign", "hide", "center", "centre",
+    "align", "shorten", "lengthen", "simplify", "swap", "turn",
+];
+
+/// Verbs that open a follow-up instruction: "add a tip field", "show the total per person".
+const EDIT_LEAD_VERBS: &[&str] = &[
+    "add",
+    "make",
+    "change",
+    "show",
+    "use",
+    "put",
+    "set",
+    "include",
+    "remove",
+    "increase",
+    "decrease",
+    "display",
+    "round",
+    "sort",
+    "rename",
+    "fix",
+    "update",
+    "move",
+    "hide",
+    "center",
+    "centre",
+    "align",
+    "color",
+    "colour",
+    "style",
+    "replace",
+    "let",
+    "allow",
+    "support",
+    "split",
+    "calculate",
+    "compute",
+    "format",
+    "list",
+    "highlight",
+    "drop",
+    "delete",
+    "swap",
+    "try",
+    "give",
+    "keep",
+    "switch",
+    "convert",
+    "translate",
+    "limit",
+    "default",
+];
+
+fn normalize_intent(content: &str) -> String {
+    content
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['\u{2019}', '\u{2018}'], "'")
+}
+
+/// A question rather than a request: the usual question openings, or "does/is/can… ?" without
+/// a "can you …" style request.
+fn is_question(lower: &str) -> bool {
+    if QUESTION_ONLY_PREFIXES
+        .iter()
+        .any(|p| starts_with_phrase(lower, p))
+    {
+        return true;
+    }
+    if !lower.trim_end().ends_with('?') {
+        return false;
+    }
+    let mut it = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty());
+    let first = it.next().unwrap_or("");
+    let second = it.next().unwrap_or("");
+    let request =
+        matches!(first, "can" | "could" | "would" | "will") && matches!(second, "you" | "u");
+    !request
+        && matches!(
+            first,
+            "does"
+                | "do"
+                | "did"
+                | "is"
+                | "are"
+                | "was"
+                | "were"
+                | "can"
+                | "could"
+                | "would"
+                | "will"
+                | "should"
+                | "has"
+                | "have"
+                | "who"
+                | "when"
+                | "which"
+                | "how"
+                | "what"
+                | "why"
+                | "where"
+                | "isn't"
+                | "doesn't"
+                | "won't"
+        )
+}
+
+/// Greetings, thanks and one-word replies: never a request to change anything.
+fn is_small_talk(lower: &str) -> bool {
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let Some(first) = words.first() else {
+        return true;
+    };
+    const ONLY: &[&str] = &[
+        "thanks",
+        "thank",
+        "thx",
+        "ty",
+        "ok",
+        "okay",
+        "k",
+        "cool",
+        "nice",
+        "great",
+        "perfect",
+        "awesome",
+        "lol",
+        "yes",
+        "yeah",
+        "yep",
+        "no",
+        "nope",
+        "sure",
+        "wow",
+        "good",
+        "amazing",
+        "love",
+        "excellent",
+        "brilliant",
+        "neat",
+        "done",
+        "got",
+    ];
+    const GREETINGS: &[&str] = &["hi", "hello", "hey", "howdy", "yo", "hiya", "morning"];
+    (words.len() <= 3 && ONLY.contains(first))
+        || (GREETINGS.contains(first)
+            && !words.iter().skip(1).any(|w| EDIT_OBJECT_VERBS.contains(w)))
+}
+
+fn opens_with_edit_verb(lower: &str) -> bool {
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut i = 0;
+    while i < words.len()
+        && matches!(
+            words[i],
+            "also" | "please" | "now" | "and" | "then" | "ok" | "okay" | "pls" | "plz"
+        )
+    {
+        i += 1;
+    }
+    if matches!(words.get(i), Some(&"can" | &"could" | &"would" | &"will"))
+        && matches!(words.get(i + 1), Some(&"you" | &"u"))
+    {
+        i += 2;
+        if words.get(i) == Some(&"please") {
+            i += 1;
+        }
+    }
+    words.get(i).is_some_and(|w| EDIT_LEAD_VERBS.contains(w))
+}
+
 const QUESTION_ONLY_PREFIXES: &[&str] = &[
     "what is",
     "what's",
@@ -3029,6 +3360,107 @@ Include a check entry for each prior blocker id. When verdict is \"approve\", bl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_intent_routes_follow_ups_but_not_greetings_or_questions() {
+        // The issue's follow-up, after a coding run.
+        assert!(asks_to_edit("It should include tax and tip"));
+        assert!(continues_coding("It should include tax and tip"));
+        assert!(continues_coding("Also show the amount per person"));
+        assert!(continues_coding("can you make the button green"));
+        assert!(continues_coding("add a reset button"));
+        // Greetings, thanks and questions never are.
+        for m in [
+            "hi, how's it?",
+            "hi",
+            "Hello!",
+            "thanks!",
+            "ok",
+            "looks great",
+            "what does it do?",
+            "does it include tax?",
+            "explain how the tip is split",
+            "",
+        ] {
+            assert!(!asks_to_edit(m), "{m}");
+            assert!(!continues_coding(m), "{m}");
+        }
+        // A new project is not a follow-up (looks_like_coding decides it on its own).
+        assert!(!continues_coding("start a new project for a todo app"));
+        // Negated.
+        assert!(!asks_to_edit("don't change it"));
+        // Clear edits to something that exists, in a conversation with no coding yet.
+        assert!(asks_to_edit("make it blue"));
+        assert!(asks_to_edit("The page needs a footer"));
+        assert!(asks_to_edit("get rid of the border"));
+        assert!(asks_to_edit("Change the title to Split the Bill"));
+        // Everyday requests aren't edits.
+        for m in [
+            "tell me a joke",
+            "make me a packing list for Paris",
+            "remind me at 5",
+        ] {
+            assert!(!asks_to_edit(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn decide_in_conversation_continues_only_after_a_coding_run() {
+        let cfg = base_cfg();
+        let msg = "It should include tax and tip";
+        let d = |prior| {
+            decide_in_conversation(&cfg, msg, WorkflowOverride::Auto, true, true, prior).unwrap()
+        };
+        assert_eq!(d(false), Decision::Chat);
+        assert_eq!(d(true), Decision::Code);
+        // Greetings stay chat even after one.
+        assert_eq!(
+            decide_in_conversation(
+                &cfg,
+                "hi, how's it?",
+                WorkflowOverride::Auto,
+                true,
+                true,
+                true
+            )
+            .unwrap(),
+            Decision::Chat
+        );
+        // No workspace that can take it, or tool sets that forbid it: chat.
+        assert_eq!(
+            decide_in_conversation(&cfg, msg, WorkflowOverride::Auto, false, true, true).unwrap(),
+            Decision::Chat
+        );
+        assert_eq!(
+            decide_in_conversation(&cfg, msg, WorkflowOverride::Auto, true, false, true).unwrap(),
+            Decision::Chat
+        );
+        assert_eq!(
+            decide_in_conversation(&cfg, msg, WorkflowOverride::Chat, true, true, true).unwrap(),
+            Decision::Chat
+        );
+        let trace = vec![
+            serde_json::json!({"type": "run.start", "run": "run_1"}),
+            serde_json::json!({"type": "workflow.start", "run": "run_1"}),
+        ];
+        assert!(had_coding_run(&trace));
+        assert!(!had_coding_run(&trace[..1]));
+    }
+
+    #[test]
+    fn unclear_edits_ask_by_default_and_honour_approvals() {
+        let mut cfg = base_cfg();
+        assert_eq!(edit_approval_policy(&cfg), config::Policy::Ask);
+        cfg.tools
+            .approvals
+            .insert("workflow.code".into(), "deny".into());
+        assert_eq!(edit_approval_policy(&cfg), config::Policy::Deny);
+        cfg.tools
+            .approvals
+            .insert("workflow.code".into(), "allow".into());
+        assert_eq!(edit_approval_policy(&cfg), config::Policy::Allow);
+    }
+
     use std::fs;
     use tempfile::TempDir;
 

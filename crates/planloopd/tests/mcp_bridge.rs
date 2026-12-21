@@ -361,7 +361,7 @@ tools:
     // calling musterbook__memory__delete exercises Policy::Deny inside Engine::exec_tool.
     let mut toolbox = Toolbox::open(&cfg_open).await;
     let engine = Engine::open(paths.clone()).unwrap();
-    let conv = engine.create_conversation().unwrap()["id"]
+    let conv = engine.create_conversation(None).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();

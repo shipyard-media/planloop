@@ -199,9 +199,33 @@ async fn health(State(e): State<Arc<Engine>>) -> Api {
     ok(e.health())
 }
 
+/// `{"project"?: "/abs"}`: a configured project folder to work in. Without it the
+/// conversation gets an empty folder of its own (`conversations.workspace`).
+fn project_field(v: &Value) -> Result<Option<&str>, ApiError> {
+    match &v["project"] {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.as_str())),
+        _ => Err(ApiError(
+            400,
+            "`project` must be an absolute folder path or null".into(),
+        )),
+    }
+}
+
 async fn create_conversation(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
-    parse_body(&body)?;
-    Ok((StatusCode::CREATED, Json(e.create_conversation()?)))
+    let v = parse_body(&body)?;
+    let project = project_field(&v)?;
+    Ok((StatusCode::CREATED, Json(e.create_conversation(project)?)))
+}
+
+async fn set_conversation_workspace(
+    State(e): State<Arc<Engine>>,
+    Path(conv): Path<String>,
+    body: Bytes,
+) -> Api {
+    let v = parse_body(&body)?;
+    let project = project_field(&v)?;
+    ok(e.set_conversation_workspace(&conv, project)?)
 }
 
 async fn list_conversations(State(e): State<Arc<Engine>>) -> Api {
@@ -744,6 +768,10 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route(
             "/v1/conversations/{id}/model",
             axum::routing::put(set_conversation_model),
+        )
+        .route(
+            "/v1/conversations/{id}/workspace",
+            axum::routing::put(set_conversation_workspace),
         )
         .route("/v1/tools", get(tools))
         .route(

@@ -24,6 +24,9 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
+/// `PLANLOOP_AGY_BIN` is one per process: tests that point it at a mock agy take turns.
+static AGY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone, Default)]
 struct Script {
     turns: Arc<Mutex<VecDeque<Value>>>,
@@ -352,9 +355,15 @@ async fn the_agent_shows_a_page_the_mac_checked_and_history_keeps_it() {
                 }
                 let job: Value = r.json().await.unwrap();
                 let id = job["id"].as_str().unwrap();
-                // It loads the page the way the viewer does.
+                // It loads the page the way the viewer does: from the conversation's folder.
+                let url = job["url"].as_str().unwrap();
+                assert!(
+                    url.starts_with("/v1/conversations/conv_")
+                        && url.ends_with("/files/demo/index.html"),
+                    "{job}"
+                );
                 let page = client
-                    .get(format!("{base}/v1/files/{}", job["path"].as_str().unwrap()))
+                    .get(format!("{base}{url}"))
                     .bearer_auth(&token)
                     .send()
                     .await
@@ -383,9 +392,10 @@ async fn the_agent_shows_a_page_the_mac_checked_and_history_keeps_it() {
     // Let the Mac's first poll arrive, so the agent knows a checker is there.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
+    // The dog demo is in the configured project: this conversation works there.
     let conv: Value = d
         .req(&d.phone, Method::POST, "/v1/conversations")
-        .json(&json!({}))
+        .json(&json!({"project": d.project}))
         .send()
         .await
         .unwrap()
@@ -480,6 +490,10 @@ async fn the_agent_shows_a_page_the_mac_checked_and_history_keeps_it() {
     assert_eq!(previews.len(), 1, "{history}");
     let p = &previews[0];
     assert_eq!(p["path"], "demo/index.html");
+    assert_eq!(
+        p["url"],
+        format!("/v1/conversations/{conv}/files/demo/index.html")
+    );
     assert_eq!(p["title"], "Dog by the pond");
     assert_eq!(p["kind"], "page");
     assert_eq!(p["run"], run.as_str());
@@ -519,7 +533,7 @@ async fn without_the_mac_a_page_is_shown_unchecked_and_the_agent_is_told() {
     }
     let conv: Value = d
         .req(&d.phone, Method::POST, "/v1/conversations")
-        .json(&json!({}))
+        .json(&json!({"project": d.project}))
         .send()
         .await
         .unwrap()
@@ -592,8 +606,9 @@ async fn without_the_mac_a_page_is_shown_unchecked_and_the_agent_is_told() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn auto_preview_from_host_agy_turn_serves_html_and_rejects_escapes() {
+async fn host_agy_chat_turn_works_in_its_own_folder_and_foreign_writes_get_no_card() {
     use std::os::unix::fs::{symlink, PermissionsExt};
+    let _agy = AGY_LOCK.lock().await;
 
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -638,7 +653,6 @@ printf 'Built your interactive bill splitter.\n'
     std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
 
     let d = Daemon::start(dir.path()).await;
-    let _ = symlink(&secret_html, d.project.join("escape_link.html"));
 
     let conv: Value = d
         .req(&d.phone, Method::POST, "/v1/conversations")
@@ -648,7 +662,12 @@ printf 'Built your interactive bill splitter.\n'
         .json()
         .await
         .unwrap();
+    assert_eq!(conv["workspace"], json!({"kind": "isolated"}), "{conv}");
     let conv = conv["id"].as_str().unwrap().to_string();
+    let own = d.paths.conv_workspace(&conv);
+    // A new conversation's folder is empty: no leftovers, not even a git repository.
+    assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+    let _ = symlink(&secret_html, own.join("escape_link.html"));
 
     let set_model = d
         .req(
@@ -736,10 +755,9 @@ printf 'Built your interactive bill splitter.\n'
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(sse_previews.len(), 1, "sse previews: {sse_previews:?}");
-    assert_eq!(sse_previews[0]["preview"]["path"], "bill-splitter.html");
-    assert_eq!(sse_previews[0]["preview"]["title"], "Bill Splitter");
-    assert_eq!(sse_previews[0]["preview"]["kind"], "page");
+    // A chat turn is read-only and used no write tool, so whatever changed in the folder isn't
+    // its work: no card (#104).
+    assert!(sse_previews.is_empty(), "sse previews: {sse_previews:?}");
 
     let history: Value = d
         .req(
@@ -753,37 +771,37 @@ printf 'Built your interactive bill splitter.\n'
         .json()
         .await
         .unwrap();
-    let previews = history["previews"].as_array().expect("previews array");
-    assert_eq!(previews.len(), 1, "history previews: {previews:?}");
-    assert_eq!(previews[0]["path"], "bill-splitter.html");
-    assert_eq!(previews[0]["title"], "Bill Splitter");
-    assert_eq!(previews[0]["kind"], "page");
+    assert!(
+        history["previews"].as_array().is_none_or(|p| p.is_empty()),
+        "history previews: {history}"
+    );
 
-    let fetched = d
-        .req(&d.phone, Method::GET, "/v1/files/bill-splitter.html")
-        .send()
-        .await
-        .unwrap();
+    // agy ran in the conversation's own folder, not the shared project.
+    assert!(own.join("bill-splitter.html").is_file());
+    assert!(!d.project.join("bill-splitter.html").exists());
+
+    let page = format!("/v1/conversations/{conv}/files/bill-splitter.html");
+    let fetched = d.req(&d.phone, Method::GET, &page).send().await.unwrap();
     assert_eq!(fetched.status(), 200);
     assert_eq!(
         fetched.headers()["content-type"],
         "text/html; charset=utf-8"
     );
     assert!(fetched.text().await.unwrap().contains("Split the Bill"));
-
-    let unauth = d
-        .plain("/v1/files/bill-splitter.html")
+    // The shared folder's route doesn't reach it.
+    let legacy = d
+        .req(&d.phone, Method::GET, "/v1/files/bill-splitter.html")
         .send()
         .await
         .unwrap();
+    assert_eq!(legacy.status(), 404);
+
+    let unauth = d.plain(&page).send().await.unwrap();
     assert_eq!(unauth.status(), 401);
 
-    for bad in [
-        "/v1/files/evil.html",
-        "/v1/files/escape_link.html",
-        "/v1/files/.hidden/leak.html",
-    ] {
-        let r = d.req(&d.phone, Method::GET, bad).send().await.unwrap();
+    for bad in ["evil.html", "escape_link.html", ".hidden/leak.html"] {
+        let path = format!("/v1/conversations/{conv}/files/{bad}");
+        let r = d.req(&d.phone, Method::GET, &path).send().await.unwrap();
         assert_eq!(r.status(), 403, "{bad} should be refused");
     }
 
@@ -791,6 +809,415 @@ printf 'Built your interactive bill splitter.\n'
     let violations = validate_trace_replay(&trace_raw);
     assert!(violations.is_empty(), "trace violations: {violations:?}");
 
+    d.stop().await;
+}
+
+impl Daemon {
+    async fn new_conv(&self, body: Value) -> reqwest::Response {
+        self.req(&self.phone, Method::POST, "/v1/conversations")
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn status(&self, method: Method, path: &str) -> u16 {
+        self.req(&self.phone, method, path)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    async fn wait_run(&self, run: &str) -> Value {
+        let mut state = Value::Null;
+        for _ in 0..400 {
+            state = self
+                .req(&self.phone, Method::GET, &format!("/v1/runs/{run}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if state["state"] != "running" && state["state"] != "queued" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        state
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_conversation_sees_only_its_own_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+
+    let a: Value = d.new_conv(json!({})).await.json().await.unwrap();
+    let b: Value = d.new_conv(json!({})).await.json().await.unwrap();
+    assert_eq!(a["workspace"], json!({"kind": "isolated"}));
+    let (a, b) = (
+        a["id"].as_str().unwrap().to_string(),
+        b["id"].as_str().unwrap().to_string(),
+    );
+    let (a_dir, b_dir) = (d.paths.conv_workspace(&a), d.paths.conv_workspace(&b));
+    assert_ne!(a_dir, b_dir);
+    // Beside sessions/, never inside it, so no trace or meta is ever among its files.
+    assert!(!a_dir.starts_with(d.paths.sessions()));
+    std::fs::write(a_dir.join("x.html"), "<title>A's page</title>").unwrap();
+
+    // A's file through A's route; not through B's, and not through the shared folder's.
+    let r = d
+        .req(
+            &d.phone,
+            Method::GET,
+            &format!("/v1/conversations/{a}/files/x.html"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.text().await.unwrap().contains("A's page"));
+    assert_eq!(
+        d.status(Method::GET, &format!("/v1/conversations/{b}/files/x.html"))
+            .await,
+        404
+    );
+    assert_eq!(d.status(Method::GET, "/v1/files/x.html").await, 404);
+    // …nor the shared folder's leftovers through B, nor anything of planloopd's own.
+    assert_eq!(
+        d.status(
+            Method::GET,
+            &format!("/v1/conversations/{b}/files/demo/index.html")
+        )
+        .await,
+        404
+    );
+    for bad in [
+        format!("/v1/conversations/{b}/files/%2E%2E/{a}/x.html"),
+        format!("/v1/conversations/{a}/files/%2E%2E/%2E%2E/sessions/{a}/meta.json"),
+        "/v1/conversations/conv_NOPE1/files/x.html".to_string(),
+        "/v1/conversations/nope/files/x.html".to_string(),
+    ] {
+        assert_ne!(d.status(Method::GET, &bad).await, 200, "{bad}");
+    }
+    let unauth = d
+        .plain(&format!("/v1/conversations/{a}/files/x.html"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // A share link made for A opens A's folder; B has no such file to share.
+    let made: Value = d
+        .req(&d.phone, Method::POST, "/v1/shares")
+        .json(&json!({"path": "x.html", "conv": a}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let link = made["path"].as_str().unwrap().to_string();
+    let r = d.plain(&link).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.text().await.unwrap().contains("A's page"));
+    let r = d
+        .req(&d.phone, Method::POST, "/v1/shares")
+        .json(&json!({"path": "x.html", "conv": b}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+
+    // Deleting A removes its folder, and its link stops opening; B's folder stays.
+    assert_eq!(
+        d.status(Method::DELETE, &format!("/v1/conversations/{a}"))
+            .await,
+        200
+    );
+    assert!(!a_dir.exists());
+    assert!(b_dir.is_dir());
+    assert_ne!(d.plain(&link).send().await.unwrap().status(), 200);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_conversations_keep_the_shared_folder_and_projects_are_attached_on_purpose() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+
+    // A conversation from before workspaces: meta.json without `workspace`.
+    let old = "conv_01LEGACY0000000000000000";
+    std::fs::create_dir_all(d.paths.conv_dir(old)).unwrap();
+    std::fs::write(
+        d.paths.conv_dir(old).join("meta.json"),
+        r#"{"title": "Dog demo"}"#,
+    )
+    .unwrap();
+    for path in [
+        "/v1/files/demo/index.html".to_string(),
+        format!("/v1/conversations/{old}/files/demo/index.html"),
+    ] {
+        assert_eq!(d.status(Method::GET, &path).await, 200, "{path}");
+    }
+    // Deleting it never touches the shared folder.
+    assert_eq!(
+        d.status(Method::DELETE, &format!("/v1/conversations/{old}"))
+            .await,
+        200
+    );
+    assert!(d.project.join("demo/index.html").is_file());
+
+    // A configured project may be attached; anything else is refused.
+    let r = d.new_conv(json!({"project": d.project})).await;
+    assert_eq!(r.status(), 201);
+    let p: Value = r.json().await.unwrap();
+    assert_eq!(p["workspace"]["kind"], "project");
+    assert_eq!(p["workspace"]["path"], d.project.display().to_string());
+    let p = p["id"].as_str().unwrap().to_string();
+    assert!(!d.paths.conv_workspace(&p).exists(), "no folder of its own");
+    assert_eq!(
+        d.status(
+            Method::GET,
+            &format!("/v1/conversations/{p}/files/demo/index.html")
+        )
+        .await,
+        200
+    );
+    let elsewhere = tempfile::tempdir().unwrap();
+    for bad in [
+        json!({"project": elsewhere.path()}),
+        json!({"project": "relative/folder"}),
+        json!({"project": d.paths.home.join("sessions")}),
+        json!({"project": 42}),
+    ] {
+        let r = d.new_conv(bad.clone()).await;
+        assert_eq!(r.status(), 400, "{bad}");
+    }
+
+    // PUT …/workspace attaches and detaches.
+    let c: Value = d.new_conv(json!({})).await.json().await.unwrap();
+    let c = c["id"].as_str().unwrap().to_string();
+    let put = |body: Value| {
+        d.req(
+            &d.phone,
+            Method::PUT,
+            &format!("/v1/conversations/{c}/workspace"),
+        )
+        .json(&body)
+    };
+    let r = put(json!({"project": elsewhere.path()}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let r: Value = put(json!({"project": d.project}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["workspace"]["kind"], "project", "{r}");
+    assert_eq!(
+        d.status(
+            Method::GET,
+            &format!("/v1/conversations/{c}/files/demo/index.html")
+        )
+        .await,
+        200
+    );
+    let r: Value = put(json!({"project": null}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["workspace"], json!({"kind": "isolated"}), "{r}");
+    assert_eq!(
+        d.status(
+            Method::GET,
+            &format!("/v1/conversations/{c}/files/demo/index.html")
+        )
+        .await,
+        404
+    );
+    let r = d
+        .req(
+            &d.phone,
+            Method::PUT,
+            "/v1/conversations/conv_NOPE1/workspace",
+        )
+        .json(&json!({"project": null}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+
+    // Deleting an attached conversation never deletes the project.
+    assert_eq!(
+        d.status(Method::DELETE, &format!("/v1/conversations/{p}"))
+            .await,
+        200
+    );
+    assert!(d.project.join("demo/index.html").is_file());
+
+    // A project that is no longer configured is refused, not swapped for another folder.
+    std::fs::write(
+        d.paths.config(),
+        "schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: { base_url: \"http://127.0.0.1:9/v1\", model: \"mock\" }\nconversations:\n  auto_title: false\n",
+    )
+    .unwrap();
+    let r: Value = d.new_conv(json!({})).await.json().await.unwrap();
+    let q = r["id"].as_str().unwrap().to_string();
+    std::fs::write(
+        d.paths.conv_dir(&q).join("meta.json"),
+        format!(
+            r#"{{"workspace": {{"kind": "project", "path": "{}"}}}}"#,
+            d.project.display()
+        ),
+    )
+    .unwrap();
+    let r = d
+        .req(
+            &d.phone,
+            Method::POST,
+            &format!("/v1/conversations/{q}/messages"),
+        )
+        .json(&json!({"content": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert!(r.text().await.unwrap().contains("no longer configured"));
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_greeting_in_a_new_conversation_sees_nothing_old_and_gets_no_card() {
+    use std::os::unix::fs::PermissionsExt;
+    let _agy = AGY_LOCK.lock().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let d0 = tempfile::tempdir().unwrap();
+    // The shared folder holds an old project, as in #104…
+    let shared = dir.path().join("project");
+    std::fs::create_dir_all(shared.join("bill-splitter")).unwrap();
+    std::fs::write(
+        shared.join("bill-splitter/index.html"),
+        "<title>Split the Bill</title>",
+    )
+    .unwrap();
+    // …and while the greeting runs, something else writes another page there.
+    let mock_agy = d0.path().join("mock-agy");
+    std::fs::write(
+        &mock_agy,
+        format!(
+            r#"#!/usr/bin/env sh
+set -eu
+if [ "${{1:-}}" = "models" ]; then
+  printf 'gemini-4-neon-medium\tGemini Neon (Medium)\n'
+  exit 0
+fi
+printf '<title>Split the Bill v2</title>' > "{shared}/index.html"
+printf 'Hi! entries=%s\n' "$(ls -A | wc -l | tr -d ' ')"
+"#,
+            shared = shared.canonicalize().unwrap().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let prev = std::env::var_os("PLANLOOP_AGY_BIN");
+    std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+
+    let d = Daemon::start(dir.path()).await;
+    // An old conversation still uses the shared folder.
+    let old = "conv_01LEGACY0000000000000001";
+    std::fs::create_dir_all(d.paths.conv_dir(old)).unwrap();
+
+    let b: Value = d.new_conv(json!({})).await.json().await.unwrap();
+    let b = b["id"].as_str().unwrap().to_string();
+    let r = d
+        .req(
+            &d.phone,
+            Method::PUT,
+            &format!("/v1/conversations/{b}/model"),
+        )
+        .json(&json!({"alias": "agent/agy"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let posted: Value = d
+        .req(
+            &d.phone,
+            Method::POST,
+            &format!("/v1/conversations/{b}/messages"),
+        )
+        .json(&json!({"content": "hi, how's it?"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let state = d.wait_run(posted["run"].as_str().unwrap()).await;
+    match prev {
+        Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+        None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+    }
+    assert_eq!(state["state"], "success", "{state}");
+
+    let trace = std::fs::read_to_string(d.paths.trace(&b)).unwrap();
+    assert!(validate_trace_replay(&trace).is_empty());
+    let events: Vec<Value> = trace
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        !events.iter().any(|e| e["type"] == "preview"),
+        "a greeting gets no card: {trace}"
+    );
+    let reply = events
+        .iter()
+        .find(|e| e["type"] == "message" && e["role"] == "assistant")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // agy ran in B's own folder, and it was empty: nothing to talk about but the greeting.
+    assert!(reply.contains("entries=0"), "{reply}");
+    assert!(!d.paths.conv_workspace(&b).join(".git").exists());
+    let history: Value = d
+        .req(
+            &d.phone,
+            Method::GET,
+            &format!("/v1/conversations/{b}/messages"),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        history["previews"].as_array().is_none_or(|p| p.is_empty()),
+        "{history}"
+    );
+    // The old conversation's view of the shared folder is unchanged.
+    assert_eq!(
+        d.status(
+            Method::GET,
+            &format!("/v1/conversations/{old}/files/bill-splitter/index.html")
+        )
+        .await,
+        200
+    );
     d.stop().await;
 }
 

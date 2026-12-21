@@ -6284,26 +6284,33 @@ async fn exeat_tools_run_exeat_mcp_as_the_exeat_server() {
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "read a.txt", |_| {}).unwrap()).await;
     assert_eq!(r.state, "success", "{:?}", r.error);
+    // The tools work in the conversation's own folder, not the configured one (#104).
     assert_eq!(
         std::fs::read_to_string(root.join("exeat-args.log"))
             .unwrap()
             .trim(),
-        "mcp --project /Users/me/app"
+        format!(
+            "mcp --project {}",
+            root.join("workspaces").join(&r.conv).display()
+        )
     );
     let mut tools = offered(&model.requests()[0]);
     tools.sort();
+    // The conversation's folder exists, so showing and checking pages in it are offered too.
     assert_eq!(
         tools,
         [
             "exeat__read",
             "exeat__write",
             "plan__update",
+            "preview__check",
             "schedule__add",
             "schedule__cancel",
             "schedule__list",
             "user__ask",
             "user__notify",
-            "user__send_file"
+            "user__send_file",
+            "user__show"
         ]
     );
     assert!(model.requests()[1]

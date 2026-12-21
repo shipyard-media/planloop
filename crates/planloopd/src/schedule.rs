@@ -945,7 +945,7 @@ const MAX_INLINE_ACTIVE_ITEMS: usize = 15;
 const MAX_ITEM_PREVIEW_CHARS: usize = 100;
 /// The whole preamble stays within this many bytes, so the conversation (and always the
 /// latest user message) keeps most of exeat's `MAX_TASK_BYTES` prompt budget.
-pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 2000;
+pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 2400;
 
 /// Format `now` in `tz_name` as an unambiguous local timestamp for prompts, e.g.
 /// `Saturday, Dec 19, 2026, 7:38 PM PST (America/Los_Angeles, UTC-08:00)`.
@@ -1009,6 +1009,10 @@ impl SubscriptionScheduleCaps {
 /// scheduler rather than ephemeral session-only timers.
 /// Chat-only guidance (issue #93): local file:// links are rewritten out of chat replies,
 /// so ask the model not to produce them. Coding workflow stages are not rewritten.
+/// Main chat turns are read-only (#104). Without this, a CLI asked for an edit tried to write,
+/// was refused, and told the person to grant it file permissions, which no app can do.
+const READ_ONLY_CHAT_INSTRUCTION: &str = "\nThis turn is read-only. If the user asks for file changes, describe what you would change; planloop will switch to coding mode to apply edits. Never ask the user to grant file or /work permissions.";
+
 const FILE_LINK_CHAT_INSTRUCTION: &str = "\nNever write file:// URLs or local file links (such as file:///Users/...) in replies; they do not open on the user's other devices. Refer to files by name or project-relative path in plain text or backticks.";
 
 pub fn subscription_preamble(
@@ -1080,6 +1084,7 @@ Always interpret, compute, and report all dates and times in {tz_name}, NEVER UT
     }
 
     if chat {
+        out.push_str(READ_ONLY_CHAT_INSTRUCTION);
         out.push_str(FILE_LINK_CHAT_INSTRUCTION);
     }
     out.push_str("\n[/Session context]");
@@ -1126,6 +1131,11 @@ Planloop MCP tools (server `planloop`):\n\
         let list = tool_names.join(", ");
         out.push_str(&format!("\n- Available `planloop` MCP tools: {list}"));
     }
+    // Before the servers' own notes, so a long note never crowds these out of the budget.
+    if chat {
+        out.push_str(READ_ONLY_CHAT_INSTRUCTION);
+        out.push_str(FILE_LINK_CHAT_INSTRUCTION);
+    }
     const CLOSE: &str = "\n[/Session context]";
     for (server, text) in instructions {
         let note = format!("\n- {server}: {}", text.trim());
@@ -1140,9 +1150,6 @@ Planloop MCP tools (server `planloop`):\n\
             }
             break;
         }
-    }
-    if chat {
-        out.push_str(FILE_LINK_CHAT_INSTRUCTION);
     }
     out.push_str(CLOSE);
     cap_preamble(out)
@@ -2322,5 +2329,31 @@ mod tests {
         assert!(p.contains("Use memory tools carefully."), "{p}");
         assert!(p.contains("do NOT output `[[planloop:...]]`"), "{p}");
         assert!(p.ends_with("[/Session context]"), "{p}");
+    }
+
+    #[test]
+    fn chat_preambles_say_the_turn_is_read_only_and_never_ask_for_permissions() {
+        let now = at("2026-12-19T19:38:00");
+        let line = "This turn is read-only. If the user asks for file changes, describe what you would change; planloop will switch to coding mode to apply edits. Never ask the user to grant file or /work permissions.";
+        // A long server note can't crowd it out of the MCP preamble.
+        let mut instr = std::collections::BTreeMap::new();
+        instr.insert("exeat".into(), "x".repeat(4000));
+        let tools = vec!["exeat__read".to_string()];
+        let mcp = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, true);
+        assert!(mcp.contains(line), "{mcp}");
+        assert!(mcp.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES);
+        let plain =
+            subscription_preamble_for("UTC", &now, &[], SubscriptionScheduleCaps::default(), true);
+        assert!(plain.contains(line), "{plain}");
+        // Coding, plan and review turns don't get it.
+        assert!(!subscription_mcp_preamble("UTC", &now, &tools, &instr).contains("read-only"));
+        assert!(!subscription_preamble_for(
+            "UTC",
+            &now,
+            &[],
+            SubscriptionScheduleCaps::default(),
+            false
+        )
+        .contains("read-only"));
     }
 }

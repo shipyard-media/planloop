@@ -1486,7 +1486,7 @@ fn negated_before(words: &[String], at: usize) -> bool {
 /// True when the message explicitly asks to start a new, separate project. Requires a
 /// creation/start verb (or a message that opens with the phrase), ignores "new app" used as
 /// a modifier ("the new app icon"), and ignores negated phrases ("don't start from scratch").
-fn asks_for_new_project(text: &str) -> bool {
+pub(crate) fn asks_for_new_project(text: &str) -> bool {
     let words = words_lower(text);
     let n = words.len();
     let verb_before = |at: usize| -> bool {
@@ -3232,7 +3232,12 @@ impl Engine {
 
         // Snapshot existing HTML files so newly created or modified web pages are surfaced
         // as tappable preview cards when the coding workflow finishes.
-        let before_html = match crate::preview::project_root(&ctx.cfg) {
+        // Only this conversation's own folder: what another conversation writes is never this
+        // run's work (#104).
+        let before_html = match std::fs::canonicalize(&ctx.project_dir)
+            .ok()
+            .filter(|p| p.is_dir())
+        {
             Some(root) => {
                 let snap = crate::preview::snapshot_html_files_async(root.clone()).await;
                 Some((root, snap))
@@ -3293,13 +3298,14 @@ impl Engine {
         let (run_status, run_error, final_reply) = match workflow_status {
             WorkflowStatus::Approved | WorkflowStatus::Escalated | WorkflowStatus::Stopped => {
                 if let Some((root, before)) = before_html {
+                    let root_for_previews = root.clone();
                     let after = crate::preview::snapshot_html_files_async(root).await;
                     let changed = crate::preview::diff_html_snapshots(&before, &after);
                     if !changed.is_empty() {
                         self.emit_auto_html_previews(
                             &ctx.conv,
                             &ctx.run,
-                            Some(&ctx.cfg),
+                            &root_for_previews,
                             &changed,
                             &ctx.cancel,
                         )

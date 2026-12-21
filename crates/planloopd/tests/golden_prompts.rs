@@ -569,6 +569,19 @@ impl Daemon {
     }
 }
 
+/// The project folder the test's config.yaml configures. New conversations get an empty folder
+/// of their own (#104); a test about that project attaches its conversation to it.
+fn cfg_project(root: &Path) -> String {
+    let v: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(root.join("config.yaml")).unwrap())
+            .unwrap();
+    v["exeat"]["tools"]["project"]
+        .as_str()
+        .or_else(|| v["exeat"]["projects"][0].as_str())
+        .expect("a configured project")
+        .to_string()
+}
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(f).await.unwrap()
 }
@@ -727,7 +740,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
 
     let att_id = upload_png_attachment(daemon.socket.clone(), conv.clone(), "receipt.png").await;
 
@@ -882,7 +896,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
 
     let att_id = upload_png_attachment(daemon.socket.clone(), conv.clone(), "receipt.png").await;
 
