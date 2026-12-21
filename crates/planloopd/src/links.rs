@@ -36,6 +36,8 @@ impl Default for FileLinkStreamFilter {
             skip: Tail::None,
             pending_tail: Tail::None,
             skip_after_angled: false,
+            depth: [0; 3],
+            held_spaces: String::new(),
             token_head: String::new(),
             at_token_start: true,
         }
@@ -58,6 +60,10 @@ pub struct FileLinkStreamFilter {
     pending_tail: Tail,
     /// In Tail::Angled, the closing ">" was dropped; now drop spaces and one ")".
     skip_after_angled: bool,
+    /// Bracket balance of the over-long destination consumed so far (for Tail::Link).
+    depth: [i32; 3],
+    /// Spaces seen after the closing ">" of an angled link, held until the next char.
+    held_spaces: String,
     /// Lowercased start of the current token (up to 8 bytes), to spot http:// and https://.
     token_head: String,
     at_token_start: bool,
@@ -91,11 +97,33 @@ impl FileLinkStreamFilter {
 
             match self.skip {
                 Tail::None => {}
+                Tail::AngledAfter => {
+                    self.skip = Tail::Angled;
+                    self.skip_after_angled = true;
+                    continue;
+                }
                 Tail::Bare => {
-                    if is_bare_terminator(c) {
+                    // Same rule as bare_url_len: stop at a bare terminator or an unmatched
+                    // closing bracket, keeping that character.
+                    let slot = match c {
+                        '(' | ')' => Some(0),
+                        '[' | ']' => Some(1),
+                        '{' | '}' => Some(2),
+                        _ => None,
+                    };
+                    let closes = matches!(c, ')' | ']' | '}');
+                    let unmatched = closes && slot.is_some_and(|k| self.depth[k] <= 0);
+                    if is_bare_terminator(c) || unmatched {
                         self.skip = Tail::None;
                         // Re-process this character normally.
                         continue;
+                    }
+                    if let Some(k) = slot {
+                        if closes {
+                            self.depth[k] -= 1;
+                        } else {
+                            self.depth[k] += 1;
+                        }
                     }
                     i += c.len_utf8();
                     self.prev = Some(c);
@@ -103,9 +131,42 @@ impl FileLinkStreamFilter {
                     continue;
                 }
                 Tail::Link => {
-                    if is_bare_terminator(c) || c == ')' || c == '>' {
+                    // Same rule as bare_url_len: stop at a bare terminator or an unmatched
+                    // closing bracket, keeping that character.
+                    let slot = match c {
+                        '(' | ')' => Some(0),
+                        '[' | ']' => Some(1),
+                        '{' | '}' => Some(2),
+                        _ => None,
+                    };
+                    let closes = matches!(c, ')' | ']' | '}');
+                    let unmatched = closes && slot.is_some_and(|k| self.depth[k] <= 0);
+                    if is_bare_terminator(c) || unmatched {
                         self.skip = Tail::None;
                         // Re-process this character normally.
+                        continue;
+                    }
+                    if let Some(k) = slot {
+                        if closes {
+                            self.depth[k] -= 1;
+                        } else {
+                            self.depth[k] += 1;
+                        }
+                    }
+                    i += c.len_utf8();
+                    self.prev = Some(c);
+                    self.at_line_start = c == '\n';
+                    continue;
+                }
+                Tail::Auto => {
+                    if c == '>' {
+                        i += 1;
+                        self.prev = Some(c);
+                        self.skip = Tail::None;
+                        continue;
+                    }
+                    if is_bare_terminator(c) {
+                        self.skip = Tail::None;
                         continue;
                     }
                     i += c.len_utf8();
@@ -116,6 +177,7 @@ impl FileLinkStreamFilter {
                 Tail::Angled => {
                     if self.skip_after_angled {
                         if c == ' ' || c == '\t' {
+                            self.held_spaces.push(c);
                             i += 1;
                             self.prev = Some(c);
                             continue;
@@ -123,12 +185,16 @@ impl FileLinkStreamFilter {
                         self.skip = Tail::None;
                         self.skip_after_angled = false;
                         if c == ')' {
-                            // Drop the Markdown link's closing ")".
+                            // Drop the Markdown link's closing ")" and the spaces before it.
+                            self.held_spaces.clear();
                             i += 1;
                             self.prev = Some(c);
                             self.at_line_start = false;
                             continue;
                         }
+                        // A title or other text follows: keep the spaces.
+                        out.push_str(&self.held_spaces);
+                        self.held_spaces.clear();
                         continue;
                     }
                     if c == '>' {
@@ -216,14 +282,13 @@ impl FileLinkStreamFilter {
                         self.pending_tail = Tail::Bare;
                         Step::Emit(display_name_from_file_url(hold_prefix(rest)), 0)
                     } else if c == '<' && is_file_url(&rest[1..]) {
-                        self.pending_tail = Tail::Angled;
+                        self.pending_tail = Tail::Auto;
                         Step::Emit(display_name_from_file_url(hold_prefix(&rest[1..])), 1)
-                    } else if let Some((text, n, tail_open, _)) = held_unclosed_link(rest, c) {
+                    } else if let Some((text, n, tail_open, tail)) = held_unclosed_link(rest, c) {
                         // Past the bound, an unfinished "[label](file://..." is treated as an
                         // unclosed link, exactly as it is once its destination passes the bound.
-                        if tail_open && !eof {
-                            self.pending_tail = held_unclosed_tail(rest, c);
-                        }
+                        let _ = (tail_open, eof);
+                        self.pending_tail = tail;
                         Step::Emit(text, n)
                     } else {
                         // Give up on this candidate: emit it as plain text and keep scanning,
@@ -237,7 +302,14 @@ impl FileLinkStreamFilter {
             if self.pending_tail != Tail::None {
                 self.skip = self.pending_tail;
                 self.pending_tail = Tail::None;
-                self.skip_after_angled = false;
+                self.skip_after_angled = self.skip == Tail::AngledAfter;
+                if self.skip == Tail::AngledAfter {
+                    self.skip = Tail::Angled;
+                }
+                self.held_spaces.clear();
+                if let Step::Emit(_, n) = &step {
+                    self.depth = bracket_depth(&buf[i..i + n]);
+                }
             }
 
             match step {
@@ -248,6 +320,12 @@ impl FileLinkStreamFilter {
                     i += n;
                 }
             }
+        }
+        if eof && self.skip == Tail::Angled && self.skip_after_angled {
+            out.push_str(&self.held_spaces);
+            self.held_spaces.clear();
+            self.skip = Tail::None;
+            self.skip_after_angled = false;
         }
         self.buf = buf[i..].to_string();
         out
@@ -308,8 +386,12 @@ enum Tail {
     /// "<file://..." autolink or "[label](<file://...": drop through the closing ">", then
     /// spaces and one ")" for Markdown links.
     Angled,
+    /// "<file://..." autolink: drop through the closing ">", then stop.
+    Auto,
     /// Bare file:// URL: drop up to the next bare terminator, keeping it.
     Bare,
+    /// As Angled, but the closing ">" was already consumed: drop spaces and one ")".
+    AngledAfter,
 }
 
 enum LinkMatch {
@@ -488,7 +570,7 @@ fn try_link(s: &str, eof: bool) -> LinkMatch {
     if angled {
         loop {
             if m > ds + MAX_HOLD_BYTES {
-                return unclosed_link(s);
+                return overlong_link(s, ds, m, true);
             }
             if m >= b.len() {
                 return if eof {
@@ -511,7 +593,7 @@ fn try_link(s: &str, eof: bool) -> LinkMatch {
         let mut depth = 0usize;
         loop {
             if m > ds + MAX_HOLD_BYTES {
-                return unclosed_link(s);
+                return overlong_link(s, ds, m, false);
             }
             if m >= b.len() {
                 return if eof {
@@ -617,6 +699,95 @@ fn try_link(s: &str, eof: bool) -> LinkMatch {
     }
 }
 
+/// A file link whose destination ran past the hold bound. Emit the bounded replacement and
+/// consume only the bounded prefix; the tail is dropped char by char by the skip state in
+/// drain, so the result never depends on how much text is buffered.
+fn overlong_link(s: &str, ds: usize, m: usize, angled: bool) -> LinkMatch {
+    let Ok(le) = label_or_none(s, true) else {
+        return LinkMatch::No;
+    };
+    let label = &s[1..le];
+    let _ = m;
+    // The bounded prefix is measured from the start of the construct, as in the held path.
+    let end = hold_prefix(s).len();
+    // Run the same char-by-char tail rules over the bounded prefix: if the tail already
+    // ends inside it, consume only up to there and do not arm a skip.
+    let (len, tail) = bounded_tail(s, ds, end, if angled { Tail::Angled } else { Tail::Link });
+    LinkMatch::File {
+        text: display_for_label(label, hold_prefix(&s[ds.min(end)..end])),
+        len,
+        tail,
+    }
+}
+
+/// Apply the tail-skipping rules of `kind` to s[from..end] char by char, exactly as the skip
+/// state in drain would. Returns the offset where the tail ends (a kept terminator, or the
+/// char after a dropped one) and Tail::None, or `end` and the tail state to continue with
+/// (kind, or Tail::AngledAfter) when the tail runs past `end`.
+fn bounded_tail(s: &str, from: usize, end: usize, kind: Tail) -> (usize, Tail) {
+    let seg = &s[from..end];
+    let mut depth = [0i32; 3];
+    let mut after = false;
+    let mut spaces_start = 0usize;
+    for (off, c) in seg.char_indices() {
+        let idx = from + off;
+        match kind {
+            Tail::Link => {
+                let slot = match c {
+                    '(' | ')' => Some(0),
+                    '[' | ']' => Some(1),
+                    '{' | '}' => Some(2),
+                    _ => None,
+                };
+                let closes = matches!(c, ')' | ']' | '}');
+                let unmatched = closes && slot.is_some_and(|k| depth[k] <= 0);
+                if is_bare_terminator(c) || unmatched {
+                    return (idx, Tail::None);
+                }
+                if let Some(k) = slot {
+                    if closes {
+                        depth[k] -= 1;
+                    } else {
+                        depth[k] += 1;
+                    }
+                }
+            }
+            Tail::Auto => {
+                if c == '>' {
+                    return (idx + 1, Tail::None);
+                }
+                if is_bare_terminator(c) {
+                    return (idx, Tail::None);
+                }
+            }
+            Tail::Angled => {
+                if after {
+                    if c == ' ' || c == '\t' {
+                        continue;
+                    }
+                    if c == ')' {
+                        return (idx + 1, Tail::None);
+                    }
+                    return (spaces_start, Tail::None);
+                }
+                if c == '>' {
+                    after = true;
+                    spaces_start = idx + 1;
+                    continue;
+                }
+                if is_bare_terminator(c) {
+                    return (idx, Tail::None);
+                }
+            }
+            _ => {}
+        }
+    }
+    if kind == Tail::Angled && after {
+        return (end, Tail::AngledAfter);
+    }
+    (end, kind)
+}
+
 /// An unclosed "[label](file://..." at EOF: keep the label text, drop the destination.
 fn unclosed_link(s: &str) -> LinkMatch {
     let Ok(le) = label_or_none(s, true) else {
@@ -711,7 +882,7 @@ fn try_autolink(s: &str, eof: bool) -> LinkMatch {
                 tail: if eof && window.len() == inner.len() {
                     Tail::None
                 } else {
-                    Tail::Angled
+                    Tail::Auto
                 },
             }
         }
@@ -781,9 +952,19 @@ fn try_bare(s: &str, eof: bool) -> LinkMatch {
     if !is_file_url(s) {
         return LinkMatch::No;
     }
-    let terminated = s[SCHEME.len()..]
+    let window = hold_prefix(s);
+    let terminated = window[SCHEME.len()..]
         .char_indices()
-        .any(|(i, c)| is_bare_terminator(c) || unmatched_closer(&s[..SCHEME.len() + i], c));
+        .any(|(i, c)| is_bare_terminator(c) || unmatched_closer(&window[..SCHEME.len() + i], c));
+    if window.len() < s.len() && !terminated {
+        // Over-long bare URL with no terminator inside the bound: name it from the prefix
+        // and drop the rest char by char in the skip state, whatever follows in the buffer.
+        return LinkMatch::File {
+            text: display_name_from_file_url(window),
+            len: window.len(),
+            tail: Tail::Bare,
+        };
+    }
     if !eof && !terminated {
         return LinkMatch::Hold;
     }
@@ -804,34 +985,31 @@ fn try_bare(s: &str, eof: bool) -> LinkMatch {
     }
 }
 
+/// Bracket balance of a consumed prefix, counted from its "file://" scheme.
+fn bracket_depth(consumed: &str) -> [i32; 3] {
+    let lower = consumed.to_ascii_lowercase();
+    let from = lower.find(SCHEME).map(|p| p + SCHEME.len()).unwrap_or(0);
+    let mut d = [0i32; 3];
+    for c in consumed[from..].chars() {
+        match c {
+            '(' => d[0] += 1,
+            ')' => d[0] -= 1,
+            '[' => d[1] += 1,
+            ']' => d[1] -= 1,
+            '{' => d[2] += 1,
+            '}' => d[2] -= 1,
+            _ => {}
+        }
+    }
+    d
+}
+
 fn arm_tail(tail: Tail, at_end: bool, eof: bool, pending: &mut Tail) {
     // The tail may already be partly buffered after the consumed prefix, so arm regardless
     // of whether the construct ends at the end of the buffer.
     let _ = (at_end, eof);
     if tail != Tail::None {
         *pending = tail;
-    }
-}
-
-/// Tail kind for a held "[label](..." or "![label](..." decided past the bound.
-fn held_unclosed_tail(rest: &str, c: char) -> Tail {
-    let body = if c == '!' {
-        rest.get(1..).unwrap_or("")
-    } else {
-        rest
-    };
-    match unclosed_link(body) {
-        LinkMatch::File { tail, .. } if tail != Tail::None => tail,
-        // The destination reached the end of the buffer without a tail marker; decide by form.
-        _ => {
-            if let Ok(le) = label_or_none(body, true) {
-                let after = body[le + 1..].strip_prefix('(').unwrap_or("");
-                if after.trim_start_matches([' ', '\t']).starts_with('<') {
-                    return Tail::Angled;
-                }
-            }
-            Tail::Link
-        }
     }
 }
 
@@ -845,8 +1023,8 @@ fn hold_prefix(s: &str) -> &str {
 }
 
 /// When a "[" or "![" candidate is still undecided past the hold bound, decide it as an
-/// unclosed file link if it already looks like one. Returns the replacement, the bytes
-/// consumed, and whether the URL runs to the end of the buffer (so its tail may continue).
+/// unclosed file link if it already looks like one. Only the bounded prefix is inspected;
+/// the tail is dropped char by char by the skip state in drain (or ends inside the prefix).
 fn held_unclosed_link(rest: &str, c: char) -> Option<(String, usize, bool, Tail)> {
     let (body, off) = if c == '!' {
         (rest.get(1..)?, 1)
@@ -858,13 +1036,31 @@ fn held_unclosed_link(rest: &str, c: char) -> Option<(String, usize, bool, Tail)
     if !body.starts_with('[') {
         return None;
     }
-    match unclosed_link(body) {
-        LinkMatch::File { text, len, tail } => Some((text, len + off, len == body.len(), tail)),
-        _ => None,
+    let le = label_or_none(body, true).ok()?;
+    let label = &body[1..le];
+    let after = body[le + 1..].strip_prefix('(')?;
+    let p = after.trim_start_matches([' ', '\t']);
+    let angled = p.starts_with('<');
+    let q = p.strip_prefix('<').unwrap_or(p);
+    if !is_file_url(q) {
+        return None;
     }
+    let ds = body.len() - q.len();
+    let end = hold_prefix(body).len();
+    let kind = if angled { Tail::Angled } else { Tail::Link };
+    let (len, tail) = if ds >= end {
+        (end, kind)
+    } else {
+        bounded_tail(body, ds, end, kind)
+    };
+    Some((
+        display_for_label(label, hold_prefix(&body[ds.min(end)..end])),
+        len + off,
+        len == body.len(),
+        tail,
+    ))
 }
 
-/// Readable name for a file:// URL: the last path segment, percent-decoded.
 pub fn display_name_from_file_url(url: &str) -> String {
     let rest = if starts_with_ci(url, SCHEME) {
         &url[SCHEME.len()..]
@@ -1295,5 +1491,138 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn overlong_constructs_match_full_rewrite_at_every_chunk_size() {
+        let p = "p".repeat(6000);
+        let u = "\u{1F600}".repeat(1500);
+        let d = "dir/".repeat(1500);
+        let cases: Vec<String> = vec![
+            // Bosun's three fuzz repros.
+            format!("[a](<file:///{p}> \"t\")"),
+            format!("[a](file:///{d}(1)/x)\n"),
+            format!("[a](file:///{p}] post"),
+            // Plain links.
+            format!("[a](file:///{p})"),
+            format!("[a](file:///{p}) after"),
+            format!("[a](file:///{p} \"title\") after"),
+            format!("[a](file:///{p} 'title') after"),
+            format!("[a](file:///{p} (title)) after"),
+            format!("[a](file:///{p}  \"t\")"),
+            format!("[a](file:///{p} tail"),
+            format!("[a](file:///{p}\nnext"),
+            format!("[a](file:///{p} x\nnext"),
+            format!("[a](file:///{d}(1)"),
+            format!("[a](file:///{d}(1)(2))"),
+            format!("[a](file:///{d}((1))/x)"),
+            format!("[a](file:///{d})(1)/x)"),
+            format!("[a](file:///{p}]"),
+            format!("[a](file:///{p}}} post"),
+            format!("[a](file:///{p}{{x}} post"),
+            format!("[a](file:///{p}> post"),
+            format!("[a](file:///{p}<x"),
+            format!("[a](file:///{p}. post"),
+            format!("[a](file:///{p}\\) post)"),
+            format!("[a](file:///{p} my report.md)"),
+            format!("[a](file:///{u})"),
+            format!("[a](file:///{u} tail"),
+            format!("[a](file:///{u}(1)/x)"),
+            format!("[\u{1F600} label](file:///{p})"),
+            format!("[](file:///{p})"),
+            format!("[a](  file:///{p} )"),
+            format!("[a](FILE:///{p})"),
+            // Angled links.
+            format!("[a](<file:///{p}>)"),
+            format!("[a](<file:///{p}>"),
+            format!("[a](<file:///{p}> )"),
+            format!("[a](<file:///{p}>  \"t\") x"),
+            format!("[a](<file:///{p}> 't')"),
+            format!("[a](<file:///{p}> (t))"),
+            format!("[a](<file:///{p}>\nnext"),
+            format!("[a](<file:///{p}\nnext"),
+            format!("[a](<file:///{p}"),
+            format!("[a](<file:///{p}>]"),
+            format!("[a](<file:///{d}(1)>"),
+            format!("[a](<file:///{u}> \"t\")"),
+            format!("[a](<file:///{p}>x"),
+            // Images.
+            format!("![a](file:///{p})"),
+            format!("![a](file:///{p} tail"),
+            format!("![a](<file:///{p}> \"t\")"),
+            format!("![a](file:///{d}(1)/x)"),
+            format!("![](file:///{p})"),
+            // Autolinks.
+            format!("<file:///{p}>"),
+            format!("<file:///{p}> after"),
+            format!("<file:///{p} > after"),
+            format!("<file:///{p}"),
+            format!("<file:///{p}\nnext"),
+            format!("<file:///{p} next"),
+            format!("<file:///{p}<x"),
+            format!("<file:///{p})"),
+            format!("<file:///{u}>"),
+            format!("<file:///{p}> "),
+            // Bare URLs.
+            format!("file:///{p}"),
+            format!("see file:///{p} end"),
+            format!("see file:///{p}."),
+            format!("(file:///{p})"),
+            format!("file:///{d}(1)/x)"),
+            format!("file:///{p}]"),
+            format!("file:///{p}\nnext"),
+            format!("file:///{u}."),
+            format!("file:///{p}>"),
+            // Reference definitions.
+            format!("[a]: file:///{p}\n"),
+            format!("[a]: file:///{p}"),
+            format!("[a]: <file:///{p}> \"t\"\n"),
+            format!("[a]: file:///{p} \"t\"\nnext"),
+            format!("   [a]: file:///{p}\n"),
+            format!("[a]: file:///{u}\n"),
+            // Sequences.
+            format!("[a](file:///{p}) [b](file:///{p}) <file:///{p}> file:///{p} end"),
+            format!("text [a](file:///{p} [b](file:///Users/b/c.txt) rest"),
+            "[x](file:///Users/a ".repeat(400),
+        ];
+        let sizes = [1usize, 3, 16, 64, 512, 3000, 4095, 4096, 4097, 8192];
+        let mut failures = Vec::new();
+        for (n, t) in cases.iter().enumerate() {
+            let full = rw(t);
+            if full.to_ascii_lowercase().contains("file://") {
+                failures.push(format!("case {n}: full rewrite leaks file://: {full:?}"));
+            }
+            for size in sizes {
+                let (got, _) = stream_chunks(t, size);
+                if got.to_ascii_lowercase().contains("file://") {
+                    failures.push(format!("case {n} chunk {size}: stream leaks file://"));
+                }
+                // Bosun's repro 2: the balanced "(1)/x)" tail must not leak.
+                if n == 1 && (got.contains("/x)") || got.contains("(1)")) {
+                    failures.push(format!("case {n} chunk {size}: path tail leaked: {got:?}"));
+                }
+                if got != full {
+                    failures.push(format!(
+                        "case {n} chunk {size}: input {:?}\n  full   {:?}\n  stream {:?}",
+                        &t[..t.len().min(40)],
+                        format!(
+                            "len {} tail {:?}",
+                            full.len(),
+                            &full[full.len().saturating_sub(20)..]
+                        ),
+                        format!(
+                            "len {} tail {:?}",
+                            got.len(),
+                            &got[got.len().saturating_sub(20)..]
+                        )
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} mismatches:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     }
 }
