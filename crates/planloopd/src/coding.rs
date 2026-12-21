@@ -288,6 +288,10 @@ struct WorkflowCtx {
     last_verdict: Option<ReviewVerdict>,
     user_guidance: Option<String>,
     approved_planner_cmds: BTreeMap<String, bool>,
+    /// Standalone-web classification, latched the first time it is needed (planning, before
+    /// any code is written) so files the coder creates later, such as a `package.json`, do
+    /// not change it at verify time.
+    standalone_web_latched: Option<bool>,
     limit_hit: Option<Value>,
     final_error: Option<String>,
 }
@@ -295,11 +299,16 @@ struct WorkflowCtx {
 impl WorkflowCtx {
     /// The request asks for a standalone web page / interactive tool in a project that is
     /// not already a Node or framework project.
-    fn standalone_web(&self) -> bool {
-        is_standalone_web_request(
+    fn standalone_web(&mut self) -> bool {
+        if let Some(latched) = self.standalone_web_latched {
+            return latched;
+        }
+        let value = is_standalone_web_request(
             &[&self.conversation_context.original_goal, &self.user_content],
             &git_scope_dir(self),
-        )
+        );
+        self.standalone_web_latched = Some(value);
+        value
     }
 
     fn roles_map(&self) -> BTreeMap<String, String> {
@@ -1200,7 +1209,7 @@ fn locate_runtime_command(tool: &str) -> String {
 /// Prepend `dir` to PATH for one already wrapped verify command.
 fn prepend_path_dir(wrapped: &str, dir: &str) -> String {
     format!(
-        "PATH={}:\"$PATH\"; export PATH; {wrapped}",
+        "PATH={}${{PATH:+:\"$PATH\"}}; export PATH; {wrapped}",
         shell_quote(dir)
     )
 }
@@ -1241,16 +1250,19 @@ fn mentions_framework_or_backend(lower: &str) -> bool {
         "rust",
         "swift",
     ];
+    // Split on every non-alphanumeric character so keywords followed by punctuation
+    // ("React.") or joined by hyphens ("React-based") are still recognized. Keywords that
+    // themselves contain `.`, `-` or spaces are matched as a run of adjacent tokens.
     let words: Vec<&str> = lower
-        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
     EXCLUDE.iter().any(|ex| {
-        if ex.contains(' ') || ex.contains('.') || ex.contains('-') {
-            lower.contains(ex)
-        } else {
-            words.contains(ex)
-        }
+        let parts: Vec<&str> = ex
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        !parts.is_empty() && words.windows(parts.len()).any(|w| w == parts.as_slice())
     })
 }
 
@@ -1263,6 +1275,13 @@ fn is_standalone_web_request(texts: &[&str], scope_dir: &Path) -> bool {
         "vite.config.ts",
         "next.config.js",
         "svelte.config.js",
+        // Existing non-web projects: generic words like "timer" must not turn a change in a
+        // Rust, Python, Go, or Swift repo into a standalone web page request.
+        "Cargo.toml",
+        "pyproject.toml",
+        "setup.py",
+        "go.mod",
+        "Package.swift",
     ] {
         if scope_dir.join(marker).exists() {
             return false;
@@ -1311,20 +1330,76 @@ Put any tests inside that page or check it with POSIX shell commands; in ## Veri
 const STANDALONE_WEB_CODER_NOTE: &str = "\nStandalone web page default: deliver one self-contained static .html file with inline CSS (<style>) and inline classic JavaScript (<script>). \
 Do not use <script type=\"module\">, ES module import/export, separate local script files, package.json, npm, or a bundler, so the page opens correctly over file:// and inside an embedded web view.";
 
+/// Shared awk prelude: reads the whole file into `t` and builds a lowercase copy `low`, then
+/// walks `<script ...>` opening tags (case-insensitive, `<script` followed by whitespace, `/`,
+/// `>` or end of input). Uses only POSIX awk features (no regex record separators).
+const SCRIPT_SCAN_AWK_PREFIX: &str = r#"{ t = t $0 "\n" }
+END {
+  low = tolower(t)
+  n = length(t)
+  i = 1
+  while (i <= n) {
+    p = index(substr(low, i), "<script")
+    if (p == 0) break
+    s = i + p - 1
+    c = substr(low, s + 7, 1)
+    if (!(c == "" || c ~ /[ \t\r\n\/>]/)) { i = s + 7; continue }
+    rest = substr(low, s)
+    e = index(rest, ">")
+    if (e == 0) break
+    tag = substr(t, s, e)
+    b = s + e
+"#;
+
+/// awk program that prints the opening tag of every `<script>` element, one per line.
+const SCRIPT_TAGS_AWK_SUFFIX: &str = r#"    gsub(/\n/, " ", tag)
+    print tag
+    i = b
+  }
+}"#;
+
+/// awk program that prints the body of every `<script>` element, one body per line (newlines
+/// inside a body become spaces). An unclosed script runs to the end of the file.
+const SCRIPT_BODIES_AWK_SUFFIX: &str = r#"    q = index(substr(low, b), "</script")
+    body = q > 0 ? substr(t, b, q - 1) : substr(t, b)
+    gsub(/\n/, " ", body)
+    print body
+    i = q > 0 ? b + q : n + 1
+  }
+}"#;
+
 /// POSIX shell check that an HTML file exists, is non-empty, and is self-contained: no
-/// `<script type="module">`, no ES module import/export lines, and no local `<script src>`.
+/// `<script type="module">`, no ES module import/export inside `<script>` bodies, and no
+/// local `<script src>`. Script tags and bodies are pulled out with awk so that prose or
+/// markup text such as "export data as CSV" is not mistaken for module syntax, and a
+/// single-line `<script>import ...</script>` is still caught.
 fn static_html_verify_command(path: &str) -> String {
     let f = shell_quote(path);
     let q = "[\"']?";
-    let module_re = format!("<script[^>]*type={q}module");
-    let local_src_re = format!("<script[^>]+src={q}(\\./)?[^/h\"':]");
+    let module_re = format!("type[[:space:]]*={q}module");
+    // A src value that is not an absolute URL (scheme such as https: or data:), not
+    // protocol-relative (//...), and not empty is a local file.
+    let local_src_re = format!(
+        // The value must end at a quote, whitespace, or `>`, so `https://...` (where `https`
+        // is followed by `:`) is not mistaken for a local file.
+        "src[[:space:]]*={q}[[:space:]]*(/[^/[:space:]\"'>]|[^[:space:]\"'>:/])[^[:space:]\"'>:]*[\"'[:space:]>]"
+    );
+    // ES module syntax: `import ... from`, `import '...'`, `import {{`, `import *`,
+    // `export default`, `export {{`, `export *`, `export const|let|var|function|class|async`.
+    let import_re = r#"(^|[^[:alnum:]_$.])import[[:space:]]*(['\"]|\{|\*|[^;'"]*[[:space:]]from[[:space:]]*['\"])"#;
+    let export_re = r#"(^|[^[:alnum:]_$.])export[[:space:]]+(default|\{|\*|const|let|var|function|class|async)"#;
     format!(
         "_f={f}; [ -s \"$_f\" ] || {{ echo \"$_f is missing or empty\" >&2; exit 1; }}; \
-         if grep -qiE {m} \"$_f\"; then echo \"$_f uses <script type=module>, which does not load over file://\" >&2; exit 1; fi; \
-         if grep -qE '^[[:space:]]*(import|export)[[:space:]]' \"$_f\"; then echo \"$_f uses ES module import/export, which does not load over file://\" >&2; exit 1; fi; \
-         if grep -qiE {s} \"$_f\"; then echo \"$_f loads a separate local script file, which may not load over file://\" >&2; exit 1; fi; \
+         _tags=$(awk {tags} \"$_f\"); _bodies=$(awk {bodies} \"$_f\"); \
+         if printf '%s\\n' \"$_tags\" | grep -qiE {m}; then echo \"$_f uses <script type=module>, which does not load over file://\" >&2; exit 1; fi; \
+         if printf '%s\\n' \"$_bodies\" | grep -qE {i} || printf '%s\\n' \"$_bodies\" | grep -qE {e}; then echo \"$_f uses ES module import/export, which does not load over file://\" >&2; exit 1; fi; \
+         if printf '%s\\n' \"$_tags\" | grep -qiE {s}; then echo \"$_f loads a separate local script file, which may not load over file://\" >&2; exit 1; fi; \
          echo \"$_f is a self-contained static page\"",
+        tags = shell_quote(&format!("{SCRIPT_SCAN_AWK_PREFIX}{SCRIPT_TAGS_AWK_SUFFIX}")),
+        bodies = shell_quote(&format!("{SCRIPT_SCAN_AWK_PREFIX}{SCRIPT_BODIES_AWK_SUFFIX}")),
         m = shell_quote(&module_re),
+        i = shell_quote(import_re),
+        e = shell_quote(export_re),
         s = shell_quote(&local_src_re),
     )
 }
@@ -3150,6 +3225,7 @@ impl Engine {
             last_verdict: None,
             user_guidance: None,
             approved_planner_cmds: BTreeMap::new(),
+            standalone_web_latched: None,
             limit_hit: None,
             final_error: None,
         };
@@ -4044,11 +4120,8 @@ Do not modify any files in the repository during planning; output only the markd
             }
         }
 
-        let standalone_static_check =
-            is_standalone_web_request(
-                &[&ctx.conversation_context.original_goal, &ctx.user_content],
-                &git_scope_dir(ctx),
-            ) && !html_deliverables(&ctx.parsed_plan, &git_scope_dir(ctx)).is_empty();
+        let standalone_static_check = ctx.standalone_web()
+            && !html_deliverables(&ctx.parsed_plan, &git_scope_dir(ctx)).is_empty();
         if commands.is_empty()
             && ctx.parsed_plan.required_tests.is_empty()
             && !standalone_static_check
@@ -4100,6 +4173,7 @@ Do not modify any files in the repository during planning; output only the markd
             }
         }
 
+        let standalone_web = ctx.standalone_web();
         let timeout = Duration::from_secs(ctx.cfg.workflows.coding.timeout_minutes() as u64 * 60);
         // Configured verify.cwd wins; otherwise verify inside this task's project folder.
         let cwd = ctx
@@ -4113,7 +4187,6 @@ Do not modify any files in the repository during planning; output only the markd
         let mut results = Vec::with_capacity(commands.len());
         let mut all_cmds_ok = true;
 
-        let standalone_web = ctx.standalone_web();
         let scope_dir = git_scope_dir(ctx);
         let html_files = if standalone_web {
             html_deliverables(&ctx.parsed_plan, &scope_dir)
@@ -4217,12 +4290,15 @@ Do not modify any files in the repository during planning; output only the markd
                         }
                     }
                 }
-                if missing_runtime(exit_code, &raw_output).is_some() {
+                // Re-read which program is missing: after a rerun it may be a different one
+                // than the program that was missing originally.
+                if let Some(still_missing) = missing_runtime(exit_code, &raw_output) {
                     let note;
-                    if standalone_web && is_node_family(&tool) && !static_checks.is_empty() {
+                    if standalone_web && is_node_family(&still_missing) && !static_checks.is_empty()
+                    {
                         // The static page checks below verify the deliverable without Node.
                         note = format!(
-                            "[verify] {tool} is not installed in the verification sandbox; skipped this Node command and checked the static page instead"
+                            "[verify] {still_missing} is not installed in the verification sandbox; skipped this Node command and checked the static page instead"
                         );
                         exit_code = 0;
                     } else {
@@ -6436,6 +6512,52 @@ mod verify_runtime_and_static_html_tests {
     }
 
     #[test]
+    fn standalone_web_exclusions_handle_punctuation_and_hyphens() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        for no in [
+            "Build a bill splitter in React.",
+            "Write a calculator in Python.",
+            "Create a timer CLI.",
+            "Build a React-based dashboard",
+            "Make a Vue.js dashboard",
+            "Build a Next.js web page",
+            "Make a web page (no React)? No, use React!",
+        ] {
+            assert!(!is_standalone_web_request(&[no], d), "{no}");
+        }
+        assert!(!is_standalone_web_request(
+            &[
+                "Make a web page that splits this bill",
+                "redo it with React."
+            ],
+            d
+        ));
+        // Dotted or hyphenated keywords still match as a phrase, and plain requests still match.
+        assert!(!is_standalone_web_request(
+            &["Make a multi-file web page"],
+            d
+        ));
+        assert!(!is_standalone_web_request(
+            &["Make a command-line timer"],
+            d
+        ));
+        assert!(is_standalone_web_request(
+            &["Build a bill splitter in plain HTML."],
+            d
+        ));
+    }
+
+    #[test]
+    fn standalone_web_request_ignores_existing_non_web_projects() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        assert!(is_standalone_web_request(&["Add a timeout timer"], d));
+        std::fs::write(d.join("Cargo.toml"), "[package]\n").unwrap();
+        assert!(!is_standalone_web_request(&["Add a timeout timer"], d));
+    }
+
+    #[test]
     fn static_html_verify_command_accepts_self_contained_page_only() {
         let t = tempfile::tempdir().unwrap();
         let d = t.path();
@@ -6492,6 +6614,154 @@ mod verify_runtime_and_static_html_tests {
                 out.status.success(),
                 "{}",
                 String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// Runs the static HTML check with `sh` and, when installed, `dash`.
+    fn check_static_both_shells(name: &str, d: &Path) -> Vec<(&'static str, i32, String)> {
+        let cmd = static_html_verify_command(name);
+        let mut out = Vec::new();
+        for sh in ["sh", "dash"] {
+            if sh == "dash"
+                && std::process::Command::new("dash")
+                    .arg("-c")
+                    .arg(":")
+                    .output()
+                    .is_err()
+            {
+                continue;
+            }
+            let o = std::process::Command::new(sh)
+                .arg("-c")
+                .arg(&cmd)
+                .current_dir(d)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            out.push((
+                sh,
+                o.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&o.stderr).to_string(),
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn static_html_check_module_syntax_only_inside_scripts() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        // Prose that merely starts with "export"/"import" is not module syntax.
+        std::fs::write(
+            d.join("prose.html"),
+            "<!doctype html><html><body>\n<h1>Report</h1>\n<p>export data as CSV</p>\n<p>import notes from a file</p>\n<button onclick=\"go()\">Export</button>\n<script>\nconst rows = [];\n</script>\n</body></html>\n",
+        )
+        .unwrap();
+        for (sh, code, err) in check_static_both_shells("prose.html", d) {
+            assert_eq!(code, 0, "{sh}: {err}");
+        }
+
+        // Single-line inline module import is caught even without type="module".
+        std::fs::write(
+            d.join("single-line-import.html"),
+            "<!doctype html><html><body><h1>Split</h1><script>import x from './x.js';</script></body></html>\n",
+        )
+        .unwrap();
+        for (sh, code, _) in check_static_both_shells("single-line-import.html", d) {
+            assert_ne!(code, 0, "{sh}");
+        }
+
+        for (name, html) in [
+            (
+                "side-effect-import.html",
+                "<html><body><script>\nimport './polyfill.js';\n</script></body></html>\n",
+            ),
+            (
+                "export-default.html",
+                "<html><body><SCRIPT>export default function () {}</SCRIPT></body></html>\n",
+            ),
+            (
+                "multiline-import.html",
+                "<html><body><script>\nimport {\n  a,\n} from './a.js';\n</script></body></html>\n",
+            ),
+        ] {
+            std::fs::write(d.join(name), html).unwrap();
+            for (sh, code, _) in check_static_both_shells(name, d) {
+                assert_ne!(code, 0, "{sh}: {name}");
+            }
+        }
+
+        // Classic inline scripts that only mention the words in strings or call import().
+        std::fs::write(
+            d.join("classic.html"),
+            "<html><body><script>\nconst label = 'export data as CSV';\ndocument.title = label;\n</script></body></html>\n",
+        )
+        .unwrap();
+        for (sh, code, err) in check_static_both_shells("classic.html", d) {
+            assert_eq!(code, 0, "{sh}: {err}");
+        }
+    }
+
+    #[test]
+    fn static_html_check_detects_local_script_src_forms() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        for (name, src, local) in [
+            ("helpers.html", "helpers.js", true),
+            ("dot.html", "./app.js", true),
+            ("sub.html", "src/app.js", true),
+            ("root.html", "/app.js", true),
+            ("unquoted.html", "helpers.js", true),
+            ("https.html", "https://cdn.example/x.js", false),
+            ("http.html", "http://cdn.example/x.js", false),
+            ("proto.html", "//cdn.example/x.js", false),
+            ("data.html", "data:text/javascript,alert(1)", false),
+        ] {
+            let attr = if name == "unquoted.html" {
+                format!("src={src}")
+            } else {
+                format!("src=\"{src}\"")
+            };
+            std::fs::write(
+                d.join(name),
+                format!("<html><body><script {attr}></script></body></html>\n"),
+            )
+            .unwrap();
+            for (sh, code, err) in check_static_both_shells(name, d) {
+                if local {
+                    assert_ne!(code, 0, "{sh}: {name} should fail: {err}");
+                } else {
+                    assert_eq!(code, 0, "{sh}: {name} should pass: {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepend_path_dir_does_not_leave_trailing_colon_on_empty_path() {
+        let cmd = prepend_path_dir("printf 'PATH=[%s]\\n' \"$PATH\"", "/opt/rt/bin");
+        for sh in ["sh", "dash"] {
+            let Ok(o) = std::process::Command::new(sh)
+                .arg("-c")
+                .arg(&cmd)
+                .env("PATH", "")
+                .output()
+            else {
+                continue;
+            };
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            assert!(stdout.contains("PATH=[/opt/rt/bin]"), "{sh}: {stdout}");
+            let o = std::process::Command::new(sh)
+                .arg("-c")
+                .arg(&cmd)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            assert!(
+                stdout.contains("PATH=[/opt/rt/bin:/usr/bin:/bin]"),
+                "{sh}: {stdout}"
             );
         }
     }
