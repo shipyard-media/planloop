@@ -527,21 +527,24 @@ impl Client {
             .unwrap_or_default()
     }
 
-    /// Whether exeat's `/v1/health` advertises the `mcp_bridge` or `mcp_bridge.v1` capability.
+    /// Whether exeat advertises the MCP bridge: `/v1/health` lists the `mcp_bridge` or
+    /// `mcp_bridge.v1` capability, or `/v1/setup` has `"mcp_bridge": true` (#101, exeat#45).
     pub async fn supports_mcp_bridge(&self) -> bool {
-        let Ok(r) = self
-            .request_within("GET", "/v1/health", None, Duration::from_secs(2))
-            .await
-        else {
-            return false;
-        };
-        if !r.ok() {
-            return false;
-        }
-        let h = r.json();
-        h["capabilities"]
-            .as_array()
-            .is_some_and(|c| c.iter().any(|x| x == "mcp_bridge" || x == "mcp_bridge.v1"))
+        let (health, setup) = tokio::join!(
+            self.request_within("GET", "/v1/health", None, Duration::from_secs(2)),
+            self.request_within("GET", "/v1/setup", None, Duration::from_secs(2)),
+        );
+        let health_ok = health.as_ref().ok().filter(|r| r.ok()).is_some_and(|r| {
+            r.json()["capabilities"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|x| x == "mcp_bridge" || x == "mcp_bridge.v1"))
+        });
+        let setup_ok = setup
+            .as_ref()
+            .ok()
+            .filter(|r| r.ok())
+            .is_some_and(|r| r.json()["mcp_bridge"].as_bool() == Some(true));
+        health_ok || setup_ok
     }
 
     /// A request whose body is read as it arrives (SSE from the egress). `headers` are extra
@@ -702,8 +705,17 @@ pub fn parse_subscription_agents(
         let (usable, auth) = if let Some(s) = s_row {
             let avail = s["available"].as_bool() == Some(true);
             let auth_str = s["auth"].as_str().unwrap_or("").trim();
-            let signed_in = !auth_str.is_empty() && auth_str != "none";
-            (avail && signed_in, auth_str.to_string())
+            // Containerized subscription profiles (exeat#45) report readiness with
+            // `subscription_signed_in`. When present it decides sign-in; a signed-in
+            // subscription agent is usable even if the loaded policy's `available` flag
+            // only describes API-key agents.
+            match s["subscription_signed_in"].as_bool() {
+                Some(sub) => (sub, "subscription".to_string()),
+                None => {
+                    let signed_in = !auth_str.is_empty() && auth_str != "none";
+                    (avail && signed_in, auth_str.to_string())
+                }
+            }
         } else if let Some(a) = a_row {
             let installed = a["installed"].as_bool() == Some(true);
             let signed_in = a["signed_in"].as_bool() == Some(true);

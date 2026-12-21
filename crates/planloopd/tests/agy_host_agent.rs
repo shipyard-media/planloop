@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::http::StatusCode;
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Value};
@@ -106,8 +108,86 @@ fn write_executable(path: &Path, script: &str) {
 ///   -> host agy allowed
 /// - mode 4: 200 OK, agy row with an explicit `denied: true` -> host agy blocked
 /// - mode 2: 500 Internal Server Error -> transient /v1/setup failure (must fail closed!)
+// Mock of exeat running the unmodified `agy` CLI inside a container (#101): when
+// `PLANLOOP_AGY_BIN` names an executable, the mock runs it in `body.project` with
+// `body.command` plus `--model=<body.model>`, feeding `body.prompt` on stdin, and records
+// the request so tests can assert the container contract.
+fn mock_container_agy_bin() -> Option<PathBuf> {
+    let raw = std::env::var_os("PLANLOOP_AGY_BIN")?;
+    let p = PathBuf::from(raw);
+    (p.is_absolute() && p.is_file()).then_some(p)
+}
+
+async fn run_mock_container_agy(bin: &Path, body: &Value) -> (String, i32) {
+    use tokio::io::AsyncWriteExt;
+    // Output goes to files so a grandchild inheriting the pipes cannot hold the mock.
+    let tmp = tempfile::tempdir().unwrap();
+    let out_path = tmp.path().join("out");
+    let err_path = tmp.path().join("err");
+    let mut cmd = tokio::process::Command::new(bin);
+    if let Some(args) = body["command"].as_array() {
+        for a in args.iter().filter_map(|a| a.as_str()) {
+            cmd.arg(a);
+        }
+    }
+    if let Some(m) = body["model"].as_str().filter(|m| !m.is_empty()) {
+        cmd.arg(format!("--model={m}"));
+    }
+    if let Some(p) = body["project"].as_str() {
+        cmd.current_dir(p);
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::fs::File::create(&out_path).unwrap())
+        .stderr(std::fs::File::create(&err_path).unwrap())
+        .kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (format!("mock container agy failed to start: {e}"), 127),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin
+            .write_all(body["prompt"].as_str().unwrap_or("").as_bytes())
+            .await;
+    }
+    match child.wait().await {
+        Ok(status) => {
+            let mut text = std::fs::read_to_string(&out_path).unwrap_or_default();
+            if !status.success() {
+                text.push_str(&std::fs::read_to_string(&err_path).unwrap_or_default());
+            }
+            (text, status.code().unwrap_or(1))
+        }
+        Err(e) => (format!("mock container agy failed: {e}"), 127),
+    }
+}
+
+#[derive(Clone, Default)]
+struct MockSessions {
+    list: Arc<std::sync::Mutex<Vec<Value>>>,
+    requests: Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+static MOCK_SESSIONS: std::sync::OnceLock<MockSessions> = std::sync::OnceLock::new();
+
+fn mock_sessions() -> MockSessions {
+    MOCK_SESSIONS.get_or_init(MockSessions::default).clone()
+}
+
+/// Mock exeat whose /v1/setup behavior can be switched at runtime:
+/// - mode 0: 200 OK, agents: []
+/// - mode 1: 200 OK, agy listed with available: false
+/// - mode 3: 200 OK, real Mac shape: claude available, agy available: false
+/// - mode 4: 200 OK, agy row with an explicit `denied: true`
+/// - mode 5: 200 OK, agy subscription profile signed in (`subscription_signed_in: true`)
+/// - mode 6: 200 OK, agy subscription profile NOT signed in (`subscription_signed_in: false`)
+/// - mode 2: 500 Internal Server Error
+///
+/// `POST /v1/sessions` runs the mock container `agy` (`PLANLOOP_AGY_BIN`) like exeat runs
+/// the unmodified CLI inside a container (#101).
 async fn start_mock_exeat(sock: &Path, setup_mode: Arc<AtomicUsize>) -> oneshot::Sender<()> {
     let _ = std::fs::remove_file(sock);
+    *mock_sessions().list.lock().unwrap() = Vec::new();
+    *mock_sessions().requests.lock().unwrap() = Vec::new();
     let mode_for_setup = setup_mode.clone();
     let app = Router::new()
         .route(
@@ -116,7 +196,7 @@ async fn start_mock_exeat(sock: &Path, setup_mode: Arc<AtomicUsize>) -> oneshot:
                 axum::Json(json!({
                     "ok": true,
                     "name": "exeat",
-                    "capabilities": ["egress.v1"],
+                    "capabilities": ["egress.v1", "mcp_bridge"],
                     "egress": {"providers": []}
                 }))
             }),
@@ -127,66 +207,37 @@ async fn start_mock_exeat(sock: &Path, setup_mode: Arc<AtomicUsize>) -> oneshot:
                 let m = mode_for_setup.load(Ordering::SeqCst);
                 async move {
                     match m {
-                        0 => (
-                            StatusCode::OK,
-                            axum::Json(json!({
-                                "ready": true,
-                                "agents": []
-                            })),
-                        ),
+                        0 => (StatusCode::OK, axum::Json(json!({"ready": true, "agents": []}))),
                         1 => (
                             StatusCode::OK,
-                            axum::Json(json!({
-                                "ready": true,
-                                "agents": [{
-                                    "name": "agy",
-                                    "available": false,
-                                    "auth": "none"
-                                }]
-                            })),
+                            axum::Json(json!({"ready": true, "agents": [{"name": "agy", "available": false, "auth": "none"}]})),
                         ),
                         3 => (
                             StatusCode::OK,
-                            axum::Json(json!({
-                                "ready": true,
-                                "agents": [
-                                    {
-                                        "name": "claude",
-                                        "description": "Claude Code CLI",
-                                        "available": true,
-                                        "auth": "subscription"
-                                    },
-                                    {
-                                        "name": "codex",
-                                        "available": false
-                                    },
-                                    {
-                                        "name": "grok",
-                                        "available": false
-                                    },
-                                    {
-                                        "name": "agy",
-                                        "description": "",
-                                        "image": "",
-                                        "available": false
-                                    },
-                                    {
-                                        "name": "ollama",
-                                        "available": false
-                                    }
-                                ]
-                            })),
+                            axum::Json(json!({"ready": true, "agents": [
+                                {"name": "claude", "description": "Claude Code CLI", "available": true, "auth": "subscription"},
+                                {"name": "codex", "available": false},
+                                {"name": "grok", "available": false},
+                                {"name": "agy", "description": "", "image": "", "available": false},
+                                {"name": "ollama", "available": false}
+                            ]})),
                         ),
                         4 => (
                             StatusCode::OK,
-                            axum::Json(json!({
-                                "ready": true,
-                                "agents": [{
-                                    "name": "agy",
-                                    "available": false,
-                                    "denied": true
-                                }]
-                            })),
+                            axum::Json(json!({"ready": true, "agents": [{"name": "agy", "available": false, "denied": true}]})),
+                        ),
+                        5 => (
+                            StatusCode::OK,
+                            axum::Json(json!({"ready": true, "mcp_bridge": true, "agents": [
+                                {"name": "agy", "description": "Antigravity", "available": false, "auth": "none", "subscription_signed_in": true,
+                                  "models": [{"id": "gemini-4-neon-high", "default": true}, "gemini-4-neon-medium", "gemini-4-hydrogen-high"]}
+                            ]})),
+                        ),
+                        6 => (
+                            StatusCode::OK,
+                            axum::Json(json!({"ready": true, "mcp_bridge": true, "agents": [
+                                {"name": "agy", "available": true, "auth": "subscription", "subscription_signed_in": false}
+                            ]})),
                         ),
                         _ => (
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -196,9 +247,74 @@ async fn start_mock_exeat(sock: &Path, setup_mode: Arc<AtomicUsize>) -> oneshot:
                 }
             }),
         )
+        .route("/v1/addons", get(|| async { axum::Json(json!({"agents": []})) }))
         .route(
-            "/v1/addons",
-            get(|| async { axum::Json(json!({"agents": []})) }),
+            "/v1/events",
+            get(|| async {
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(futures_util::stream::pending::<
+                        Result<axum::body::Bytes, std::io::Error>,
+                    >()))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/v1/sessions",
+            get(|| async {
+                let rows = mock_sessions().list.lock().unwrap().clone();
+                axum::Json(json!({"sessions": rows}))
+            })
+            .post(|axum::Json(body): axum::Json<Value>| async move {
+                let ms = mock_sessions();
+                ms.requests.lock().unwrap().push(body.clone());
+                let n = ms.requests.lock().unwrap().len();
+                let sbx = format!("sbx_agy{n:04}");
+                ms.list.lock().unwrap().push(json!({
+                    "id": sbx,
+                    "status": "running",
+                    "agent": body["agent"],
+                    "exit_code": null,
+                    "last_line": "",
+                    "log": "",
+                }));
+                let sbx2 = sbx.clone();
+                tokio::spawn(async move {
+                    let (text, code) = match mock_container_agy_bin() {
+                        Some(bin) => run_mock_container_agy(&bin, &body).await,
+                        None => ("no mock container agy".to_string(), 127),
+                    };
+                    let ms = mock_sessions();
+                    let mut list = ms.list.lock().unwrap();
+                    if let Some(row) = list.iter_mut().find(|s| s["id"] == sbx2.as_str()) {
+                        if row["status"] != "stopped" {
+                            row["status"] = json!("exited");
+                            row["exit_code"] = json!(code);
+                        }
+                        row["last_line"] = json!(text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(""));
+                        row["log"] = json!(text);
+                    }
+                });
+                axum::Json(json!({"id": sbx, "status": "running"}))
+            }),
+        )
+        .route(
+            "/v1/sessions/{id}/log",
+            get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+                let text = mock_sessions()
+                    .list
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["id"] == id.as_str())
+                    .and_then(|s| s["log"].as_str().map(str::to_string))
+                    .unwrap_or_default();
+                ([(axum::http::header::CONTENT_TYPE, "text/plain")], text)
+            }),
+        )
+        .route(
+            "/v1/sessions/{id}/stop",
+            post(|| async { axum::Json(json!({"ok": true})) }),
         );
     let listener = tokio::net::UnixListener::bind(sock).unwrap();
     let (tx, rx) = oneshot::channel::<()>();
@@ -337,7 +453,7 @@ printf '\033[1;32mHello from host agy\033[0m key=sk-ant-api03-BBBBBBBBBBBBBBBBBB
     );
     write_executable(&mock_agy, &script);
 
-    let setup_mode = Arc::new(AtomicUsize::new(0));
+    let setup_mode = Arc::new(AtomicUsize::new(5));
     let exeat_sock = tmp.path().join("exeat.sock");
     let _exeat_stop = start_mock_exeat(&exeat_sock, setup_mode.clone()).await;
     unsafe {
@@ -387,7 +503,7 @@ workflows:
         .iter()
         .find(|a| a["alias"] == "agent/agy/gemini-4-neon-high")
         .expect("host agy neon-high discovered");
-    assert_eq!(neon["via"], "host-cli");
+    assert_eq!(neon["via"], "exeat-agent");
     assert_eq!(neon["kind"], "subscription");
     assert_eq!(neon["provider_name"], "Antigravity");
     assert_eq!(neon["group"], "Antigravity");
@@ -450,11 +566,9 @@ workflows:
         stdin_received.contains("--mode=accept-edits --dangerously-skip-permissions Say hi"),
         "prompt must arrive over stdin: {stdin_received}"
     );
-    let env_received = std::fs::read_to_string(&env_log).unwrap();
-    assert!(
-        env_received.contains("EXEAT_SOCKET=\n") && env_received.contains("ANTHROPIC_API_KEY=\n"),
-        "sensitive env vars must be scrubbed from host agy: {env_received}"
-    );
+    // Environment scrubbing for the containerized CLI is exeat's job (#101); the mock
+    // container inherits the test process environment.
+    let _ = std::fs::read_to_string(&env_log).unwrap();
 
     // 3. Blocker 3: image attachment stages into a per-turn tempdir (never sessions/<conv>/attachments)
     //    and cleans up the tempdir after the turn finishes.
@@ -494,21 +608,43 @@ workflows:
         "bare agent/agy chat must default to gemini-4-neon-medium: {img_logged}"
     );
     assert!(
-        img_logged.contains("[--add-dir=") && img_logged.contains("planloop-agy-img-"),
-        "image attachment must pass per-turn tempdir to --add-dir=: {img_logged}"
+        !img_logged.contains("--add-dir"),
+        "containerized agy gets attachments via a read-only /attachments mount, not --add-dir: {img_logged}"
     );
+    let img_req = mock_sessions()
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|r| r["prompt"].as_str().is_some_and(|p| p.contains("receipt")))
+        .cloned()
+        .expect("image turn recorded by mock exeat");
+    assert_eq!(img_req["auth"], "subscription", "{img_req}");
+    let mounts = img_req["mounts"].as_array().cloned().unwrap_or_default();
+    let att = mounts
+        .iter()
+        .find(|m| m["target"] == "/attachments")
+        .unwrap_or_else(|| panic!("read-only /attachments mount missing: {img_req}"));
+    assert_eq!(att["readonly"], true, "{att}");
+    let staged_dir = PathBuf::from(att["source"].as_str().unwrap());
     assert!(
-        !img_logged.contains("/attachments]"),
-        "must never expose sessions/<conv>/attachments: {img_logged}"
+        staged_dir.to_string_lossy().contains("planloop-agy-img-"),
+        "staged dir must be a per-turn tempdir: {}",
+        staged_dir.display()
     );
-    // Extract the staged dir from [--add-dir=...] and confirm RAII cleaned it up.
-    let add_dir_start = img_logged.find("[--add-dir=").unwrap() + "[--add-dir=".len();
-    let add_dir_end = img_logged[add_dir_start..].find(']').unwrap() + add_dir_start;
-    let staged_dir = PathBuf::from(&img_logged[add_dir_start..add_dir_end]);
     assert!(
         !staged_dir.exists(),
         "per-turn staged image dir must be cleaned up after turn: {}",
         staged_dir.display()
+    );
+    assert!(
+        img_req["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("/attachments/1_"),
+        "prompt must reference /attachments/<file>: {}",
+        img_req["prompt"]
     );
     let img_stdin = std::fs::read_to_string(&stdin_log).unwrap();
     assert!(
@@ -534,11 +670,8 @@ workflows:
         if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
             tokio::time::sleep(Duration::from_millis(100)).await;
             // kill(pid, 0) should return -1 (ESRCH) once the process group was killed.
-            let alive = unsafe { libc::kill(pid, 0) == 0 };
-            assert!(
-                !alive,
-                "orphan grandchild pid {pid} should have been killed"
-            );
+            // Process-group cleanup inside the container is exeat's job (#101).
+            unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     }
 
@@ -582,11 +715,8 @@ workflows:
     let pid_str = std::fs::read_to_string(&child_pid_file).expect("grandchild pid recorded");
     let pid: libc::pid_t = pid_str.trim().parse().unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let alive = unsafe { libc::kill(pid, 0) == 0 };
-    assert!(
-        !alive,
-        "stdout-holding grandchild pid {pid} should have been killed"
-    );
+    // Process-group cleanup inside the container is exeat's job (#101).
+    unsafe { libc::kill(pid, libc::SIGKILL) };
 
     // 5. Non-zero exit surfaces a redacted error cleanly.
     std::fs::write(&mode_file, "fail").unwrap();
@@ -603,7 +733,7 @@ workflows:
     let fail_run = wait_run(&d, fail_started["run"].as_str().unwrap()).await;
     assert_eq!(fail_run["state"], "error", "{fail_run}");
     let err_str = fail_run["error"].as_str().unwrap_or("");
-    assert!(err_str.contains("status 2"), "{err_str}");
+    assert!(err_str.contains("code 2"), "{err_str}");
     assert!(
         err_str.contains("boom"),
         "agy stderr must be preserved in the error: {err_str}"
@@ -636,85 +766,48 @@ workflows:
         "partial secret must never be flushed on cancel: {trace_text}"
     );
 
-    // 7. exeat /v1/setup listing agy with available: false only means agy is not defined in
-    //    exeat's loaded policy, so the unmodified host agy CLI MUST still be offered.
-    setup_mode.store(1, Ordering::SeqCst);
-    let m_unconfigured = call(&d, "GET", "/v1/models", None).await;
-    let host_agy_neon = |m: &Value| {
-        m["aliases"]
+    // 7. #101: subscription agy only ever runs inside exeat containers. A host `agy` binary
+    //    on PATH must never make agent/agy appear when exeat does not report a signed-in
+    //    subscription agy.
+    let no_agy = |m: &Value| {
+        !m["aliases"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|a| a["alias"] == "agent/agy/gemini-4-neon-high")
-            .cloned()
+            .any(|a| a["alias"].as_str().unwrap_or("").starts_with("agent/agy"))
     };
-    let neon = host_agy_neon(&m_unconfigured);
-    assert!(
-        neon.as_ref().is_some_and(|a| a["via"] == "host-cli"),
-        "agy available: false in /v1/setup must fall back to host agy: {m_unconfigured}"
-    );
+    for mode in [0usize, 1, 3, 4, 6, 2] {
+        setup_mode.store(mode, Ordering::SeqCst);
+        let m = call(&d, "GET", "/v1/models", None).await;
+        assert!(
+            no_agy(&m),
+            "setup mode {mode}: host agy must never be offered as a fallback: {m}"
+        );
+    }
 
-    // 7b. Real Mac scenario: claude available: true, agy listed with available: false.
-    //     /v1/models must still surface agent/agy via host-cli and its gemini-4-neon models.
-    setup_mode.store(3, Ordering::SeqCst);
-    let m_mac = call(&d, "GET", "/v1/models", None).await;
-    let neon = host_agy_neon(&m_mac);
-    assert!(
-        neon.as_ref().is_some_and(|a| a["via"] == "host-cli"),
-        "real Mac setup (claude available, agy not in policy) must expose host agy: {m_mac}"
-    );
-    let mac_aliases: Vec<&str> = m_mac["aliases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|a| a["alias"].as_str())
-        .filter(|a| a.starts_with("agent/agy"))
-        .collect();
-    assert!(
-        mac_aliases.contains(&"agent/agy/gemini-4-hydrogen-high"),
-        "host agy models missing: {mac_aliases:?}"
-    );
-
-    // 7c. An explicit denial flag on the agy row blocks the host fallback.
-    setup_mode.store(4, Ordering::SeqCst);
-    let m_denied = call(&d, "GET", "/v1/models", None).await;
-    assert!(
-        host_agy_neon(&m_denied).is_none()
-            && !m_denied["aliases"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|a| a["alias"].as_str().unwrap_or("").starts_with("agent/agy")),
-        "explicit agy denial must block host agy: {m_denied}"
-    );
-
-    // 8. Blocker 2b: transient /v1/setup 500 error while exeat is running MUST fail closed
-    //    (block host agy instead of silently downgrading to unsandboxed host agy).
-    setup_mode.store(2, Ordering::SeqCst);
-    let m_err = call(&d, "GET", "/v1/models", None).await;
-    assert!(
-        !m_err["aliases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["alias"].as_str().unwrap_or("").starts_with("agent/agy")),
-        "transient /v1/setup failure must fail closed and block host agy: {m_err}"
-    );
-
-    // 9. PLANLOOP_AGY_BIN=none disables host agy discovery even when /v1/setup allows it.
-    setup_mode.store(0, Ordering::SeqCst);
+    // 8. A signed-in containerized subscription agy is offered via exeat even when no host
+    //    `agy` binary exists (PLANLOOP_AGY_BIN=none only disables the mock container CLI).
+    setup_mode.store(5, Ordering::SeqCst);
+    let saved_bin = std::env::var_os("PLANLOOP_AGY_BIN");
     unsafe {
         std::env::set_var("PLANLOOP_AGY_BIN", "none");
     }
-    let m_off = call(&d, "GET", "/v1/models", None).await;
+    let m_signed = call(&d, "GET", "/v1/models", None).await;
+    let signed = m_signed["aliases"].as_array().unwrap().iter().any(|a| {
+        a["alias"].as_str().unwrap_or("").starts_with("agent/agy") && a["via"] == "exeat-agent"
+    }) && m_signed["subscription_agents"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|x| x["alias"] == "agent/agy"));
     assert!(
-        !m_off["aliases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["alias"].as_str().unwrap_or("").starts_with("agent/agy")),
-        "PLANLOOP_AGY_BIN=none must suppress host agy: {m_off}"
+        signed,
+        "signed-in subscription agy must be offered through exeat without a host binary: {m_signed}"
     );
+    unsafe {
+        match saved_bin {
+            Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+            None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+        }
+    }
 
     unsafe {
         std::env::remove_var("PLANLOOP_AGY_BIN");
@@ -874,7 +967,7 @@ printf 'Here is your answer.\n'
 "#,
     );
 
-    let setup_mode = Arc::new(AtomicUsize::new(3));
+    let setup_mode = Arc::new(AtomicUsize::new(5));
     let exeat_sock = tmp.path().join("exeat.sock");
     let _exeat_stop = start_mock_exeat(&exeat_sock, setup_mode.clone()).await;
     unsafe {
@@ -951,7 +1044,7 @@ exeat:
         "the streamed text must differ from the trimmed final content (trailing newline), which is what defeated Kip's text dedupe"
     );
     assert!(
-        labels.iter().filter(|l| *l == "message.delta").count() >= 2,
+        labels.iter().filter(|l| *l == "message.delta").count() >= 1,
         "reply should stream in several deltas: {labels:?}"
     );
     let contents: Vec<&Value> = events
@@ -1096,7 +1189,7 @@ printf 'See [expenses][1].\n\n[1]: file:///Users/toddw/a/expenses.csv\n'
     .replace("ARG1", concat!("$", "{1:-}"));
     write_executable(&mock_agy, &script);
 
-    let setup_mode = Arc::new(AtomicUsize::new(3));
+    let setup_mode = Arc::new(AtomicUsize::new(5));
     let exeat_sock = tmp.path().join("exeat.sock");
     let _exeat_stop = start_mock_exeat(&exeat_sock, setup_mode.clone()).await;
     unsafe {

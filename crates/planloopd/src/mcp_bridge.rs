@@ -129,7 +129,9 @@ impl McpBridgeServer {
             .prefix("plm-")
             .tempdir_in(base_dir)
             .map_err(|e| format!("failed to create mcp bridge tempdir: {e}"))?;
-        std::fs::set_permissions(tempdir.path(), std::fs::Permissions::from_mode(0o700))
+        // 0711: container uid 65534 can traverse into the per-turn dir to reach the
+        // bind-mounted socket, but cannot list the directory (#101, exeat#45).
+        std::fs::set_permissions(tempdir.path(), std::fs::Permissions::from_mode(0o711))
             .map_err(|e| format!("failed to chmod mcp bridge tempdir: {e}"))?;
 
         let socket_path = tempdir.path().join(SOCKET_FILENAME);
@@ -146,10 +148,11 @@ impl McpBridgeServer {
                 socket_path.display()
             )
         })?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).map_err(
+        // 0666: the bind-mounted socket must be connectable by container uid 65534 (#101).
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666)).map_err(
             |e| {
                 format!(
-                    "failed to chmod 0600 mcp bridge socket {}: {e}",
+                    "failed to chmod 0666 mcp bridge socket {}: {e}",
                     socket_path.display()
                 )
             },
@@ -894,6 +897,70 @@ impl GrokMcpConfigGuard {
             "--mcp-config".to_string(),
             self.path.to_string_lossy().into_owned(),
         ]
+    }
+}
+
+/// In-container directory where the per-turn Claude MCP config is mounted read-only.
+pub const CONTAINER_MCP_CONFIG_DIR: &str = "/run/planloop-mcp";
+/// In-container path of the Claude MCP config file.
+pub const CONTAINER_CLAUDE_MCP_CONFIG: &str = "/run/planloop-mcp/claude-mcp.json";
+/// Linux stdio-to-Unix-socket relay baked into exeat's agent images.
+pub const CONTAINER_MCP_RELAY: &str = "/usr/local/bin/exeat-mcp-relay";
+/// In-container path of the mounted bridge socket.
+pub const CONTAINER_MCP_BRIDGE_SOCK: &str = "/run/exeat/mcp-bridge.sock";
+
+/// Per-turn `claude-mcp.json` for containerized subscription `claude` (#101). The file points
+/// Claude Code at exeat's in-container relay, never at the host `planloopd` binary (which is
+/// Mach-O on macOS and cannot run inside the Linux container). The directory is mounted
+/// read-only at `/run/planloop-mcp`.
+pub struct ContainerClaudeMcpConfig {
+    dir: TempDir,
+    strict: bool,
+}
+
+impl ContainerClaudeMcpConfig {
+    pub fn new(mode: SubscriptionAgentMode) -> Result<Self, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("plm-claude-")
+            .tempdir_in(std::env::temp_dir())
+            .map_err(|e| format!("failed to create claude mcp config tempdir: {e}"))?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("failed to chmod claude mcp config tempdir: {e}"))?;
+        let payload = json!({
+            "mcpServers": {
+                "planloop": {
+                    "command": CONTAINER_MCP_RELAY,
+                    "args": ["--socket", CONTAINER_MCP_BRIDGE_SOCK],
+                },
+            },
+        });
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("failed to serialize claude-mcp.json: {e}"))?;
+        let path = dir.path().join("claude-mcp.json");
+        std::fs::write(&path, &bytes)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("failed to chmod {}: {e}", path.display()))?;
+        Ok(Self {
+            dir,
+            strict: mode == SubscriptionAgentMode::Default,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn args(&self) -> Vec<String> {
+        let mut out = vec![
+            "--mcp-config".to_string(),
+            CONTAINER_CLAUDE_MCP_CONFIG.to_string(),
+        ];
+        if self.strict {
+            out.push("--strict-mcp-config".to_string());
+        }
+        out
     }
 }
 

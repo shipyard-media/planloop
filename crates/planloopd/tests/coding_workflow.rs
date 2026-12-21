@@ -260,11 +260,15 @@ async fn exeat_health(State(st): State<MockExeat>) -> Response {
 }
 
 async fn exeat_setup(State(st): State<MockExeat>) -> Response {
-    let agents: Vec<Value> = st
+    let mut agents: Vec<Value> = st
         .agents
         .iter()
         .map(|a| json!({"name": a, "available": true, "auth": "subscription"}))
         .collect();
+    // A mock container `agy` (#101) is advertised as a signed-in subscription agent.
+    if mock_container_agy_bin().is_some() && !st.agents.iter().any(|a| a == "agy") {
+        agents.push(json!({"name": "agy", "available": true, "auth": "subscription", "subscription_signed_in": true}));
+    }
     axum::Json(json!({"ready": true, "agents": agents})).into_response()
 }
 
@@ -297,6 +301,55 @@ async fn exeat_events(State(st): State<MockExeat>) -> Response {
         .unwrap()
 }
 
+// Mock of exeat running the unmodified `agy` CLI inside a container (#101): when
+// `PLANLOOP_AGY_BIN` names an executable, the mock runs it in `body.project` with
+// `body.command` plus `--model=<body.model>`, feeding `body.prompt` on stdin, and records
+// the request so tests can assert the container contract.
+fn mock_container_agy_bin() -> Option<PathBuf> {
+    let raw = std::env::var_os("PLANLOOP_AGY_BIN")?;
+    let p = PathBuf::from(raw);
+    (p.is_absolute() && p.is_file()).then_some(p)
+}
+
+async fn run_mock_container_agy(bin: &Path, body: &Value) -> (String, i32) {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = tokio::process::Command::new(bin);
+    if let Some(args) = body["command"].as_array() {
+        for a in args.iter().filter_map(|a| a.as_str()) {
+            cmd.arg(a);
+        }
+    }
+    if let Some(m) = body["model"].as_str().filter(|m| !m.is_empty()) {
+        cmd.arg(format!("--model={m}"));
+    }
+    if let Some(p) = body["project"].as_str() {
+        cmd.current_dir(p);
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (format!("mock container agy failed to start: {e}"), 127i32),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin
+            .write_all(body["prompt"].as_str().unwrap_or("").as_bytes())
+            .await;
+    }
+    match child.wait_with_output().await {
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if !out.status.success() {
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            (text, out.status.code().unwrap_or(1))
+        }
+        Err(e) => (format!("mock container agy failed: {e}"), 127i32),
+    }
+}
+
 async fn exeat_start_run(
     State(st): State<MockExeat>,
     axum::Json(body): axum::Json<Value>,
@@ -305,7 +358,15 @@ async fn exeat_start_run(
     let agent = body["agent"].as_str().unwrap_or("claude").to_string();
     let n = st.sub_run_requests.lock().unwrap().len();
     let sbx = format!("sbx_wf{n:04}");
-    let reply = st.sub_run_reply.lock().unwrap().clone();
+    let mut reply = st.sub_run_reply.lock().unwrap().clone();
+    let mut exit = 0i32;
+    if agent == "agy" {
+        if let Some(bin) = mock_container_agy_bin() {
+            let (text, code) = run_mock_container_agy(&bin, &body).await;
+            reply = text;
+            exit = code;
+        }
+    }
     st.sessions.lock().unwrap().push(MockSubSession {
         id: sbx.clone(),
         status: "running".into(),
@@ -319,11 +380,12 @@ async fn exeat_start_run(
         tokio::time::sleep(Duration::from_millis(25)).await;
         let _ = st2
             .events
-            .send(json!({"type": "output", "sandbox": sbx2, "delta": reply}));
+            .send(json!({"type": "output", "sandbox": sbx2, "delta": reply.clone()}));
         tokio::time::sleep(Duration::from_millis(40)).await;
         let mut list = st2.sessions.lock().unwrap();
         if let Some(s) = list.iter_mut().find(|s| s.id == sbx2) {
-            s.exit_code = Some(0);
+            s.exit_code = Some(exit);
+            s.log = reply.clone();
             s.status = "exited".into();
         }
     });
@@ -4287,8 +4349,8 @@ fi
     ));
 
     let mcp = write_mock_exeat_mcp(tmp.path());
-    // Mock exeat has no agy agent (matching policies/default.yaml), so host agy -p runs.
-    let (_exeat_guard, _exeat) = start_mock_exeat_with_agents(tmp.path(), vec![], vec![]).await;
+    // #101: mock exeat advertises the mock container `agy` as a signed-in subscription agent.
+    let (_exeat_guard, exeat) = start_mock_exeat_with_agents(tmp.path(), vec![], vec![]).await;
 
     let yaml = format!(
         r#"schema: 1
@@ -4354,6 +4416,39 @@ workflows:
         lines.len(),
         2,
         "expected plan + code agy calls: {wf_logged}"
+    );
+    // #101: every stage ran inside exeat as subscription agy, with stage-appropriate flags
+    // and no chat-turn host lockdown settings.
+    let stage_reqs = exeat.sub_run_requests.lock().unwrap().clone();
+    assert_eq!(stage_reqs.len(), 2, "{stage_reqs:?}");
+    for r in &stage_reqs {
+        assert_eq!(r["agent"], "agy", "{r}");
+        assert_eq!(r["auth"], "subscription", "{r}");
+        let cmd = r["command"].to_string();
+        assert!(
+            !cmd.contains("settings") && !cmd.contains("strict") && !cmd.contains("sandbox"),
+            "coding stages must not carry the chat-turn host lockdown: {r}"
+        );
+    }
+    assert_eq!(
+        stage_reqs[0]["model"], "gemini-4-neon-high",
+        "{stage_reqs:?}"
+    );
+    assert!(
+        !stage_reqs[0]["command"]
+            .to_string()
+            .contains("accept-edits"),
+        "{stage_reqs:?}"
+    );
+    assert_eq!(
+        stage_reqs[1]["model"], "gemini-4-hydrogen-high",
+        "{stage_reqs:?}"
+    );
+    assert!(
+        stage_reqs[1]["command"]
+            .to_string()
+            .contains("--mode=accept-edits"),
+        "{stage_reqs:?}"
     );
     assert!(
         lines[0].contains("[--model=gemini-4-neon-high]") && !lines[0].contains("--mode="),
@@ -5282,8 +5377,8 @@ async fn conversation_agy_model_runs_coding_workflow_on_agy_issue_85() {
             "{selected}: planner/reviewer left agy"
         );
         assert_eq!(
-            summary[2]["subscription_runs"], 0,
-            "{selected}: coder left agy for claude"
+            summary[2]["subscription_runs"], 3,
+            "{selected}: plan + code + review must run as containerized agy through exeat"
         );
         let lines: Vec<&str> = argv.lines().filter(|l| l.starts_with("ARGS:")).collect();
         assert_eq!(

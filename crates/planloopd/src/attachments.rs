@@ -756,6 +756,26 @@ pub struct StagedAgyImages {
     pub extra_dirs: Vec<PathBuf>,
 }
 
+impl StagedAgyImages {
+    /// An empty staging result (no attachments for this turn).
+    pub fn none() -> Self {
+        Self {
+            _dir: None,
+            files: Vec::new(),
+            extra_dirs: Vec::new(),
+        }
+    }
+
+    /// The per-turn staging directory, when any attachment was staged.
+    pub fn dir(&self) -> Option<&Path> {
+        if self.files.is_empty() {
+            None
+        } else {
+            self._dir.as_ref().map(|d| d.path())
+        }
+    }
+}
+
 fn valid_conv_id(conv: &str) -> bool {
     conv.strip_prefix("conv_").is_some_and(|b| {
         (4..=32).contains(&b.len()) && b.chars().all(|c| c.is_ascii_alphanumeric())
