@@ -23,6 +23,16 @@ use planloopd::{serve, ServeOptions};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
+/// FNV-1a, as planloopd derives path-based asset ids.
+fn fnv(s: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 const JPEG: &[u8] = &[
     0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10, b'J', b'F', b'I', b'F', 0, 1, 2, 3,
 ];
@@ -366,7 +376,15 @@ async fn the_inspector_lists_files_and_links_newest_first_and_announces_new_ones
     );
     let project = s.project.display().to_string();
     let f = by_name(&all, "photo.jpg");
+    // File ids follow the project path, so they stay the same across sources.
     assert_eq!(
+        f["id"],
+        json!(format!(
+            "asset_{}",
+            fnv(f["relative_path"].as_str().unwrap())
+        ))
+    );
+    assert_ne!(
         f["id"],
         json!(format!("asset_{}", photo["id"].as_str().unwrap()))
     );

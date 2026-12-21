@@ -18,8 +18,8 @@
 //!   and `<url>` autolinks. Other schemes (`file://`, `mailto:`) are ignored.
 //!
 //! Ids are derived, so they are the same on every call: a trace event has no message id, so
-//! `message_id` is `msg_<seq>` (the event's `seq` in the trace); a file is `asset_<att id>`
-//! when it has an attachment, else `asset_` + FNV-1a of its project-relative path; a link is
+//! `message_id` is `msg_<seq>` (the event's `seq` in the trace); a file is `asset_` + FNV-1a
+//! of its project-relative path when it has one, else `asset_<att id>`; a link is
 //! `link_` + FNV-1a of its normalized URL.
 //!
 //! Order and duplicates: newest first (trace order; items of one event keep their order in
@@ -28,7 +28,7 @@
 //! with an older markdown title when the newest has none. At most [MAX_ITEMS] of each.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
@@ -167,8 +167,6 @@ pub fn collect(trace: &[Value], ctx: &Ctx) -> Assets {
             }
         }
     }
-    out.files.truncate(MAX_ITEMS);
-    out.links.truncate(MAX_ITEMS);
     out
 }
 
@@ -292,6 +290,29 @@ fn type_by_name(name: &str) -> String {
     t.to_string()
 }
 
+/// The metadata of `rel` under `project`, only when it is a plain file reached without
+/// following a symlink: every folder on the way and the file itself are checked with
+/// `symlink_metadata`, so a file behind a symlinked parent folder is refused.
+pub(crate) fn plain_project_file(project: &Path, rel: &str) -> Option<std::fs::Metadata> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut cur = project.to_path_buf();
+    for (i, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        let last = i + 1 == parts.len();
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if last {
+            return meta.file_type().is_file().then_some(meta);
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+    }
+    None
+}
+
 /// A project-relative path that stays inside the folder: no `..`, not absolute, no NUL.
 fn safe_rel(rel: &str) -> bool {
     !rel.is_empty()
@@ -313,7 +334,14 @@ fn attachment_item(a: &Value, source: &str, ctx: &Ctx) -> Option<FileItem> {
     let name = a["name"].as_str().unwrap_or(id);
     let mime = a["type"].as_str().unwrap_or("application/octet-stream");
     let mut m = Map::new();
-    m.insert("id".into(), json!(format!("asset_{id}")));
+    // By path when the file has one, so the id stays the same when the same project file
+    // later shows up as a workspace change (or the other way round).
+    let id_key = a["path"]
+        .as_str()
+        .filter(|r| safe_rel(r))
+        .map(|r| fnv_hex(r.as_bytes()))
+        .unwrap_or_else(|| id.to_string());
+    m.insert("id".into(), json!(format!("asset_{id_key}")));
     m.insert("kind".into(), json!(kind_of(mime)));
     m.insert("source".into(), json!(source));
     m.insert("name".into(), json!(name));
@@ -356,11 +384,8 @@ fn project_item(rel: &str, source: &str, ctx: &Ctx) -> Option<FileItem> {
         return None;
     }
     let project = ctx.project.as_ref()?;
+    let meta = plain_project_file(project, rel)?;
     let abs = project.join(rel);
-    let meta = std::fs::symlink_metadata(&abs).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
     let name = file_name(rel);
     let mime = type_by_name(name);
     let mut m = Map::new();
@@ -426,19 +451,35 @@ fn ends_url(c: char) -> bool {
 }
 
 /// Drops trailing punctuation and unbalanced closing brackets: `https://a.b/x).` → `…/x`.
-fn trim_url(mut url: &str) -> &str {
-    loop {
-        let before = url.len();
-        url = url.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '"', '*']);
-        for (open, close) in [('(', ')'), ('[', ']')] {
-            if url.ends_with(close) && url.matches(close).count() > url.matches(open).count() {
-                url = &url[..url.len() - 1];
-            }
-        }
-        if url.len() == before {
-            return url;
+/// Linear: the bracket counts are taken once, then kept as the end moves back.
+fn trim_url(url: &str) -> &str {
+    let b = url.as_bytes();
+    let (mut open_p, mut close_p, mut open_b, mut close_b) = (0usize, 0usize, 0usize, 0usize);
+    for &c in b {
+        match c {
+            b'(' => open_p += 1,
+            b')' => close_p += 1,
+            b'[' => open_b += 1,
+            b']' => close_b += 1,
+            _ => {}
         }
     }
+    let mut end = b.len();
+    while end > 0 {
+        match b[end - 1] {
+            b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'"' | b'*' => end -= 1,
+            b')' if close_p > open_p => {
+                end -= 1;
+                close_p -= 1;
+            }
+            b']' if close_b > open_b => {
+                end -= 1;
+                close_b -= 1;
+            }
+            _ => break,
+        }
+    }
+    &url[..end]
 }
 
 /// The URL's authority (`user@host:port`), if it has a host.
@@ -483,80 +524,189 @@ pub fn normalize(url: &str) -> Option<String> {
     ))
 }
 
-/// A markdown link at `i` (`[`): `(end of the whole link, title, destination)`. The title
-/// may hold more markdown; the destination is what is in the parentheses, unchecked.
-fn markdown_link_at(text: &str, i: usize) -> Option<(usize, String, String)> {
-    let b = text.as_bytes();
-    let mut depth = 0usize;
-    let mut j = i;
-    let close = loop {
-        match b.get(j)? {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    break j;
-                }
-            }
-            b'\n' if b.get(j + 1) == Some(&b'\n') => return None,
-            _ => {}
-        }
-        j += 1;
-    };
-    if b.get(close + 1) != Some(&b'(') {
-        return None;
+/// For every byte, the next index `>= i` holding a matching byte (`len` when there is none).
+fn next_byte(b: &[u8], which: impl Fn(u8) -> bool) -> Vec<usize> {
+    let mut out = vec![b.len(); b.len() + 1];
+    for i in (0..b.len()).rev() {
+        out[i] = if which(b[i]) { i } else { out[i + 1] };
     }
-    let title = text[i + 1..close].to_string();
-    let start = close + 2;
-    let mut k = start;
-    let dest = if b.get(k) == Some(&b'<') {
-        let end = k + text[k..].find('>')?;
-        let d = &text[k + 1..end];
-        k = end + 1;
-        d
-    } else {
-        let mut parens = 0usize;
-        while let Some(&c) = b.get(k) {
-            match c {
-                b'(' => parens += 1,
-                b')' if parens == 0 => break,
-                b')' => parens -= 1,
-                c if c.is_ascii_whitespace() => break,
+    out
+}
+
+/// Positions computed once so markdown link parsing is linear and needs no recursion: each
+/// `[` knows its matching `]`, and destinations and quoted titles find their ends by lookup.
+struct MdIndex {
+    /// The matching `]` of the `[` at this index, if it has one in its paragraph.
+    close: Vec<Option<usize>>,
+    /// The next `>` at or after the index.
+    next_gt: Vec<usize>,
+    /// The next `"` at or after the index.
+    next_quote: Vec<usize>,
+    /// The next ASCII whitespace at or after the index.
+    next_ws: Vec<usize>,
+    /// From the index, the first `)` at depth 0 of a destination, before any whitespace.
+    dest_close: Vec<usize>,
+}
+
+impl MdIndex {
+    fn new(text: &str) -> Self {
+        let b = text.as_bytes();
+        let n = b.len();
+        // Matching brackets with a stack. A blank line ends a title, so every `[` still open
+        // before one stays unmatched.
+        let mut close = vec![None; n];
+        let mut stack: Vec<usize> = Vec::new();
+        for i in 0..n {
+            if b[i] == b'\n' && i > 0 && b[i - 1] == b'\n' {
+                stack.clear();
+            }
+            match b[i] {
+                b'[' => stack.push(i),
+                b']' => {
+                    if let Some(open) = stack.pop() {
+                        close[open] = Some(i);
+                    }
+                }
                 _ => {}
             }
-            k += 1;
         }
-        &text[start..k]
-    };
-    // An optional "title" after the destination, then the closing parenthesis.
-    let rest = &text[k..];
-    let trimmed = rest.trim_start_matches([' ', '\t']);
-    let after = if let Some(q) = trimmed.strip_prefix('"') {
-        let end = q.find('"')?;
-        q[end + 1..].trim_start_matches([' ', '\t'])
-    } else {
-        trimmed
-    };
-    if !after.starts_with(')') {
-        return None;
+        // A destination ends at whitespace or at the first `)` that closes it: the first `)`
+        // at or after the start whose balance (opens minus closes before it) equals the
+        // balance at the start.
+        let mut balance = vec![0i64; n + 1];
+        for i in 0..n {
+            balance[i + 1] = balance[i]
+                + match b[i] {
+                    b'(' => 1,
+                    b')' => -1,
+                    _ => 0,
+                };
+        }
+        let mut dest_close = vec![n; n + 1];
+        let mut nearest: HashMap<i64, usize> = HashMap::new();
+        for s in (0..n).rev() {
+            if b[s].is_ascii_whitespace() {
+                nearest.clear();
+                continue;
+            }
+            if b[s] == b')' {
+                nearest.insert(balance[s], s);
+            }
+            if let Some(&j) = nearest.get(&balance[s]) {
+                dest_close[s] = j;
+            }
+        }
+        Self {
+            close,
+            next_gt: next_byte(b, |c| c == b'>'),
+            next_quote: next_byte(b, |c| c == b'"'),
+            next_ws: next_byte(b, |c| c.is_ascii_whitespace()),
+            dest_close,
+        }
     }
-    let end = text.len() - after.len() + 1;
-    Some((end, title, dest.to_string()))
+
+    /// A markdown link whose `[` is at `i`: `(end, title start, title end, destination)`.
+    fn link_at<'t>(&self, text: &'t str, i: usize) -> Option<(usize, usize, usize, &'t str)> {
+        let b = text.as_bytes();
+        let n = b.len();
+        let close = self.close[i]?;
+        if b.get(close + 1) != Some(&b'(') {
+            return None;
+        }
+        let start = close + 2;
+        let (dest, mut k) = if b.get(start) == Some(&b'<') {
+            let gt = self.next_gt[(start + 1).min(n)];
+            if gt >= n {
+                return None;
+            }
+            (&text[start + 1..gt], gt + 1)
+        } else {
+            let end = self.next_ws[start.min(n)].min(self.dest_close[start.min(n)]);
+            (&text[start..end], end)
+        };
+        let skip_spaces = |k: usize| {
+            let rest = &b[k..];
+            k + rest
+                .iter()
+                .take_while(|&&c| c == b' ' || c == b'\t')
+                .count()
+        };
+        k = skip_spaces(k);
+        if b.get(k) == Some(&b'"') {
+            let q = self.next_quote[(k + 1).min(n)];
+            if q >= n {
+                return None;
+            }
+            k = skip_spaces(q + 1);
+        }
+        if b.get(k) != Some(&b')') {
+            return None;
+        }
+        Some((k + 1, i + 1, close, dest))
+    }
 }
 
 /// The `http(s)` links in `text`, in order: `(url, markdown title)`. Markdown links (and
 /// images) give their title (alt text); bare URLs and `<url>` autolinks have none. Each URL
-/// is found once, secrets are redacted, and other schemes are left out.
+/// is found once, secrets are redacted, and other schemes are left out. Linear in the length
+/// of `text`, with no recursion.
 pub fn extract_links(text: &str) -> Vec<(String, Option<String>)> {
+    let b = text.as_bytes();
+    let n = b.len();
     let mut found: Vec<(usize, String, Option<String>)> = Vec::new();
     let mut covered: Vec<(usize, usize)> = Vec::new();
-    markdown_links(text, 0, &mut found, &mut covered);
-    let b = text.as_bytes();
+    if b.contains(&b'[') {
+        let idx = MdIndex::new(text);
+        // Ranges still to scan for markdown links. A title that holds markdown of its own
+        // (`[![alt](img)](url)`) is scanned as a range of its own, iteratively.
+        let mut ranges: Vec<(usize, usize)> = vec![(0, n)];
+        while let Some((lo, hi)) = ranges.pop() {
+            let mut i = lo;
+            while i < hi {
+                if b[i] != b'[' {
+                    i += 1;
+                    continue;
+                }
+                let at = i;
+                let Some((end, ts, te, dest)) = idx.link_at(text, at).filter(|l| l.0 <= hi) else {
+                    i = at + 1;
+                    continue;
+                };
+                let start = if at > lo && b[at - 1] == b'!' {
+                    at - 1
+                } else {
+                    at
+                };
+                covered.push((start, end));
+                let dest = dest.trim();
+                let title_text = &text[ts..te];
+                let title = if title_text.contains("](") {
+                    ranges.push((ts, te));
+                    None
+                } else {
+                    Some(title_text.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .filter(|t| !t.is_empty())
+                };
+                if scheme_at(dest.as_bytes(), 0).is_some() && authority(dest).is_some() {
+                    found.push((start, dest.to_string(), title));
+                }
+                i = end;
+            }
+        }
+    }
+    // Bare URLs and autolinks outside markdown links.
+    covered.sort_unstable();
+    let mut spans = covered.iter().peekable();
     let mut i = 0;
-    while i < b.len() {
-        if let Some(&(_, end)) = covered.iter().find(|(s, e)| (*s..*e).contains(&i)) {
-            i = end;
-            continue;
+    while i < n {
+        while spans.peek().is_some_and(|(_, e)| *e <= i) {
+            spans.next();
+        }
+        if let Some(&&(s, e)) = spans.peek() {
+            if s <= i {
+                i = e;
+                continue;
+            }
         }
         let Some(_) = scheme_at(b, i) else {
             i += 1;
@@ -590,42 +740,6 @@ pub fn extract_links(text: &str) -> Vec<(String, Option<String>)> {
         .map(|(_, url, title)| (planloop_contract::redact_secrets(&url), title))
         .collect()
 }
-
-/// Markdown links in `text` (offsets from `base`), into `found`, their spans into `covered`.
-fn markdown_links(
-    text: &str,
-    base: usize,
-    found: &mut Vec<(usize, String, Option<String>)>,
-    covered: &mut Vec<(usize, usize)>,
-) {
-    let mut i = 0;
-    while let Some(off) = text[i..].find('[') {
-        let at = i + off;
-        let Some((end, title, dest)) = markdown_link_at(text, at) else {
-            i = at + 1;
-            continue;
-        };
-        let start = if at > 0 && text.as_bytes()[at - 1] == b'!' {
-            at - 1
-        } else {
-            at
-        };
-        covered.push((base + start, base + end));
-        let dest = dest.trim();
-        // A title that is itself markdown (`[![alt](img)](url)`) gives its own links instead.
-        let title = if title.contains("](") {
-            markdown_links(&title, base + at + 1, found, covered);
-            None
-        } else {
-            Some(title.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty())
-        };
-        if scheme_at(dest.as_bytes(), 0).is_some() && authority(dest).is_some() {
-            found.push((base + start, dest.to_string(), title));
-        }
-        i = end;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,5 +872,67 @@ mod tests {
         assert_eq!(kind_of("text/plain"), "file");
         assert_eq!(type_by_name("a.PNG"), "image/png");
         assert_eq!(type_by_name("report.pdf"), "application/pdf");
+    }
+
+    #[test]
+    fn deeply_nested_brackets_do_not_overflow_the_stack() {
+        // Review regression: this aborted a release build with a stack overflow at n = 7000.
+        let n = 10_000;
+        let text = format!("{}a{}", "[".repeat(n), "](https://a.b)".repeat(n));
+        let got = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || extract_links(&text).len())
+            .unwrap()
+            .join()
+            .unwrap();
+        // Every `](https://a.b)` closes one `[`; the point is that it returns at all.
+        assert_eq!(got, n);
+    }
+
+    #[test]
+    fn pathological_64kb_inputs_are_extracted_quickly() {
+        let kb = 64 * 1024;
+        let cases = [
+            "[".repeat(kb),
+            "](".repeat(kb / 2),
+            "[a](https://a.b/c) ".repeat(kb / 18),
+            format!("https://a.b/{}", ")".repeat(kb)),
+            format!("https://a.b/x{}", ")]".repeat(kb / 2)),
+            "[a](<".repeat(kb / 5),
+            "[a](b \"".repeat(kb / 7),
+            "<https://a.b ".repeat(kb / 12),
+            "![a](https://i.x/y.png)".repeat(kb / 23),
+        ];
+        for (i, text) in cases.iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            let _ = extract_links(text);
+            let took = t0.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(1),
+                "case {i} ({} bytes) took {took:?}",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
+    fn files_behind_a_symlinked_parent_folder_are_refused() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+        std::fs::create_dir(project.path().join("real")).unwrap();
+        std::fs::write(project.path().join("real/ok.txt"), b"ok").unwrap();
+        std::os::unix::fs::symlink(outside.path(), project.path().join("linked")).unwrap();
+        std::os::unix::fs::symlink(project.path().join("real"), project.path().join("inner"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            project.path().join("real/leaf.txt"),
+        )
+        .unwrap();
+        assert!(plain_project_file(project.path(), "real/ok.txt").is_some());
+        assert!(plain_project_file(project.path(), "linked/secret.txt").is_none());
+        assert!(plain_project_file(project.path(), "inner/ok.txt").is_none());
+        assert!(plain_project_file(project.path(), "real/leaf.txt").is_none());
     }
 }

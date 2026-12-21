@@ -710,6 +710,7 @@ impl Engine {
                 .into_iter()
                 .map(|f| f.json)
                 .filter(|f| crate::assets::file_matches(f, k, q.as_deref()))
+                .take(crate::assets::MAX_ITEMS)
                 .collect(),
         };
         let links: Vec<Value> = match kind {
@@ -718,6 +719,7 @@ impl Engine {
                 .into_iter()
                 .map(|l| l.json)
                 .filter(|l| crate::assets::link_matches(l, q.as_deref()))
+                .take(crate::assets::MAX_ITEMS)
                 .collect(),
             _ => Vec::new(),
         };
@@ -5367,11 +5369,10 @@ impl Engine {
         }
         let rel = parts.join("/");
         let abs = std::path::Path::new(&project).join(&rel);
+        let rel_check = rel.clone();
         let hash = tokio::task::spawn_blocking(move || {
-            let meta = fs::symlink_metadata(&abs).ok()?;
-            if !meta.file_type().is_file() {
-                return None;
-            }
+            let meta =
+                crate::assets::plain_project_file(std::path::Path::new(&project), &rel_check)?;
             if meta.len() > attachments::MAX_VIDEO_BYTES as u64 {
                 let mtime = meta
                     .modified()
@@ -5381,7 +5382,22 @@ impl Engine {
                     .unwrap_or(0);
                 return Some(fnv_hex(format!("{}:{mtime}", meta.len()).as_bytes()));
             }
-            fs::read(&abs).ok().map(|b| fnv_hex(&b))
+            // Hashed in chunks, so a large file is never read into memory whole.
+            use std::io::Read;
+            let mut file = fs::File::open(&abs).ok()?;
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                for &b in &buf[..n] {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            Some(format!("{h:016x}"))
         })
         .await
         .ok()
