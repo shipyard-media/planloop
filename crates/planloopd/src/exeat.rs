@@ -459,10 +459,16 @@ impl Client {
     }
 
     /// Returns signed-in subscription agents from exeat plus whether host `agy` fallback
-    /// must be blocked (fail-closed):
-    /// - `true` when exeat's `/v1/setup` explicitly lists `agy` as unavailable or unsigned, OR
-    /// - `true` when exeat is reachable/present (socket exists on disk, `/v1/setup` returned
-    ///   non-2xx, or `/v1/addons` answered) and `GET /v1/setup` failed or timed out.
+    /// must be blocked:
+    /// - `true` only when exeat's policy cannot be read (so it is unknown whether exeat
+    ///   sandboxes `agy`): `/v1/setup` returned non-2xx, returned 200 without a parseable
+    ///   `agents` array, or failed/timed out while exeat is present/reachable.
+    /// - `false` when `/v1/setup` was read, regardless of whether it lists `agy` with
+    ///   `available: false` (exeat always lists `agy`; `available: false` only means the
+    ///   loaded exeat policy does not define an `agy` agent) or omits it. In that case the
+    ///   unmodified host `agy` CLI is used unless `PLANLOOP_AGY_BIN=none` disables it.
+    ///   An explicit denial flag on the `agy` row (`denied`/`disabled`/`blocked`: true),
+    ///   should a future exeat add one, also blocks the fallback.
     pub async fn subscription_agents_with_agy_policy(&self) -> (Vec<SubscriptionAgentInfo>, bool) {
         let socket_exists = self.socket.exists();
         let (setup_res, addons_res) = tokio::join!(
@@ -484,11 +490,7 @@ impl Client {
                 Some(arr) => arr
                     .iter()
                     .find(|r| r["name"].as_str() == Some("agy"))
-                    .is_some_and(|row| {
-                        let avail = row["available"].as_bool() == Some(true);
-                        let auth = row["auth"].as_str().unwrap_or("").trim();
-                        !avail || auth.is_empty() || auth == "none"
-                    }),
+                    .is_some_and(agy_row_explicitly_denied),
             },
             // Exeat answered with a non-2xx status on /v1/setup: fail closed.
             Ok(_) => true,
@@ -658,6 +660,15 @@ fn parse_agent_models(row: Option<&Value>) -> Option<Vec<SubscriptionModelInfo>>
 }
 
 /// Pure parser for signed-in subscription coding agents from exeat's `/v1/setup` and `/v1/addons`.
+/// True when an exeat `/v1/setup` agent row carries an explicit denial flag. exeat itself
+/// has no such field today; `available: false` is NOT a denial (it means "not defined in
+/// the loaded policy").
+fn agy_row_explicitly_denied(row: &Value) -> bool {
+    ["denied", "disabled", "blocked"]
+        .iter()
+        .any(|k| row[*k].as_bool() == Some(true))
+}
+
 pub fn parse_subscription_agents(
     setup: Option<&Value>,
     addons: Option<&Value>,

@@ -100,7 +100,11 @@ fn write_executable(path: &Path, script: &str) {
 
 /// Mock exeat whose /v1/setup behavior can be switched at runtime:
 /// - mode 0: 200 OK, agents: [] (agy not listed -> host agy allowed)
-/// - mode 1: 200 OK, agy listed with available: false -> policy refusal (host agy blocked)
+/// - mode 1: 200 OK, agy listed with available: false -> agy not in exeat's loaded policy
+///   (real Mac `claude.yaml` scenario) -> host agy allowed
+/// - mode 3: 200 OK, real Mac shape: claude available: true, agy available: false
+///   -> host agy allowed
+/// - mode 4: 200 OK, agy row with an explicit `denied: true` -> host agy blocked
 /// - mode 2: 500 Internal Server Error -> transient /v1/setup failure (must fail closed!)
 async fn start_mock_exeat(sock: &Path, setup_mode: Arc<AtomicUsize>) -> oneshot::Sender<()> {
     let _ = std::fs::remove_file(sock);
@@ -138,6 +142,49 @@ async fn start_mock_exeat(sock: &Path, setup_mode: Arc<AtomicUsize>) -> oneshot:
                                     "name": "agy",
                                     "available": false,
                                     "auth": "none"
+                                }]
+                            })),
+                        ),
+                        3 => (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "ready": true,
+                                "agents": [
+                                    {
+                                        "name": "claude",
+                                        "description": "Claude Code CLI",
+                                        "available": true,
+                                        "auth": "subscription"
+                                    },
+                                    {
+                                        "name": "codex",
+                                        "available": false
+                                    },
+                                    {
+                                        "name": "grok",
+                                        "available": false
+                                    },
+                                    {
+                                        "name": "agy",
+                                        "description": "",
+                                        "image": "",
+                                        "available": false
+                                    },
+                                    {
+                                        "name": "ollama",
+                                        "available": false
+                                    }
+                                ]
+                            })),
+                        ),
+                        4 => (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "ready": true,
+                                "agents": [{
+                                    "name": "agy",
+                                    "available": false,
+                                    "denied": true
                                 }]
                             })),
                         ),
@@ -557,6 +604,10 @@ workflows:
     let err_str = fail_run["error"].as_str().unwrap_or("");
     assert!(err_str.contains("status 2"), "{err_str}");
     assert!(
+        err_str.contains("boom"),
+        "agy stderr must be preserved in the error: {err_str}"
+    );
+    assert!(
         !err_str.contains("AAAAAAAAAAAAAAAAAAAA"),
         "stderr secret must be redacted: {err_str}"
     );
@@ -584,17 +635,56 @@ workflows:
         "partial secret must never be flushed on cancel: {trace_text}"
     );
 
-    // 7. Blocker 2a: exeat /v1/setup explicitly disabling agy MUST block host agy EVEN WHEN
-    //    PLANLOOP_AGY_BIN is set.
+    // 7. exeat /v1/setup listing agy with available: false only means agy is not defined in
+    //    exeat's loaded policy, so the unmodified host agy CLI MUST still be offered.
     setup_mode.store(1, Ordering::SeqCst);
-    let m_disabled = call(&d, "GET", "/v1/models", None).await;
-    assert!(
-        !m_disabled["aliases"]
+    let m_unconfigured = call(&d, "GET", "/v1/models", None).await;
+    let host_agy_neon = |m: &Value| {
+        m["aliases"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|a| a["alias"].as_str().unwrap_or("").starts_with("agent/agy")),
-        "exeat policy refusal must block host agy even with PLANLOOP_AGY_BIN set: {m_disabled}"
+            .find(|a| a["alias"] == "agent/agy/gemini-4-neon-high")
+            .cloned()
+    };
+    let neon = host_agy_neon(&m_unconfigured);
+    assert!(
+        neon.as_ref().is_some_and(|a| a["via"] == "host-cli"),
+        "agy available: false in /v1/setup must fall back to host agy: {m_unconfigured}"
+    );
+
+    // 7b. Real Mac scenario: claude available: true, agy listed with available: false.
+    //     /v1/models must still surface agent/agy via host-cli and its gemini-4-neon models.
+    setup_mode.store(3, Ordering::SeqCst);
+    let m_mac = call(&d, "GET", "/v1/models", None).await;
+    let neon = host_agy_neon(&m_mac);
+    assert!(
+        neon.as_ref().is_some_and(|a| a["via"] == "host-cli"),
+        "real Mac setup (claude available, agy not in policy) must expose host agy: {m_mac}"
+    );
+    let mac_aliases: Vec<&str> = m_mac["aliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["alias"].as_str())
+        .filter(|a| a.starts_with("agent/agy"))
+        .collect();
+    assert!(
+        mac_aliases.contains(&"agent/agy/gemini-4-hydrogen-high"),
+        "host agy models missing: {mac_aliases:?}"
+    );
+
+    // 7c. An explicit denial flag on the agy row blocks the host fallback.
+    setup_mode.store(4, Ordering::SeqCst);
+    let m_denied = call(&d, "GET", "/v1/models", None).await;
+    assert!(
+        host_agy_neon(&m_denied).is_none()
+            && !m_denied["aliases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["alias"].as_str().unwrap_or("").starts_with("agent/agy")),
+        "explicit agy denial must block host agy: {m_denied}"
     );
 
     // 8. Blocker 2b: transient /v1/setup 500 error while exeat is running MUST fail closed

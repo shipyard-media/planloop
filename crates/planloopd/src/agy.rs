@@ -663,8 +663,10 @@ where
     // this is a no-op for the group. The stderr drain task is kept alive for collection.
     guard.kill_group_keep_stderr();
 
-    // Now reap the leader and disarm the guard immediately: after this point the pgid may be
-    // recycled by the OS and must never be signalled.
+    // Now reap the leader. `pgid` was already cleared by `kill_group_keep_stderr()` above,
+    // so after this point (the pgid may be recycled by the OS) no `killpg` can fire, even if
+    // this future is cancelled/dropped while stderr is collected below. The guard itself is
+    // only disarmed after stderr collection so the stderr drain task is not aborted early.
     let status = match tokio::time::timeout(KILL_WAIT_TIMEOUT, child.wait()).await {
         Ok(Ok(st)) => st,
         Ok(Err(e)) => {
@@ -680,8 +682,6 @@ where
             ));
         }
     };
-    guard.disarm();
-
     // Bound stderr drain so nothing can hang while exeat_lock is held. The process group is
     // already torn down and the leader reaped, so no signalling happens here.
     let err_text = if let Some(stderr_handle) = guard.stderr_task.take() {
@@ -700,6 +700,8 @@ where
     } else {
         String::new()
     };
+    // Stderr collected (or its task aborted above); drop the remaining helper tasks.
+    guard.disarm();
 
     if status.success() {
         Ok(())
