@@ -93,12 +93,15 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: shipyard-media/exeat
-          ref: 65d84eb97411625fb1a083feec4ba219575f4e1d
+          ref: 4fbe51083f90a13891b689abd3267534b92fe269
           path: exeat
           persist-credentials: false
       - name: Build the exeat planloop_e2e rig
         working-directory: exeat
         run: cargo build -p exeat-daemon --example planloop_e2e --features test-harness
+      - name: Build the real exeat daemon binary
+        working-directory: exeat
+        run: cargo build -p exeat-cli
       - name: Run the real-exeat egress test
         run: |
           rig="$PWD/exeat/target/debug/examples/planloop_e2e"

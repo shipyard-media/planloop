@@ -1002,12 +1002,51 @@ fn detect_write_permission_refusal(reply: &str) -> Option<&'static str> {
         "cannot write to",
         "unable to write to",
         "permission denied",
-        "need your approval",
-        "needs your approval",
-        "it hasn't been given",
         "every write was blocked",
     ];
-    PATTERNS.iter().copied().find(|p| lower.contains(p))
+    if let Some(p) = PATTERNS.iter().copied().find(|p| lower.contains(p)) {
+        return Some(p);
+    }
+    // Bare "need(s) your approval" / "hasn't been given" also show up in ordinary
+    // zero-change questions ("I need your approval on the API shape before making
+    // changes"), so they only count together with write/edit/file/permission wording
+    // in the same sentence.
+    const APPROVAL_MARKERS: &[&str] = &[
+        "need your approval",
+        "needs your approval",
+        "needed your approval",
+        "require your approval",
+        "requires your approval",
+        "required your approval",
+        "hasn't been given",
+        "has not been given",
+    ];
+    const WRITE_CONTEXT: &[&str] = &[
+        "writ",
+        "edit",
+        "creat",
+        "modify",
+        "modif",
+        "file",
+        "folder",
+        "tool",
+        "permission",
+        "save",
+        "delet",
+        "patch",
+    ];
+    for sentence in lower.split(['.', '!', '?', '\n', ';']) {
+        if let Some(marker) = APPROVAL_MARKERS
+            .iter()
+            .copied()
+            .find(|m| sentence.contains(m))
+        {
+            if WRITE_CONTEXT.iter().any(|w| sentence.contains(w)) {
+                return Some(marker);
+            }
+        }
+    }
+    None
 }
 
 /// Strip a redundant `cd <scope>` prefix (or drop a bare standalone `cd <scope>` line)
@@ -4885,6 +4924,35 @@ mod project_git_scope_tests {
             detect_write_permission_refusal("Implemented split/index.html and ran tests.")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn write_permission_refusal_detector_ignores_ordinary_approval_questions() {
+        for reply in [
+            "I need your approval on the API shape before making changes",
+            "This needs your approval before I continue. Should I use axum or hyper?",
+            "The database migration hasn't been given a name yet. Which name should I use?",
+            "I stopped here because the retry policy needs your approval from the product owner.",
+        ] {
+            assert!(
+                detect_write_permission_refusal(reply).is_none(),
+                "ordinary question misclassified as a write refusal: {reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_permission_refusal_detector_keeps_approval_wording_with_write_context() {
+        for reply in [
+            "Creating the tests/ folder and writing the three files all need your approval.",
+            "The Write tool needs your approval, so no files were changed.",
+            "Permission for Edit hasn't been given.",
+        ] {
+            assert!(
+                detect_write_permission_refusal(reply).is_some(),
+                "write refusal not detected: {reply}"
+            );
+        }
     }
 
     #[test]

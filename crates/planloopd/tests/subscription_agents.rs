@@ -373,7 +373,7 @@ async fn start_mock_exeat(sock: &Path) -> MockExeat {
         .route("/v1/addons", get(addons))
         .route("/v1/events", get(events_sse))
         .route("/v1/runs", post(start_run))
-        .route("/v1/sessions", get(list_sessions))
+        .route("/v1/sessions", get(list_sessions).post(start_run))
         .route("/v1/sessions/{id}/log", get(session_log))
         .route("/v1/sessions/{id}/stop", post(stop_session))
         .route("/v1/approvals/{id}/approve", post(approve_exeat))

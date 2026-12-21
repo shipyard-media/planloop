@@ -5484,7 +5484,7 @@ impl Engine {
     }
 
     /// Run a main chat conversation turn through a signed-in subscription coding agent CLI
-    /// inside exeat (`POST /v1/runs`), streaming chunk-boundary-safe ANSI-stripped and
+    /// inside exeat (`POST /v1/sessions`), streaming chunk-boundary-safe ANSI-stripped and
     /// secret-redacted output deltas as standard `assistant` delta events and bridging exeat
     /// tool/approval events verbatim.
     #[allow(clippy::too_many_arguments)]
@@ -5559,7 +5559,7 @@ impl Engine {
         if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
             body["model"] = json!(m);
         }
-        let started = match client.request("POST", "/v1/runs", Some(&body)).await {
+        let started = match client.request("POST", "/v1/sessions", Some(&body)).await {
             Ok(r) if r.ok() => r.json(),
             Ok(r) => {
                 return Err(ModelError::Status(
@@ -6809,7 +6809,11 @@ pub(crate) enum SubscriptionAgentMode {
     CodingWrite,
 }
 
-/// Extra CLI arguments appended to `POST /v1/runs` (`body.command`) for a subscription agent.
+/// Extra CLI arguments appended to exeat's `POST /v1/sessions` (`body.command`) for a
+/// subscription agent. `POST /v1/sessions` (the `exeat run` endpoint) is used instead of
+/// `POST /v1/runs` (the Mac app's Start button), whose `RunBody` has no `command` field and
+/// silently drops it. exeat appends `body.command` to the agent profile's own command
+/// (`["claude"]`) and then adds the profile's `prompt_args`, so only extra flags go here.
 ///
 /// Inside `exeat-claude:local`, `claude -p` runs headless as `uid=0(root)`:
 /// - Default permission mode denies every `Write`/`Edit`/`Bash` call without an interactive handler.
@@ -6823,8 +6827,6 @@ pub(crate) fn subscription_agent_command_args(
 ) -> Vec<String> {
     match (agent, mode) {
         ("claude", SubscriptionAgentMode::CodingWrite) => vec![
-            "--permission-mode".to_string(),
-            "acceptEdits".to_string(),
             "--allowedTools".to_string(),
             "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit".to_string(),
         ],
@@ -8622,11 +8624,15 @@ mod subscription_agent_command_args_tests {
         assert_eq!(
             coding,
             vec![
-                "--permission-mode",
-                "acceptEdits",
                 "--allowedTools",
                 "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit",
             ]
+        );
+        assert!(
+            !coding
+                .iter()
+                .any(|a| a == "claude" || a == "--permission-mode" || a == "acceptEdits"),
+            "exeat prepends the claude binary and adds --permission-mode acceptEdits itself: {coding:?}"
         );
         assert!(
             !coding

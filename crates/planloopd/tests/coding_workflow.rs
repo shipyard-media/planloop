@@ -426,7 +426,7 @@ async fn start_mock_exeat_with_agents(
         .route("/v1/addons", get(exeat_addons))
         .route("/v1/events", get(exeat_events))
         .route("/v1/runs", post(exeat_start_run))
-        .route("/v1/sessions", get(exeat_sessions))
+        .route("/v1/sessions", get(exeat_sessions).post(exeat_start_run))
         .route("/v1/sessions/{id}/log", get(exeat_session_log))
         .route("/v1/egress/{provider}/v1/models", get(exeat_egress_models))
         .route("/v1/egress/{provider}/{*rest}", post(exeat_egress_chat))
@@ -3102,8 +3102,6 @@ workflows:
     assert_eq!(
         sub_reqs[0]["command"],
         json!([
-            "--permission-mode",
-            "acceptEdits",
             "--allowedTools",
             "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit"
         ]),
@@ -3694,8 +3692,6 @@ workflows:
         "expected plan, code, and revise runs via exeat: {sub_reqs:?}"
     );
     let expected_flags = json!([
-        "--permission-mode",
-        "acceptEdits",
         "--allowedTools",
         "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit"
     ]);
