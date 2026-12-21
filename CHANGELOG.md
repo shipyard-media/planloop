@@ -8,6 +8,10 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Added
+
+- A chat turn knows when GitHub is connected (fixes #105). planloopd asks exeat once per turn and, when it is connected, offers the read-only `github.overview`, `github.list_repos`, `github.list_projects` and `github.read_project` tools and a short connected-account note, on direct model turns and on subscription CLI turns over the MCP bridge. Projects (the roadmap) are read from GitHub's public REST API, with their fields and items' Status; planloopd holds no GitHub token. The Mac build of planloopd gains system TLS (reqwest `native-tls`) for these reads.
+
 ### Fixed
 
 - A date format that a step names (`month/day/year`, `mm/dd/yyyy`, `YYYY/MM/DD`) no longer decides which write satisfies the step (fixes #13). `step_targets` still lists it, as on main, so a reply step that names one stays a write; the check of a write step now uses the targets without date formats. "Write the corrected dates to out/dates.txt, dates formatted as mm/dd/yyyy" is satisfied by the write to out/dates.txt, and a write step whose only target is a date format takes any landed write since the step began instead of waiting for a write to a path called mm/dd/yyyy.

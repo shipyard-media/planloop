@@ -3409,10 +3409,24 @@ impl Engine {
         if let Some(c) = &cfg {
             toolbox.add_schedule_tools(c, voice.is_product());
         }
+        // The person's connected GitHub (asked of exeat once per turn), likewise.
+        let github = match &cfg {
+            Some(_) => tokio::select! {
+                g = crate::github::connection() => g,
+                _ = cancel.cancelled() => None,
+            },
+            None => None,
+        };
+        if let (Some(c), Some(_)) = (&cfg, &github) {
+            crate::github::add_tools(&mut toolbox, c);
+        }
         if let (Some(c), Some(sets)) = (&cfg, &toolsets) {
             if let Ok(patterns) = c.tools.toolset_patterns(sets) {
                 toolbox.keep_only(&patterns);
             }
+        }
+        if let Some(g) = &github {
+            crate::github::add_note(&mut toolbox, g);
         }
         toolbox.present_as(voice);
         if let (Voice::Kip, Some(c)) = (voice, &cfg) {
@@ -5101,6 +5115,14 @@ impl Engine {
         }
         if tool.starts_with("schedule.") {
             let (ok, summary, text) = self.schedule_tool(conv, run, tc, &tool, &args);
+            finish(ok, &summary, json!({}));
+            return (text, ok);
+        }
+        if tool.starts_with("github.") {
+            let (ok, summary, text) = tokio::select! {
+                r = crate::github::call(&tool, &args) => r,
+                _ = cancel.cancelled() => (false, "cancelled".to_string(), "Error: cancelled".to_string()),
+            };
             finish(ok, &summary, json!({}));
             return (text, ok);
         }

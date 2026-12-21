@@ -403,6 +403,7 @@ impl Toolbox {
                 "exeat" => "files, shell and web".to_string(),
                 "musterbook" => "memory".to_string(),
                 "hashmark" => "documents".to_string(),
+                crate::github::NOTE_KEY => "GitHub".to_string(),
                 other => other.to_string(),
             };
             self.instructions.insert(label, text);
@@ -439,6 +440,20 @@ impl Toolbox {
         if !self.names.values().any(|d| d == EXEAT_RUN) {
             self.exeat_projects.clear();
         }
+    }
+
+    /// Offer one of planloopd's own tools (handled by the engine, not an MCP server), with its
+    /// readOnlyHint.
+    pub(crate) fn add_builtin(&mut self, dotted: &str, spec: Value, read_only: bool) {
+        let Some(func) = spec["function"]["name"].as_str().map(str::to_string) else {
+            return;
+        };
+        if self.names.contains_key(&func) {
+            return;
+        }
+        self.specs.push(spec);
+        self.names.insert(func, dotted.to_string());
+        self.read_only.insert(dotted.to_string(), read_only);
     }
 
     /// True when the toolbox has no offered tools.

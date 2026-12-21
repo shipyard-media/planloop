@@ -36,6 +36,11 @@ libc = "0.2"
 sha2 = "0.10"
 tempfile.workspace = true
 
+# HTTPS for the GitHub reads (`github.*` tools) on the Mac, through the system TLS
+# (Security.framework). Model calls still go to loopback or through exeat's egress.
+[target.'cfg(target_os = "macos")'.dependencies]
+reqwest = { workspace = true, features = ["native-tls"] }
+
 [dev-dependencies]
 planloop = { path = "../planloop" }
 axum.workspace = true

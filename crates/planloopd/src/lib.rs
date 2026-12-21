@@ -14,6 +14,7 @@ pub mod devices;
 pub mod engine;
 pub mod evidence;
 pub mod exeat;
+pub mod github;
 pub mod index;
 pub mod links;
 pub mod mcp;
