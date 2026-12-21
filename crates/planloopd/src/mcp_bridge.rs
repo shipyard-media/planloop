@@ -129,6 +129,9 @@ impl McpBridgeServer {
             .prefix("plm-")
             .tempdir_in(base_dir)
             .map_err(|e| format!("failed to create mcp bridge tempdir: {e}"))?;
+        // 0700: exeat bind-mounts the socket file itself into the container, so the
+        // container never traverses this host dir. Other local users cannot reach b.sock
+        // (#101, Bosun review on PR #102).
         std::fs::set_permissions(tempdir.path(), std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("failed to chmod mcp bridge tempdir: {e}"))?;
 
@@ -146,10 +149,16 @@ impl McpBridgeServer {
                 socket_path.display()
             )
         })?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).map_err(
+        // 0666 is required on macOS: Apple `container` (exeat's backend) presents the
+        // bind-mounted socket as owned by root inside the VM, and the sandbox runs as uid
+        // 65534, so a 0600 socket is refused with EACCES (verified live with Apple
+        // container 1.7.1 and exeat-agy:local). Host-side access is still limited to this
+        // user by the 0700 directory, and every accepted connection is checked against the
+        // peer uid in the accept loop (Bosun review on PR #102).
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666)).map_err(
             |e| {
                 format!(
-                    "failed to chmod 0600 mcp bridge socket {}: {e}",
+                    "failed to chmod 0666 mcp bridge socket {}: {e}",
                     socket_path.display()
                 )
             },
@@ -235,6 +244,17 @@ impl Drop for McpBridgeServer {
     }
 }
 
+/// Whether the connecting peer runs as this user. Apple `container` forwards connections
+/// from the sandbox (uid 65534 inside the VM) as the host user that owns the VM, so the
+/// owner uid is the expected peer there; any other local uid is refused. A peer whose
+/// credentials cannot be read is refused.
+fn peer_is_allowed(stream: &UnixStream) -> bool {
+    match stream.peer_cred() {
+        Ok(cred) => cred.uid() == unsafe { libc::geteuid() },
+        Err(_) => false,
+    }
+}
+
 async fn run_accept_loop(
     listener: UnixListener,
     manifest: Arc<BridgeManifest>,
@@ -248,6 +268,10 @@ async fn run_accept_loop(
             res = listener.accept() => {
                 match res {
                     Ok((stream, _)) => {
+                        if !peer_is_allowed(&stream) {
+                            drop(stream);
+                            continue;
+                        }
                         let m = Arc::clone(&manifest);
                         let r = Arc::clone(&runtime);
                         let s = stop_token.clone();
@@ -894,6 +918,70 @@ impl GrokMcpConfigGuard {
             "--mcp-config".to_string(),
             self.path.to_string_lossy().into_owned(),
         ]
+    }
+}
+
+/// In-container directory where the per-turn Claude MCP config is mounted read-only.
+pub const CONTAINER_MCP_CONFIG_DIR: &str = "/run/planloop-mcp";
+/// In-container path of the Claude MCP config file.
+pub const CONTAINER_CLAUDE_MCP_CONFIG: &str = "/run/planloop-mcp/claude-mcp.json";
+/// Linux stdio-to-Unix-socket relay baked into exeat's agent images.
+pub const CONTAINER_MCP_RELAY: &str = "/usr/local/bin/exeat-mcp-relay";
+/// In-container path of the mounted bridge socket.
+pub const CONTAINER_MCP_BRIDGE_SOCK: &str = "/run/exeat/mcp-bridge.sock";
+
+/// Per-turn `claude-mcp.json` for containerized subscription `claude` (#101). The file points
+/// Claude Code at exeat's in-container relay, never at the host `planloopd` binary (which is
+/// Mach-O on macOS and cannot run inside the Linux container). The directory is mounted
+/// read-only at `/run/planloop-mcp`.
+pub struct ContainerClaudeMcpConfig {
+    dir: TempDir,
+    strict: bool,
+}
+
+impl ContainerClaudeMcpConfig {
+    pub fn new(mode: SubscriptionAgentMode) -> Result<Self, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("plm-claude-")
+            .tempdir_in(std::env::temp_dir())
+            .map_err(|e| format!("failed to create claude mcp config tempdir: {e}"))?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("failed to chmod claude mcp config tempdir: {e}"))?;
+        let payload = json!({
+            "mcpServers": {
+                "planloop": {
+                    "command": CONTAINER_MCP_RELAY,
+                    "args": ["--socket", CONTAINER_MCP_BRIDGE_SOCK],
+                },
+            },
+        });
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("failed to serialize claude-mcp.json: {e}"))?;
+        let path = dir.path().join("claude-mcp.json");
+        std::fs::write(&path, &bytes)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("failed to chmod {}: {e}", path.display()))?;
+        Ok(Self {
+            dir,
+            strict: mode == SubscriptionAgentMode::Default,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn args(&self) -> Vec<String> {
+        let mut out = vec![
+            "--mcp-config".to_string(),
+            CONTAINER_CLAUDE_MCP_CONFIG.to_string(),
+        ];
+        if self.strict {
+            out.push("--strict-mcp-config".to_string());
+        }
+        out
     }
 }
 

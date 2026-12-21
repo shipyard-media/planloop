@@ -656,9 +656,13 @@ models:
     {
         let reqs = ex.run_requests.lock().unwrap();
         assert_eq!(reqs[0]["agent"], "claude");
-        assert!(
-            reqs[0].get("command").is_none(),
-            "main-chat agent/claude turn must not pass coding-stage write flags: {}",
+        assert_eq!(
+            reqs[0]["command"],
+            serde_json::json!([
+                "--disallowedTools",
+                "Bash,Edit,Write,MultiEdit,NotebookEdit"
+            ]),
+            "main-chat agent/claude turn must deny writing tools (exeat appends acceptEdits): {}",
             reqs[0]
         );
     }
