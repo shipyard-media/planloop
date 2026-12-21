@@ -477,15 +477,19 @@ impl Client {
             .map(|r| r.json());
         let agents = parse_subscription_agents(setup_ok.as_ref(), addons_ok.as_ref());
         let agy_disabled_by_setup = match &setup_res {
-            Ok(r) if r.ok() => setup_ok
-                .as_ref()
-                .and_then(|s| s["agents"].as_array())
-                .and_then(|arr| arr.iter().find(|r| r["name"].as_str() == Some("agy")))
-                .is_some_and(|row| {
-                    let avail = row["available"].as_bool() == Some(true);
-                    let auth = row["auth"].as_str().unwrap_or("").trim();
-                    !avail || auth.is_empty() || auth == "none"
-                }),
+            Ok(r) if r.ok() => match setup_ok.as_ref().and_then(|s| s["agents"].as_array()) {
+                // 200 OK without a parseable "agents" array (malformed JSON or unexpected
+                // shape): cannot confirm agy policy, so fail closed.
+                None => true,
+                Some(arr) => arr
+                    .iter()
+                    .find(|r| r["name"].as_str() == Some("agy"))
+                    .is_some_and(|row| {
+                        let avail = row["available"].as_bool() == Some(true);
+                        let auth = row["auth"].as_str().unwrap_or("").trim();
+                        !avail || auth.is_empty() || auth == "none"
+                    }),
+            },
             // Exeat answered with a non-2xx status on /v1/setup: fail closed.
             Ok(_) => true,
             // /v1/setup errored or timed out: fail closed whenever exeat is present/reachable.

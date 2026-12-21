@@ -6017,6 +6017,23 @@ impl Engine {
                 .unwrap_or(60)
                 .clamp(1, 1440),
         );
+        // When no project folder is configured in cfg, run host agy in an isolated empty
+        // tempdir instead of sessions/<conv> so daemon trace/meta files are never exposed.
+        let _isolated_cwd;
+        let effective_project: String = if cfg.and_then(|c| c.exeat.project_folder()).is_some() {
+            project.to_string()
+        } else {
+            let tmp = tempfile::Builder::new()
+                .prefix("planloop-agy-chat-")
+                .tempdir()
+                .map_err(|e| {
+                    ModelError::Connect(format!("failed to create isolated tempdir: {e}"))
+                })?;
+            let p = tmp.path().display().to_string();
+            _isolated_cwd = Some(tmp);
+            p
+        };
+
         self.emit(
             conv,
             run,
@@ -6054,23 +6071,6 @@ impl Engine {
             }
             note.push(']');
             format!("{prompt}{note}")
-        };
-
-        // When no project folder is configured in cfg, run host agy in an isolated empty
-        // tempdir instead of sessions/<conv> so daemon trace/meta files are never exposed.
-        let _isolated_cwd;
-        let effective_project: String = if cfg.and_then(|c| c.exeat.project_folder()).is_some() {
-            project.to_string()
-        } else {
-            let tmp = tempfile::Builder::new()
-                .prefix("planloop-agy-chat-")
-                .tempdir()
-                .map_err(|e| {
-                    ModelError::Connect(format!("failed to create isolated tempdir: {e}"))
-                })?;
-            let p = tmp.path().display().to_string();
-            _isolated_cwd = Some(tmp);
-            p
         };
 
         let res = crate::agy::run_print_turn(

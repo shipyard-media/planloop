@@ -144,6 +144,46 @@ fn kill_process_group(pgid: libc::pid_t) {
     }
 }
 
+/// Poll interval for checking (without reaping) whether the `agy` leader has exited.
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Returns `true` when the child `pid` has exited but has NOT been reaped yet.
+///
+/// Uses `waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT)`, which leaves the exited child
+/// as a zombie. While it is a zombie its PID (== the process group ID created by
+/// `process_group(0)`) cannot be recycled, so `killpg(pgid, SIGKILL)` can still safely
+/// target only our own group. Once `child.wait()` reaps the leader, `pgid` must never be
+/// signalled again.
+#[cfg(unix)]
+fn leader_exited_unreaped(pid: Option<libc::pid_t>) -> bool {
+    let Some(pid) = pid.filter(|p| *p > 0) else {
+        return false;
+    };
+    loop {
+        // SAFETY: siginfo_t is a plain C struct; all-zero is a valid initial state.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid, writable siginfo_t; WNOWAIT never reaps.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            // With WNOHANG and no state change, si_pid stays 0 (zeroed above).
+            // SAFETY: reading si_pid from an initialized siginfo_t.
+            return unsafe { info.si_pid() } != 0;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return false;
+    }
+}
+
 /// RAII guard ensuring the entire `agy` process group (including any grandchildren) and
 /// helper I/O tasks are torn down even if the future is cancelled or dropped.
 struct ProcessGroupGuard {
@@ -168,6 +208,18 @@ impl ProcessGroupGuard {
             t.abort();
         }
         if let Some(t) = self.stderr_task.take() {
+            t.abort();
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            kill_process_group(pgid);
+        }
+    }
+
+    /// Kill the process group (and stop feeding stdin) while keeping the stderr drain task
+    /// alive so its buffered output can still be collected. Disarms the pgid.
+    fn kill_group_keep_stderr(&mut self) {
+        if let Some(t) = self.stdin_task.take() {
             t.abort();
         }
         #[cfg(unix)]
@@ -296,20 +348,34 @@ pub async fn discover_host_agent() -> Option<SubscriptionAgentInfo> {
         let mut buf = Vec::new();
         let mut limited = (&mut stdout_pipe).take(MAX_PROBE_STDOUT_BYTES);
         limited.read_to_end(&mut buf).await.ok()?;
-        let status = child.wait().await.ok()?;
-        Some((status, buf))
+        // Observe exit WITHOUT reaping so the pgid stays pinned until teardown below.
+        #[cfg(unix)]
+        if pgid.is_some() {
+            while !leader_exited_unreaped(pgid) {
+                tokio::time::sleep(EXIT_POLL_INTERVAL).await;
+            }
+        } else {
+            let _ = child.wait().await.ok()?;
+        }
+        #[cfg(not(unix))]
+        let _ = child.wait().await.ok()?;
+        Some(buf)
     };
 
-    let (status, stdout_bytes) = match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
-        Ok(Some(res)) => res,
-        _ => {
-            guard.kill_now();
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, child.wait()).await;
-            return None;
-        }
-    };
+    let probe_out = tokio::time::timeout(PROBE_TIMEOUT, probe).await;
+    // Tear down the probe's process group while the leader is still unreaped (on timeout the
+    // leader may still be running; either way its pid has not been released for reuse).
+    guard.kill_now();
+    let _ = child.start_kill();
+    let status = tokio::time::timeout(KILL_WAIT_TIMEOUT, child.wait())
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+    // Reaped: never signal this pgid again.
     guard.disarm();
+    let (Some(stdout_bytes), Some(status)) = (probe_out.ok().flatten(), status) else {
+        return None;
+    };
 
     if !status.success() {
         return None;
@@ -464,6 +530,13 @@ where
     let mut buf = [0u8; 4096];
     let mut utf8_pending: Vec<u8> = Vec::new();
     let mut total_stdout_bytes: usize = 0;
+    // Set once the leader has exited (still unreaped). A grandchild that inherited stdout
+    // keeps the pipe open after the leader exits, so once the leader is gone we only allow a
+    // short grace window to drain stdout before tearing the process group down.
+    #[cfg(unix)]
+    let leader_pid = pgid;
+    let mut leader_exited = false;
+    let mut stdout_grace_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
@@ -481,6 +554,26 @@ where
                     "Antigravity stopped after {} minutes (exeat.max_minutes)",
                     max_duration.as_secs() / 60
                 )));
+            }
+            _ = tokio::time::sleep(EXIT_POLL_INTERVAL), if !leader_exited => {
+                #[cfg(unix)]
+                if leader_exited_unreaped(leader_pid) {
+                    leader_exited = true;
+                    stdout_grace_deadline =
+                        Some(tokio::time::Instant::now() + STDERR_GRACE_TIMEOUT);
+                }
+            }
+            _ = async {
+                match stdout_grace_deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if stdout_grace_deadline.is_some() => {
+                // Leader exited but stdout is still held open by a grandchild: stop the
+                // grandchild so the pipe closes (leader is still unreaped, pgid pinned).
+                guard.kill_group_keep_stderr();
+                let _ = child.start_kill();
+                break;
             }
             res = stdout.read(&mut buf) => {
                 match res {
@@ -534,51 +627,72 @@ where
         on_chunk(&piece);
     }
 
-    let status = tokio::select! {
-        _ = cancel.cancelled() => {
-            guard.kill_now();
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, child.wait()).await;
-            return Err(ModelError::Cancelled);
+    // Wait for the leader to exit WITHOUT reaping it, so its PID/pgid stays pinned until
+    // the process group has been torn down below.
+    #[cfg(unix)]
+    while !leader_exited {
+        if leader_pid.is_none() {
+            break;
         }
-        _ = tokio::time::sleep_until(deadline) => {
-            guard.kill_now();
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, child.wait()).await;
-            return Err(ModelError::Stream(format!(
-                "Antigravity stopped after {} minutes (exeat.max_minutes)",
-                max_duration.as_secs() / 60
-            )));
-        }
-        st = child.wait() => {
-            st.map_err(|e| {
-                guard.kill_now();
-                ModelError::Stream(format!("agy wait failed: {}", redact_secrets(&e.to_string())))
-            })?
-        }
-    };
-
-    // Bound stderr drain so an orphan grandchild holding the stderr pipe FD open can never
-    // hang while exeat_lock is held.
-    let err_text = if let Some(stderr_handle) = guard.stderr_task.take() {
-        let mut stderr_handle = stderr_handle;
         tokio::select! {
             _ = cancel.cancelled() => {
-                stderr_handle.abort();
                 guard.kill_now();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, child.wait()).await;
                 return Err(ModelError::Cancelled);
             }
             _ = tokio::time::sleep_until(deadline) => {
-                stderr_handle.abort();
                 guard.kill_now();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, child.wait()).await;
                 return Err(ModelError::Stream(format!(
                     "Antigravity stopped after {} minutes (exeat.max_minutes)",
                     max_duration.as_secs() / 60
                 )));
             }
+            _ = tokio::time::sleep(EXIT_POLL_INTERVAL) => {
+                leader_exited = leader_exited_unreaped(leader_pid);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = leader_exited;
+
+    // Terminate any lingering background grandchildren while the leader is still unreaped
+    // (pgid cannot have been recycled). If the stdout grace path above already did this,
+    // this is a no-op for the group. The stderr drain task is kept alive for collection.
+    guard.kill_group_keep_stderr();
+
+    // Now reap the leader and disarm the guard immediately: after this point the pgid may be
+    // recycled by the OS and must never be signalled.
+    let status = match tokio::time::timeout(KILL_WAIT_TIMEOUT, child.wait()).await {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => {
+            return Err(ModelError::Stream(format!(
+                "agy wait failed: {}",
+                redact_secrets(&e.to_string())
+            )));
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            return Err(ModelError::Stream(
+                "agy did not exit after termination".into(),
+            ));
+        }
+    };
+    guard.disarm();
+
+    // Bound stderr drain so nothing can hang while exeat_lock is held. The process group is
+    // already torn down and the leader reaped, so no signalling happens here.
+    let err_text = if let Some(stderr_handle) = guard.stderr_task.take() {
+        let mut stderr_handle = stderr_handle;
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                stderr_handle.abort();
+                return Err(ModelError::Cancelled);
+            }
             _ = tokio::time::sleep(STDERR_GRACE_TIMEOUT) => {
                 stderr_handle.abort();
-                guard.kill_now();
                 String::new()
             }
             res = &mut stderr_handle => res.unwrap_or_default(),
@@ -586,13 +700,6 @@ where
     } else {
         String::new()
     };
-
-    // Terminate any lingering background grandchildren in the process group before returning.
-    #[cfg(unix)]
-    if let Some(p) = guard.pgid.take() {
-        kill_process_group(p);
-    }
-    guard.disarm();
 
     if status.success() {
         Ok(())
@@ -699,5 +806,46 @@ plain-model-id
         let missing = tmp.path().join("does-not-exist");
         // Verify directly via resolve_absolute_executable + missing dir check:
         assert!(!missing.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leader_exited_unreaped_observes_exit_without_reaping() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 7"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        // Poll until the child has exited (observed without reaping).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !leader_exited_unreaped(Some(pid)) {
+            assert!(Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Still unreaped: repeated observations keep succeeding (WNOWAIT leaves the zombie).
+        assert!(leader_exited_unreaped(Some(pid)));
+        // The leader can still be reaped afterwards, and reports its real exit status.
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(7));
+        // After reaping, the pid is no longer our child.
+        assert!(!leader_exited_unreaped(Some(pid)));
+        assert!(!leader_exited_unreaped(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leader_exited_unreaped_is_false_while_running() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        assert!(!leader_exited_unreaped(Some(pid)));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

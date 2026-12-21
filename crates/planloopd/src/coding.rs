@@ -3330,7 +3330,7 @@ Do not modify any files in the repository during planning; output only the markd
             .await
             .map_err(|e| map_git_err(e, &ctx.cancel))?;
             let sub_msgs = subscription_stage_messages(&sub_role_prompt, &msgs);
-            let (reply, _) = self
+            let call_res = self
                 .run_subscription_agent_turn(
                     &ctx.conv,
                     &ctx.run,
@@ -3343,7 +3343,9 @@ Do not modify any files in the repository during planning; output only the markd
                     crate::engine::SubscriptionAgentMode::PlanOrReview,
                     &ctx.cancel,
                 )
-                .await?;
+                .await;
+            // Always verify the read-only planner left the repository untouched, even when
+            // the agent call failed (timeout, non-zero exit, output cap).
             let after_snap = collect_diff_snapshot(
                 toolbox,
                 ctx.git_scope.as_deref(),
@@ -3361,6 +3363,7 @@ Do not modify any files in the repository during planning; output only the markd
                     "read-only planner `{planner_alias}` modified repository files during planning"
                 )));
             }
+            let (reply, _) = call_res?;
             (
                 redact_secrets(&reply),
                 ctx.usage_accum.record_subscription(),
@@ -4148,6 +4151,30 @@ Do not modify any files in the repository during review; return only the JSON ve
                     })
                 };
 
+                // Check the worktree after EVERY subscription-agent reviewer call, including
+                // failures (timeout, non-zero exit, output cap): a reviewer that modified
+                // files aborts the review stage immediately instead of falling through to a
+                // fallback candidate with rogue edits on disk and a stale snapshot.
+                if chain[0].subscription_agent.is_some() {
+                    let after_snap = collect_diff_snapshot(
+                        toolbox,
+                        ctx.git_scope.as_deref(),
+                        &ctx.base,
+                        &ctx.initial_untracked,
+                        &ctx.cancel,
+                    )
+                    .await
+                    .map_err(|e| map_git_err(e, &ctx.cancel))?;
+                    if after_snap.sha256 != snap.sha256
+                        || after_snap.diff_files != snap.diff_files
+                        || after_snap.untracked_total != snap.untracked_total
+                    {
+                        return Err(ModelError::Stream(format!(
+                            "read-only reviewer `{cand_alias}` modified repository files during review"
+                        )));
+                    }
+                }
+
                 let (reply_text, maybe_call) = match call_res {
                     Ok(pair) => pair,
                     Err(ModelError::Cancelled) => return Err(ModelError::Cancelled),
@@ -4164,27 +4191,6 @@ Do not modify any files in the repository during review; return only the JSON ve
                 };
                 if let Some(c) = maybe_call {
                     stage_calls.push(c);
-                }
-                if chain[0].subscription_agent.is_some() {
-                    let after_snap = collect_diff_snapshot(
-                        toolbox,
-                        ctx.git_scope.as_deref(),
-                        &ctx.base,
-                        &ctx.initial_untracked,
-                        &ctx.cancel,
-                    )
-                    .await
-                    .map_err(|e| map_git_err(e, &ctx.cancel))?;
-                    if after_snap.sha256 != snap.sha256
-                        || after_snap.diff_files != snap.diff_files
-                        || after_snap.untracked_total != snap.untracked_total
-                    {
-                        last_err = format!(
-                            "read-only reviewer `{cand_alias}` modified repository files during review"
-                        );
-                        call_failed = true;
-                        break;
-                    }
                 }
                 match workflow::parse_verdict(&reply_text) {
                     Ok(v) => {

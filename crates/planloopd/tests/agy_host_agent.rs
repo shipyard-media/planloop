@@ -271,6 +271,13 @@ if [ "$BEHAVIOR" = "orphan_grandchild" ]; then
   printf 'fast reply despite grandchild\n'
   exit 0
 fi
+if [ "$BEHAVIOR" = "orphan_stdout_grandchild" ]; then
+  # Spawn a background grandchild inheriting stdout that sleeps 30s, then exit immediately.
+  (sleep 30) 2>/dev/null &
+  echo "$!" > "{child_pid_file}"
+  printf 'fast reply despite stdout grandchild\n'
+  exit 0
+fi
 
 printf '\033[1;32mHello from host agy\033[0m key=sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n'
 "#,
@@ -486,6 +493,52 @@ workflows:
             );
         }
     }
+
+    // 4b. A grandchild inheriting stdout must not hold the turn (and exeat_lock) until
+    //     max_duration; the process group is torn down shortly after the leader exits, and
+    //     the grandchild is killed while the leader is still unreaped.
+    std::fs::write(&mode_file, "orphan_stdout_grandchild").unwrap();
+    let _ = std::fs::remove_file(&child_pid_file);
+    let t0 = std::time::Instant::now();
+    let so_started = call(
+        &d,
+        "POST",
+        &format!("/v1/conversations/{conv}/messages"),
+        Some(json!({
+            "content": "spawn stdout grandchild",
+            "alias": "agent/agy/gemini-4-neon-high"
+        })),
+    )
+    .await;
+    let so_run = wait_run(&d, so_started["run"].as_str().unwrap()).await;
+    assert_eq!(so_run["state"], "success", "{so_run}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(20),
+        "stdout-holding grandchild must not stall the turn: {:?}",
+        t0.elapsed()
+    );
+    let so_msgs = call(
+        &d,
+        "GET",
+        &format!("/v1/conversations/{conv}/messages"),
+        None,
+    )
+    .await;
+    let so_reply = so_msgs["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        so_reply.contains("fast reply despite stdout grandchild"),
+        "reply={so_reply}"
+    );
+    let pid_str = std::fs::read_to_string(&child_pid_file).expect("grandchild pid recorded");
+    let pid: libc::pid_t = pid_str.trim().parse().unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let alive = unsafe { libc::kill(pid, 0) == 0 };
+    assert!(
+        !alive,
+        "stdout-holding grandchild pid {pid} should have been killed"
+    );
 
     // 5. Non-zero exit surfaces a redacted error cleanly.
     std::fs::write(&mode_file, "fail").unwrap();
