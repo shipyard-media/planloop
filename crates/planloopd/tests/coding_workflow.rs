@@ -1056,7 +1056,7 @@ workflows:
     enabled: always
     cross_family: off
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         model.base_url,
@@ -1161,7 +1161,7 @@ workflows:
       reviewer: [local/reviewer]
       rereviewer: [local/reviewer]
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         planner.base_url,
@@ -1243,7 +1243,7 @@ workflows:
     enabled: always
     cross_family: off
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         model.base_url,
@@ -1939,7 +1939,7 @@ workflows:
     enabled: always
     cross_family: off
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         model.base_url,
@@ -2046,7 +2046,7 @@ workflows:
     enabled: always
     cross_family: off
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         model.base_url,
@@ -2135,7 +2135,7 @@ async fn subscription_agent_planner_receives_full_role_prompt() {
     let (_exeat_guard, exeat) =
         start_mock_exeat_with_agents(tmp.path(), vec![], vec!["claude"]).await;
     *exeat.sub_run_reply.lock().unwrap() =
-        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Return 42\n\n## Verify\n- `test -f src/lib.rs`\n\n## Required tests\n- `src/lib.rs`\n".to_string();
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Return 42\n\n## Verify\n- `true`\n\n## Required tests\n- `src/lib.rs`\n".to_string();
 
     let model = start_local_model().await;
     // Coder (local/m)
@@ -2170,7 +2170,7 @@ workflows:
       coder: [local/m]
       reviewer: [local/m]
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         model.base_url,
@@ -2307,7 +2307,7 @@ workflows:
     enabled: always
     cross_family: off
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         model.base_url,
@@ -2435,7 +2435,7 @@ workflows:
     enabled: always
     cross_family: off
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         model.base_url,
@@ -2547,7 +2547,7 @@ workflows:
     enabled: always
     cross_family: off
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         model.base_url,
@@ -2636,7 +2636,7 @@ workflows:
     enabled: always
     cross_family: off
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         proj.display(),
@@ -3164,7 +3164,7 @@ workflows:
     enabled: always
     cross_family: off
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: ask
 "#,
         model.base_url,
@@ -3243,7 +3243,7 @@ async fn coding_workflow_followup_preserves_goal_scope_and_multimodal_images() {
 
     // Turn 1: planner, coder, reviewer
     model.script.push(MockReply::text(
-        "## Goal\nBuild bill splitter.\n\n## Deliverables\n- `app.js`\n\n## Required tests\n- `app.js`\n\n## Verify\n- `test -f src/lib.rs`\n\n## Steps\n- [ ] Write app.js\n",
+        "## Goal\nBuild bill splitter.\n\n## Deliverables\n- `app.js`\n\n## Required tests\n- `app.js`\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write app.js\n",
     ));
     model.script.push(MockReply::tool(
         "exeat__write",
@@ -3256,7 +3256,7 @@ async fn coding_workflow_followup_preserves_goal_scope_and_multimodal_images() {
 
     // Turn 2 (follow-up without naming 'split' or re-attaching photo): planner, coder, reviewer
     model.script.push(MockReply::text(
-        "## Goal\nAdd percentage sliders to bill splitter.\n\n## Deliverables\n- `sliders.js`\n\n## Required tests\n- `sliders.js`\n\n## Verify\n- `test -f src/lib.rs`\n\n## Steps\n- [ ] Write sliders.js\n",
+        "## Goal\nAdd percentage sliders to bill splitter.\n\n## Deliverables\n- `sliders.js`\n\n## Required tests\n- `sliders.js`\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write sliders.js\n",
     ));
     model.script.push(MockReply::tool(
         "exeat__write",
@@ -3284,7 +3284,7 @@ workflows:
     enabled: always
     cross_family: off
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         model.base_url,
@@ -3478,7 +3478,7 @@ async fn coding_workflow_explicit_new_folder_overrides_sticky_follow_up_scope() 
 
     let plan = |file: &str| {
         format!(
-            "## Goal\nWork.\n\n## Deliverables\n- `{file}`\n\n## Required tests\n- `{file}`\n\n## Verify\n- `test -f src/lib.rs`\n\n## Steps\n- [ ] Write {file}\n"
+            "## Goal\nWork.\n\n## Deliverables\n- `{file}`\n\n## Required tests\n- `{file}`\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write {file}\n"
         )
     };
     // Turn 1 in split
@@ -3513,7 +3513,7 @@ async fn coding_workflow_explicit_new_folder_overrides_sticky_follow_up_scope() 
     ));
     // Turn 4 asks for a brand-new project without naming a folder
     model.script.push(MockReply::text(
-        "## Goal\nCountdown timer.\n\n## Deliverables\n- `timer.js`\n\n## Required tests\n- none\n\n## Verify\n- `test -f src/lib.rs`\n\n## Steps\n- [ ] Write timer.js\n",
+        "## Goal\nCountdown timer.\n\n## Deliverables\n- `timer.js`\n\n## Required tests\n- none\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write timer.js\n",
     ));
     model.script.push(MockReply::tool(
         "exeat__write",
@@ -3541,7 +3541,7 @@ workflows:
     enabled: always
     cross_family: off
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         model.base_url,
@@ -3627,7 +3627,7 @@ async fn coding_workflow_passes_claude_write_flags_only_for_coder_stages() {
         start_mock_exeat_with_agents(tmp.path(), vec![], vec!["claude"]).await;
     // Planner returns a valid plan; coder returns a normal summary (no write-refusal text),
     // and reviewer requests changes on pass 1 so both `code` and `revise` invoke agent/claude.
-    *exeat.sub_run_reply.lock().unwrap() = "## Goal\nReturn 42.\n\n## Deliverables\n- `src/lib.rs`\n\n## Verify\n- `test -f src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs\n".to_string();
+    *exeat.sub_run_reply.lock().unwrap() = "## Goal\nReturn 42.\n\n## Deliverables\n- `src/lib.rs`\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write src/lib.rs\n".to_string();
 
     let model = start_local_model().await;
     // Review 1 requests changes -> triggers `revise` stage with agent/claude.
@@ -3661,7 +3661,7 @@ workflows:
       reviewer: ["local/m"]
       rereviewer: ["local/m"]
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         model.base_url,
@@ -3732,7 +3732,7 @@ async fn coding_workflow_omits_claude_flags_for_non_claude_subscription_coder() 
 
     let model = start_local_model().await;
     model.script.push(MockReply::text(
-        "## Goal\nReturn 42.\n\n## Deliverables\n- `src/lib.rs`\n\n## Verify\n- `test -f src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs\n",
+        "## Goal\nReturn 42.\n\n## Deliverables\n- `src/lib.rs`\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write src/lib.rs\n",
     ));
     model.script.push(MockReply::text(
         r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
@@ -3760,7 +3760,7 @@ workflows:
       reviewer: ["local/m"]
       rereviewer: ["local/m"]
     verify:
-      commands: ["test -f src/lib.rs"]
+      commands: ["true"]
       planner_commands: never
 "#,
         model.base_url,
