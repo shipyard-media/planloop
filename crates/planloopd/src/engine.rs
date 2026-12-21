@@ -6034,21 +6034,30 @@ impl Engine {
             p
         };
 
-        self.emit(
-            conv,
-            run,
-            json!({
-                "type": "tool",
-                "conv": conv,
-                "run": run,
-                "tc": tc,
-                "tool": "agent.agy",
-                "state": "running",
-                "agent": "agy",
-                "agent_name": agent_name,
-                "via": "host-cli",
-            }),
-        );
+        // A chat turn's reply is the agent's own text, not the output of a tool call. Any
+        // `tool` event closes the streaming reply segment in clients, so a `tool: done`
+        // between the streamed deltas and the final `message` content would make the final
+        // content start a second copy of the reply (issue #84). Chat turns therefore stream
+        // like normal model turns (deltas, then one final content) with no tool events;
+        // coding workflow stages keep the `agent.agy` progress events.
+        let emit_tool_events = mode != SubscriptionAgentMode::Default;
+        if emit_tool_events {
+            self.emit(
+                conv,
+                run,
+                json!({
+                    "type": "tool",
+                    "conv": conv,
+                    "run": run,
+                    "tc": tc,
+                    "tool": "agent.agy",
+                    "state": "running",
+                    "agent": "agy",
+                    "agent_name": agent_name,
+                    "via": "host-cli",
+                }),
+            );
+        }
 
         let mut sanitizer = StreamSanitizer::default();
         let mut directive_filter = schedule_caps
@@ -6156,22 +6165,24 @@ impl Engine {
         }
 
         let ok = res.is_ok();
-        self.emit(
-            conv,
-            run,
-            json!({
-                "type": "tool",
-                "conv": conv,
-                "run": run,
-                "tc": tc,
-                "tool": "agent.agy",
-                "state": "done",
-                "ok": ok,
-                "agent": "agy",
-                "agent_name": agent_name,
-                "via": "host-cli",
-            }),
-        );
+        if emit_tool_events {
+            self.emit(
+                conv,
+                run,
+                json!({
+                    "type": "tool",
+                    "conv": conv,
+                    "run": run,
+                    "tc": tc,
+                    "tool": "agent.agy",
+                    "state": "done",
+                    "ok": ok,
+                    "agent": "agy",
+                    "agent_name": agent_name,
+                    "via": "host-cli",
+                }),
+            );
+        }
 
         res?;
         let final_output = sanitizer.emitted().to_string();
