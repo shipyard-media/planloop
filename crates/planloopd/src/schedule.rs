@@ -1007,11 +1007,26 @@ impl SubscriptionScheduleCaps {
 /// Build the `[Session context]` preamble prepended to subscription CLI prompts so the CLI
 /// always uses the user's local timezone and routes reminders/tasks to planloopd's persistent
 /// scheduler rather than ephemeral session-only timers.
+/// Chat-only guidance (issue #93): local file:// links are rewritten out of chat replies,
+/// so ask the model not to produce them. Coding workflow stages are not rewritten.
+const FILE_LINK_CHAT_INSTRUCTION: &str = "\nNever write file:// URLs or local file links (such as file:///Users/...) in replies; they do not open on the user's other devices. Refer to files by name or project-relative path in plain text or backticks.";
+
 pub fn subscription_preamble(
     tz_name: &str,
     now: &Zoned,
     active_items: &[Item],
     caps: SubscriptionScheduleCaps,
+) -> String {
+    subscription_preamble_for(tz_name, now, active_items, caps, false)
+}
+
+/// Like [subscription_preamble]; `chat` adds the chat-only instruction about file:// links.
+pub fn subscription_preamble_for(
+    tz_name: &str,
+    now: &Zoned,
+    active_items: &[Item],
+    caps: SubscriptionScheduleCaps,
+    chat: bool,
 ) -> String {
     let clock = format_local_clock(tz_name, now);
     let mut out = format!(
@@ -1064,6 +1079,9 @@ Always interpret, compute, and report all dates and times in {tz_name}, NEVER UT
         );
     }
 
+    if chat {
+        out.push_str(FILE_LINK_CHAT_INSTRUCTION);
+    }
     out.push_str("\n[/Session context]");
     if show_active_slot(&out) {
         let slot = "\u{0}ACTIVE_ITEMS\u{0}";
@@ -1082,6 +1100,17 @@ pub fn subscription_mcp_preamble(
     now: &Zoned,
     tool_names: &[String],
     instructions: &std::collections::BTreeMap<String, String>,
+) -> String {
+    subscription_mcp_preamble_for(tz_name, now, tool_names, instructions, false)
+}
+
+/// Like [subscription_mcp_preamble]; `chat` adds the chat-only instruction about file:// links.
+pub fn subscription_mcp_preamble_for(
+    tz_name: &str,
+    now: &Zoned,
+    tool_names: &[String],
+    instructions: &std::collections::BTreeMap<String, String>,
+    chat: bool,
 ) -> String {
     let clock = format_local_clock(tz_name, now);
     let mut out = format!(
@@ -1111,6 +1140,9 @@ Planloop MCP tools (server `planloop`):\n\
             }
             break;
         }
+    }
+    if chat {
+        out.push_str(FILE_LINK_CHAT_INSTRUCTION);
     }
     out.push_str(CLOSE);
     cap_preamble(out)

@@ -5664,11 +5664,12 @@ impl Engine {
         let use_mcp_bridge = can_mcp_bridge && !toolbox.is_empty();
 
         let preamble = if use_mcp_bridge {
-            crate::schedule::subscription_mcp_preamble(
+            crate::schedule::subscription_mcp_preamble_for(
                 &tz_name,
                 &now,
                 &toolbox.tool_names(),
                 &toolbox.instructions,
+                mode == SubscriptionAgentMode::Default,
             )
         } else {
             let active_items = if schedule_caps.list.offered() || schedule_caps.cancel.offered() {
@@ -5676,7 +5677,13 @@ impl Engine {
             } else {
                 Vec::new()
             };
-            crate::schedule::subscription_preamble(&tz_name, &now, &active_items, schedule_caps)
+            crate::schedule::subscription_preamble_for(
+                &tz_name,
+                &now,
+                &active_items,
+                schedule_caps,
+                mode == SubscriptionAgentMode::Default,
+            )
         };
         let prompt = Self::format_subscription_prompt_with_context(
             history,
@@ -5810,6 +5817,9 @@ impl Engine {
                 .any()
                 .then(crate::schedule::SubscriptionDirectiveStreamFilter::default);
 
+            let rewrite_links = mode == SubscriptionAgentMode::Default;
+            let mut link_filter = rewrite_links.then(crate::links::FileLinkStreamFilter::default);
+
             let mut emit_delta = |delta: &str| {
                 if delta.is_empty() {
                     return;
@@ -5820,6 +5830,13 @@ impl Engine {
                     filtered.as_str()
                 } else {
                     delta
+                };
+                let linked;
+                let to_send = if let Some(f) = link_filter.as_mut() {
+                    linked = f.push(to_send);
+                    linked.as_str()
+                } else {
+                    to_send
                 };
                 if to_send.is_empty() {
                     return;
@@ -5997,21 +6014,27 @@ impl Engine {
             let tail_delta = sanitizer.finish();
             emit_delta(&tail_delta);
             drop(emit_delta);
+            let mut tail = String::new();
             if let Some(f) = directive_filter.as_mut() {
-                let rem = f.finish();
-                if !rem.is_empty() {
-                    self.emit(
-                        conv,
-                        run,
-                        json!({
-                            "type": "message",
-                            "conv": conv,
-                            "run": run,
-                            "role": "assistant",
-                            "delta": rem,
-                        }),
-                    );
-                }
+                tail.push_str(&f.finish());
+            }
+            if let Some(f) = link_filter.as_mut() {
+                let mut linked = f.push(&tail);
+                linked.push_str(&f.finish());
+                tail = linked;
+            }
+            if !tail.is_empty() {
+                self.emit(
+                    conv,
+                    run,
+                    json!({
+                        "type": "message",
+                        "conv": conv,
+                        "run": run,
+                        "role": "assistant",
+                        "delta": tail,
+                    }),
+                );
             }
             let final_output = sanitizer.emitted().to_string();
 
@@ -6071,6 +6094,7 @@ impl Engine {
                 cfg,
                 effective_caps,
                 cancel,
+                mode == SubscriptionAgentMode::Default,
             )
             .await;
         if res.is_ok() && !changed_html.is_empty() {
@@ -6091,10 +6115,16 @@ impl Engine {
         cfg: Option<&config::Config>,
         schedule_caps: crate::schedule::SubscriptionScheduleCaps,
         cancel: &CancellationToken,
+        rewrite_links: bool,
     ) -> Result<(String, String), ModelError> {
         let reply = if schedule_caps.any() {
             let parsed = crate::schedule::parse_subscription_directives(final_output);
             let mut reply = parsed.visible_reply;
+            if rewrite_links {
+                // Issue #93: strip local file:// links from the visible reply before the
+                // scheduler notes are appended, matching the live stream filter order.
+                reply = crate::links::rewrite_file_links(&reply);
+            }
             let mut notes: Vec<String> = Vec::new();
             for dir in parsed.directives {
                 let sched_tc = crate::util::new_id("tc_");
@@ -6159,6 +6189,10 @@ impl Engine {
                 }
             }
             reply
+        } else if rewrite_links {
+            crate::links::rewrite_file_links(final_output)
+                .trim()
+                .to_string()
         } else {
             final_output.trim().to_string()
         };
@@ -6258,11 +6292,12 @@ impl Engine {
                 .ok_or_else(|| {
                     ModelError::Connect("cannot determine HOME directory for agy MCP config".into())
                 })?;
-            let preamble = crate::schedule::subscription_mcp_preamble(
+            let preamble = crate::schedule::subscription_mcp_preamble_for(
                 &tz_name,
                 &now,
                 &toolbox.tool_names(),
                 &toolbox.instructions,
+                mode == SubscriptionAgentMode::Default,
             );
             let server = crate::mcp_bridge::McpBridgeServer::start(
                 Arc::clone(self),
@@ -6295,7 +6330,13 @@ impl Engine {
             } else {
                 Vec::new()
             };
-            crate::schedule::subscription_preamble(&tz_name, &now, &active_items, schedule_caps)
+            crate::schedule::subscription_preamble_for(
+                &tz_name,
+                &now,
+                &active_items,
+                schedule_caps,
+                mode == SubscriptionAgentMode::Default,
+            )
         };
 
         let prompt = Self::format_subscription_prompt_with_context(
@@ -6348,6 +6389,9 @@ impl Engine {
         let mut directive_filter = effective_caps
             .any()
             .then(crate::schedule::SubscriptionDirectiveStreamFilter::default);
+        let rewrite_links = mode == SubscriptionAgentMode::Default;
+        let link_filter =
+            std::sync::Mutex::new(rewrite_links.then(crate::links::FileLinkStreamFilter::default));
 
         let effective_model = model
             .map(str::trim)
@@ -6393,6 +6437,13 @@ impl Engine {
                 } else {
                     delta.as_str()
                 };
+                let linked;
+                let to_send = if let Some(f) = link_filter.lock().unwrap().as_mut() {
+                    linked = f.push(to_send);
+                    linked.as_str()
+                } else {
+                    to_send
+                };
                 if to_send.is_empty() {
                     return;
                 }
@@ -6436,6 +6487,13 @@ impl Engine {
                 } else {
                     tail_delta.as_str()
                 };
+                let linked;
+                let to_send = if let Some(f) = link_filter.lock().unwrap().as_mut() {
+                    linked = f.push(to_send);
+                    linked.as_str()
+                } else {
+                    to_send
+                };
                 if !to_send.is_empty() {
                     self.emit(
                         conv,
@@ -6450,21 +6508,27 @@ impl Engine {
                     );
                 }
             }
+            let mut tail = String::new();
             if let Some(f) = directive_filter.as_mut() {
-                let rem = f.finish();
-                if !rem.is_empty() {
-                    self.emit(
-                        conv,
-                        run,
-                        json!({
-                            "type": "message",
-                            "conv": conv,
-                            "run": run,
-                            "role": "assistant",
-                            "delta": rem,
-                        }),
-                    );
-                }
+                tail.push_str(&f.finish());
+            }
+            if let Some(f) = link_filter.lock().unwrap().as_mut() {
+                let mut linked = f.push(&tail);
+                linked.push_str(&f.finish());
+                tail = linked;
+            }
+            if !tail.is_empty() {
+                self.emit(
+                    conv,
+                    run,
+                    json!({
+                        "type": "message",
+                        "conv": conv,
+                        "run": run,
+                        "role": "assistant",
+                        "delta": tail,
+                    }),
+                );
             }
         }
 
@@ -6507,6 +6571,7 @@ impl Engine {
                 cfg,
                 effective_caps,
                 cancel,
+                mode == SubscriptionAgentMode::Default,
             )
             .await;
         if reply.is_ok() && !changed_html.is_empty() {
