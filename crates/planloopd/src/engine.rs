@@ -346,6 +346,9 @@ pub struct Engine {
     pub schedule: crate::schedule::Schedule,
     /// Each conversation's time zone (IANA), as its app last said with a message.
     zones: Mutex<HashMap<String, String>>,
+    /// What each conversation's inspector already lists, so `assets.updated` only reports
+    /// what is new (`crate::assets`). Filled from the trace the first time it is needed.
+    assets: Mutex<HashMap<String, crate::assets::Seen>>,
 }
 
 /// A sign-in method's id, such as `xai` or `grok-account`.
@@ -552,6 +555,7 @@ impl Engine {
             previews,
             schedule,
             zones: Mutex::new(HashMap::new()),
+            assets: Mutex::new(HashMap::new()),
             paths,
             home,
             index: Mutex::new(index),
@@ -609,8 +613,16 @@ impl Engine {
         let plan_rel = (ty == "file.change")
             .then(|| fields["path"].as_str().map(str::to_string))
             .flatten()
-            .filter(|p| p.starts_with("plans/"));
-        let r = lock(&t).append(run, ty, fields);
+            .filter(|p| p.starts_with("plans/") && fields["root"].is_null());
+        let r = {
+            let mut trace = lock(&t);
+            let r = trace.append(run, ty, fields);
+            // Under the trace's lock, so the conversation's events are told in trace order.
+            if let Ok(ev) = &r {
+                self.note_assets(conv, run, ev);
+            }
+            r
+        };
         if let Err(e) = &r {
             eprintln!("planloopd: trace {conv}: {e}");
         }
@@ -618,6 +630,98 @@ impl Engine {
             self.emit_plan(conv, run, &rel);
         }
         r
+    }
+
+    /// `assets.updated`: the media, files and links `ev` adds to the conversation's inspector
+    /// (`GET /v1/conversations/{id}/assets`), in the same shapes, when it adds any. What the
+    /// inspector already lists is not sent again.
+    fn note_assets(&self, conv: &str, run: &str, ev: &Value) {
+        if !crate::assets::may_hold_assets(ev) {
+            return;
+        }
+        let ctx = self.assets_ctx(conv);
+        let (files, links) = {
+            let mut all = lock(&self.assets);
+            let seen = all.entry(conv.to_string()).or_insert_with(|| {
+                let seq = ev["seq"].as_u64().unwrap_or(u64::MAX);
+                let before: Vec<Value> = read_trace(&self.paths, conv)
+                    .into_iter()
+                    .filter(|e| e["seq"].as_u64().is_some_and(|s| s < seq))
+                    .collect();
+                crate::assets::collect(&before, &ctx).seen()
+            });
+            seen.add(ev, &ctx)
+        };
+        if files.is_empty() && links.is_empty() {
+            return;
+        }
+        let mut out = json!({
+            "type": "assets.updated",
+            "conversation_id": conv,
+            "conv": conv,
+            "added_media_and_files": files,
+            "added_links": links,
+        });
+        if !run.is_empty() {
+            out["run"] = json!(run);
+        }
+        self.emit(conv, run, out);
+    }
+
+    fn assets_ctx<'a>(&'a self, conv: &'a str) -> crate::assets::Ctx<'a> {
+        let project = self
+            .load_config()
+            .ok()
+            .and_then(|c| c.exeat.project_folder())
+            .map(std::path::PathBuf::from);
+        crate::assets::Ctx {
+            paths: &self.paths,
+            conv,
+            project,
+        }
+    }
+
+    /// `GET /v1/conversations/{id}/assets`: the conversation's media, files and links, newest
+    /// first (see `crate::assets` for the sources, ids and deduplication). `kind` is one of
+    /// `image`, `pdf`, `file` (files of that kind only) or `link` (links only); `q` keeps what
+    /// contains it, in any case.
+    pub fn conversation_assets(
+        &self,
+        conv: &str,
+        kind: Option<&str>,
+        q: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
+            return Err(ApiError::new(404, format!("unknown conversation {conv}")));
+        }
+        if kind.is_some_and(|k| !matches!(k, "image" | "pdf" | "file" | "link")) {
+            return Err(ApiError::new(
+                400,
+                "`kind` must be one of image, pdf, file, link",
+            ));
+        }
+        let q = q.map(str::to_lowercase).filter(|q| !q.is_empty());
+        let trace = read_trace(&self.paths, conv);
+        let all = crate::assets::collect(&trace, &self.assets_ctx(conv));
+        let files: Vec<Value> = match kind {
+            Some("link") => Vec::new(),
+            k => all
+                .files
+                .into_iter()
+                .map(|f| f.json)
+                .filter(|f| crate::assets::file_matches(f, k, q.as_deref()))
+                .collect(),
+        };
+        let links: Vec<Value> = match kind {
+            None | Some("link") => all
+                .links
+                .into_iter()
+                .map(|l| l.json)
+                .filter(|l| crate::assets::link_matches(l, q.as_deref()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok(json!({"conversation_id": conv, "media_and_files": files, "links": links}))
     }
 
     /// Send the apps the conversation's checklist: `{"type": "plan", conv, run, plan}`, where
@@ -1905,6 +2009,7 @@ impl Engine {
         lock(&self.queued).remove(conv);
         lock(&self.runs).retain(|_, r| r.conv != conv);
         lock(&self.zones).remove(conv);
+        lock(&self.assets).remove(conv);
         for item in self.schedule.cancel_conv(conv) {
             self.emit_schedule("cancelled", &item, "");
         }
@@ -5179,6 +5284,11 @@ impl Engine {
                     self.memory_events(conv, run, server, short, &args, &res, toolbox)
                         .await;
                 }
+                // exeat's own file tools (write, edit, web_screenshot) are where most project
+                // writes happen; its exec names no file, so it is left out.
+                let exeat_write =
+                    server != "exeat" || matches!(short, "write" | "edit" | "web_screenshot");
+                let wrote = !is_error && exeat_write && !toolbox.is_read_only(&call.name);
                 finish(
                     !is_error,
                     if text.is_empty() {
@@ -5188,6 +5298,9 @@ impl Engine {
                     },
                     json!({}),
                 );
+                if wrote {
+                    self.note_project_write(conv, run, &args, cfg).await;
+                }
                 let mut text = text;
                 if text.len() > MAX_TOOL_TEXT {
                     let mut cut = MAX_TOOL_TEXT;
@@ -5208,6 +5321,78 @@ impl Engine {
                 finish(false, &e, json!({}));
                 (format!("Error calling {tool}: {e}"), false)
             }
+        }
+    }
+
+    /// After a tool that may write answered without an error: when its arguments name a plain
+    /// file in the project folder (`path`, `file_path`, `file` or `filename`; relative, under
+    /// `/work/`, or the folder's own absolute path), trace `file.change` `{path, hash, root:
+    /// "project"}` with the path relative to the project folder. `root` tells these apart from
+    /// planloopd's own plan files, whose paths are relative to the planloop home. This is the
+    /// record of what the conversation wrote in the shared folder (`crate::assets`).
+    async fn note_project_write(
+        &self,
+        conv: &str,
+        run: &str,
+        args: &Value,
+        cfg: Option<&config::Config>,
+    ) {
+        let Some(project) = cfg.and_then(|c| c.exeat.project_folder()) else {
+            return;
+        };
+        let Some(raw) = ["path", "file_path", "file", "filename"]
+            .iter()
+            .find_map(|k| args[*k].as_str())
+            .map(str::trim)
+        else {
+            return;
+        };
+        let prefix = format!("{}/", project.trim_end_matches('/'));
+        let rest = raw
+            .strip_prefix(prefix.as_str())
+            .or_else(|| raw.strip_prefix("/work/"))
+            .unwrap_or(raw);
+        let parts: Vec<&str> = rest
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        if parts.is_empty()
+            || rest.starts_with('/')
+            || rest.starts_with('~')
+            || parts
+                .iter()
+                .any(|p| *p == ".." || p.contains('\\') || p.contains('\0'))
+        {
+            return;
+        }
+        let rel = parts.join("/");
+        let abs = std::path::Path::new(&project).join(&rel);
+        let hash = tokio::task::spawn_blocking(move || {
+            let meta = fs::symlink_metadata(&abs).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            if meta.len() > attachments::MAX_VIDEO_BYTES as u64 {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                return Some(fnv_hex(format!("{}:{mtime}", meta.len()).as_bytes()));
+            }
+            fs::read(&abs).ok().map(|b| fnv_hex(&b))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(hash) = hash {
+            let _ = self.append(
+                conv,
+                run,
+                "file.change",
+                json!({"path": rel, "hash": hash, "root": "project"}),
+            );
         }
     }
 

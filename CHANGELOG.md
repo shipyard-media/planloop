@@ -22,6 +22,13 @@ added when it is tagged.
 
 ### Added
 
+- Conversation inspector for the apps. `GET /v1/conversations/{id}/assets` lists a
+  conversation's photos, PDFs and files (uploads, files the agent sent or showed, project files
+  its tools wrote) and the links in its messages and tool results, newest first and
+  deduplicated, with `?kind=image|pdf|file|link` and `?q=` filters. `assets.updated` on the
+  event stream carries what is new. A tool call that writes a project file now records
+  `file.change` with `root: "project"`, so each conversation knows what it wrote in the shared
+  project folder.
 - Any paired device or the local socket can read the owner profile with `GET /v1/profile` and set or clear its shared display name with `PUT /v1/profile`. The `profile` event delivers name changes to connected clients.
 
 - Daily usage limit for the apps. `GET /v1/usage` shows today's model tokens against the

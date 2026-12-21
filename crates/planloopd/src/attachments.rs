@@ -254,6 +254,11 @@ fn file_type(given: Option<&str>, name: &str) -> String {
     .into()
 }
 
+/// A file's type by its name's extension alone (`application/octet-stream` when unknown).
+pub(crate) fn type_by_name(name: &str) -> String {
+    file_type(None, name)
+}
+
 /// Text a person could read: a text type or a source-code extension, valid UTF-8, no NULs.
 fn as_text<'a>(mime: &str, name: &str, data: &'a [u8]) -> Option<&'a str> {
     let ext = split_ext(name).1.to_ascii_lowercase();
