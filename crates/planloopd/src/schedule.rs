@@ -1018,7 +1018,8 @@ pub fn subscription_preamble(
         "[Session context]\n\
 Current local time: {clock}\n\
 User timezone: {tz_name}\n\
-Always interpret, compute, and report all dates and times in {tz_name}, NEVER UTC. Ignore any container UTC clock."
+Always interpret, compute, and report all dates and times in {tz_name}, NEVER UTC. Ignore any container UTC clock.\n\
+Never write file:// URLs or local file links (such as file:///Users/...) in replies; they do not open on the user's other devices. Refer to files by name or project-relative path in plain text or backticks."
     );
 
     if caps.any() {

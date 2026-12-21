@@ -1033,3 +1033,238 @@ exeat:
         std::env::remove_var("EXEAT_SOCKET");
     }
 }
+
+/// Issue #93: local Mac file:// links in a host agy chat reply are rewritten to readable
+/// names in live SSE deltas, the final content event, and persisted history, and the prompt
+/// tells the CLI not to emit them. Streamed and final text stay consistent (#84).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_agy_chat_strips_local_file_links() {
+    let _env = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("planloop");
+    let proj = tmp.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let git = |args: &[&str]| {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(&proj)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(proj.join("README.md"), "# demo\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let stdin_log = tmp.path().join("agy-stdin.log");
+    let mock_agy = tmp.path().join("mock-agy");
+    let script = format!(
+        r#"#!/usr/bin/env sh
+if [ "ARG1" = "models" ]; then
+  printf 'gemini-4-neon-medium\tGemini Neon (Medium)\n'
+  exit 0
+fi
+cat > "{stdin_log}"
+if grep -q second-turn "{stdin_log}"; then
+  # Ends without a trailing newline, and splits inside the link, so the tail comes from
+  # the sanitizer flush at the end of the turn.
+  printf 'Saved [my report]('
+  sleep 0.05
+  printf 'file:///Users/toddw/a/my-report.md)'
+  exit 0
+fi
+# Links split awkwardly across chunks, including inside "file://".
+printf 'I analyzed [expenses'
+sleep 0.05
+printf '.csv](fi'
+sleep 0.05
+printf 'le:///Users/toddw/Code/gb58-e2e/project/.kip/uploads/expen'
+sleep 0.05
+printf 'ses.csv). Memory: [e2e-test-favorite-surfboard.md](file:///Users/toddw/Musterbook/memory/e2e-test-favorite-surfboard.md)\n'
+sleep 0.05
+printf 'Bare: file:///Users/toddw/a/out'
+sleep 0.05
+printf '.csv. Auto: <file://localhost/Users/toddw/a/notes.md>. Docs: [site](https://example.com)\n'
+printf 'See [expenses][1].\n\n[1]: file:///Users/toddw/a/expenses.csv\n'
+"#,
+        stdin_log = stdin_log.display(),
+    )
+    .replace("ARG1", concat!("$", "{1:-}"));
+    write_executable(&mock_agy, &script);
+
+    let setup_mode = Arc::new(AtomicUsize::new(3));
+    let exeat_sock = tmp.path().join("exeat.sock");
+    let _exeat_stop = start_mock_exeat(&exeat_sock, setup_mode.clone()).await;
+    unsafe {
+        std::env::set_var("EXEAT_SOCKET", &exeat_sock);
+        std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+    }
+
+    let (reviewer_url, _rev_stop) = start_mock_reviewer().await;
+    let cfg = format!(
+        r#"schema: 1
+models:
+  default: local/reviewer
+  aliases:
+    local/reviewer:
+      base_url: "{reviewer_url}"
+      model: mock-reviewer
+exeat:
+  projects:
+    - "{proj}"
+"#,
+        reviewer_url = reviewer_url,
+        proj = proj.display(),
+    );
+    std::fs::write(root.join("config.yaml"), cfg).unwrap();
+    let d = Daemon::start(&root).await;
+
+    let conv = call(&d, "POST", "/v1/conversations", Some(json!({}))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let collector = collect_run_events(d.sock.clone(), conv.clone(), tx);
+    rx.recv().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let started = call(
+        &d,
+        "POST",
+        &format!("/v1/conversations/{conv}/messages"),
+        Some(json!({
+            "content": "Analyze the CSV and recall my favorite surfboard",
+            "alias": "agent/agy/gemini-4-neon-medium"
+        })),
+    )
+    .await;
+    let run_id = started["run"].as_str().unwrap().to_string();
+    let finished = wait_run(&d, &run_id).await;
+    assert_eq!(finished["state"], "success", "{finished}");
+    let events = tokio::task::spawn_blocking(move || collector.join().unwrap())
+        .await
+        .unwrap();
+    let events: Vec<Value> = events
+        .into_iter()
+        .filter(|e| e["run"].as_str() == Some(run_id.as_str()) || e["run"]["id"] == run_id)
+        .collect();
+    let labels: Vec<String> = events.iter().map(event_label).collect();
+
+    let prompt = std::fs::read_to_string(&stdin_log).unwrap();
+    assert!(
+        prompt.contains("Never write file:// URLs"),
+        "prompt should tell the CLI not to emit file:// links: {prompt}"
+    );
+
+    let expected = "I analyzed expenses.csv. Memory: e2e-test-favorite-surfboard.md\nBare: out.csv. Auto: notes.md. Docs: [site](https://example.com)\nSee [expenses][1].\n\n";
+    let deltas: String = events
+        .iter()
+        .filter(|e| e["type"] == "message")
+        .filter_map(|e| e["delta"].as_str())
+        .collect();
+    for ev in &events {
+        let text = ev["delta"]
+            .as_str()
+            .or(ev["content"].as_str())
+            .unwrap_or("");
+        assert!(
+            !text.to_ascii_lowercase().contains("file:") && !text.contains("/Users/"),
+            "no local file link may leak in SSE events: {ev} {labels:?}"
+        );
+    }
+    assert_eq!(deltas, expected, "{labels:?}");
+
+    let contents: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "message" && e["role"] == "assistant" && e["content"].is_string())
+        .collect();
+    assert_eq!(contents.len(), 1, "{labels:?}");
+    assert_eq!(contents[0]["content"], expected);
+    assert_eq!(
+        deltas.trim(),
+        contents[0]["content"].as_str().unwrap().trim()
+    );
+    assert!(
+        !events.iter().any(|e| e["type"] == "tool"),
+        "chat turn must not emit tool events: {labels:?}"
+    );
+
+    let mut kip = KipReducer::default();
+    for ev in &events {
+        kip.apply(ev);
+    }
+    assert_eq!(kip.msgs.len(), 1, "{:?}\n{labels:?}", kip.msgs);
+    assert_eq!(kip.msgs[0].0, expected);
+
+    let msgs = call(
+        &d,
+        "GET",
+        &format!("/v1/conversations/{conv}/messages"),
+        None,
+    )
+    .await;
+    let assistant: Vec<&Value> = msgs["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .collect();
+    assert_eq!(assistant.len(), 1, "{msgs}");
+    assert_eq!(assistant[0]["content"], expected);
+    assert!(!msgs.to_string().contains("file:///Users"), "{msgs}");
+
+    // Second turn: reply ends without a newline, so the tail is flushed at the end.
+    let conv2 = call(&d, "POST", "/v1/conversations", Some(json!({}))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let collector2 = collect_run_events(d.sock.clone(), conv2.clone(), tx2);
+    rx2.recv().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started2 = call(
+        &d,
+        "POST",
+        &format!("/v1/conversations/{conv2}/messages"),
+        Some(json!({
+            "content": "second-turn: save the report",
+            "alias": "agent/agy/gemini-4-neon-medium"
+        })),
+    )
+    .await;
+    let run2 = started2["run"].as_str().unwrap().to_string();
+    let finished2 = wait_run(&d, &run2).await;
+    assert_eq!(finished2["state"], "success", "{finished2}");
+    let events2 = tokio::task::spawn_blocking(move || collector2.join().unwrap())
+        .await
+        .unwrap();
+    let deltas2: String = events2
+        .iter()
+        .filter(|e| e["type"] == "message" && e["run"].as_str() == Some(run2.as_str()))
+        .filter_map(|e| e["delta"].as_str())
+        .collect();
+    assert_eq!(deltas2, "Saved my report", "{events2:?}");
+    let msgs2 = call(
+        &d,
+        "GET",
+        &format!("/v1/conversations/{conv2}/messages"),
+        None,
+    )
+    .await;
+    let a2: Vec<&Value> = msgs2["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .collect();
+    assert_eq!(a2.len(), 1, "{msgs2}");
+    assert_eq!(a2[0]["content"], "Saved my report");
+    unsafe {
+        std::env::remove_var("PLANLOOP_AGY_BIN");
+        std::env::remove_var("EXEAT_SOCKET");
+    }
+}
