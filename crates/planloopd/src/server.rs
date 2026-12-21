@@ -1146,7 +1146,7 @@ pub async fn serve_with(
         }
         std::fs::remove_file(&sock).map_err(|e| format!("remove stale {}: {e}", sock.display()))?;
     }
-    let engine = Engine::open(paths.clone())?;
+    let engine = Engine::open_with_home(paths.clone(), opts.home)?;
     // The clock that fires reminders and scheduled tasks.
     tokio::spawn(engine.clone().run_clock());
     // Create the socket 0600 from the start, so there is no window where it is open to other

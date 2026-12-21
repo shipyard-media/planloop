@@ -12,6 +12,11 @@
 
 const SCHEME: &str = "file://";
 
+/// Most text one undecided construct may hold back while streaming. A candidate that is still
+/// undecided after this many bytes is treated as plain text, so live output is never held
+/// back unboundedly and each byte is rescanned only within this window (linear time).
+const MAX_HOLD_BYTES: usize = 4096;
+
 /// Rewrite every local file:// link in text to clean display text.
 pub fn rewrite_file_links(text: &str) -> String {
     let mut f = FileLinkStreamFilter::default();
@@ -27,6 +32,10 @@ impl Default for FileLinkStreamFilter {
             buf: String::new(),
             at_line_start: true,
             prev: None,
+            in_web_url: false,
+            skip_bare_tail: false,
+            token_head: String::new(),
+            at_token_start: true,
         }
     }
 }
@@ -38,6 +47,14 @@ pub struct FileLinkStreamFilter {
     at_line_start: bool,
     /// The character before the next character in buf (in the original text).
     prev: Option<char>,
+    /// The next character continues an http:// or https:// URL token.
+    in_web_url: bool,
+    /// Drop characters up to and including the next bare-URL terminator (the tail of a bare
+    /// file:// URL that grew past the hold bound and was already replaced).
+    skip_bare_tail: bool,
+    /// Lowercased start of the current token (up to 8 bytes), to spot http:// and https://.
+    token_head: String,
+    at_token_start: bool,
 }
 
 enum Step {
@@ -65,20 +82,34 @@ impl FileLinkStreamFilter {
             let rest = &buf[i..];
             let c = rest.chars().next().unwrap_or('\0');
 
+            if self.skip_bare_tail {
+                if is_bare_terminator(c) {
+                    self.skip_bare_tail = false;
+                    // Re-process this character normally.
+                    continue;
+                }
+                i += c.len_utf8();
+                self.prev = Some(c);
+                self.at_line_start = c == '\n';
+                continue;
+            }
+
             // Reference definitions: "[id]: file:///..." at the start of a line.
             if self.at_line_start && (c == ' ' || c == '[') {
                 match try_ref_def(rest, eof) {
-                    RefDef::Hold => break,
+                    RefDef::Hold if rest.len() <= MAX_HOLD_BYTES => break,
                     RefDef::Drop(n) => {
                         i += n;
                         self.at_line_start = true;
                         self.prev = Some('\n');
+                        self.in_web_url = false;
                         continue;
                     }
                     _ => {}
                 }
             }
 
+            let bare_ok = (c == 'f' || c == 'F') && scheme_boundary(self.prev) && !self.in_web_url;
             let step = if c == '!' && (rest[1..].starts_with('[') || (rest.len() == 1 && !eof)) {
                 if rest.len() == 1 {
                     Step::Hold
@@ -101,7 +132,7 @@ impl FileLinkStreamFilter {
                     LinkMatch::File { text, len } => Step::Emit(text, len),
                     LinkMatch::No => Step::Emit("<".into(), 1),
                 }
-            } else if (c == 'f' || c == 'F') && scheme_boundary(self.prev) {
+            } else if bare_ok {
                 match try_bare(rest, eof) {
                     LinkMatch::Hold => Step::Hold,
                     LinkMatch::File { text, len } => Step::Emit(text, len),
@@ -111,20 +142,69 @@ impl FileLinkStreamFilter {
                 Step::Emit(c.to_string(), c.len_utf8())
             };
 
+            let step = match step {
+                Step::Hold if rest.len() > MAX_HOLD_BYTES => {
+                    if bare_ok && is_file_url(rest) {
+                        // A bare file:// URL longer than the bound: replace what is clearly
+                        // part of it and drop the rest of the URL up to its terminator.
+                        self.skip_bare_tail = true;
+                        Step::Emit(display_name_from_file_url(hold_prefix(rest)), 0)
+                    } else if c == '<' && is_file_url(&rest[1..]) {
+                        self.skip_bare_tail = true;
+                        Step::Emit(display_name_from_file_url(&rest[1..]), 1)
+                    } else if let Some((text, n, tail_open)) = held_unclosed_link(rest, c) {
+                        // Past the bound, an unfinished "[label](file://..." is treated as an
+                        // unclosed link, exactly as it is once its destination passes the bound.
+                        if tail_open && !eof {
+                            self.skip_bare_tail = true;
+                        }
+                        Step::Emit(text, n)
+                    } else {
+                        // Give up on this candidate: emit it as plain text and keep scanning,
+                        // so any file:// inside is still rewritten by the bare-URL rule.
+                        Step::Emit(c.to_string(), c.len_utf8())
+                    }
+                }
+                other => other,
+            };
+
             match step {
                 Step::Hold => break,
                 Step::Emit(text, n) => {
                     out.push_str(&text);
-                    if let Some(last) = buf[i..i + n].chars().next_back() {
-                        self.prev = Some(last);
-                        self.at_line_start = last == '\n';
-                    }
+                    self.track(&buf[i..i + n]);
                     i += n;
                 }
             }
         }
         self.buf = buf[i..].to_string();
         out
+    }
+
+    /// Update line-start, previous-character, and web-URL state for consumed original text.
+    fn track(&mut self, consumed: &str) {
+        for ch in consumed.chars() {
+            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '(' | ')' | '\x60') {
+                self.in_web_url = false;
+                self.token_head.clear();
+                self.at_token_start = true;
+            } else {
+                if self.at_token_start && self.token_head.len() < 8 {
+                    self.token_head.push(ch.to_ascii_lowercase());
+                    if self.token_head == "http://" || self.token_head == "https://" {
+                        self.in_web_url = true;
+                    }
+                }
+                if self.token_head.len() >= 8
+                    || !("https://".starts_with(self.token_head.as_str())
+                        || "http://".starts_with(self.token_head.as_str()))
+                {
+                    self.at_token_start = false;
+                }
+            }
+            self.prev = Some(ch);
+            self.at_line_start = ch == '\n';
+        }
     }
 }
 
@@ -161,7 +241,13 @@ enum RefDef {
 /// Try a Markdown reference definition at the start of a line. A definition whose destination
 /// is a file:// URL is dropped entirely (its uses fall back to plain labels).
 fn try_ref_def(s: &str, eof: bool) -> RefDef {
-    let line_end = s.find('\n');
+    // Bound the newline search so long lines are not rescanned in full on every chunk.
+    let line_end = s.as_bytes()[..s.len().min(MAX_HOLD_BYTES + 1)]
+        .iter()
+        .position(|&b| b == b'\n');
+    if line_end.is_none() && s.len() > MAX_HOLD_BYTES {
+        return RefDef::No;
+    }
     if line_end.is_none() && !eof && could_be_ref_def_line(s) {
         return RefDef::Hold;
     }
@@ -237,6 +323,9 @@ fn label_end(s: &str) -> LabelEnd {
     let mut depth = 0usize;
     let mut j = 1usize;
     while j < b.len() {
+        if j > MAX_HOLD_BYTES {
+            return LabelEnd::Invalid;
+        }
         match b[j] {
             b'\\' => j += 1,
             b'[' => depth += 1,
@@ -308,6 +397,9 @@ fn try_link(s: &str, eof: bool) -> LinkMatch {
     let dest_end;
     if angled {
         loop {
+            if m > ds + MAX_HOLD_BYTES {
+                return unclosed_link(s);
+            }
             if m >= b.len() {
                 return if eof {
                     unclosed_link(s)
@@ -328,6 +420,9 @@ fn try_link(s: &str, eof: bool) -> LinkMatch {
     } else {
         let mut depth = 0usize;
         loop {
+            if m > ds + MAX_HOLD_BYTES {
+                return unclosed_link(s);
+            }
             if m >= b.len() {
                 return if eof {
                     unclosed_link(s)
@@ -341,7 +436,26 @@ fn try_link(s: &str, eof: bool) -> LinkMatch {
                 b'(' => depth += 1,
                 b')' if depth > 0 => depth -= 1,
                 b')' => break,
-                c if c.is_ascii_whitespace() => break,
+                b'\n' | b'\r' => break,
+                b' ' | b'\t' => {
+                    // Spaces may be part of an unbracketed file:// destination
+                    // ([r](file:///Users/a/my report.md)), unless a title or ")" follows.
+                    let mut k = m;
+                    while k < b.len() && matches!(b[k], b' ' | b'\t') {
+                        k += 1;
+                    }
+                    if k >= b.len() {
+                        if !eof {
+                            return LinkMatch::Hold;
+                        }
+                        break;
+                    }
+                    if matches!(b[k], b')' | b'"' | b'\'' | b'(' | b'\n' | b'\r') {
+                        break;
+                    }
+                    m = k;
+                    continue;
+                }
                 _ => {}
             }
             m += 1;
@@ -470,7 +584,15 @@ fn try_autolink(s: &str, eof: bool) -> LinkMatch {
     if !is_file_url(inner) {
         return LinkMatch::No;
     }
-    match inner.find(['>', '\n', ' ', '\t']) {
+    let window = &inner[..inner.len().min(MAX_HOLD_BYTES)];
+    let found = window
+        .find(['>', '\n', ' ', '\t'])
+        .or(if inner.len() > window.len() {
+            Some(window.len())
+        } else {
+            None
+        });
+    match found {
         Some(e) if inner.as_bytes()[e] == b'>' => LinkMatch::File {
             text: display_name_from_file_url(&inner[..e]),
             len: e + 2,
@@ -547,9 +669,46 @@ fn try_bare(s: &str, eof: bool) -> LinkMatch {
         return LinkMatch::Hold;
     }
     let n = bare_url_len(s);
+    if n > MAX_HOLD_BYTES {
+        // Same as the streaming bound path: a bare file:// URL longer than the bound is
+        // named from its prefix and the rest of it is dropped.
+        return LinkMatch::File {
+            text: display_name_from_file_url(hold_prefix(s)),
+            len: n,
+        };
+    }
     LinkMatch::File {
         text: display_name_from_file_url(&s[..n]),
         len: n,
+    }
+}
+
+/// The first MAX_HOLD_BYTES of s, cut on a character boundary.
+fn hold_prefix(s: &str) -> &str {
+    let mut e = s.len().min(MAX_HOLD_BYTES);
+    while !s.is_char_boundary(e) {
+        e -= 1;
+    }
+    &s[..e]
+}
+
+/// When a "[" or "![" candidate is still undecided past the hold bound, decide it as an
+/// unclosed file link if it already looks like one. Returns the replacement, the bytes
+/// consumed, and whether the URL runs to the end of the buffer (so its tail may continue).
+fn held_unclosed_link(rest: &str, c: char) -> Option<(String, usize, bool)> {
+    let (body, off) = if c == '!' {
+        (rest.get(1..)?, 1)
+    } else if c == '[' {
+        (rest, 0)
+    } else {
+        return None;
+    };
+    if !body.starts_with('[') {
+        return None;
+    }
+    match unclosed_link(body) {
+        LinkMatch::File { text, len } => Some((text, len + off, len == body.len())),
+        _ => None,
     }
 }
 
@@ -730,6 +889,9 @@ mod tests {
         "  [unfinished",
         "plain text with [brackets] and ! and <tags>\n\n",
         "[r](file:///Users/a/r.md \"title\") [q]( https://x )",
+        "https://example.com/file:///Users/a/x [docs](https://e.com/?to=file:///a/x) file:///a/y",
+        "[r](file:///Users/a/my report.md) [s](file:///a/b c.md \"t\")",
+        "[abc [abc [abc \n[x\n\n[y](file:///a/z)",
     ];
 
     fn streamed(chunks: &[&str]) -> String {
@@ -747,7 +909,11 @@ mod tests {
         for text in CORPUS {
             let full = rw(text);
             assert!(
-                !full.to_ascii_lowercase().contains("file://"),
+                !full
+                    .replace("https://example.com/file:///", "")
+                    .replace("https://e.com/?to=file:///", "")
+                    .to_ascii_lowercase()
+                    .contains("file://"),
                 "{text} -> {full}"
             );
             let bounds: Vec<usize> = (0..=text.len())
@@ -802,11 +968,10 @@ mod tests {
             "p/".repeat(5000)
         );
         let out = rw(&long);
-        assert!(
-            out.starts_with(&format!("{} and ", "L".repeat(9000))),
-            "{}",
-            &out[..40]
-        );
+        // A label longer than the hold bound is not treated as a link; the bare URL rule
+        // still removes the file:// destination.
+        assert!(out.starts_with(&format!("[{}](", "L".repeat(9000))));
+        assert!(out.contains("x.csv) and "));
         assert!(!out.contains("file://"));
     }
 
@@ -827,5 +992,82 @@ mod tests {
             "icon Report"
         );
         assert_eq!(rw("[open\n\nfile:///Users/a/x.csv"), "[open\n\nx.csv");
+    }
+
+    #[test]
+    fn web_urls_containing_file_scheme_are_untouched() {
+        for s in [
+            "https://example.com/file:///Users/a/x",
+            "[docs](https://example.com/redirect?to=file:///Users/a/x)",
+            "see http://example.com/?u=file:///Users/a/x.",
+            "HTTPS://example.com/file:///Users/a/x",
+            "<https://example.com/file:///Users/a/x>",
+        ] {
+            assert_eq!(rw(s), s, "{s}");
+        }
+        assert_eq!(
+            rw("https://e.com/a then file:///Users/a/x.csv"),
+            "https://e.com/a then x.csv"
+        );
+        assert_eq!(
+            rw("(https://e.com/file:///a) file:///a/b.csv"),
+            "(https://e.com/file:///a) b.csv"
+        );
+    }
+
+    #[test]
+    fn unbracketed_destinations_with_spaces() {
+        assert_eq!(rw("[r](file:///Users/a/my report.md)"), "r");
+        assert_eq!(rw("[](file:///Users/a/my report.md)"), "my report.md");
+        assert_eq!(rw(r#"[r](file:///Users/a/my report.md "title")"#), "r");
+        assert_eq!(rw("[r](file:///Users/a/r.md )"), "r");
+    }
+
+    fn stream_chunks(text: &str, size: usize) -> (String, usize) {
+        let mut f = FileLinkStreamFilter::default();
+        let mut out = String::new();
+        let mut start = 0;
+        while start < text.len() {
+            let mut end = (start + size).min(text.len());
+            while !text.is_char_boundary(end) {
+                end += 1;
+            }
+            out.push_str(&f.push(&text[start..end]));
+            start = end;
+        }
+        let emitted_before_finish = out.len();
+        out.push_str(&f.finish());
+        (out, emitted_before_finish)
+    }
+
+    #[test]
+    fn bracket_heavy_streaming_is_linear_and_incremental() {
+        let inputs = [
+            "[abc ".repeat(80_000),
+            "[abc\n".repeat(80_000),
+            "[abc] ".repeat(80_000),
+            "![x ".repeat(60_000),
+            "[a]: ".repeat(60_000),
+            "<file://".repeat(40_000),
+            format!("file:///{}", "a".repeat(300_000)),
+            "[x](file:///Users/a ".repeat(30_000),
+        ];
+        for text in &inputs {
+            let t0 = std::time::Instant::now();
+            let (got, before_finish) = stream_chunks(text, 64);
+            let elapsed = t0.elapsed();
+            assert_eq!(got, rw(text));
+            assert!(!got.to_ascii_lowercase().contains("file://"), "leak");
+            assert!(
+                elapsed < std::time::Duration::from_secs(60),
+                "streaming {} bytes took {elapsed:?}",
+                text.len()
+            );
+            assert!(
+                before_finish * 10 >= got.len() * 9,
+                "most output should stream before finish: {before_finish} of {}",
+                got.len()
+            );
+        }
     }
 }

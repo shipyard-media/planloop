@@ -1007,19 +1007,33 @@ impl SubscriptionScheduleCaps {
 /// Build the `[Session context]` preamble prepended to subscription CLI prompts so the CLI
 /// always uses the user's local timezone and routes reminders/tasks to planloopd's persistent
 /// scheduler rather than ephemeral session-only timers.
+/// Chat-only guidance (issue #93): local file:// links are rewritten out of chat replies,
+/// so ask the model not to produce them. Coding workflow stages are not rewritten.
+const FILE_LINK_CHAT_INSTRUCTION: &str = "\nNever write file:// URLs or local file links (such as file:///Users/...) in replies; they do not open on the user's other devices. Refer to files by name or project-relative path in plain text or backticks.";
+
 pub fn subscription_preamble(
     tz_name: &str,
     now: &Zoned,
     active_items: &[Item],
     caps: SubscriptionScheduleCaps,
 ) -> String {
+    subscription_preamble_for(tz_name, now, active_items, caps, false)
+}
+
+/// Like [subscription_preamble]; `chat` adds the chat-only instruction about file:// links.
+pub fn subscription_preamble_for(
+    tz_name: &str,
+    now: &Zoned,
+    active_items: &[Item],
+    caps: SubscriptionScheduleCaps,
+    chat: bool,
+) -> String {
     let clock = format_local_clock(tz_name, now);
     let mut out = format!(
         "[Session context]\n\
 Current local time: {clock}\n\
 User timezone: {tz_name}\n\
-Always interpret, compute, and report all dates and times in {tz_name}, NEVER UTC. Ignore any container UTC clock.\n\
-Never write file:// URLs or local file links (such as file:///Users/...) in replies; they do not open on the user's other devices. Refer to files by name or project-relative path in plain text or backticks."
+Always interpret, compute, and report all dates and times in {tz_name}, NEVER UTC. Ignore any container UTC clock."
     );
 
     if caps.any() {
@@ -1065,6 +1079,9 @@ Never write file:// URLs or local file links (such as file:///Users/...) in repl
         );
     }
 
+    if chat {
+        out.push_str(FILE_LINK_CHAT_INSTRUCTION);
+    }
     out.push_str("\n[/Session context]");
     if show_active_slot(&out) {
         let slot = "\u{0}ACTIVE_ITEMS\u{0}";
@@ -1072,6 +1089,62 @@ Never write file:// URLs or local file links (such as file:///Users/...) in repl
         let block = active_items_block(active_items, budget);
         out = out.replacen(slot, &block, 1);
     }
+    cap_preamble(out)
+}
+
+/// Build an MCP-aware `[Session context]` preamble for subscription CLI turns where `planloop`
+/// MCP tools are bridged directly. Preserves timezone and anti-ephemeral-timer guidance while
+/// advertising the bridged `planloop` MCP tools and toolbox instructions.
+pub fn subscription_mcp_preamble(
+    tz_name: &str,
+    now: &Zoned,
+    tool_names: &[String],
+    instructions: &std::collections::BTreeMap<String, String>,
+) -> String {
+    subscription_mcp_preamble_for(tz_name, now, tool_names, instructions, false)
+}
+
+/// Like [subscription_mcp_preamble]; `chat` adds the chat-only instruction about file:// links.
+pub fn subscription_mcp_preamble_for(
+    tz_name: &str,
+    now: &Zoned,
+    tool_names: &[String],
+    instructions: &std::collections::BTreeMap<String, String>,
+    chat: bool,
+) -> String {
+    let clock = format_local_clock(tz_name, now);
+    let mut out = format!(
+        "[Session context]\n\
+Current local time: {clock}\n\
+User timezone: {tz_name}\n\
+Always interpret, compute, and report all dates and times in {tz_name}, NEVER UTC. Ignore any container UTC clock.\n\n\
+Planloop MCP tools (server `planloop`):\n\
+- NEVER use built-in ephemeral or session-only timers/cron tools (such as CronCreate, ScheduleWakeup, sleep, or shell cron/at). They die when this headless turn exits and will never fire.\n\
+- Use the `planloop` MCP tools directly (do NOT output `[[planloop:...]]` text directives)."
+    );
+    if !tool_names.is_empty() {
+        let list = tool_names.join(", ");
+        out.push_str(&format!("\n- Available `planloop` MCP tools: {list}"));
+    }
+    const CLOSE: &str = "\n[/Session context]";
+    for (server, text) in instructions {
+        let note = format!("\n- {server}: {}", text.trim());
+        if out.len() + note.len() + CLOSE.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES {
+            out.push_str(&note);
+        } else {
+            let room = MAX_SUBSCRIPTION_PREAMBLE_BYTES
+                .saturating_sub(out.len() + CLOSE.len() + server.len() + 6);
+            if room >= 32 {
+                let clipped = clip_chars(text.trim(), room);
+                out.push_str(&format!("\n- {server}: {clipped}"));
+            }
+            break;
+        }
+    }
+    if chat {
+        out.push_str(FILE_LINK_CHAT_INSTRUCTION);
+    }
+    out.push_str(CLOSE);
     cap_preamble(out)
 }
 
@@ -2229,5 +2302,25 @@ mod tests {
             assert!(p.ends_with("[/Session context]"), "{p}");
             assert!(p.contains("Active reminders/tasks:"), "{p}");
         }
+    }
+
+    #[test]
+    fn subscription_mcp_preamble_preserves_tz_anti_ephemeral_and_instructions() {
+        let now = at("2026-12-19T19:38:00");
+        let tools = vec![
+            "musterbook__memory__read".to_string(),
+            "schedule__add".to_string(),
+        ];
+        let mut instr = std::collections::BTreeMap::new();
+        instr.insert("musterbook".into(), "Use memory tools carefully.".into());
+        let p = subscription_mcp_preamble("America/Los_Angeles", &now, &tools, &instr);
+        assert!(p.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES);
+        assert!(p.contains("America/Los_Angeles"), "{p}");
+        assert!(p.contains("NEVER UTC"), "{p}");
+        assert!(p.contains("CronCreate"), "{p}");
+        assert!(p.contains("musterbook__memory__read"), "{p}");
+        assert!(p.contains("Use memory tools carefully."), "{p}");
+        assert!(p.contains("do NOT output `[[planloop:...]]`"), "{p}");
+        assert!(p.ends_with("[/Session context]"), "{p}");
     }
 }

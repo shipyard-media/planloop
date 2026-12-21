@@ -441,6 +441,69 @@ impl Toolbox {
         }
     }
 
+    /// True when the toolbox has no offered tools.
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    /// Drop one offered tool by its dotted name (`server.tool`).
+    pub fn remove_tool(&mut self, dotted: &str) {
+        let dropped: Vec<String> = self
+            .names
+            .iter()
+            .filter(|(_, d)| d.as_str() == dotted)
+            .map(|(func, _)| func.clone())
+            .collect();
+        for func in &dropped {
+            self.names.remove(func);
+        }
+        self.specs.retain(|s| {
+            s["function"]["name"]
+                .as_str()
+                .is_some_and(|f| !dropped.iter().any(|d| d == f))
+        });
+        if !self.names.values().any(|d| d == EXEAT_RUN) {
+            self.exeat_projects.clear();
+        }
+        self.read_only.remove(dotted);
+        self.idempotent.remove(dotted);
+    }
+
+    /// Convert `self.specs` into MCP `tools/list` entries (`name`, `description`,
+    /// `inputSchema`, and `annotations` when known).
+    pub fn mcp_tool_defs(&self) -> Vec<Value> {
+        let mut out = Vec::with_capacity(self.specs.len());
+        for spec in &self.specs {
+            let Some(name) = spec["function"]["name"].as_str() else {
+                continue;
+            };
+            let description = spec["function"]["description"].as_str().unwrap_or("");
+            let input_schema = match &spec["function"]["parameters"] {
+                v if v.is_object() => v.clone(),
+                _ => json!({"type": "object"}),
+            };
+            let mut entry = json!({
+                "name": name,
+                "description": description,
+                "inputSchema": input_schema,
+            });
+            if let Some(dotted) = self.names.get(name) {
+                let mut ann = serde_json::Map::new();
+                if let Some(&ro) = self.read_only.get(dotted) {
+                    ann.insert("readOnlyHint".into(), json!(ro));
+                }
+                if let Some(&idemp) = self.idempotent.get(dotted) {
+                    ann.insert("idempotentHint".into(), json!(idemp));
+                }
+                if !ann.is_empty() {
+                    entry["annotations"] = Value::Object(ann);
+                }
+            }
+            out.push(entry);
+        }
+        out
+    }
+
     /// The dotted name for what the model called (function name, or a dotted name it echoed).
     pub fn resolve(&self, called: &str) -> Option<String> {
         if let Some(d) = self.names.get(called) {
@@ -1164,5 +1227,36 @@ mod tests {
         assert!(valid_dotted("musterbook.memory.search"));
         assert!(!valid_dotted("musterbook"));
         assert!(!valid_dotted("a b.c"));
+    }
+
+    #[test]
+    fn mcp_tool_defs_remove_tool_and_is_empty_behave_cleanly() {
+        let mut tb = Toolbox::named(&[
+            ("musterbook__memory__read", "musterbook.memory.read"),
+            ("exeat__run", EXEAT_RUN),
+        ]);
+        tb.read_only.insert("musterbook.memory.read".into(), true);
+        tb.idempotent.insert("musterbook.memory.read".into(), true);
+        tb.exeat_projects.push("/tmp/proj".into());
+        assert!(!tb.is_empty());
+
+        let defs = tb.mcp_tool_defs();
+        assert_eq!(defs.len(), 2);
+        assert_eq!(defs[0]["name"], "musterbook__memory__read");
+        assert_eq!(defs[0]["inputSchema"], json!({"type": "object"}));
+        assert_eq!(
+            defs[0]["annotations"],
+            json!({"readOnlyHint": true, "idempotentHint": true})
+        );
+        assert!(defs[1].get("annotations").is_none());
+
+        tb.remove_tool(EXEAT_RUN);
+        assert!(tb.exeat_projects.is_empty());
+        assert_eq!(tb.mcp_tool_defs().len(), 1);
+        assert!(!tb.is_empty());
+
+        tb.remove_tool("musterbook.memory.read");
+        assert!(tb.is_empty());
+        assert!(tb.mcp_tool_defs().is_empty());
     }
 }

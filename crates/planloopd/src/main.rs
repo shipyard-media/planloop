@@ -69,6 +69,9 @@ async fn main() {
         Some("devices") => {
             std::process::exit(devices_command(&paths, &args[1..]));
         }
+        Some("mcp-bridge") => {
+            std::process::exit(mcp_bridge_command(&args[1..]).await);
+        }
         Some("--version") => {
             println!(
                 "planloopd {} (schema {})",
@@ -79,7 +82,7 @@ async fn main() {
         }
         None => {}
         Some(other) => {
-            eprintln!("planloopd: unknown argument {other}\nusage: planloopd [--print-paths | --pair | --version | devices (list | add --name <name> [--admin] | remove <id>)]\nenv: PLANLOOP_HOME (default ~/Planloop), PLANLOOP_SOCKET, PLANLOOP_CACHE, PLANLOOP_LISTEN, PLANLOOP_PUBLIC_URL, PLANLOOP_TAILSCALE");
+            eprintln!("planloopd: unknown argument {other}\nusage: planloopd [--print-paths | --pair | --version | devices (list | add --name <name> [--admin] | remove <id>) | mcp-bridge --socket <path>]\nenv: PLANLOOP_HOME (default ~/Planloop), PLANLOOP_SOCKET, PLANLOOP_CACHE, PLANLOOP_LISTEN, PLANLOOP_PUBLIC_URL, PLANLOOP_TAILSCALE");
             std::process::exit(2);
         }
     }
@@ -178,5 +181,54 @@ fn devices_command(paths: &Paths, args: &[String]) -> i32 {
         Some(other) => fail(format!(
             "unknown devices command {other}; use list, add or remove"
         )),
+    }
+}
+
+/// `planloopd mcp-bridge --socket <path>`: stdio-to-Unix-socket JSON-RPC 2.0 relay.
+/// Never writes non-JSON-RPC text to stdout.
+async fn mcp_bridge_command(args: &[String]) -> i32 {
+    let mut socket: Option<std::path::PathBuf> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--socket" {
+            let Some(val) = it.next() else {
+                eprintln!("planloopd mcp-bridge: --socket needs a path\nusage: planloopd mcp-bridge --socket <path>");
+                return 2;
+            };
+            if socket.is_some() {
+                eprintln!("planloopd mcp-bridge: --socket given more than once");
+                return 2;
+            }
+            socket = Some(std::path::PathBuf::from(val));
+        } else if let Some(val) = a.strip_prefix("--socket=") {
+            if val.is_empty() {
+                eprintln!("planloopd mcp-bridge: --socket needs a path");
+                return 2;
+            }
+            if socket.is_some() {
+                eprintln!("planloopd mcp-bridge: --socket given more than once");
+                return 2;
+            }
+            socket = Some(std::path::PathBuf::from(val));
+        } else {
+            eprintln!(
+                "planloopd mcp-bridge: unknown argument {a}\nusage: planloopd mcp-bridge --socket <path>"
+            );
+            return 2;
+        }
+    }
+    let Some(socket_path) = socket else {
+        eprintln!("planloopd mcp-bridge: missing --socket <path>\nusage: planloopd mcp-bridge --socket <path>");
+        return 2;
+    };
+    match planloopd::mcp_bridge::run_stdio_bridge(&socket_path).await {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!(
+                "planloopd mcp-bridge: {}",
+                planloop_contract::redact_secrets(&e)
+            );
+            1
+        }
     }
 }

@@ -1161,6 +1161,9 @@ exeat:
     );
 
     let expected = "I analyzed expenses.csv. Memory: e2e-test-favorite-surfboard.md\nBare: out.csv. Auto: notes.md. Docs: [site](https://example.com)\nSee [expenses][1].\n\n";
+    // With the MCP bridge, chat turns parse no schedule directives, so the final content is
+    // trimmed like any other non-schedule reply; the streamed deltas keep the trailing blank line.
+    let expected_final = expected.trim_end();
     let deltas: String = events
         .iter()
         .filter(|e| e["type"] == "message")
@@ -1183,7 +1186,7 @@ exeat:
         .filter(|e| e["type"] == "message" && e["role"] == "assistant" && e["content"].is_string())
         .collect();
     assert_eq!(contents.len(), 1, "{labels:?}");
-    assert_eq!(contents[0]["content"], expected);
+    assert_eq!(contents[0]["content"], expected_final);
     assert_eq!(
         deltas.trim(),
         contents[0]["content"].as_str().unwrap().trim()
@@ -1198,7 +1201,7 @@ exeat:
         kip.apply(ev);
     }
     assert_eq!(kip.msgs.len(), 1, "{:?}\n{labels:?}", kip.msgs);
-    assert_eq!(kip.msgs[0].0, expected);
+    assert_eq!(kip.msgs[0].0, expected_final);
 
     let msgs = call(
         &d,
@@ -1214,7 +1217,7 @@ exeat:
         .filter(|m| m["role"] == "assistant")
         .collect();
     assert_eq!(assistant.len(), 1, "{msgs}");
-    assert_eq!(assistant[0]["content"], expected);
+    assert_eq!(assistant[0]["content"], expected_final);
     assert!(!msgs.to_string().contains("file:///Users"), "{msgs}");
 
     // Second turn: reply ends without a newline, so the tail is flushed at the end.
