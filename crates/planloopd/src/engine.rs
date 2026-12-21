@@ -6418,12 +6418,31 @@ impl Engine {
             format!("{prompt}{note}")
         };
 
+        // OS sandbox allowlist for chat turns: staged attachments and the MCP bridge binary
+        // are readable; the bridge socket directory is read-write so the bridge can connect.
+        let mut chat_read_paths: Vec<std::path::PathBuf> = staged_images.extra_dirs.clone();
+        let mut chat_rw_paths: Vec<std::path::PathBuf> = Vec::new();
+        if bridge.is_some() {
+            if let Ok(bin) = crate::mcp_bridge::resolve_bridge_binary() {
+                chat_read_paths.push(bin);
+            }
+            if let Some(sock_dir) = bridge
+                .as_ref()
+                .and_then(|b| b.socket_path().parent())
+                .map(std::path::Path::to_path_buf)
+            {
+                chat_rw_paths.push(sock_dir);
+            }
+        }
+
         let print_opts = crate::agy::PrintTurnOptions {
             model: effective_model,
             coding_write: mode == SubscriptionAgentMode::CodingWrite,
             extra_dirs: &staged_images.extra_dirs,
             no_server: true,
             lockdown_settings: lockdown.as_ref().map(|s| s.path()),
+            chat_read_paths: &chat_read_paths,
+            chat_rw_paths: &chat_rw_paths,
         };
 
         let res = crate::agy::run_print_turn(

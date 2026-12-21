@@ -6,6 +6,7 @@
 //! approvals (M4); and sandboxed work through exeat's socket API (M3).
 
 pub mod agy;
+pub mod agy_sandbox;
 pub mod attachments;
 pub mod coding;
 pub mod config;

@@ -404,6 +404,11 @@ pub struct PrintTurnOptions<'a> {
     pub extra_dirs: &'a [PathBuf],
     pub no_server: bool,
     pub lockdown_settings: Option<&'a Path>,
+    /// Extra paths a sandboxed chat turn may read: staged attachment dirs and the MCP
+    /// bridge binary. Ignored unless `lockdown_settings` is set on a non-coding turn.
+    pub chat_read_paths: &'a [PathBuf],
+    /// Extra directories a sandboxed chat turn may read and write: the MCP bridge socket dir.
+    pub chat_rw_paths: &'a [PathBuf],
 }
 
 /// Build CLI arguments for invoking unmodified `agy` in non-interactive print mode with
@@ -481,8 +486,76 @@ where
     }
 
     let args = build_print_args(opts)?;
-    let mut cmd = Command::new(&bin);
+    // Host chat turns (lockdown settings present) run inside an OS sandbox that default-denies
+    // reads outside agy's own runtime files, the bridged MCP schema dir, and staged attachments.
+    let chat_sandbox = !opts.coding_write && opts.lockdown_settings.is_some();
+    #[cfg(target_os = "macos")]
+    let mut _profile_dir: Option<tempfile::TempDir> = None;
+    let mut cmd = if chat_sandbox {
+        #[cfg(target_os = "macos")]
+        {
+            if !crate::agy_sandbox::sandbox_exec_available() {
+                return Err(ModelError::Connect(
+                    "host agy chat turns need /usr/bin/sandbox-exec to confine file reads".into(),
+                ));
+            }
+            let policy = crate::agy_sandbox::chat_policy(
+                &bin,
+                opts.lockdown_settings.unwrap_or(Path::new("/")),
+                opts.chat_read_paths,
+                opts.chat_rw_paths,
+            );
+            let dir = tempfile::Builder::new()
+                .prefix("planloop-agy-sb-")
+                .tempdir()
+                .map_err(|e| {
+                    ModelError::Connect(format!("failed to create sandbox profile dir: {e}"))
+                })?;
+            let profile = dir.path().join("chat.sb");
+            std::fs::write(&profile, crate::agy_sandbox::macos_profile(&policy)).map_err(|e| {
+                ModelError::Connect(format!("failed to write sandbox profile: {e}"))
+            })?;
+            let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.arg("-f").arg(&profile).arg(&bin);
+            _profile_dir = Some(dir);
+            c
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Command::new(&bin)
+        }
+    } else {
+        Command::new(&bin)
+    };
     apply_safe_env(&mut cmd);
+    #[cfg(target_os = "linux")]
+    if chat_sandbox {
+        use std::os::unix::process::CommandExt;
+        let policy = crate::agy_sandbox::chat_policy(
+            &bin,
+            opts.lockdown_settings.unwrap_or(Path::new("/")),
+            opts.chat_read_paths,
+            opts.chat_rw_paths,
+        );
+        let rules = crate::agy_sandbox::landlock_prepare(&policy.read_only, &policy.read_write)
+            .map_err(|e| {
+                ModelError::Connect(format!(
+                    "host agy chat turns need Landlock to confine file reads: {e}"
+                ))
+            })?;
+        // SAFETY: the closure only performs Landlock/prctl syscalls on already-open fds and
+        // allocates nothing that depends on locks held by other threads at fork time.
+        unsafe {
+            cmd.as_std_mut()
+                .pre_exec(move || crate::agy_sandbox::landlock_apply(&rules));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if chat_sandbox {
+        return Err(ModelError::Connect(
+            "host agy chat turns need an OS sandbox to confine file reads".into(),
+        ));
+    }
     cmd.args(&args)
         .current_dir(proj_path)
         .stdin(Stdio::piped())
@@ -801,6 +874,8 @@ plain-model-id
             extra_dirs: &[],
             no_server: true,
             lockdown_settings: Some(settings),
+            chat_read_paths: &[],
+            chat_rw_paths: &[],
         })
         .unwrap();
         assert_eq!(
@@ -831,6 +906,8 @@ plain-model-id
             extra_dirs: &[dir],
             no_server: true,
             lockdown_settings: Some(settings),
+            chat_read_paths: &[],
+            chat_rw_paths: &[],
         })
         .unwrap();
         assert!(args.iter().any(|a| a == "--no-server"));
