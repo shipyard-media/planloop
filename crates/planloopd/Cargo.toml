@@ -34,10 +34,10 @@ regex.workspace = true
 ulid.workspace = true
 libc = "0.2"
 sha2 = "0.10"
+tempfile.workspace = true
 
 [dev-dependencies]
 planloop = { path = "../planloop" }
-tempfile.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true

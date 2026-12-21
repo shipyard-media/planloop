@@ -748,53 +748,214 @@ fn size_words(n: u64) -> String {
 /// line per attachment, and the text of small text files. `atts` are trace records
 /// (`Meta::public`). The pictures ride along under a key that `for_model` turns into image
 /// input or a note, and that is never sent as it is.
-/// Collect on-disk image attachment paths referenced in `history` for unmodified CLI agents
-/// (such as `agy -p --add-dir …`). Ensures a sibling file with the clean filename/extension
-/// exists next to `attachments/<id>/data` so the CLI recognizes the image format.
-pub fn ensure_agy_image_paths(
-    paths: &Paths,
-    history: &[Value],
-) -> (Vec<(String, PathBuf)>, Vec<PathBuf>) {
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for m in history {
-        let Some(conv) = m[IMAGES_KEY]["conv"].as_str() else {
+/// Per-turn staged image copies for unmodified host CLI agents (e.g. `agy --add-dir=…`).
+/// Dropping this value removes the temporary staging directory and all staged copies.
+pub struct StagedAgyImages {
+    _dir: Option<tempfile::TempDir>,
+    pub files: Vec<(String, PathBuf)>,
+    pub extra_dirs: Vec<PathBuf>,
+}
+
+fn valid_conv_id(conv: &str) -> bool {
+    conv.strip_prefix("conv_").is_some_and(|b| {
+        (4..=32).contains(&b.len()) && b.chars().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// Read `sessions/<conv>/attachments/<id>/data` using `O_NOFOLLOW` at every step below the
+/// attachments directory, rejecting symlinks, non-regular files, and files larger than `max_bytes`.
+fn read_attachment_image_nofollow(
+    conv_att_dir: &Path,
+    id: &str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let base_c = cstr(conv_att_dir.to_str()?).ok()?;
+    // SAFETY: open directory path with NUL-terminated string.
+    let base_fd = unsafe {
+        let fd = libc::open(
+            base_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return None;
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    let id_c = cstr(id).ok()?;
+    // SAFETY: openat on valid directory fd with validated att_ id.
+    let item_fd = unsafe {
+        let fd = libc::openat(
+            base_fd.as_raw_fd(),
+            id_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return None;
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    let data_c = cstr("data").ok()?;
+    // SAFETY: openat on valid item dir fd with O_NOFOLLOW | O_NONBLOCK so symlinks/FIFOs fail.
+    let file = unsafe {
+        let fd = libc::openat(
+            item_fd.as_raw_fd(),
+            data_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        );
+        if fd < 0 {
+            return None;
+        }
+        std::fs::File::from_raw_fd(fd)
+    };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    let sniffed = sniff_image(&bytes)?;
+    if !MODEL_IMAGE_TYPES.contains(&sniffed) {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Stage only the newest `MAX_MODEL_IMAGES` supported image attachments (each <= `MAX_MODEL_IMAGE_BYTES`)
+/// referenced in `history` into a fresh per-turn `tempfile::TempDir`.
+///
+/// - Validates `conv` and `att_` IDs.
+/// - Reads source files with `O_NOFOLLOW` (never follows symlinks).
+/// - Writes fresh copies with `O_CREAT | O_EXCL | O_NOFOLLOW` into the per-turn temp dir.
+/// - Exposes ONLY that per-turn temp dir via `extra_dirs` (never `sessions/<conv>/attachments`).
+/// - Cleans up automatically when `StagedAgyImages` is dropped.
+pub fn stage_agy_images(paths: &Paths, history: &[Value]) -> StagedAgyImages {
+    let mut selected: Vec<(String, String, String, String)> = Vec::new();
+    let mut budget = MAX_MODEL_IMAGES;
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+
+    for m in history.iter().rev() {
+        if budget == 0 {
+            break;
+        }
+        let Some(conv) = m[IMAGES_KEY]["conv"].as_str().filter(|c| valid_conv_id(c)) else {
             continue;
         };
         let Some(imgs) = m[IMAGES_KEY]["images"].as_array() else {
             continue;
         };
-        let conv_att_dir = dir(paths, conv);
-        for img in imgs {
+        for img in imgs.iter().rev() {
+            if budget == 0 {
+                break;
+            }
             let Some(id) = img["id"].as_str().filter(|id| valid_id(id)) else {
                 continue;
             };
-            let mime = img["type"].as_str().unwrap_or("image/png");
-            let raw_name = img["name"].as_str().unwrap_or("image");
-            let safe_name = clean_name(raw_name, mime);
-            let item_dir = conv_att_dir.join(id);
-            let raw_path = item_dir.join("data");
-            if !raw_path.is_file() {
+            let size = img["size"].as_u64().unwrap_or(u64::MAX);
+            let mime = img["type"].as_str().unwrap_or("");
+            if size > MAX_MODEL_IMAGE_BYTES || !MODEL_IMAGE_TYPES.contains(&mime) {
                 continue;
             }
-            let named_path = item_dir.join(&safe_name);
-            if !named_path.is_file() && std::fs::hard_link(&raw_path, &named_path).is_err() {
-                let _ = std::fs::copy(&raw_path, &named_path);
+            if !seen.insert((conv.to_string(), id.to_string())) {
+                continue;
             }
-            let target = if named_path.is_file() {
-                named_path
-            } else {
-                raw_path
-            };
-            if !files.iter().any(|(_, p)| p == &target) {
-                files.push((safe_name, target));
-            }
-            if !dirs.contains(&conv_att_dir) {
-                dirs.push(conv_att_dir.clone());
-            }
+            let raw_name = img["name"].as_str().unwrap_or("image");
+            let safe_name = clean_name(raw_name, mime);
+            selected.push((
+                conv.to_string(),
+                id.to_string(),
+                safe_name,
+                mime.to_string(),
+            ));
+            budget -= 1;
         }
     }
-    (files, dirs)
+    selected.reverse();
+
+    if selected.is_empty() {
+        return StagedAgyImages {
+            _dir: None,
+            files: Vec::new(),
+            extra_dirs: Vec::new(),
+        };
+    }
+
+    let Ok(tempdir) = tempfile::Builder::new()
+        .prefix("planloop-agy-img-")
+        .tempdir()
+    else {
+        return StagedAgyImages {
+            _dir: None,
+            files: Vec::new(),
+            extra_dirs: Vec::new(),
+        };
+    };
+
+    let stage_root = tempdir.path().to_path_buf();
+    let Some(stage_root_str) = stage_root.to_str() else {
+        return StagedAgyImages {
+            _dir: None,
+            files: Vec::new(),
+            extra_dirs: Vec::new(),
+        };
+    };
+    let Ok(stage_c) = cstr(stage_root_str) else {
+        return StagedAgyImages {
+            _dir: None,
+            files: Vec::new(),
+            extra_dirs: Vec::new(),
+        };
+    };
+    // SAFETY: open our freshly created tempdir with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
+    let stage_fd = unsafe {
+        let fd = libc::open(
+            stage_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return StagedAgyImages {
+                _dir: None,
+                files: Vec::new(),
+                extra_dirs: Vec::new(),
+            };
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for (idx, (conv, id, safe_name, _mime)) in selected.into_iter().enumerate() {
+        let conv_att_dir = dir(paths, &conv);
+        let Some(bytes) = read_attachment_image_nofollow(&conv_att_dir, &id, MAX_MODEL_IMAGE_BYTES)
+        else {
+            continue;
+        };
+        let unique_name = format!("{}_{}", idx + 1, safe_name);
+        let Ok(mut out) = create_new(&stage_fd, &unique_name) else {
+            continue;
+        };
+        if out.write_all(&bytes).is_ok() {
+            files.push((safe_name, stage_root.join(&unique_name)));
+        }
+    }
+
+    if files.is_empty() {
+        StagedAgyImages {
+            _dir: None,
+            files: Vec::new(),
+            extra_dirs: Vec::new(),
+        }
+    } else {
+        StagedAgyImages {
+            _dir: Some(tempdir),
+            files,
+            extra_dirs: vec![stage_root],
+        }
+    }
 }
 
 pub fn model_message(paths: &Paths, conv: &str, content: &str, atts: &[Value]) -> Value {
@@ -1232,5 +1393,93 @@ mod tests {
         assert!(from_project(&paths, &c, &project, "up/outside.txt").is_err());
         assert!(from_project(&paths, &c, &project, "../outside.txt").is_err());
         assert!(from_project(&paths, &c, &project, "shots").is_err());
+    }
+
+    #[test]
+    fn stage_agy_images_enforces_conv_validation_nofollow_caps_and_cleanup() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        let c = conv(&paths);
+
+        // Store 5 valid JPEGs; only the newest MAX_MODEL_IMAGES (4) should be staged.
+        let mut att_metas = Vec::new();
+        for i in 0..5 {
+            let m = store(&paths, &c, &format!("pic{i}.jpg"), Some("image/jpeg"), JPEG).unwrap();
+            att_metas.push(m);
+        }
+
+        // Replace sym.jpg's data with a symlink to verify O_NOFOLLOW rejects it.
+        let sym_att = store(&paths, &c, "sym.jpg", Some("image/jpeg"), JPEG).unwrap();
+        let sym_data = dir(&paths, &c).join(&sym_att.id).join("data");
+        std::fs::remove_file(&sym_data).unwrap();
+        let secret = d.path().join("outside.jpg");
+        std::fs::write(&secret, JPEG).unwrap();
+        std::os::unix::fs::symlink(&secret, &sym_data).unwrap();
+
+        // Invalid conv ("../escape") must be ignored completely.
+        let bad_conv_msg = json!({
+            "role": "user",
+            "content": "bad conv",
+            IMAGES_KEY: {
+                "conv": "../escape",
+                "images": [{"id": att_metas[0].id, "type": "image/jpeg", "size": JPEG.len(), "name": "pic0.jpg"}]
+            }
+        });
+        let staged_bad = stage_agy_images(&paths, &[bad_conv_msg]);
+        assert!(staged_bad.files.is_empty());
+        assert!(staged_bad.extra_dirs.is_empty());
+
+        // Oversized metadata (> MAX_MODEL_IMAGE_BYTES) must be skipped.
+        let oversized_msg = json!({
+            "role": "user",
+            "content": "huge",
+            IMAGES_KEY: {
+                "conv": c,
+                "images": [{"id": att_metas[0].id, "type": "image/jpeg", "size": MAX_MODEL_IMAGE_BYTES + 1, "name": "huge.jpg"}]
+            }
+        });
+        let staged_big = stage_agy_images(&paths, &[oversized_msg]);
+        assert!(staged_big.files.is_empty());
+
+        // Symlinked attachment must be skipped via O_NOFOLLOW.
+        let sym_msg = json!({
+            "role": "user",
+            "content": "sym",
+            IMAGES_KEY: {
+                "conv": c,
+                "images": [{"id": sym_att.id, "type": "image/jpeg", "size": JPEG.len(), "name": "sym.jpg"}]
+            }
+        });
+        let staged_sym = stage_agy_images(&paths, &[sym_msg]);
+        assert!(staged_sym.files.is_empty());
+
+        // 5 valid images -> capped at MAX_MODEL_IMAGES (4), newest ones kept, staged into
+        // a per-turn tempdir (never sessions/<conv>/attachments), and removed on drop.
+        let imgs_json: Vec<Value> = att_metas
+            .iter()
+            .map(|m| json!({"id": m.id, "type": m.mime, "size": m.size, "name": m.name}))
+            .collect();
+        let valid_msg = json!({
+            "role": "user",
+            "content": "five pics",
+            IMAGES_KEY: {"conv": c, "images": imgs_json}
+        });
+        let stage_dir_path;
+        {
+            let staged = stage_agy_images(&paths, &[valid_msg]);
+            assert_eq!(staged.files.len(), MAX_MODEL_IMAGES);
+            assert_eq!(staged.extra_dirs.len(), 1);
+            stage_dir_path = staged.extra_dirs[0].clone();
+            assert!(stage_dir_path.is_dir());
+            assert_ne!(stage_dir_path, dir(&paths, &c));
+            let names: Vec<&str> = staged.files.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, vec!["pic1.jpg", "pic2.jpg", "pic3.jpg", "pic4.jpg"]);
+            for (_, p) in &staged.files {
+                assert!(p.starts_with(&stage_dir_path));
+                assert!(p.is_file());
+            }
+        }
+        // Per-turn tempdir must be cleaned up automatically on drop.
+        assert!(!stage_dir_path.exists());
     }
 }

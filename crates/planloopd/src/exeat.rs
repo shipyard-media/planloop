@@ -458,26 +458,39 @@ impl Client {
         self.subscription_agents_with_agy_policy().await.0
     }
 
-    /// Returns signed-in subscription agents from exeat plus whether exeat's `/v1/setup`
-    /// explicitly listed `agy` as unavailable or unsigned (so host `agy` discovery respects
-    /// an explicit exeat policy refusal).
+    /// Returns signed-in subscription agents from exeat plus whether host `agy` fallback
+    /// must be blocked (fail-closed):
+    /// - `true` when exeat's `/v1/setup` explicitly lists `agy` as unavailable or unsigned, OR
+    /// - `true` when exeat is reachable/present (socket exists on disk, `/v1/setup` returned
+    ///   non-2xx, or `/v1/addons` answered) and `GET /v1/setup` failed or timed out.
     pub async fn subscription_agents_with_agy_policy(&self) -> (Vec<SubscriptionAgentInfo>, bool) {
+        let socket_exists = self.socket.exists();
         let (setup_res, addons_res) = tokio::join!(
             self.request_within("GET", "/v1/setup", None, Duration::from_secs(2)),
             self.request_within("GET", "/v1/addons", None, Duration::from_secs(2)),
         );
-        let setup = setup_res.ok().filter(Response::ok).map(|r| r.json());
-        let addons = addons_res.ok().filter(Response::ok).map(|r| r.json());
-        let agents = parse_subscription_agents(setup.as_ref(), addons.as_ref());
-        let agy_disabled_by_setup = setup
+        let setup_ok = setup_res.as_ref().ok().filter(|r| r.ok()).map(|r| r.json());
+        let addons_ok = addons_res
             .as_ref()
-            .and_then(|s| s["agents"].as_array())
-            .and_then(|arr| arr.iter().find(|r| r["name"].as_str() == Some("agy")))
-            .is_some_and(|row| {
-                let avail = row["available"].as_bool() == Some(true);
-                let auth = row["auth"].as_str().unwrap_or("").trim();
-                !avail || auth.is_empty() || auth == "none"
-            });
+            .ok()
+            .filter(|r| r.ok())
+            .map(|r| r.json());
+        let agents = parse_subscription_agents(setup_ok.as_ref(), addons_ok.as_ref());
+        let agy_disabled_by_setup = match &setup_res {
+            Ok(r) if r.ok() => setup_ok
+                .as_ref()
+                .and_then(|s| s["agents"].as_array())
+                .and_then(|arr| arr.iter().find(|r| r["name"].as_str() == Some("agy")))
+                .is_some_and(|row| {
+                    let avail = row["available"].as_bool() == Some(true);
+                    let auth = row["auth"].as_str().unwrap_or("").trim();
+                    !avail || auth.is_empty() || auth == "none"
+                }),
+            // Exeat answered with a non-2xx status on /v1/setup: fail closed.
+            Ok(_) => true,
+            // /v1/setup errored or timed out: fail closed whenever exeat is present/reachable.
+            Err(_) => socket_exists || addons_res.is_ok(),
+        };
         (agents, agy_disabled_by_setup)
     }
 

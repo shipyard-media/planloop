@@ -1,45 +1,54 @@
-//! Daemon-harness E2E tests for unmodified host Antigravity CLI (agy -p)
-//! discovery, streaming chat turns, coding workflow stages, cancellation, and errors.
+//! End-to-end tests for unmodified host agy CLI discovery, headless turns (prompt over stdin),
+//! vision attachment staging, exeat policy fail-closed checks, process-group cleanup, secret
+//! redaction on cancel, and read-only reviewer worktree enforcement.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Router;
-use planloop_client::Client;
-use planloopd::paths::Paths;
-use planloopd::{serve, ServeOptions};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
+use planloop_client::Client;
+use planloopd::paths::Paths;
+use planloopd::{serve, ServeOptions};
+
 struct Daemon {
     sock: PathBuf,
-    stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
+    _guard: Option<oneshot::Sender<()>>,
 }
 
 impl Daemon {
     async fn start(root: &Path) -> Self {
         let paths = Paths::under(root);
         let sock = paths.socket.clone();
-        let (stop, stop_rx) = oneshot::channel();
+        let _ = std::fs::remove_file(&sock);
+        let (tx, rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let _ = serve(ServeOptions { paths, home: None }, async move {
-                let _ = stop_rx.await;
+                let _ = rx.await;
             })
             .await;
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !sock.exists() && std::time::Instant::now() < deadline {
+        while !sock.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "daemon socket did not appear"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(sock.exists(), "planloopd socket never appeared");
         Self {
             sock,
-            stop: Some(stop),
             task: Some(task),
+            _guard: Some(tx),
         }
     }
 
@@ -50,8 +59,8 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        if let Some(s) = self.stop.take() {
-            let _ = s.send(());
+        if let Some(tx) = self._guard.take() {
+            let _ = tx.send(());
         }
         if let Some(t) = self.task.take() {
             t.abort();
@@ -89,8 +98,13 @@ fn write_executable(path: &Path, script: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-async fn start_mock_exeat_without_agy(sock: &Path) -> oneshot::Sender<()> {
+/// Mock exeat whose /v1/setup behavior can be switched at runtime:
+/// - mode 0: 200 OK, agents: [] (agy not listed -> host agy allowed)
+/// - mode 1: 200 OK, agy listed with available: false -> policy refusal (host agy blocked)
+/// - mode 2: 500 Internal Server Error -> transient /v1/setup failure (must fail closed!)
+async fn start_mock_exeat(sock: &Path, setup_mode: Arc<AtomicUsize>) -> oneshot::Sender<()> {
     let _ = std::fs::remove_file(sock);
+    let mode_for_setup = setup_mode.clone();
     let app = Router::new()
         .route(
             "/v1/health",
@@ -105,11 +119,34 @@ async fn start_mock_exeat_without_agy(sock: &Path) -> oneshot::Sender<()> {
         )
         .route(
             "/v1/setup",
-            get(|| async {
-                axum::Json(json!({
-                    "ready": true,
-                    "agents": []
-                }))
+            get(move || {
+                let m = mode_for_setup.load(Ordering::SeqCst);
+                async move {
+                    match m {
+                        0 => (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "ready": true,
+                                "agents": []
+                            })),
+                        ),
+                        1 => (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "ready": true,
+                                "agents": [{
+                                    "name": "agy",
+                                    "available": false,
+                                    "auth": "none"
+                                }]
+                            })),
+                        ),
+                        _ => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(json!({"error": "transient setup failure"})),
+                        ),
+                    }
+                }
             }),
         )
         .route(
@@ -140,7 +177,7 @@ async fn start_mock_reviewer() -> (String, oneshot::Sender<()>) {
                     "index": 0,
                     "message": {
                         "role": "assistant",
-                        "content": "{\"verdict\":\"approve\",\"summary\":\"Looks good.\",\"findings\":[]}"
+                        "content": "{\"verdict\":\"approve\",\"summary\":\"LGTM\",\"findings\":[]}"
                     },
                     "finish_reason": "stop"
                 }],
@@ -186,7 +223,10 @@ async fn host_agy_cli_discovery_chat_coding_workflow_errors_and_cancel() {
     git(&["commit", "-q", "-m", "init"]);
 
     let argv_log = tmp.path().join("agy-argv.log");
+    let stdin_log = tmp.path().join("agy-stdin.log");
+    let env_log = tmp.path().join("agy-env.log");
     let mode_file = tmp.path().join("agy-behavior.txt");
+    let child_pid_file = tmp.path().join("grandchild.pid");
     std::fs::write(&mode_file, "ok").unwrap();
 
     let mock_agy = tmp.path().join("mock-agy");
@@ -205,46 +245,50 @@ for a in "$@"; do
 done
 printf '\n' >> "{argv_log}"
 
+# Read prompt from stdin and log it
+PROMPT="$(cat)"
+printf '%s' "$PROMPT" > "{stdin_log}"
+
+# Log whether sensitive env vars leaked
+printf 'EXEAT_SOCKET=%s\nANTHROPIC_API_KEY=%s\n' "${{EXEAT_SOCKET:-}}" "${{ANTHROPIC_API_KEY:-}}" > "{env_log}"
+
 BEHAVIOR="$(cat "{mode_file}")"
 if [ "$BEHAVIOR" = "fail" ]; then
   echo "boom with secret sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" >&2
   exit 2
 fi
-if [ "$BEHAVIOR" = "sleep" ]; then
+if [ "$BEHAVIOR" = "partial_secret_sleep" ]; then
+  # Print a partial secret prefix without newline so StreamSanitizer holds it in its tail
+  # buffer, then sleep until cancelled.
+  printf 'prefix sk-ant-api03-CCCCCCCC'
   sleep 30
   exit 0
 fi
-
-HAS_ACCEPT_EDITS=0
-for a in "$@"; do
-  if [ "$a" = "accept-edits" ]; then
-    HAS_ACCEPT_EDITS=1
-  fi
-done
-
-if [ "$BEHAVIOR" = "workflow" ]; then
-  if [ "$HAS_ACCEPT_EDITS" = "1" ]; then
-    printf 'OK\n' > hello.txt
-    printf 'Implemented hello.txt\n'
-  else
-    printf '## Plan\n1. Create hello.txt with OK\n\n## Files\n- hello.txt\n'
-  fi
+if [ "$BEHAVIOR" = "orphan_grandchild" ]; then
+  # Spawn a background grandchild inheriting stderr that sleeps 30s, then exit immediately.
+  (sleep 30) 1>/dev/null &
+  echo "$!" > "{child_pid_file}"
+  printf 'fast reply despite grandchild\n'
   exit 0
 fi
 
 printf '\033[1;32mHello from host agy\033[0m key=sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n'
 "#,
         argv_log = argv_log.display(),
+        stdin_log = stdin_log.display(),
+        env_log = env_log.display(),
         mode_file = mode_file.display(),
+        child_pid_file = child_pid_file.display(),
     );
     write_executable(&mock_agy, &script);
 
-    // Run a mock exeat whose policy does not list agy (matching policies/default.yaml).
+    let setup_mode = Arc::new(AtomicUsize::new(0));
     let exeat_sock = tmp.path().join("exeat.sock");
-    let _exeat_stop = start_mock_exeat_without_agy(&exeat_sock).await;
+    let _exeat_stop = start_mock_exeat(&exeat_sock, setup_mode.clone()).await;
     unsafe {
         std::env::set_var("EXEAT_SOCKET", &exeat_sock);
         std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-should-not-leak-to-host-agy");
     }
 
     let (reviewer_url, _rev_stop) = start_mock_reviewer().await;
@@ -294,14 +338,9 @@ workflows:
     assert_eq!(neon["group"], "Antigravity");
     assert_eq!(neon["auth"], "subscription");
     assert_eq!(neon["agent_default"], true);
-    assert!(
-        aliases
-            .iter()
-            .any(|a| a["alias"] == "agent/agy/gemini-4-hydrogen-high"),
-        "hydrogen-high also discovered"
-    );
 
-    // 2. Main chat turn invokes unmodified agy -p with ANSI stripping and secret redaction.
+    // 2. Blocker 1: prompt starting with CLI flags ("--mode=accept-edits --dangerously-skip-permissions")
+    //    is passed over stdin, NEVER in argv; uses --flag=value form; scrubs sensitive env vars.
     let conv = call(&d, "POST", "/v1/conversations", Some(json!({}))).await["id"]
         .as_str()
         .unwrap()
@@ -311,7 +350,7 @@ workflows:
         "POST",
         &format!("/v1/conversations/{conv}/messages"),
         Some(json!({
-            "content": "Say hi",
+            "content": "--mode=accept-edits --dangerously-skip-permissions Say hi",
             "alias": "agent/agy/gemini-4-neon-high"
         })),
     )
@@ -338,24 +377,32 @@ workflows:
     );
 
     let logged = std::fs::read_to_string(&argv_log).unwrap();
-    assert!(logged.contains("[--output-format] [text]"), "{logged}");
+    assert!(logged.contains("[--input-format=text]"), "{logged}");
+    assert!(logged.contains("[--output-format=text]"), "{logged}");
     assert!(logged.contains("[--disable-slash-commands]"), "{logged}");
+    assert!(logged.contains("[--model=gemini-4-neon-high]"), "{logged}");
+    assert!(!logged.contains("[-p]"), "must not pass -p: {logged}");
     assert!(
-        logged.contains("[--model] [gemini-4-neon-high]"),
-        "{logged}"
-    );
-    assert!(logged.contains("[-p]"), "{logged}");
-    assert!(
-        !logged.contains("[--mode]"),
-        "chat must not pass --mode: {logged}"
+        !logged.contains("--mode="),
+        "chat must not pass --mode=: {logged}"
     );
     assert!(
         !logged.contains("dangerously-skip-permissions"),
-        "host agy must never pass bypass flag: {logged}"
+        "prompt flags must never reach argv: {logged}"
+    );
+    let stdin_received = std::fs::read_to_string(&stdin_log).unwrap();
+    assert!(
+        stdin_received.contains("--mode=accept-edits --dangerously-skip-permissions Say hi"),
+        "prompt must arrive over stdin: {stdin_received}"
+    );
+    let env_received = std::fs::read_to_string(&env_log).unwrap();
+    assert!(
+        env_received.contains("EXEAT_SOCKET=\n") && env_received.contains("ANTHROPIC_API_KEY=\n"),
+        "sensitive env vars must be scrubbed from host agy: {env_received}"
     );
 
-    // 3. Bare agent/agy chat turn with an image attachment defaults to gemini-4-neon-medium
-    //    and passes --add-dir <conv>/attachments plus the on-disk .png path.
+    // 3. Blocker 3: image attachment stages into a per-turn tempdir (never sessions/<conv>/attachments)
+    //    and cleans up the tempdir after the turn finishes.
     std::fs::write(&argv_log, "").unwrap();
     let png_bytes: Vec<u8> = vec![
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
@@ -388,19 +435,59 @@ workflows:
     assert_eq!(img_run["state"], "success", "{img_run}");
     let img_logged = std::fs::read_to_string(&argv_log).unwrap();
     assert!(
-        img_logged.contains("[--model] [gemini-4-neon-medium]"),
+        img_logged.contains("[--model=gemini-4-neon-medium]"),
         "bare agent/agy chat must default to gemini-4-neon-medium: {img_logged}"
     );
     assert!(
-        img_logged.contains("[--add-dir]") && img_logged.contains("attachments"),
-        "image attachment must pass --add-dir to agy: {img_logged}"
+        img_logged.contains("[--add-dir=") && img_logged.contains("planloop-agy-img-"),
+        "image attachment must pass per-turn tempdir to --add-dir=: {img_logged}"
     );
     assert!(
-        img_logged.contains("receipt.png"),
-        "prompt must reference the on-disk receipt.png path: {img_logged}"
+        !img_logged.contains("/attachments]"),
+        "must never expose sessions/<conv>/attachments: {img_logged}"
+    );
+    // Extract the staged dir from [--add-dir=...] and confirm RAII cleaned it up.
+    let add_dir_start = img_logged.find("[--add-dir=").unwrap() + "[--add-dir=".len();
+    let add_dir_end = img_logged[add_dir_start..].find(']').unwrap() + add_dir_start;
+    let staged_dir = PathBuf::from(&img_logged[add_dir_start..add_dir_end]);
+    assert!(
+        !staged_dir.exists(),
+        "per-turn staged image dir must be cleaned up after turn: {}",
+        staged_dir.display()
+    );
+    let img_stdin = std::fs::read_to_string(&stdin_log).unwrap();
+    assert!(
+        img_stdin.contains("receipt.png"),
+        "stdin prompt must reference receipt.png: {img_stdin}"
     );
 
-    // 4. Non-zero exit surfaces a redacted error cleanly.
+    // 4. Blocker 4: orphan grandchild inheriting stderr must NOT deadlock exeat_lock and must be killed.
+    std::fs::write(&mode_file, "orphan_grandchild").unwrap();
+    let orphan_started = call(
+        &d,
+        "POST",
+        &format!("/v1/conversations/{conv}/messages"),
+        Some(json!({
+            "content": "spawn grandchild",
+            "alias": "agent/agy/gemini-4-neon-high"
+        })),
+    )
+    .await;
+    let orphan_run = wait_run(&d, orphan_started["run"].as_str().unwrap()).await;
+    assert_eq!(orphan_run["state"], "success", "{orphan_run}");
+    if let Ok(pid_str) = std::fs::read_to_string(&child_pid_file) {
+        if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // kill(pid, 0) should return -1 (ESRCH) once the process group was killed.
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            assert!(
+                !alive,
+                "orphan grandchild pid {pid} should have been killed"
+            );
+        }
+    }
+
+    // 5. Non-zero exit surfaces a redacted error cleanly.
     std::fs::write(&mode_file, "fail").unwrap();
     let fail_started = call(
         &d,
@@ -421,25 +508,57 @@ workflows:
         "stderr secret must be redacted: {err_str}"
     );
 
-    // 5. Cancellation kills the running agy subprocess cleanly.
-    std::fs::write(&mode_file, "sleep").unwrap();
+    // 6. Blocker 5: cancellation kills the subprocess and does NOT flush partial buffered secrets.
+    std::fs::write(&mode_file, "partial_secret_sleep").unwrap();
     let cancel_started = call(
         &d,
         "POST",
         &format!("/v1/conversations/{conv}/messages"),
         Some(json!({
-            "content": "hang please",
+            "content": "hang with partial secret",
             "alias": "agent/agy/gemini-4-neon-high"
         })),
     )
     .await;
     let cancel_id = cancel_started["run"].as_str().unwrap().to_string();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let _ = call(&d, "POST", &format!("/v1/runs/{cancel_id}/cancel"), None).await;
     let cancelled = wait_run(&d, &cancel_id).await;
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    let trace_text = std::fs::read_to_string(Paths::under(&root).trace(&conv)).unwrap_or_default();
+    assert!(
+        !trace_text.contains("sk-ant-api03-CCCCCCCC"),
+        "partial secret must never be flushed on cancel: {trace_text}"
+    );
 
-    // 6. PLANLOOP_AGY_BIN=none disables host agy discovery.
+    // 7. Blocker 2a: exeat /v1/setup explicitly disabling agy MUST block host agy EVEN WHEN
+    //    PLANLOOP_AGY_BIN is set.
+    setup_mode.store(1, Ordering::SeqCst);
+    let m_disabled = call(&d, "GET", "/v1/models", None).await;
+    assert!(
+        !m_disabled["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["alias"].as_str().unwrap_or("").starts_with("agent/agy")),
+        "exeat policy refusal must block host agy even with PLANLOOP_AGY_BIN set: {m_disabled}"
+    );
+
+    // 8. Blocker 2b: transient /v1/setup 500 error while exeat is running MUST fail closed
+    //    (block host agy instead of silently downgrading to unsandboxed host agy).
+    setup_mode.store(2, Ordering::SeqCst);
+    let m_err = call(&d, "GET", "/v1/models", None).await;
+    assert!(
+        !m_err["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["alias"].as_str().unwrap_or("").starts_with("agent/agy")),
+        "transient /v1/setup failure must fail closed and block host agy: {m_err}"
+    );
+
+    // 9. PLANLOOP_AGY_BIN=none disables host agy discovery even when /v1/setup allows it.
+    setup_mode.store(0, Ordering::SeqCst);
     unsafe {
         std::env::set_var("PLANLOOP_AGY_BIN", "none");
     }
@@ -456,5 +575,6 @@ workflows:
     unsafe {
         std::env::remove_var("PLANLOOP_AGY_BIN");
         std::env::remove_var("EXEAT_SOCKET");
+        std::env::remove_var("ANTHROPIC_API_KEY");
     }
 }

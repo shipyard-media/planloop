@@ -941,7 +941,7 @@ impl Engine {
             None => (vec![], false),
         };
         let has_agy = agents.iter().any(|a| a.id == "agy");
-        if !has_agy && (!agy_disabled_by_setup || crate::agy::explicit_bin_override()) {
+        if !has_agy && !agy_disabled_by_setup {
             if let Some(host_agy) = self.discover_host_agy_cached().await {
                 agents.push(host_agy);
             }
@@ -5558,10 +5558,7 @@ impl Engine {
                 }
                 None => (false, false),
             };
-            if !exeat_has_agy
-                && (!agy_disabled_by_setup || crate::agy::explicit_bin_override())
-                && crate::agy::find_binary().is_some()
-            {
+            if !exeat_has_agy && !agy_disabled_by_setup && crate::agy::find_binary().is_some() {
                 return self
                     .run_host_agy_turn(
                         conv,
@@ -5607,10 +5604,6 @@ impl Engine {
             "agent": agent,
             "prompt": prompt,
         });
-        let extra_args = subscription_agent_command_args(agent, mode);
-        if !extra_args.is_empty() {
-            body["command"] = json!(extra_args);
-        }
         // `agent/<cli>/<model_id>`: ask exeat to run the CLI with `--model <model_id>`.
         // A bare `agent/<cli>` sends no model, so the CLI runs its own default.
         if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
@@ -6045,34 +6038,43 @@ impl Engine {
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .or_else(|| Some(mode.default_agy_model()));
-        let (img_files, extra_dirs) =
-            crate::attachments::ensure_agy_image_paths(&self.paths, history);
-        let full_prompt = if img_files.is_empty() {
+        let staged_images = crate::attachments::stage_agy_images(&self.paths, history);
+        let full_prompt = if staged_images.files.is_empty() {
             prompt.to_string()
         } else {
             let mut note = String::from(
-                "
-
-[Attached images available on disk — inspect them directly if relevant:
-",
+                "\n\n[Attached images available on disk — inspect them directly if relevant:\n",
             );
-            for (name, path) in &img_files {
-                note.push_str(&format!(
-                    "- {name}: {}
-",
-                    path.display()
-                ));
+            for (name, path) in &staged_images.files {
+                note.push_str(&format!("- {name}: {}\n", path.display()));
             }
             note.push(']');
             format!("{prompt}{note}")
         };
 
+        // When no project folder is configured in cfg, run host agy in an isolated empty
+        // tempdir instead of sessions/<conv> so daemon trace/meta files are never exposed.
+        let _isolated_cwd;
+        let effective_project: String = if cfg.and_then(|c| c.exeat.project_folder()).is_some() {
+            project.to_string()
+        } else {
+            let tmp = tempfile::Builder::new()
+                .prefix("planloop-agy-chat-")
+                .tempdir()
+                .map_err(|e| {
+                    ModelError::Connect(format!("failed to create isolated tempdir: {e}"))
+                })?;
+            let p = tmp.path().display().to_string();
+            _isolated_cwd = Some(tmp);
+            p
+        };
+
         let res = crate::agy::run_print_turn(
-            project,
+            &effective_project,
             &full_prompt,
             effective_model,
             mode == SubscriptionAgentMode::CodingWrite,
-            &extra_dirs,
+            &staged_images.extra_dirs,
             max,
             cancel,
             |raw| {
@@ -6105,43 +6107,47 @@ impl Engine {
         )
         .await;
 
-        let tail_delta = sanitizer.finish();
-        if !tail_delta.is_empty() {
-            let filtered;
-            let to_send = if let Some(f) = directive_filter.as_mut() {
-                filtered = f.push(&tail_delta);
-                filtered.as_str()
-            } else {
-                tail_delta.as_str()
-            };
-            if !to_send.is_empty() {
-                self.emit(
-                    conv,
-                    run,
-                    json!({
-                        "type": "message",
-                        "conv": conv,
-                        "run": run,
-                        "role": "assistant",
-                        "delta": to_send,
-                    }),
-                );
+        // Only flush trailing buffered bytes when the turn succeeded; on cancel/timeout/error
+        // we must not call sanitizer.finish(), which could leak a truncated partial secret.
+        if res.is_ok() {
+            let tail_delta = sanitizer.finish();
+            if !tail_delta.is_empty() {
+                let filtered;
+                let to_send = if let Some(f) = directive_filter.as_mut() {
+                    filtered = f.push(&tail_delta);
+                    filtered.as_str()
+                } else {
+                    tail_delta.as_str()
+                };
+                if !to_send.is_empty() {
+                    self.emit(
+                        conv,
+                        run,
+                        json!({
+                            "type": "message",
+                            "conv": conv,
+                            "run": run,
+                            "role": "assistant",
+                            "delta": to_send,
+                        }),
+                    );
+                }
             }
-        }
-        if let Some(f) = directive_filter.as_mut() {
-            let rem = f.finish();
-            if !rem.is_empty() {
-                self.emit(
-                    conv,
-                    run,
-                    json!({
-                        "type": "message",
-                        "conv": conv,
-                        "run": run,
-                        "role": "assistant",
-                        "delta": rem,
-                    }),
-                );
+            if let Some(f) = directive_filter.as_mut() {
+                let rem = f.finish();
+                if !rem.is_empty() {
+                    self.emit(
+                        conv,
+                        run,
+                        json!({
+                            "type": "message",
+                            "conv": conv,
+                            "run": run,
+                            "role": "assistant",
+                            "delta": rem,
+                        }),
+                    );
+                }
             }
         }
 
@@ -7086,17 +7092,6 @@ impl SubscriptionAgentMode {
             SubscriptionAgentMode::PlanOrReview => crate::agy::DEFAULT_PLAN_REVIEW_MODEL,
             SubscriptionAgentMode::CodingWrite => crate::agy::DEFAULT_CODE_MODEL,
         }
-    }
-}
-
-/// Extra CLI arguments appended to exeat `POST /v1/runs` (`body.command`) for a subscription agent.
-pub(crate) fn subscription_agent_command_args(
-    agent: &str,
-    mode: SubscriptionAgentMode,
-) -> Vec<String> {
-    match (agent, mode) {
-        ("agy", SubscriptionAgentMode::CodingWrite) => crate::agy::exeat_command_args(true),
-        _ => Vec::new(),
     }
 }
 

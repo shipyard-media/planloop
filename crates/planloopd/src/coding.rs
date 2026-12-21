@@ -2321,7 +2321,9 @@ pub(crate) fn subscription_stage_messages(system_prompt: &str, msgs: &[Value]) -
             } else {
                 format!("{sys}\n\n{content}")
             };
-            out.push(json!({"role": "user", "content": combined}));
+            let mut cloned = m.clone();
+            cloned["content"] = json!(combined);
+            out.push(cloned);
             injected = true;
         } else {
             out.push(m.clone());
@@ -3116,7 +3118,7 @@ impl Engine {
             }
 
             let transition = match ctx.state.stage {
-                Stage::Plan => self.stage_plan(ctx).await?,
+                Stage::Plan => self.stage_plan(ctx, toolbox).await?,
                 Stage::Code => self.stage_code_or_revise(ctx, toolbox, false).await?,
                 Stage::Revise => self.stage_code_or_revise(ctx, toolbox, true).await?,
                 Stage::Verify => {
@@ -3205,7 +3207,11 @@ impl Engine {
         }
     }
 
-    async fn stage_plan(&self, ctx: &mut WorkflowCtx) -> Result<Transition, ModelError> {
+    async fn stage_plan(
+        &self,
+        ctx: &mut WorkflowCtx,
+        toolbox: &mut Toolbox,
+    ) -> Result<Transition, ModelError> {
         let planner_alias = ctx.roles.planner.clone();
         ctx.start_stage(
             self,
@@ -3271,6 +3277,15 @@ Do not modify any files in the repository during planning; output only the markd
                     .map(planner_scope_note)
                     .unwrap_or_default()
             ) + follow_up_note;
+            let before_snap = collect_diff_snapshot(
+                toolbox,
+                ctx.git_scope.as_deref(),
+                &ctx.base,
+                &ctx.initial_untracked,
+                &ctx.cancel,
+            )
+            .await
+            .map_err(|e| map_git_err(e, &ctx.cancel))?;
             let sub_msgs = subscription_stage_messages(&sub_role_prompt, &msgs);
             let (reply, _) = self
                 .run_subscription_agent_turn(
@@ -3286,6 +3301,23 @@ Do not modify any files in the repository during planning; output only the markd
                     &ctx.cancel,
                 )
                 .await?;
+            let after_snap = collect_diff_snapshot(
+                toolbox,
+                ctx.git_scope.as_deref(),
+                &ctx.base,
+                &ctx.initial_untracked,
+                &ctx.cancel,
+            )
+            .await
+            .map_err(|e| map_git_err(e, &ctx.cancel))?;
+            if after_snap.sha256 != before_snap.sha256
+                || after_snap.diff_files != before_snap.diff_files
+                || after_snap.untracked_total != before_snap.untracked_total
+            {
+                return Err(ModelError::Stream(format!(
+                    "read-only planner `{planner_alias}` modified repository files during planning"
+                )));
+            }
             (
                 redact_secrets(&reply),
                 ctx.usage_accum.record_subscription(),
@@ -4090,6 +4122,27 @@ Do not modify any files in the repository during review; return only the JSON ve
                 if let Some(c) = maybe_call {
                     stage_calls.push(c);
                 }
+                if chain[0].subscription_agent.is_some() {
+                    let after_snap = collect_diff_snapshot(
+                        toolbox,
+                        ctx.git_scope.as_deref(),
+                        &ctx.base,
+                        &ctx.initial_untracked,
+                        &ctx.cancel,
+                    )
+                    .await
+                    .map_err(|e| map_git_err(e, &ctx.cancel))?;
+                    if after_snap.sha256 != snap.sha256
+                        || after_snap.diff_files != snap.diff_files
+                        || after_snap.untracked_total != snap.untracked_total
+                    {
+                        last_err = format!(
+                            "read-only reviewer `{cand_alias}` modified repository files during review"
+                        );
+                        call_failed = true;
+                        break;
+                    }
+                }
                 match workflow::parse_verdict(&reply_text) {
                     Ok(v) => {
                         verdict_ok = Some(v);
@@ -4684,6 +4737,25 @@ mod coding_security_tests {
         assert!(content.contains("## Verify"), "{content}");
         assert!(content.contains("## Required tests"), "{content}");
         assert!(content.contains("Add a helper in src/lib.rs"), "{content}");
+    }
+
+    #[test]
+    fn subscription_stage_messages_preserves_planloop_images() {
+        let msgs = vec![
+            json!({"role": "system", "content": "Review the diff."}),
+            json!({
+                "role": "user",
+                "content": "Check this screenshot.",
+                "planloop_images": {
+                    "conv": "conv_01TESTTESTTESTTEST",
+                    "images": [{"id": "att_01TEST", "type": "image/png", "size": 64, "name": "shot.png"}]
+                }
+            }),
+        ];
+        let out = subscription_stage_messages("Review the diff.", &msgs);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["planloop_images"]["conv"], "conv_01TESTTESTTESTTEST");
+        assert_eq!(out[0]["planloop_images"]["images"][0]["name"], "shot.png");
     }
 }
 
