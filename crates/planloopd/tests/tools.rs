@@ -9046,3 +9046,165 @@ async fn review74_table_named_as_source_or_reference_is_not_a_write_target() {
         assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
     }
 }
+
+// ---------- Bosun review 6433636058 on PR #74 ----------
+
+/// Multi-byte table names must not panic while locating targets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review74b_utf8_table_names_do_not_panic() {
+    let (dir, r) = run_task(
+        "Update sub/über.txt using the über table",
+        "- Update sub/über.txt",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "sub/über.txt", "content": "x"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+
+    let (_dir, r) = run_task(
+        "Update foo-über using the über table",
+        "- Reply with the result",
+        "",
+        vec![Turn::Text("Done.")],
+        8,
+    )
+    .await;
+    assert!(
+        matches!(r.state.as_str(), "success" | "error"),
+        "{:?}",
+        r.state
+    );
+}
+
+/// A table named in another clause, a negated part, or a read clause, and a table named only
+/// as a source next to format wording, is not a table to write: writing config.json succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review74b_table_mentions_elsewhere_do_not_require_a_table_write() {
+    for goal in [
+        "Do not modify the json table. Update config.json with new values.",
+        "Update config.json with new values, but do not touch the json table",
+        "Read the json table and update config.json with new values",
+        "Read the json table. Update config.json with new values",
+        "Based on the json table, update config.json with new values",
+        "Update the json file config.json with values from the json table",
+        "Delete old rows from the json file and write config.json",
+    ] {
+        let (dir, r) = run_task(
+            goal,
+            "- Update config.json",
+            "",
+            vec![
+                call(
+                    "task__fs_write",
+                    json!({"path": "config.json", "content": "port = 8080"}),
+                ),
+                Turn::Text("Done."),
+            ],
+            8,
+        )
+        .await;
+        assert_eq!(
+            r.state,
+            "success",
+            "{goal:?}: {:?} {:?}",
+            r.error,
+            end_reason(dir.path(), &r.conv)
+        );
+
+        let (dir, r) = run_task(
+            goal,
+            "- Reply with the result",
+            "",
+            vec![Turn::Text("Done.")],
+            8,
+        )
+        .await;
+        assert_eq!(r.state, "error", "{goal:?}");
+        assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made", "{goal:?}");
+    }
+
+    // The yaml variant of the combined format + source case.
+    let (dir, r) = run_task(
+        "Update the yaml config config.yaml based on the yaml table",
+        "- Update config.yaml",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "config.yaml", "content": "port: 8080"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+}
+
+/// "INSERT INTO json (data)": the parenthesized column list is SQL, so the json table is a
+/// real write target and writing only config.json fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review74b_insert_into_table_with_column_list_is_a_table_write() {
+    const GOAL: &str = "INSERT INTO json (data) VALUES ('{}') and write config.json";
+    let (dir, r) = run_task(
+        GOAL,
+        "- Insert into json\n- Write config.json",
+        "",
+        vec![
+            call(
+                "task__sql_query",
+                json!({"sql": "INSERT INTO json (data) VALUES ('{}')"}),
+            ),
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "{}"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(
+        r.state,
+        "success",
+        "{:?} {:?}",
+        r.error,
+        end_reason(dir.path(), &r.conv)
+    );
+
+    let (dir, r) = run_task(
+        GOAL,
+        "- Write config.json\n- Reply with the result",
+        "",
+        vec![
+            call(
+                "task__fs_write",
+                json!({"path": "config.json", "content": "{}"}),
+            ),
+            Turn::Text("Done."),
+        ],
+        8,
+    )
+    .await;
+    assert_eq!(r.state, "error", "{:?}", r.error);
+    assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
+}

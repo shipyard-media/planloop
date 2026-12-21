@@ -3320,12 +3320,35 @@ fn destination_start(clause: &str, targets: &[Target]) -> Option<usize> {
     best.map(|(_, dest)| dest)
 }
 
-/// Where each target of the clause appears in its lowercased text.
+/// Where each target of the clause appears in its lowercased text. A table is located at a
+/// bare occurrence, preferably the one named as a table ("the json table", "table json"), and
+/// not at an occurrence that only gives a file's format ("the json file"). A table with no bare
+/// occurrence in the clause (it only appears inside "config.json") has no position.
 fn target_positions(clause: &str, targets: &[Target]) -> Vec<(usize, Target)> {
     let lower = clause.to_lowercase();
     let bytes = lower.as_bytes();
     let in_word =
         |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'/' || c == b'-';
+    let clean = |w: &str| {
+        w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
+            .to_string()
+    };
+    let word_after = |end: usize| -> String {
+        lower[end..]
+            .split_whitespace()
+            .next()
+            .map(clean)
+            .unwrap_or_default()
+    };
+    // The words before 'p', nearest first, with articles skipped.
+    let words_before = |p: usize| -> Vec<String> {
+        lower[..p]
+            .split_whitespace()
+            .rev()
+            .map(clean)
+            .filter(|w| !w.is_empty() && !matches!(w.as_str(), "the" | "a" | "an"))
+            .collect()
+    };
     targets
         .iter()
         .filter_map(|t| {
@@ -3334,83 +3357,103 @@ fn target_positions(clause: &str, targets: &[Target]) -> Vec<(usize, Target)> {
                 return None;
             }
             if t.kind == TargetKind::Table {
-                // A table name inside a file name ("json" in "config.json") is not where the
-                // table is named: prefer a bare occurrence ("the json table").
-                let mut from = 0;
-                while let Some(i) = lower[from..].find(&v) {
-                    let p = from + i;
+                let mut bare: Vec<usize> = Vec::new();
+                for (p, _) in lower.match_indices(&v) {
                     let end = p + v.len();
                     let before_ok = p == 0 || !in_word(bytes[p - 1]);
                     let after_ok = end >= bytes.len() || !in_word(bytes[end]);
                     if before_ok && after_ok {
-                        return Some((p, t.clone()));
+                        bare.push(p);
                     }
-                    from = p + 1;
                 }
+                let named_as_table = |p: usize| {
+                    let next = word_after(p + v.len());
+                    let prev = words_before(p).first().cloned().unwrap_or_default();
+                    next == "table" || next == "tables" || prev == "table" || prev == "tables"
+                };
+                let format_word = |p: usize| FILE_NOUNS.contains(&word_after(p + v.len()).as_str());
+                let pick = bare
+                    .iter()
+                    .copied()
+                    .find(|p| named_as_table(*p))
+                    .or_else(|| bare.iter().copied().find(|p| !format_word(*p)))
+                    .or_else(|| bare.first().copied());
+                return pick.map(|p| (p, t.clone()));
             }
             lower.find(&v).map(|p| (p, t.clone()))
         })
         .collect()
 }
 
+/// Nouns that make a preceding word a file's format or kind ("the json file", "the yaml
+/// config"), not a table name.
+const FILE_NOUNS: &[&str] = &[
+    "file",
+    "files",
+    "config",
+    "configs",
+    "configuration",
+    "configurations",
+    "document",
+    "documents",
+    "doc",
+    "docs",
+    "format",
+    "formats",
+    "payload",
+    "payloads",
+    "schema",
+    "schemas",
+    "blob",
+    "blobs",
+    "object",
+    "objects",
+    "output",
+    "outputs",
+    "data",
+    "text",
+    "texts",
+    "content",
+    "contents",
+    "export",
+    "exports",
+    "dump",
+    "backup",
+    "log",
+    "logs",
+    "report",
+    "reports",
+    "manifest",
+    "fixture",
+    "fixtures",
+    "input",
+    "inputs",
+];
+
 /// Does 'text' name 'name' as a table in its own right, not only as part of a file name?
 /// "the json table", "table json", "into json", "update json" and "delete ... from json"
 /// name a table; "config.json" does not, because the word there is the whole file name.
 fn names_table_explicitly(text: &str, name: &str) -> bool {
     // Words keep their dots, so "config.json" stays one word and is never the bare name.
-    let ws: Vec<String> = text
+    // (word, raw token starts with '('): "(data)" after a table is a SQL column list.
+    let toks: Vec<(String, bool)> = text
         .to_lowercase()
         .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .map(|raw| {
+            let lead = raw.trim_start_matches(|c: char| {
+                !(c.is_alphanumeric() || c == '_' || c == '.' || c == '(')
+            });
+            let paren = lead.starts_with('(');
+            let w = raw
+                .trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
                 .trim_matches('.')
-                .to_string()
+                .to_string();
+            (w, paren)
         })
-        .filter(|w| !w.is_empty())
+        .filter(|(w, _)| !w.is_empty())
         .collect();
+    let ws: Vec<String> = toks.iter().map(|(w, _)| w.clone()).collect();
     const ARTICLES: &[&str] = &["the", "a", "an"];
-    const FILE_NOUNS: &[&str] = &[
-        "file",
-        "files",
-        "config",
-        "configs",
-        "configuration",
-        "configurations",
-        "document",
-        "documents",
-        "doc",
-        "docs",
-        "format",
-        "formats",
-        "payload",
-        "payloads",
-        "schema",
-        "schemas",
-        "blob",
-        "blobs",
-        "object",
-        "objects",
-        "output",
-        "outputs",
-        "data",
-        "text",
-        "texts",
-        "content",
-        "contents",
-        "export",
-        "exports",
-        "dump",
-        "backup",
-        "log",
-        "logs",
-        "report",
-        "reports",
-        "manifest",
-        "fixture",
-        "fixtures",
-        "input",
-        "inputs",
-    ];
     for (i, w) in ws.iter().enumerate() {
         if w != name {
             continue;
@@ -3419,6 +3462,10 @@ fn names_table_explicitly(text: &str, name: &str) -> bool {
         if next == "table" || next == "tables" {
             return true;
         }
+        // "the json file": this occurrence describes a file, unless the next token is a
+        // parenthesized SQL column list ("into json (data)").
+        let next_paren = toks.get(i + 1).is_some_and(|(_, paren)| *paren);
+        let describes_file = FILE_NOUNS.contains(&next) && !next_paren;
         // The nearest word before, looking past articles.
         let prev = ws[..i]
             .iter()
@@ -3430,10 +3477,11 @@ fn names_table_explicitly(text: &str, name: &str) -> bool {
             return true;
         }
         // "update the json file config.json": the name describes the file, not a table.
-        if matches!(prev, "into" | "update") && !FILE_NOUNS.contains(&next) {
+        if matches!(prev, "into" | "update") && !describes_file {
             return true;
         }
         if prev == "from"
+            && !describes_file
             && ws[..i]
                 .iter()
                 .rev()
@@ -3475,6 +3523,28 @@ fn table_is_part_of_location(table: &Target, all: &[Target], text: &str) -> bool
     is_extension_of_location && !names_table_explicitly(text, &name)
 }
 
+/// Is this table target the extension of a file, path or URL target, whether or not the text
+/// also names it as a table?
+fn table_is_extension_of_location(table: &Target, all: &[Target]) -> bool {
+    if table.kind != TargetKind::Table {
+        return false;
+    }
+    let name = table.value.to_lowercase();
+    all.iter()
+        .filter(|t| {
+            matches!(
+                t.kind,
+                TargetKind::File | TargetKind::Path | TargetKind::Url
+            )
+        })
+        .any(|t| {
+            let loc = t.value.to_lowercase();
+            let base = loc.rsplit('/').next().unwrap_or(&loc);
+            base.rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && ext == name)
+        })
+}
+
 /// Concrete target clauses named in the user's request and whether each clause asks for a write.
 /// Uses the structural target extractor ([branch_targets]) and the existing step-write rule
 /// ([is_write_step]) per clause; untargeted goals return an empty list. A clause that begins
@@ -3490,8 +3560,20 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
         return Vec::new();
     }
     let sql = has_sql_cue(goal, &all_targets);
-    let keep = |t: &Target| {
-        (t.kind != TargetKind::Table || sql) && !table_is_part_of_location(t, &all_targets, goal)
+    // Explicit table naming is judged per clause, so a table named in another clause, a
+    // negated part, or a read clause does not keep an extension misread in this clause.
+    let keep = |t: &Target, clause: &str| {
+        if t.kind == TargetKind::Table && !sql {
+            return false;
+        }
+        if table_is_part_of_location(t, &all_targets, clause) {
+            return false;
+        }
+        // A clause that asks for no write ("Read the json table", "Based on the json table")
+        // does not make an extension-named table a requirement.
+        !(t.kind == TargetKind::Table
+            && !clause_needs_write(clause)
+            && table_is_extension_of_location(t, &all_targets))
     };
     let mut out = Vec::new();
     for clause in goal_clauses(goal) {
@@ -3502,7 +3584,10 @@ pub fn goal_target_requirements(goal: &str) -> Vec<GoalClause> {
             continue;
         }
         let clause = strip_negated_tail(clause);
-        let targets: Vec<Target> = branch_targets(clause).into_iter().filter(keep).collect();
+        let targets: Vec<Target> = branch_targets(clause)
+            .into_iter()
+            .filter(|t| keep(t, clause))
+            .collect();
         if targets.is_empty() {
             continue;
         }
@@ -8535,6 +8620,93 @@ mod declared_kinds {
         assert_eq!(
             writes("Update the json table with new values"),
             vec!["json".to_string()]
+        );
+    }
+
+    #[test]
+    fn goal_coverage_review_6433636058_utf8_clauses_sources_and_file_nouns() {
+        let writes = |g: &str| -> Vec<String> {
+            let mut w: Vec<String> = goal_target_requirements(g)
+                .iter()
+                .flat_map(|c| c.write_targets.iter().map(|t| t.value.clone()))
+                .collect();
+            w.sort();
+            w.dedup();
+            w
+        };
+        let has_table_write = |g: &str, name: &str| {
+            goal_target_requirements(g).iter().any(|c| {
+                c.write_targets
+                    .iter()
+                    .any(|t| t.kind == TargetKind::Table && t.value == name)
+            })
+        };
+
+        // 1. Multi-byte table names do not panic.
+        for g in [
+            "Update foo-über using the über table",
+            "Update sub/über.txt using the über table",
+        ] {
+            let _ = goal_target_requirements(g);
+        }
+        assert!(!has_table_write(
+            "Update sub/über.txt using the über table",
+            "über"
+        ));
+
+        // 2. A table named in another clause, a negated part, or a read clause does not make
+        // the extension misread of a file a table write.
+        for g in [
+            "Do not modify the json table. Update config.json with new values.",
+            "Update config.json with new values, but do not touch the json table",
+            "Read the json table and update config.json with new values",
+            "Read the json table. Update config.json with new values",
+            "Based on the json table, update config.json with new values",
+        ] {
+            assert!(!has_table_write(g, "json"), "{g:?}: {:?}", writes(g));
+            assert!(writes(g).contains(&"config.json".to_string()), "{g:?}");
+        }
+
+        // 3. Format wording plus a source table in one clause.
+        assert!(!has_table_write(
+            "Update the json file config.json with values from the json table",
+            "json"
+        ));
+        assert_eq!(
+            writes("Update the json file config.json with values from the json table"),
+            vec!["config.json".to_string()]
+        );
+        assert!(!has_table_write(
+            "Update the yaml config config.yaml based on the yaml table",
+            "yaml"
+        ));
+
+        // 4. "from the json file" is a file; a parenthesized column list is SQL.
+        assert!(!has_table_write(
+            "Delete old rows from the json file and write config.json",
+            "json"
+        ));
+        assert!(has_table_write(
+            "INSERT INTO json (data) VALUES ('{}') and write config.json",
+            "json"
+        ));
+
+        // Earlier cases still hold.
+        assert!(has_table_write(
+            "Delete old rows from the logs table and write out/logs.txt",
+            "logs"
+        ));
+        assert!(has_table_write(
+            "Delete rows from the json table and write config.json",
+            "json"
+        ));
+        assert_eq!(
+            writes("Update the json table with new values"),
+            vec!["json".to_string()]
+        );
+        assert_eq!(
+            writes("Update config.json with values from the json table"),
+            vec!["config.json".to_string()]
         );
     }
 }
