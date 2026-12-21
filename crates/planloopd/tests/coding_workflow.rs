@@ -4815,6 +4815,142 @@ async fn host_agy_mutating_reviewer_err_aborts_without_fallback() {
     assert_mutating_reviewer_aborted(&run, &trace, fallback_calls);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coding_workflow_auto_emits_preview_for_generated_html() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    let outside = tempfile::tempdir().unwrap();
+    let secret_html = outside.path().join("secret.html");
+    std::fs::write(&secret_html, "<title>Secret</title>").unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let mock_agy = tmp.path().join("mock-agy");
+    let script = format!(
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${{1:-}}" = "models" ]; then
+  printf 'gemini-4-neon-high\tGemini Neon (High)\n'
+  printf 'gemini-4-hydrogen-high\tGemini Hydrogen (High)\n'
+  exit 0
+fi
+HAS_ACCEPT_EDITS=0
+for a in "$@"; do
+  if [ "$a" = "--mode=accept-edits" ]; then
+    HAS_ACCEPT_EDITS=1
+  fi
+done
+if [ "$HAS_ACCEPT_EDITS" = "1" ]; then
+  cat > bill-splitter.html <<'HTML'
+<!doctype html>
+<html><head><title>Bill Splitter</title></head><body><h1>Split</h1></body></html>
+HTML
+  ln -sf "{secret}" evil.html
+  printf 'Created bill-splitter.html.\n'
+else
+  printf '## Plan\n1. Create bill-splitter.html.\n\n## Deliverables\n- bill-splitter.html\n\n## Verify\n- grep -q "Bill Splitter" bill-splitter.html\n\n## Required tests\n- bill-splitter.html\n'
+fi
+"#,
+        secret = secret_html.display(),
+    );
+    std::fs::write(&mock_agy, script).unwrap();
+    std::fs::set_permissions(
+        &mock_agy,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+
+    struct AgyEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for AgyEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+                None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+            }
+        }
+    }
+    let _agy_guard = AgyEnvGuard(std::env::var_os("PLANLOOP_AGY_BIN"));
+    std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Clean single-file HTML page.","blockers":[]}"#,
+    ));
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat_with_agents(tmp.path(), vec![], vec![]).await;
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "mock-reviewer" }}
+conversations:
+  auto_title: false
+exeat:
+  projects: ["{}"]
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    roles:
+      planner: [agent/agy/gemini-4-neon-high]
+      coder: [agent/agy/gemini-4-hydrogen-high]
+      reviewer: [local/m]
+    verify:
+      commands: ["grep -q 'Bill Splitter' bill-splitter.html"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Build a bill splitter HTML page", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let c3 = daemon.client();
+    let conv3 = conv.clone();
+    let history = blocking(move || {
+        c3.call("GET", &format!("/v1/conversations/{conv3}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let previews = history["previews"].as_array().expect("previews array");
+    assert_eq!(previews.len(), 1, "previews: {previews:?}");
+    assert_eq!(previews[0]["path"], "bill-splitter.html");
+    assert_eq!(previews[0]["title"], "Bill Splitter");
+    assert_eq!(previews[0]["kind"], "page");
+
+    let trace_raw = std::fs::read_to_string(Paths::under(root.clone()).trace(&conv)).unwrap();
+    let violations = planloop_contract::validate_trace_replay(&trace_raw);
+    assert!(violations.is_empty(), "trace violations: {violations:?}");
+
+    daemon.stop().await;
+}
+
 /// Issue #85: a conversation whose selected model is `agent/agy...` runs every unconfigured
 /// coding workflow role on agy with the per-stage defaults, instead of the built-in
 /// `frontier/haiku` / `agent/claude` / `xai/grok-4` choices.

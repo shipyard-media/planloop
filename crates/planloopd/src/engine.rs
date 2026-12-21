@@ -5606,6 +5606,17 @@ impl Engine {
             g = self.exeat_lock.lock() => g,
             _ = cancel.cancelled() => return Err(ModelError::Cancelled),
         };
+        let before_html = if mode == SubscriptionAgentMode::Default {
+            match cfg.and_then(crate::preview::project_root) {
+                Some(root) => {
+                    let snap = crate::preview::snapshot_html_files_async(root.clone()).await;
+                    Some((root, snap))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
 
         // Subscribe to exeat's event stream BEFORE starting the run so no approval or output
         // event is missed, and abort immediately if cancelled while connecting.
@@ -5884,17 +5895,31 @@ impl Engine {
                 "{agent_name} finished, but part of its output could not be recovered from exeat's log, so the reply may be incomplete"
             )))
         } else if exit_code == Some(0) {
-            self.finish_subscription_reply(
-                conv,
-                run,
-                &agent_name,
-                alias,
-                &final_output,
-                cfg,
-                schedule_caps,
-                cancel,
-            )
-            .await
+            let changed_html = match before_html {
+                Some((root, before)) => {
+                    let after = crate::preview::snapshot_html_files_async(root).await;
+                    crate::preview::diff_html_snapshots(&before, &after)
+                }
+                None => Vec::new(),
+            };
+            drop(_one_at_a_time);
+            let res = self
+                .finish_subscription_reply(
+                    conv,
+                    run,
+                    &agent_name,
+                    alias,
+                    &final_output,
+                    cfg,
+                    schedule_caps,
+                    cancel,
+                )
+                .await;
+            if res.is_ok() && !changed_html.is_empty() {
+                self.emit_auto_html_previews(conv, run, cfg, &changed_html, cancel)
+                    .await;
+            }
+            res
         } else {
             let last = final_output
                 .lines()
@@ -6026,6 +6051,18 @@ impl Engine {
         if cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
+
+        let before_html = if mode == SubscriptionAgentMode::Default {
+            match cfg.and_then(crate::preview::project_root) {
+                Some(root) => {
+                    let snap = crate::preview::snapshot_html_files_async(root.clone()).await;
+                    Some((root, snap))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
 
         let agent_name = agent_display_name("agy");
         let tc = new_id("tc_");
@@ -6203,18 +6240,32 @@ impl Engine {
         }
 
         res?;
+        let changed_html = match before_html {
+            Some((root, before)) => {
+                let after = crate::preview::snapshot_html_files_async(root).await;
+                crate::preview::diff_html_snapshots(&before, &after)
+            }
+            None => Vec::new(),
+        };
+        drop(_one_at_a_time);
         let final_output = sanitizer.emitted().to_string();
-        self.finish_subscription_reply(
-            conv,
-            run,
-            &agent_name,
-            alias,
-            &final_output,
-            cfg,
-            schedule_caps,
-            cancel,
-        )
-        .await
+        let reply = self
+            .finish_subscription_reply(
+                conv,
+                run,
+                &agent_name,
+                alias,
+                &final_output,
+                cfg,
+                schedule_caps,
+                cancel,
+            )
+            .await;
+        if reply.is_ok() && !changed_html.is_empty() {
+            self.emit_auto_html_previews(conv, run, cfg, &changed_html, cancel)
+                .await;
+        }
+        reply
     }
 
     /// M3: `exeat.run`. Checks the arguments, starts the run with `POST /v1/runs`, forwards

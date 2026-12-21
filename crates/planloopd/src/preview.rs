@@ -20,11 +20,11 @@
 //! the sandbox can't lead out), and anything that isn't a plain file. Share links also refuse
 //! text that looks like it holds a key. Nothing here writes to the project folder.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,6 +68,18 @@ const RENDERER_FRESH: Duration = Duration::from_secs(40);
 const RENDER_WAIT: Duration = Duration::from_secs(30);
 const MAX_IMAGE: usize = 8 * 1024 * 1024;
 const MAX_ERRORS: usize = 10;
+const MAX_AUTO_PREVIEWS: usize = 5;
+const MAX_SCAN_DEPTH: usize = 6;
+const MAX_SCAN_ENTRIES: usize = 4_000;
+const MAX_TITLE_SCAN: usize = 16 * 1024;
+const SKIP_SCAN_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "vendor",
+    "__pycache__",
+    "Pods",
+    "DerivedData",
+];
 
 // ---------- the project folder ----------
 
@@ -1345,6 +1357,273 @@ impl Engine {
         }
         (true, "shown".into(), text)
     }
+
+    /// Automatically surface newly created or modified HTML pages in the project folder as
+    /// preview events (trace + SSE), matching user.show's exact contract so paired mobile and
+    /// desktop clients render a tappable preview card even when a coding workflow or
+    /// subscription CLI agent (agy, claude, codex) wrote the HTML directly.
+    pub(crate) async fn emit_auto_html_previews(
+        &self,
+        conv: &str,
+        run: &str,
+        cfg: Option<&Config>,
+        candidates: &[String],
+        cancel: &CancellationToken,
+    ) -> usize {
+        if candidates.is_empty() {
+            return 0;
+        }
+        let Some(root) = cfg.and_then(project_root) else {
+            return 0;
+        };
+
+        // Deduplicate against any preview already emitted in this run (e.g. via user.show).
+        let trace = crate::engine::read_trace(&self.paths, conv);
+        let mut seen = already_previewed_paths(&trace, run);
+
+        let mut emitted = 0usize;
+        for cand in candidates {
+            if emitted >= MAX_AUTO_PREVIEWS || cancel.is_cancelled() {
+                break;
+            }
+            let Ok(parts) = split(cand) else {
+                continue;
+            };
+            let Ok(mut opened) = open(&root, &parts) else {
+                continue;
+            };
+            if kind(&opened.rel) != "page" {
+                continue;
+            }
+            if !seen.insert(opened.rel.clone()) {
+                continue;
+            }
+
+            let html_title = extract_html_title(&mut opened.file);
+            let rel = opened.rel;
+            drop(opened.file);
+
+            let id = new_id("pv_");
+            let tc = new_id("tc_");
+            // Only render-check the primary page so multiple HTML files never stall turn finish.
+            let checked = if emitted == 0 {
+                self.previews.render(&id, &rel, cancel).await
+            } else {
+                None
+            };
+            let title = html_title
+                .or_else(|| {
+                    checked
+                        .as_ref()
+                        .and_then(|r| r.title.as_deref())
+                        .map(|t| one_line(&planloop_contract::redact_secrets(t.trim()), 80))
+                        .filter(|t| !t.is_empty())
+                })
+                .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(&rel).to_string());
+
+            let mut preview = json!({
+                "id": id,
+                "path": rel,
+                "title": title,
+                "kind": "page",
+            });
+            if let Some(r) = &checked {
+                preview["checked"] = json!(true);
+                preview["loaded"] = json!(r.loaded);
+                preview["errors"] = json!(clean_errors(&r.errors));
+                preview["image"] = json!(r.image);
+            }
+            let mut fields = json!({"tc": tc});
+            if let (Value::Object(f), Value::Object(p)) = (&mut fields, &preview) {
+                for (k, v) in p {
+                    let key = if k == "id" { "preview" } else { k.as_str() };
+                    f.insert(key.into(), v.clone());
+                }
+            }
+            let _ = self.append(conv, run, "preview", fields);
+            self.emit(
+                conv,
+                run,
+                json!({"type": "preview", "conv": conv, "run": run, "tc": tc, "preview": preview}),
+            );
+            emitted += 1;
+        }
+        emitted
+    }
+}
+
+/// Fingerprint of a regular HTML file inside the project folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtmlFileSig {
+    pub len: u64,
+    pub mtime_nanos: u128,
+    pub ino: u64,
+}
+
+pub type HtmlSnapshot = BTreeMap<String, HtmlFileSig>;
+
+fn is_html_name(name: &str) -> bool {
+    matches!(
+        name.rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("html" | "htm")
+    )
+}
+
+/// Symlink-safe, bounded snapshot of .html/.htm regular files under root.
+/// Uses DirEntry::file_type() (lstat) so symlinks are never followed.
+pub fn snapshot_html_files(root: &Path) -> HtmlSnapshot {
+    let mut out = HtmlSnapshot::new();
+    let mut visited = 0usize;
+    let mut queue: VecDeque<(PathBuf, String, usize)> =
+        VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
+    while let Some((dir, prefix, depth)) = queue.pop_front() {
+        if depth > MAX_SCAN_DEPTH || visited >= MAX_SCAN_ENTRIES {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_SCAN_ENTRIES {
+                break;
+            }
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if name.is_empty() || name.starts_with('.') || is_secret_name(name) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if ft.is_dir() {
+                if SKIP_SCAN_DIRS.contains(&name) || depth + 1 > MAX_SCAN_DEPTH {
+                    continue;
+                }
+                queue.push_back((entry.path(), rel, depth + 1));
+            } else if ft.is_file() && is_html_name(name) {
+                if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
+                    if !meta.file_type().is_file() {
+                        continue;
+                    }
+                    let mtime_nanos = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    out.insert(
+                        rel,
+                        HtmlFileSig {
+                            len: meta.len(),
+                            mtime_nanos,
+                            ino: meta.ino(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+pub async fn snapshot_html_files_async(root: PathBuf) -> HtmlSnapshot {
+    tokio::task::spawn_blocking(move || snapshot_html_files(&root))
+        .await
+        .unwrap_or_default()
+}
+
+/// Returns relative paths of newly created or modified HTML files, preferring shallower paths and
+/// index.html, capped at MAX_AUTO_PREVIEWS.
+pub fn diff_html_snapshots(before: &HtmlSnapshot, after: &HtmlSnapshot) -> Vec<String> {
+    let mut changed: Vec<String> = after
+        .iter()
+        .filter_map(|(path, sig)| match before.get(path) {
+            Some(prev) if prev == sig => None,
+            _ => Some(path.clone()),
+        })
+        .collect();
+    changed.sort_by(|a, b| {
+        let depth_a = a.bytes().filter(|&c| c == b'/').count();
+        let depth_b = b.bytes().filter(|&c| c == b'/').count();
+        let idx_a = a
+            .rsplit('/')
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case("index.html"));
+        let idx_b = b
+            .rsplit('/')
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case("index.html"));
+        depth_a
+            .cmp(&depth_b)
+            .then_with(|| idx_b.cmp(&idx_a))
+            .then_with(|| a.cmp(b))
+    });
+    changed.truncate(MAX_AUTO_PREVIEWS);
+    changed
+}
+
+/// Extracts and sanitizes <title>...</title> from an already-opened HTML file (reads <= 16 KiB).
+pub fn extract_html_title(file: &mut std::fs::File) -> Option<String> {
+    let mut buf = vec![0u8; MAX_TITLE_SCAN];
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        match file.read(&mut buf[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(_) => break,
+        }
+    }
+    let _ = file.seek(SeekFrom::Start(0));
+    if read_total == 0 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf[..read_total]);
+    let lower = text.to_ascii_lowercase();
+    let open_pos = lower.find("<title")?;
+    let after_tag = open_pos + "<title".len();
+    match lower.as_bytes().get(after_tag).copied() {
+        Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') => {}
+        _ => return None,
+    }
+    let gt = lower[after_tag..].find('>')? + after_tag + 1;
+    let close = lower[gt..].find("</title>")? + gt;
+    let raw = &text[gt..close];
+    let decoded = decode_basic_entities(raw);
+    let collapsed = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = planloop_contract::redact_secrets(collapsed.trim());
+    let cleaned = one_line(&redacted, 80);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn already_previewed_paths(trace: &[Value], run: &str) -> HashSet<String> {
+    trace
+        .iter()
+        .filter(|e| e["type"] == "preview" && e["run"].as_str() == Some(run))
+        .filter_map(|e| e["path"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn decode_basic_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
 }
 
 /// What the model is told about showing its work, when this request offers the tools: the user
@@ -1595,5 +1874,97 @@ mod tests {
         // Nobody waits any more.
         assert!(!pv.deliver("pv_BBBB2", RenderResult::default()));
         assert!(pv.save_image("pv_BBBB2", b"\x89PNG\r\n\x1a\n").is_err());
+    }
+
+    #[test]
+    fn extract_html_title_parses_decodes_and_redacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("page.html");
+        std::fs::write(
+            &p,
+            "<!doctype html><html><head><TITLE lang=\"en\">  Bill &amp; Tip\nSplitter </TITLE></head></html>",
+        )
+        .unwrap();
+        let mut f = std::fs::File::open(&p).unwrap();
+        assert_eq!(
+            extract_html_title(&mut f).as_deref(),
+            Some("Bill & Tip Splitter")
+        );
+
+        let p2 = dir.path().join("notitle.html");
+        std::fs::write(&p2, "<titlebar>ignored</titlebar><h1>Hello</h1>").unwrap();
+        let mut f2 = std::fs::File::open(&p2).unwrap();
+        assert_eq!(extract_html_title(&mut f2), None);
+
+        let p3 = dir.path().join("secret.html");
+        std::fs::write(
+            &p3,
+            "<title>Key sk-ant-api03-1234567890abcdef1234567890abcdef</title>",
+        )
+        .unwrap();
+        let mut f3 = std::fs::File::open(&p3).unwrap();
+        let t = extract_html_title(&mut f3).unwrap();
+        assert!(!t.contains("sk-ant-api03-1234567890"), "{t}");
+    }
+
+    #[test]
+    fn snapshot_and_diff_html_files_skips_symlinks_hidden_and_caps() {
+        let dir = project();
+        let root = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        let secret_html = outside.path().join("escape.html");
+        std::fs::write(&secret_html, "<title>Secret</title>").unwrap();
+
+        let before = snapshot_html_files(root);
+        assert!(before.contains_key("demo/index.html"));
+
+        // New regular HTML files at various depths.
+        std::fs::write(
+            root.join("bill-splitter.html"),
+            "<title>Bill Splitter</title>",
+        )
+        .unwrap();
+        std::fs::write(root.join("index.html"), "<title>Home</title>").unwrap();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/deep.html"), "<title>Deep</title>").unwrap();
+        // Symlink escape and hidden/ignored directories must never appear.
+        symlink(&secret_html, root.join("evil.html")).unwrap();
+        symlink(outside.path(), root.join("linked_dir")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::write(root.join(".hidden/leak.html"), "<title>Hidden</title>").unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/doc.html"), "<title>Dep</title>").unwrap();
+
+        let after = snapshot_html_files(root);
+        let diff = diff_html_snapshots(&before, &after);
+        assert_eq!(
+            diff,
+            vec!["index.html", "bill-splitter.html", "a/b/deep.html"]
+        );
+        assert!(!after.contains_key("evil.html"));
+        assert!(!after.contains_key("linked_dir/escape.html"));
+        assert!(!after.contains_key(".hidden/leak.html"));
+        assert!(!after.contains_key("node_modules/pkg/doc.html"));
+
+        // Cap at MAX_AUTO_PREVIEWS.
+        for i in 0..8 {
+            std::fs::write(root.join(format!("p{i}.html")), "<title>P</title>").unwrap();
+        }
+        let after2 = snapshot_html_files(root);
+        let diff2 = diff_html_snapshots(&before, &after2);
+        assert_eq!(diff2.len(), MAX_AUTO_PREVIEWS);
+    }
+
+    #[test]
+    fn already_previewed_paths_deduplicates_only_within_same_run() {
+        let trace = vec![
+            json!({"type": "preview", "run": "run_1", "path": "bill-splitter.html"}),
+            json!({"type": "preview", "run": "run_2", "path": "other.html"}),
+            json!({"type": "message", "run": "run_1", "path": "ignored.html"}),
+        ];
+        let seen = already_previewed_paths(&trace, "run_1");
+        assert!(seen.contains("bill-splitter.html"));
+        assert!(!seen.contains("other.html"));
+        assert!(!seen.contains("ignored.html"));
     }
 }
