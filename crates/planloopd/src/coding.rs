@@ -2404,6 +2404,60 @@ fn is_valid_role_alias(cfg: &Config, bare_egress: &[String], alias: &str) -> Res
     ))
 }
 
+/// Resolve the commit (or tree) that diffs and snapshots are taken against.
+///
+/// Normally this is `HEAD`. On an unborn branch, a freshly initialized repository with no
+/// commits yet, `HEAD` names nothing: `git rev-parse HEAD` exits 128 but still prints the
+/// literal `HEAD`, and `git diff HEAD` fails with "ambiguous argument 'HEAD'". In that case
+/// the repository's empty tree is used instead, so every tracked file shows as added and the
+/// run proceeds normally. Nothing is committed on the user's behalf. A folder that is not a
+/// git repository at all still fails, as before.
+async fn resolve_base_commit(
+    toolbox: &mut Toolbox,
+    scope: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    // `--verify --quiet` exits 1 with no output when HEAD is unborn, and 128 outside a repo.
+    if let Ok(head) = run_git_cmd(
+        toolbox,
+        scope,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        cancel,
+    )
+    .await
+    {
+        let head = head.trim().to_string();
+        if !head.is_empty() {
+            return Ok(head);
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    // Only treat the failure as an unborn HEAD inside a repository.
+    run_git_cmd(
+        toolbox,
+        scope,
+        &["rev-parse", "--is-inside-work-tree"],
+        cancel,
+    )
+    .await?;
+    // The empty tree id depends on the object format (SHA-1 or SHA-256), so ask git.
+    let empty = run_git_cmd(
+        toolbox,
+        scope,
+        &["hash-object", "-t", "tree", "/dev/null"],
+        cancel,
+    )
+    .await?
+    .trim()
+    .to_string();
+    if empty.is_empty() {
+        return Err("failed to read the empty tree id for a repository with no commits".into());
+    }
+    Ok(empty)
+}
+
 impl Engine {
     /// `GET /v1/workflows/coding`: effective coding workflow settings and resolved roles with
     /// family, source (`settings | config | default`), and live availability.
@@ -2896,11 +2950,9 @@ impl Engine {
         let scope = ctx.git_scope.clone();
         let scope = scope.as_deref();
 
-        let base = run_git_cmd(toolbox, scope, &["rev-parse", "HEAD"], &ctx.cancel)
+        let base = resolve_base_commit(toolbox, scope, &ctx.cancel)
             .await
-            .map_err(|e| map_git_err(e, &ctx.cancel))?
-            .trim()
-            .to_string();
+            .map_err(|e| map_git_err(e, &ctx.cancel))?;
         if base.is_empty() {
             return Err(ModelError::Stream(
                 "failed to read base git commit via exeat: empty rev-parse output".into(),
@@ -5151,5 +5203,101 @@ mod project_git_scope_tests {
         ] {
             assert!(asks_for_new_project(reset), "{reset:?} should start fresh");
         }
+    }
+}
+
+#[cfg(test)]
+mod unborn_head_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> (i32, String, String) {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(build_safe_git_command(args))
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+
+    /// The commands `resolve_base_commit` relies on behave as assumed on a real
+    /// `git init` repository with zero commits.
+    #[test]
+    fn unborn_head_git_commands_behave_as_resolver_expects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        assert_eq!(git(repo, &["init", "-q"]).0, 0);
+
+        // Plain `rev-parse HEAD` fails but still prints the literal HEAD, which is why the
+        // old empty-output check missed it.
+        let (code, out, err) = git(repo, &["rev-parse", "HEAD"]);
+        assert_eq!(code, 128);
+        assert_eq!(out, "HEAD");
+        assert!(err.contains("ambiguous argument 'HEAD'"), "{err}");
+
+        // `--verify --quiet` fails with no output on an unborn HEAD.
+        let (code, out, _) = git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]);
+        assert_ne!(code, 0);
+        assert!(out.is_empty(), "{out}");
+
+        // Inside a repository, so the failure is an unborn HEAD.
+        let (code, out, _) = git(repo, &["rev-parse", "--is-inside-work-tree"]);
+        assert_eq!((code, out.as_str()), (0, "true"));
+
+        // The empty tree id, and diffs against it list staged files as added.
+        let (code, empty, _) = git(repo, &["hash-object", "-t", "tree", "/dev/null"]);
+        assert_eq!(code, 0);
+        assert_eq!(empty, "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+        std::fs::write(repo.join("staged.txt"), "hello\n").unwrap();
+        assert_eq!(git(repo, &["add", "staged.txt"]).0, 0);
+        let (code, names, err) = git(repo, &["diff", "--name-only", "-z", &empty]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(names.trim_end_matches('\0'), "staged.txt");
+        let (code, _, err) = git(repo, &["diff", "--name-only", "-z", "HEAD"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("ambiguous argument 'HEAD'"), "{err}");
+
+        // Nothing was committed on the user's behalf.
+        assert_ne!(
+            git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).0,
+            0
+        );
+    }
+
+    #[test]
+    fn born_head_resolves_to_the_commit_and_non_repo_is_not_a_work_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert_eq!(git(&repo, &["init", "-q"]).0, 0);
+        assert_eq!(
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]).0,
+            0
+        );
+        let (code, head, _) = git(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"]);
+        assert_eq!(code, 0);
+        assert_eq!(head.len(), 40, "{head}");
+        assert_eq!(head, git(&repo, &["rev-parse", "HEAD"]).1);
+
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        // Run outside any repository: temp dirs are not inside one.
+        let (code, _, _) = git(&plain, &["rev-parse", "--verify", "--quiet", "HEAD"]);
+        assert_ne!(code, 0);
+        let (code, _, _) = git(&plain, &["rev-parse", "--is-inside-work-tree"]);
+        assert_ne!(
+            code, 0,
+            "a non-repo folder must not be treated as an unborn HEAD"
+        );
     }
 }
