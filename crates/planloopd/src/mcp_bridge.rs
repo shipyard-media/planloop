@@ -129,9 +129,10 @@ impl McpBridgeServer {
             .prefix("plm-")
             .tempdir_in(base_dir)
             .map_err(|e| format!("failed to create mcp bridge tempdir: {e}"))?;
-        // 0711: container uid 65534 can traverse into the per-turn dir to reach the
-        // bind-mounted socket, but cannot list the directory (#101, exeat#45).
-        std::fs::set_permissions(tempdir.path(), std::fs::Permissions::from_mode(0o711))
+        // 0700: exeat bind-mounts the socket file itself into the container, so the
+        // container never traverses this host dir. Other local users cannot reach b.sock
+        // (#101, Bosun review on PR #102).
+        std::fs::set_permissions(tempdir.path(), std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("failed to chmod mcp bridge tempdir: {e}"))?;
 
         let socket_path = tempdir.path().join(SOCKET_FILENAME);
@@ -148,7 +149,12 @@ impl McpBridgeServer {
                 socket_path.display()
             )
         })?;
-        // 0666: the bind-mounted socket must be connectable by container uid 65534 (#101).
+        // 0666 is required on macOS: Apple `container` (exeat's backend) presents the
+        // bind-mounted socket as owned by root inside the VM, and the sandbox runs as uid
+        // 65534, so a 0600 socket is refused with EACCES (verified live with Apple
+        // container 1.7.1 and exeat-agy:local). Host-side access is still limited to this
+        // user by the 0700 directory, and every accepted connection is checked against the
+        // peer uid in the accept loop (Bosun review on PR #102).
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666)).map_err(
             |e| {
                 format!(
@@ -238,6 +244,17 @@ impl Drop for McpBridgeServer {
     }
 }
 
+/// Whether the connecting peer runs as this user. Apple `container` forwards connections
+/// from the sandbox (uid 65534 inside the VM) as the host user that owns the VM, so the
+/// owner uid is the expected peer there; any other local uid is refused. A peer whose
+/// credentials cannot be read is refused.
+fn peer_is_allowed(stream: &UnixStream) -> bool {
+    match stream.peer_cred() {
+        Ok(cred) => cred.uid() == unsafe { libc::geteuid() },
+        Err(_) => false,
+    }
+}
+
 async fn run_accept_loop(
     listener: UnixListener,
     manifest: Arc<BridgeManifest>,
@@ -251,6 +268,10 @@ async fn run_accept_loop(
             res = listener.accept() => {
                 match res {
                     Ok((stream, _)) => {
+                        if !peer_is_allowed(&stream) {
+                            drop(stream);
+                            continue;
+                        }
                         let m = Arc::clone(&manifest);
                         let r = Arc::clone(&runtime);
                         let s = stop_token.clone();

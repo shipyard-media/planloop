@@ -3774,9 +3774,13 @@ workflows:
     ]);
     // 1. Read-only planner stage must NOT pass write-enabling flags.
     assert_eq!(sub_reqs[0]["agent"], "claude");
-    assert!(
-        sub_reqs[0].get("command").is_none(),
-        "read-only plan stage must omit command flags, got: {}",
+    assert_eq!(
+        sub_reqs[0]["command"],
+        json!([
+            "--disallowedTools",
+            "Bash,Edit,Write,MultiEdit,NotebookEdit"
+        ]),
+        "read-only plan stage must deny writing tools, got: {}",
         sub_reqs[0]
     );
     // 2. Code stage must pass write-enabling flags.
@@ -4451,8 +4455,10 @@ workflows:
         "{stage_reqs:?}"
     );
     assert!(
-        lines[0].contains("[--model=gemini-4-neon-high]") && !lines[0].contains("--mode="),
-        "plan stage must omit --mode (never --mode plan): {}",
+        lines[0].contains("[--model=gemini-4-neon-high]")
+            && lines[0].contains("[--mode=plan]")
+            && !lines[0].contains("--disable-slash-commands"),
+        "plan stage must run read-only --mode=plan: {}",
         lines[0]
     );
     assert!(
@@ -4601,8 +4607,10 @@ workflows:
         "expected plan + code + review agy calls: {wf_logged}"
     );
     assert!(
-        lines[0].contains("[--model=gemini-4-neon-high]") && !lines[0].contains("--mode="),
-        "plan stage must use gemini-4-neon-high without --mode: {}",
+        lines[0].contains("[--model=gemini-4-neon-high]")
+            && lines[0].contains("[--mode=plan]")
+            && !lines[0].contains("--disable-slash-commands"),
+        "plan stage must use gemini-4-neon-high in read-only --mode=plan: {}",
         lines[0]
     );
     assert!(
@@ -4612,8 +4620,10 @@ workflows:
         lines[1]
     );
     assert!(
-        lines[2].contains("[--model=gemini-4-neon-high]") && !lines[2].contains("--mode="),
-        "review stage must use gemini-4-neon-high without --mode: {}",
+        lines[2].contains("[--model=gemini-4-neon-high]")
+            && lines[2].contains("[--mode=plan]")
+            && !lines[2].contains("--disable-slash-commands"),
+        "review stage must use gemini-4-neon-high in read-only --mode=plan: {}",
         lines[2]
     );
 
@@ -5387,7 +5397,9 @@ async fn conversation_agy_model_runs_coding_workflow_on_agy_issue_85() {
             "{selected}: expected plan + code + review agy calls: {argv}"
         );
         assert!(
-            lines[0].contains("[--model=gemini-4-neon-high]") && !lines[0].contains("--mode="),
+            lines[0].contains("[--model=gemini-4-neon-high]")
+                && lines[0].contains("[--mode=plan]")
+                && !lines[0].contains("--disable-slash-commands"),
             "{}",
             lines[0]
         );
@@ -5398,7 +5410,9 @@ async fn conversation_agy_model_runs_coding_workflow_on_agy_issue_85() {
             lines[1]
         );
         assert!(
-            lines[2].contains("[--model=gemini-4-neon-high]") && !lines[2].contains("--mode="),
+            lines[2].contains("[--model=gemini-4-neon-high]")
+                && lines[2].contains("[--mode=plan]")
+                && !lines[2].contains("--disable-slash-commands"),
             "{}",
             lines[2]
         );

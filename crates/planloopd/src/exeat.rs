@@ -9,7 +9,7 @@
 //! approvals) without breaking planloopd.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -81,6 +81,7 @@ pub struct SessionRecord {
     pub stop_requested: Option<bool>,
 }
 
+#[derive(Clone)]
 pub struct Response {
     pub status: u16,
     pub content_type: String,
@@ -225,7 +226,53 @@ impl Stream {
     }
 }
 
-#[derive(Clone)]
+/// Capabilities exeat advertises for one turn (#101).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExeatCapabilities {
+    /// exeat can mount `mcp_bridge_socket` into the container.
+    pub mcp_bridge: bool,
+    /// exeat understands `"auth": "subscription"` on `POST /v1/sessions`.
+    pub subscription_auth: bool,
+}
+
+/// Recent `GET /v1/setup` responses, keyed by exeat socket. Resolving a message's model
+/// reads `/v1/setup` just before the turn starts; the turn's capability probe reuses that
+/// response (once, within [`SETUP_REUSE_WINDOW`]) so each turn reads `/v1/setup` once
+/// (Bosun review on PR #102).
+type RecentSetup = Vec<(PathBuf, Instant, Result<Response, String>)>;
+static RECENT_SETUP: std::sync::Mutex<RecentSetup> = std::sync::Mutex::new(Vec::new());
+const SETUP_REUSE_WINDOW: Duration = Duration::from_secs(2);
+
+fn recent_setup_lock() -> std::sync::MutexGuard<'static, RecentSetup> {
+    RECENT_SETUP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Client {
+    /// `GET /v1/setup`, remembering the outcome for the turn's capability probe.
+    async fn setup_within(&self, limit: Duration) -> Result<Response, String> {
+        let res = self.request_within("GET", "/v1/setup", None, limit).await;
+        let mut cache = recent_setup_lock();
+        cache.retain(|(sock, at, _)| *sock != self.socket && at.elapsed() < SETUP_REUSE_WINDOW);
+        cache.push((self.socket.clone(), Instant::now(), res.clone()));
+        res
+    }
+
+    /// `/v1/setup` for the capability probe: the response model resolution just read, if it
+    /// is recent, otherwise a fresh request.
+    async fn take_setup_for_probe(&self, limit: Duration) -> Result<Response, String> {
+        {
+            let mut cache = recent_setup_lock();
+            if let Some(i) = cache
+                .iter()
+                .position(|(sock, at, _)| *sock == self.socket && at.elapsed() < SETUP_REUSE_WINDOW)
+            {
+                return cache.remove(i).2;
+            }
+        }
+        self.request_within("GET", "/v1/setup", None, limit).await
+    }
+}
+
 pub struct Client {
     pub socket: PathBuf,
 }
@@ -472,7 +519,7 @@ impl Client {
     pub async fn subscription_agents_with_agy_policy(&self) -> (Vec<SubscriptionAgentInfo>, bool) {
         let socket_exists = self.socket.exists();
         let (setup_res, addons_res) = tokio::join!(
-            self.request_within("GET", "/v1/setup", None, Duration::from_secs(2)),
+            self.setup_within(Duration::from_secs(2)),
             self.request_within("GET", "/v1/addons", None, Duration::from_secs(2)),
         );
         let setup_ok = setup_res.as_ref().ok().filter(|r| r.ok()).map(|r| r.json());
@@ -527,53 +574,55 @@ impl Client {
             .unwrap_or_default()
     }
 
-    /// Whether exeat advertises the MCP bridge: `/v1/health` lists the `mcp_bridge` or
-    /// `mcp_bridge.v1` capability, or `/v1/setup` has `"mcp_bridge": true` (#101, exeat#45).
-    pub async fn supports_mcp_bridge(&self) -> bool {
+    /// Probe exeat's capabilities once per turn: `GET /v1/health` and `GET /v1/setup`, each
+    /// read exactly once (#101, Bosun review on PR #102).
+    ///
+    /// A transport error, timeout, or non-2xx status on either endpoint is an `Err`, so the
+    /// turn fails cleanly instead of silently falling back to legacy/API-key mode. A valid
+    /// 200 response from an older exeat that lacks `mcp_bridge` / `subscription_signed_in`
+    /// is `Ok` with both flags `false`.
+    pub async fn probe_capabilities(&self, agent: &str) -> Result<ExeatCapabilities, String> {
         let (health, setup) = tokio::join!(
             self.request_within("GET", "/v1/health", None, Duration::from_secs(2)),
-            self.request_within("GET", "/v1/setup", None, Duration::from_secs(2)),
+            self.take_setup_for_probe(Duration::from_secs(2)),
         );
-        let health_ok = health.as_ref().ok().filter(|r| r.ok()).is_some_and(|r| {
-            r.json()["capabilities"]
-                .as_array()
-                .is_some_and(|c| c.iter().any(|x| x == "mcp_bridge" || x == "mcp_bridge.v1"))
+        let health = match health {
+            Ok(r) if r.ok() => r.json(),
+            Ok(r) => {
+                return Err(format!(
+                    "exeat capability probe failed: GET /v1/health returned HTTP {}",
+                    r.status
+                ))
+            }
+            Err(e) => {
+                return Err(format!(
+                    "exeat capability probe failed: GET /v1/health: {e}"
+                ))
+            }
+        };
+        let setup = match setup {
+            Ok(r) if r.ok() => r.json(),
+            Ok(r) => {
+                return Err(format!(
+                    "exeat capability probe failed: GET /v1/setup returned HTTP {}",
+                    r.status
+                ))
+            }
+            Err(e) => return Err(format!("exeat capability probe failed: GET /v1/setup: {e}")),
+        };
+        let health_bridge = health["capabilities"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| x == "mcp_bridge" || x == "mcp_bridge.v1"));
+        let setup_bridge = setup["mcp_bridge"].as_bool() == Some(true);
+        let row_subscription = setup["agents"].as_array().is_some_and(|arr| {
+            arr.iter().any(|row| {
+                row["name"].as_str() == Some(agent) && row["subscription_signed_in"].is_boolean()
+            })
         });
-        let setup_ok = setup
-            .as_ref()
-            .ok()
-            .filter(|r| r.ok())
-            .is_some_and(|r| r.json()["mcp_bridge"].as_bool() == Some(true));
-        health_ok || setup_ok
-    }
-
-    /// Whether exeat understands `"auth": "subscription"` for `agent` on `POST /v1/sessions`
-    /// (#101). exeat builds before subscription profiles reject that value with 400, so it is
-    /// sent only when exeat advertises the new support: `/v1/setup` has `"mcp_bridge": true`
-    /// or a boolean `subscription_signed_in` on this agent's row, or `/v1/health` lists the
-    /// `mcp_bridge` capability. Otherwise the field is omitted and exeat picks its default
-    /// credential.
-    pub async fn supports_subscription_auth(&self, agent: &str) -> bool {
-        let (health, setup) = tokio::join!(
-            self.request_within("GET", "/v1/health", None, Duration::from_secs(2)),
-            self.request_within("GET", "/v1/setup", None, Duration::from_secs(2)),
-        );
-        let health_ok = health.as_ref().ok().filter(|r| r.ok()).is_some_and(|r| {
-            r.json()["capabilities"]
-                .as_array()
-                .is_some_and(|c| c.iter().any(|x| x == "mcp_bridge" || x == "mcp_bridge.v1"))
-        });
-        let setup_ok = setup.as_ref().ok().filter(|r| r.ok()).is_some_and(|r| {
-            let s = r.json();
-            s["mcp_bridge"].as_bool() == Some(true)
-                || s["agents"].as_array().is_some_and(|arr| {
-                    arr.iter().any(|row| {
-                        row["name"].as_str() == Some(agent)
-                            && row["subscription_signed_in"].is_boolean()
-                    })
-                })
-        });
-        health_ok || setup_ok
+        Ok(ExeatCapabilities {
+            mcp_bridge: health_bridge || setup_bridge,
+            subscription_auth: health_bridge || setup_bridge || row_subscription,
+        })
     }
 
     /// A request whose body is read as it arrives (SSE from the egress). `headers` are extra

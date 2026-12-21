@@ -68,10 +68,19 @@ static HEALTH_CAPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SETUP_BRIDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Pre-subscription-profile exeat: no subscription_signed_in field anywhere.
 static LEGACY_SETUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HEALTH_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SETUP_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// When set, /v1/health and /v1/setup answer 500.
+static PROBE_500: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Claude MCP config captured while the turn runs (the temp dir is removed afterwards).
 static CLAUDE_CFG: Mutex<Option<Value>> = Mutex::new(None);
 
 async fn health() -> Response {
+    HEALTH_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if PROBE_500.load(std::sync::atomic::Ordering::SeqCst) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
+    }
     let caps = HEALTH_CAPS.lock().unwrap().clone();
     axum::Json(json!({
         "ok": true,
@@ -84,6 +93,10 @@ async fn health() -> Response {
 }
 
 async fn setup() -> Response {
+    SETUP_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if PROBE_500.load(std::sync::atomic::Ordering::SeqCst) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
+    }
     axum::Json(json!({
         "ready": true,
         "agents": [
@@ -510,6 +523,36 @@ async fn post_and_wait(sock: PathBuf, conv: &str, body: Value) -> Value {
     panic!("run did not finish");
 }
 
+/// Posts a message and waits for the run; if planloopd refuses the message outright (non-2xx),
+/// returns that error body instead.
+async fn post_and_wait_or_refusal(sock: PathBuf, conv: &str, body: Value) -> Value {
+    let (s2, c2, b2) = (sock.clone(), conv.to_string(), body.clone());
+    let posted = tokio::task::spawn_blocking(move || {
+        Client::new(s2).call(
+            "POST",
+            &format!("/v1/conversations/{c2}/messages"),
+            Some(&b2),
+        )
+    })
+    .await
+    .unwrap();
+    match posted {
+        Ok(v) => {
+            let run = v["run"].as_str().unwrap().to_string();
+            for _ in 0..500 {
+                let r = call(sock.clone(), "GET", &format!("/v1/runs/{run}"), None).await;
+                let st = r["state"].as_str().unwrap_or("");
+                if st != "running" && st != "queued" {
+                    return r;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            panic!("run did not finish");
+        }
+        Err(e) => json!({"state": "refused", "error": e}),
+    }
+}
+
 fn write_cfg(root: &Path, default: &str) {
     let mb = root.join("mock_mb.py");
     std::fs::write(
@@ -803,5 +846,67 @@ async fn auth_subscription_only_when_exeat_advertises_support() {
     for r in &reqs[2..] {
         assert_eq!(r["auth"], "subscription", "{r}");
     }
+    d.stop().await;
+}
+
+/// Bosun review on PR #102: a capability probe failure (500 or unreachable exeat) fails the
+/// turn with a clear error instead of silently falling back to legacy/API-key mode, and each
+/// turn probes /v1/health and /v1/setup exactly once.
+#[tokio::test]
+async fn capability_probe_failure_fails_turn_and_probes_once_per_turn() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _g = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let exeat_sock = root.join("exeat.sock");
+    let ex = start_mock_exeat(&exeat_sock).await;
+    *ex.require_approval.lock().unwrap() = false;
+    unsafe {
+        std::env::set_var("EXEAT_SOCKET", &exeat_sock);
+    }
+    write_cfg(&root, "agent/claude");
+    LEGACY_SETUP.store(false, SeqCst);
+    SETUP_BRIDGE.store(true, SeqCst);
+    HEALTH_CAPS.lock().unwrap().clear();
+    PROBE_500.store(false, SeqCst);
+    let trap = host_agy_trap(&root);
+    let d = Daemon::start(&root).await;
+    let conv = new_conv(d.socket.clone(), "agent/claude").await;
+
+    // Healthy exeat: one probe per turn.
+    HEALTH_HITS.store(0, SeqCst);
+    SETUP_HITS.store(0, SeqCst);
+    let fin = post_and_wait(d.socket.clone(), &conv, json!({"content": "probe once"})).await;
+    assert_eq!(fin["state"], "success", "{fin}");
+    let (h, st) = (HEALTH_HITS.load(SeqCst), SETUP_HITS.load(SeqCst));
+    assert_eq!(
+        (h, st),
+        (1, 1),
+        "expected one /v1/health and one /v1/setup per turn"
+    );
+    assert_eq!(ex.run_requests.lock().unwrap().len(), 1);
+
+    // exeat answers 500 on the probe: the turn fails and no session is started.
+    PROBE_500.store(true, SeqCst);
+    let fin =
+        post_and_wait_or_refusal(d.socket.clone(), &conv, json!({"content": "probe 500"})).await;
+    assert_ne!(fin["state"], "success", "{fin}");
+    assert!(
+        fin.to_string().contains("capability probe failed"),
+        "turn must report the probe failure: {fin}"
+    );
+    assert_eq!(
+        ex.run_requests.lock().unwrap().len(),
+        1,
+        "no session may start after a failed probe"
+    );
+    PROBE_500.store(false, SeqCst);
+
+    // exeat unreachable: the turn fails too.
+    std::fs::remove_file(&exeat_sock).unwrap();
+    let fin =
+        post_and_wait_or_refusal(d.socket.clone(), &conv, json!({"content": "unreachable"})).await;
+    assert_ne!(fin["state"], "success", "{fin}");
+    assert!(!trap.exists(), "host agy must never be spawned");
     d.stop().await;
 }

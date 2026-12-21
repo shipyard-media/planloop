@@ -5609,9 +5609,17 @@ impl Engine {
         // `agy` and `claude` subscription turns run in exeat containers; exeat mounts the
         // bridge socket and (for agy) writes the container MCP config itself (#101).
         let container_subscription = matches!(agent, "agy" | "claude");
+        // One capability probe per turn (GET /v1/health + GET /v1/setup once each). A probe
+        // failure (transport, timeout, non-2xx) fails the turn instead of silently falling
+        // back to legacy/API-key mode; a legacy exeat answering 200 without the new fields
+        // reports both capabilities false (Bosun review on PR #102).
+        let exeat_caps = match client.probe_capabilities(agent).await {
+            Ok(caps) => caps,
+            Err(e) => return Err(ModelError::Connect(redact_secrets(&e))),
+        };
         let can_mcp_bridge = !toolbox.is_empty()
             && (crate::mcp_bridge::CliMcpConfig::is_supported(agent) || container_subscription)
-            && client.supports_mcp_bridge().await;
+            && exeat_caps.mcp_bridge;
         if can_mcp_bridge {
             toolbox.remove_tool(EXEAT_RUN);
         }
@@ -5788,7 +5796,7 @@ impl Engine {
             });
             // Older exeat daemons reject "auth": "subscription" with 400, so send it only
             // when exeat advertises subscription/bridge support (#101).
-            if container_subscription && client.supports_subscription_auth(agent).await {
+            if container_subscription && exeat_caps.subscription_auth {
                 body["auth"] = json!("subscription");
             }
             if container_subscription && use_mcp_bridge {
@@ -7160,6 +7168,9 @@ impl SubscriptionAgentMode {
     }
 }
 
+/// Tools a read-only claude turn (chat, plan, review) may not use.
+pub(crate) const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,MultiEdit,NotebookEdit";
+
 /// Extra CLI arguments appended to exeat's `POST /v1/sessions` (`body.command`) for a
 /// subscription agent. `POST /v1/sessions` (the `exeat run` endpoint) is used instead of
 /// `POST /v1/runs` (the Mac app's Start button), whose `RunBody` has no `command` field and
@@ -7181,8 +7192,12 @@ pub(crate) fn subscription_agent_command_args(
             "--allowedTools".to_string(),
             "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit".to_string(),
         ],
-        // Containerized `agy`: headless text I/O. Chat and plan/review stages stay in agy's
-        // default (non-editing) mode; only code/revise stages accept edits. No host
+        // Containerized `agy`: headless text I/O. exeat starts agy as
+        // `agy --dangerously-skip-permissions`, so chat and plan/review turns must ask for
+        // agy's plan mode explicitly: live test (agy 1.6.1) showed `--mode=plan` after
+        // `--dangerously-skip-permissions` blocks file edits and shell commands, but only
+        // while slash-command expansion is enabled (`--disable-slash-commands` makes agy
+        // ignore `--mode plan`). Only code/revise stages accept edits. No host
         // `toolPermission: strict` settings are passed: the container already isolates the
         // host, and strict mode blocks agy's reads of its MCP schemas and /attachments.
         ("agy", SubscriptionAgentMode::CodingWrite) => vec![
@@ -7194,7 +7209,15 @@ pub(crate) fn subscription_agent_command_args(
         ("agy", _) => vec![
             "--input-format=text".to_string(),
             "--output-format=text".to_string(),
-            "--disable-slash-commands".to_string(),
+            "--mode=plan".to_string(),
+        ],
+        // exeat's claude profile appends `--permission-mode acceptEdits` after planloop's
+        // args, and a later `--permission-mode plan` would be needed to win. Deny rules win
+        // over the permission mode (verified live with claude 2.1.337), so chat and
+        // plan/review turns disallow every writing tool.
+        ("claude", _) => vec![
+            "--disallowedTools".to_string(),
+            crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
         ],
         _ => Vec::new(),
     }
@@ -8985,7 +9008,7 @@ mod subscription_agent_command_args_tests {
     use super::{subscription_agent_command_args, SubscriptionAgentMode};
 
     #[test]
-    fn subscription_agent_command_args_enables_claude_writes_only_in_coding_mode() {
+    fn subscription_agent_command_args_enable_writes_only_in_coding_mode() {
         let coding = subscription_agent_command_args("claude", SubscriptionAgentMode::CodingWrite);
         assert_eq!(
             coding,
@@ -9007,10 +9030,20 @@ mod subscription_agent_command_args_tests {
             "must not pass root-incompatible bypass flags: {coding:?}"
         );
 
-        assert!(
-            subscription_agent_command_args("claude", SubscriptionAgentMode::Default).is_empty(),
-            "read-only/main-chat mode must not pass write-enabling flags"
-        );
+        for mode in [
+            SubscriptionAgentMode::Default,
+            SubscriptionAgentMode::PlanOrReview,
+        ] {
+            let args = subscription_agent_command_args("claude", mode);
+            assert_eq!(
+                args,
+                vec![
+                    "--disallowedTools".to_string(),
+                    crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
+                ],
+                "claude chat and plan/review must deny writing tools (exeat appends acceptEdits)"
+            );
+        }
         assert!(
             subscription_agent_command_args("codex", SubscriptionAgentMode::CodingWrite).is_empty(),
             "non-claude agents must not receive claude-specific flags"
@@ -9027,12 +9060,24 @@ mod subscription_agent_command_args_tests {
             SubscriptionAgentMode::PlanOrReview,
         ] {
             let args = subscription_agent_command_args("agy", mode);
-            assert!(
-                !args
-                    .iter()
-                    .any(|a| a.starts_with("--mode") || a.starts_with("--settings")),
-                "{args:?}"
+            assert_eq!(
+                args,
+                vec![
+                    "--input-format=text".to_string(),
+                    "--output-format=text".to_string(),
+                    "--mode=plan".to_string(),
+                ],
+                "agy chat and plan/review must run in plan mode without --disable-slash-commands"
             );
         }
+        assert_eq!(
+            agy_code,
+            vec![
+                "--input-format=text".to_string(),
+                "--output-format=text".to_string(),
+                "--disable-slash-commands".to_string(),
+                "--mode=accept-edits".to_string(),
+            ]
+        );
     }
 }

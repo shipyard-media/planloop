@@ -820,7 +820,12 @@ tools:
         "bridge round-trip failed: {rec}"
     );
     assert_eq!(rec["bridge"]["socket_mode"], 0o666, "{rec}");
-    assert_eq!(rec["bridge"]["dir_mode"], 0o711, "{rec}");
+    assert_eq!(rec["bridge"]["dir_mode"], 0o700, "{rec}");
+    assert_eq!(
+        rec["bridge"]["dir_mode"].as_u64().unwrap() & 0o077,
+        0,
+        "no group/other bits on bridge dir: {rec}"
+    );
     assert_eq!(rec["bridge"]["server_name"], "planloop", "{rec}");
     let cmd = req["command"].as_array().cloned().unwrap_or_default();
     assert!(
