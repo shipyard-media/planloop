@@ -29,6 +29,8 @@ pub struct SubscriptionAgentInfo {
     /// Models this CLI can run, when exeat's `/v1/setup` or `/v1/addons` lists them
     /// (`models: [...]`). Empty when exeat doesn't say; planloop then uses its curated list.
     pub models: Vec<SubscriptionModelInfo>,
+    /// How planloopd invokes this subscription agent (`"exeat-agent"` or `"host-cli"`).
+    pub via: &'static str,
 }
 
 /// One model a subscription CLI can run.
@@ -453,13 +455,49 @@ impl Client {
     /// usable through exeat. Checks `GET /v1/setup` (active policy + auth status) and
     /// supplements/falls back with `GET /v1/addons` when available.
     pub async fn subscription_agents(&self) -> Vec<SubscriptionAgentInfo> {
+        self.subscription_agents_with_agy_policy().await.0
+    }
+
+    /// Returns signed-in subscription agents from exeat plus whether host `agy` fallback
+    /// must be blocked:
+    /// - `true` only when exeat's policy cannot be read (so it is unknown whether exeat
+    ///   sandboxes `agy`): `/v1/setup` returned non-2xx, returned 200 without a parseable
+    ///   `agents` array, or failed/timed out while exeat is present/reachable.
+    /// - `false` when `/v1/setup` was read, regardless of whether it lists `agy` with
+    ///   `available: false` (exeat always lists `agy`; `available: false` only means the
+    ///   loaded exeat policy does not define an `agy` agent) or omits it. In that case the
+    ///   unmodified host `agy` CLI is used unless `PLANLOOP_AGY_BIN=none` disables it.
+    ///   An explicit denial flag on the `agy` row (`denied`/`disabled`/`blocked`: true),
+    ///   should a future exeat add one, also blocks the fallback.
+    pub async fn subscription_agents_with_agy_policy(&self) -> (Vec<SubscriptionAgentInfo>, bool) {
+        let socket_exists = self.socket.exists();
         let (setup_res, addons_res) = tokio::join!(
             self.request_within("GET", "/v1/setup", None, Duration::from_secs(2)),
             self.request_within("GET", "/v1/addons", None, Duration::from_secs(2)),
         );
-        let setup = setup_res.ok().filter(Response::ok).map(|r| r.json());
-        let addons = addons_res.ok().filter(Response::ok).map(|r| r.json());
-        parse_subscription_agents(setup.as_ref(), addons.as_ref())
+        let setup_ok = setup_res.as_ref().ok().filter(|r| r.ok()).map(|r| r.json());
+        let addons_ok = addons_res
+            .as_ref()
+            .ok()
+            .filter(|r| r.ok())
+            .map(|r| r.json());
+        let agents = parse_subscription_agents(setup_ok.as_ref(), addons_ok.as_ref());
+        let agy_disabled_by_setup = match &setup_res {
+            Ok(r) if r.ok() => match setup_ok.as_ref().and_then(|s| s["agents"].as_array()) {
+                // 200 OK without a parseable "agents" array (malformed JSON or unexpected
+                // shape): cannot confirm agy policy, so fail closed.
+                None => true,
+                Some(arr) => arr
+                    .iter()
+                    .find(|r| r["name"].as_str() == Some("agy"))
+                    .is_some_and(agy_row_explicitly_denied),
+            },
+            // Exeat answered with a non-2xx status on /v1/setup: fail closed.
+            Ok(_) => true,
+            // /v1/setup errored or timed out: fail closed whenever exeat is present/reachable.
+            Err(_) => socket_exists || addons_res.is_ok(),
+        };
+        (agents, agy_disabled_by_setup)
     }
 
     /// E1 discovery: the providers exeat's egress serves. `GET /v1/health` must list the
@@ -622,6 +660,15 @@ fn parse_agent_models(row: Option<&Value>) -> Option<Vec<SubscriptionModelInfo>>
 }
 
 /// Pure parser for signed-in subscription coding agents from exeat's `/v1/setup` and `/v1/addons`.
+/// True when an exeat `/v1/setup` agent row carries an explicit denial flag. exeat itself
+/// has no such field today; `available: false` is NOT a denial (it means "not defined in
+/// the loaded policy").
+fn agy_row_explicitly_denied(row: &Value) -> bool {
+    ["denied", "disabled", "blocked"]
+        .iter()
+        .any(|k| row[*k].as_bool() == Some(true))
+}
+
 pub fn parse_subscription_agents(
     setup: Option<&Value>,
     addons: Option<&Value>,
@@ -676,6 +723,7 @@ pub fn parse_subscription_agents(
             auth,
             description,
             models,
+            via: "exeat-agent",
         });
     }
     out

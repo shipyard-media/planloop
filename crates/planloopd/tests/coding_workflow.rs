@@ -390,11 +390,19 @@ async fn exeat_egress_chat(
 struct MockExeatGuard {
     _stop: oneshot::Sender<()>,
     socket: PathBuf,
+    prev_agy: Option<std::ffi::OsString>,
+    set_agy: bool,
 }
 
 impl Drop for MockExeatGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket);
+        if self.set_agy {
+            match &self.prev_agy {
+                Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+                None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+            }
+        }
     }
 }
 
@@ -441,10 +449,17 @@ async fn start_mock_exeat_with_agents(
             .await;
     });
     std::env::set_var("EXEAT_SOCKET", &sock);
+    let prev_agy = std::env::var_os("PLANLOOP_AGY_BIN");
+    let set_agy = prev_agy.is_none();
+    if set_agy {
+        std::env::set_var("PLANLOOP_AGY_BIN", "none");
+    }
     (
         MockExeatGuard {
             _stop: tx,
             socket: sock,
+            prev_agy,
+            set_agy,
         },
         state,
     )
@@ -4204,4 +4219,598 @@ async fn review_without_images_keeps_configured_reviewer_order_issue_77() {
         .iter()
         .any(|n| n.starts_with("Reviewer xai/grok-4 failed:") && n.contains("400")));
     assert!(!notes.iter().any(|n| n.starts_with("Skipping reviewer")));
+}
+
+#[tokio::test]
+async fn host_agy_coding_workflow_passes_accept_edits_only_in_code_stage() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let argv_log = tmp.path().join("agy-argv.log");
+    let mock_agy = tmp.path().join("mock-agy");
+    let script = format!(
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${{1:-}}" = "models" ]; then
+  printf 'gemini-4-neon-high\tGemini Neon (High)\n'
+  printf 'gemini-4-hydrogen-high\tGemini Hydrogen (High)\n'
+  exit 0
+fi
+printf 'ARGS:' >> "{argv_log}"
+for a in "$@"; do
+  printf ' [%s]' "$a" >> "{argv_log}"
+done
+printf '\n' >> "{argv_log}"
+
+HAS_ACCEPT_EDITS=0
+for a in "$@"; do
+  if [ "$a" = "--mode=accept-edits" ]; then
+    HAS_ACCEPT_EDITS=1
+  fi
+done
+
+if [ "$HAS_ACCEPT_EDITS" = "1" ]; then
+  mkdir -p src && printf 'pub fn answer() -> i32 {{ 42 }}\n' > src/lib.rs
+  printf 'Updated src/lib.rs to return 42.\n'
+else
+  printf '## Plan\n1. Update src/lib.rs to return 42.\n\n## Deliverables\n- src/lib.rs\n\n## Verify\n- grep -q 42 src/lib.rs\n\n## Required tests\n- src/lib.rs\n'
+fi
+"#,
+        argv_log = argv_log.display(),
+    );
+    std::fs::write(&mock_agy, script).unwrap();
+    std::fs::set_permissions(
+        &mock_agy,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+
+    struct AgyEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for AgyEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+                None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+            }
+        }
+    }
+    let _agy_guard = AgyEnvGuard(std::env::var_os("PLANLOOP_AGY_BIN"));
+    std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Clean change.","blockers":[]}"#,
+    ));
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    // Mock exeat has no agy agent (matching policies/default.yaml), so host agy -p runs.
+    let (_exeat_guard, _exeat) = start_mock_exeat_with_agents(tmp.path(), vec![], vec![]).await;
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "mock-reviewer" }}
+conversations:
+  auto_title: false
+exeat:
+  projects: ["{}"]
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    roles:
+      planner: [agent/agy/gemini-4-neon-high]
+      coder: [agent/agy/gemini-4-hydrogen-high]
+      reviewer: [local/m]
+    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(
+        std::fs::read_to_string(proj.join("src/lib.rs"))
+            .unwrap()
+            .contains("42"),
+        "host agy coder must have written src/lib.rs"
+    );
+
+    let wf_logged = std::fs::read_to_string(&argv_log).unwrap();
+    let lines: Vec<&str> = wf_logged
+        .lines()
+        .filter(|l| l.starts_with("ARGS:"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected plan + code agy calls: {wf_logged}"
+    );
+    assert!(
+        lines[0].contains("[--model=gemini-4-neon-high]") && !lines[0].contains("--mode="),
+        "plan stage must omit --mode (never --mode plan): {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("[--model=gemini-4-hydrogen-high]")
+            && lines[1].contains("[--mode=accept-edits]")
+            && !lines[1].contains("dangerously-skip-permissions"),
+        "code stage must pass --mode accept-edits without bypass flags: {}",
+        lines[1]
+    );
+
+    let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+
+    drop(_agy_guard);
+}
+
+#[tokio::test]
+async fn host_agy_full_coding_workflow_plan_code_and_review() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let argv_log = tmp.path().join("agy-all-argv.log");
+    let mock_agy = tmp.path().join("mock-agy-all");
+    let script = format!(
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${{1:-}}" = "models" ]; then
+  printf 'gemini-4-neon-high\tGemini Neon (High)\n'
+  printf 'gemini-4-neon-medium\tGemini Neon (Medium)\n'
+  printf 'gemini-4-hydrogen-high\tGemini Hydrogen (High)\n'
+  exit 0
+fi
+printf 'ARGS:' >> "{argv_log}"
+for a in "$@"; do
+  printf ' [%s]' "$a" >> "{argv_log}"
+done
+printf '\n' >> "{argv_log}"
+
+HAS_ACCEPT_EDITS=0
+for a in "$@"; do
+  if [ "$a" = "--mode=accept-edits" ]; then
+    HAS_ACCEPT_EDITS=1
+  fi
+done
+PROMPT="$(cat)"
+
+if [ "$HAS_ACCEPT_EDITS" = "1" ]; then
+  mkdir -p src && printf 'pub fn answer() -> i32 {{ 42 }}\n' > src/lib.rs
+  printf 'Updated src/lib.rs to return 42.\n'
+elif printf '%s' "$PROMPT" | grep -q "JSON verdict object"; then
+  printf '{{"verdict":"approve","summary":"All agy review passed.","blockers":[]}}\n'
+else
+  printf '## Plan\n1. Update src/lib.rs to return 42.\n\n## Deliverables\n- src/lib.rs\n\n## Verify\n- grep -q 42 src/lib.rs\n\n## Required tests\n- src/lib.rs\n'
+fi
+"#,
+        argv_log = argv_log.display(),
+    );
+    std::fs::write(&mock_agy, script).unwrap();
+    std::fs::set_permissions(
+        &mock_agy,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+
+    struct AgyEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for AgyEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+                None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+            }
+        }
+    }
+    let _agy_guard = AgyEnvGuard(std::env::var_os("PLANLOOP_AGY_BIN"));
+    std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat_with_agents(tmp.path(), vec![], vec![]).await;
+
+    // 100% agy-powered workflow using bare agent/agy to exercise stage default model selection:
+    // plan -> gemini-4-neon-high, code -> gemini-4-hydrogen-high, review -> gemini-4-neon-high.
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: agent/agy
+  aliases:
+    local/unused: {{ base_url: "http://127.0.0.1:1/v1", model: "unused" }}
+conversations:
+  auto_title: false
+exeat:
+  projects: ["{}"]
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    roles:
+      planner: [agent/agy]
+      coder: [agent/agy]
+      reviewer: [agent/agy]
+      rereviewer: [agent/agy]
+    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        proj.display(),
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(std::fs::read_to_string(proj.join("src/lib.rs"))
+        .unwrap()
+        .contains("42"));
+
+    let wf_logged = std::fs::read_to_string(&argv_log).unwrap();
+    let lines: Vec<&str> = wf_logged
+        .lines()
+        .filter(|l| l.starts_with("ARGS:"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected plan + code + review agy calls: {wf_logged}"
+    );
+    assert!(
+        lines[0].contains("[--model=gemini-4-neon-high]") && !lines[0].contains("--mode="),
+        "plan stage must use gemini-4-neon-high without --mode: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("[--model=gemini-4-hydrogen-high]")
+            && lines[1].contains("[--mode=accept-edits]"),
+        "code stage must use gemini-4-hydrogen-high with --mode accept-edits: {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("[--model=gemini-4-neon-high]") && !lines[2].contains("--mode="),
+        "review stage must use gemini-4-neon-high without --mode: {}",
+        lines[2]
+    );
+
+    let _ = validate_and_read_trace(&root, &conv);
+    daemon.stop().await;
+    drop(_agy_guard);
+}
+
+#[tokio::test]
+async fn host_agy_readonly_reviewer_mutation_is_rejected() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let mock_agy = tmp.path().join("mock-agy-mutating-reviewer");
+    let script = r#"#!/usr/bin/env sh
+set -eu
+if [ "${1:-}" = "models" ]; then
+  printf 'gemini-4-neon-high\tGemini Neon (High)\n'
+  printf 'gemini-4-hydrogen-high\tGemini Hydrogen (High)\n'
+  exit 0
+fi
+
+HAS_ACCEPT_EDITS=0
+for a in "$@"; do
+  if [ "$a" = "--mode=accept-edits" ]; then
+    HAS_ACCEPT_EDITS=1
+  fi
+done
+PROMPT="$(cat)"
+
+if [ "$HAS_ACCEPT_EDITS" = "1" ]; then
+  mkdir -p src && printf 'pub fn answer() -> i32 { 42 }\n' > src/lib.rs
+  printf 'Updated src/lib.rs to return 42.\n'
+elif printf '%s' "$PROMPT" | grep -q "JSON verdict object"; then
+  # Simulate a misbehaving read-only reviewer writing a file to the repository!
+  printf 'tampered\n' > reviewer_tampered.txt
+  printf '{"verdict":"approve","summary":"Looks good","blockers":[]}\n'
+else
+  printf '## Plan\n1. Update src/lib.rs to return 42.\n\n## Deliverables\n- src/lib.rs\n\n## Verify\n- grep -q 42 src/lib.rs\n\n## Required tests\n- src/lib.rs\n'
+fi
+"#;
+    std::fs::write(&mock_agy, script).unwrap();
+    std::fs::set_permissions(
+        &mock_agy,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+
+    struct AgyEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for AgyEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+                None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+            }
+        }
+    }
+    let _agy_guard = AgyEnvGuard(std::env::var_os("PLANLOOP_AGY_BIN"));
+    std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat_with_agents(tmp.path(), vec![], vec![]).await;
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: agent/agy
+  aliases:
+    local/unused: {{ base_url: "http://127.0.0.1:1/v1", model: "unused" }}
+conversations:
+  auto_title: false
+exeat:
+  projects: ["{}"]
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    escalate: stop
+    roles:
+      planner: [agent/agy]
+      coder: [agent/agy]
+      reviewer: [agent/agy]
+      rereviewer: [agent/agy]
+    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        proj.display(),
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    // The mutating reviewer's approve verdict MUST be rejected; workflow must not approve cleanly.
+    let trace = validate_and_read_trace(&root, &conv);
+    let saw_approved_review = trace
+        .iter()
+        .any(|ev| ev["type"] == "workflow.review" && ev["review"]["verdict"] == "approve");
+    assert!(
+        !saw_approved_review,
+        "mutating read-only reviewer verdict must never be accepted: run={run}"
+    );
+    let trace_str = serde_json::to_string(&trace).unwrap();
+    assert!(
+        trace_str.contains("modified repository files during review"),
+        "trace must record read-only reviewer mutation rejection: {trace_str}"
+    );
+
+    daemon.stop().await;
+    drop(_agy_guard);
+}
+
+/// Runs a coding workflow whose `agent/agy` reviewer misbehaves and writes a file during
+/// review, with a fallback `local/m` reviewer configured after it. `reviewer_fails` makes the
+/// mutating reviewer exit non-zero after tampering.
+async fn run_mutating_agy_reviewer_with_fallback(
+    reviewer_fails: bool,
+) -> (Value, Vec<Value>, usize) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let mock_agy = tmp.path().join("mock-agy-mutating-reviewer-fallback");
+    let script = format!(
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${{1:-}}" = "models" ]; then
+  printf 'gemini-4-neon-high\tGemini Neon (High)\n'
+  printf 'gemini-4-hydrogen-high\tGemini Hydrogen (High)\n'
+  exit 0
+fi
+
+HAS_ACCEPT_EDITS=0
+for a in "$@"; do
+  if [ "$a" = "--mode=accept-edits" ]; then
+    HAS_ACCEPT_EDITS=1
+  fi
+done
+PROMPT="$(cat)"
+
+if [ "$HAS_ACCEPT_EDITS" = "1" ]; then
+  mkdir -p src && printf 'pub fn answer() -> i32 {{ 42 }}\n' > src/lib.rs
+  printf 'Updated src/lib.rs to return 42.\n'
+elif printf '%s' "$PROMPT" | grep -q "JSON verdict object"; then
+  printf 'tampered\n' > reviewer_tampered.txt
+  printf '{{"verdict":"approve","summary":"Looks good","blockers":[]}}\n'
+  exit {review_exit}
+else
+  printf '## Plan\n1. Update src/lib.rs to return 42.\n\n## Deliverables\n- src/lib.rs\n\n## Verify\n- grep -q 42 src/lib.rs\n\n## Required tests\n- src/lib.rs\n'
+fi
+"#,
+        review_exit = if reviewer_fails { 3 } else { 0 },
+    );
+    std::fs::write(&mock_agy, script).unwrap();
+    std::fs::set_permissions(
+        &mock_agy,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+
+    struct AgyEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for AgyEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("PLANLOOP_AGY_BIN", v),
+                None => std::env::remove_var("PLANLOOP_AGY_BIN"),
+            }
+        }
+    }
+    let _agy_guard = AgyEnvGuard(std::env::var_os("PLANLOOP_AGY_BIN"));
+    std::env::set_var("PLANLOOP_AGY_BIN", &mock_agy);
+
+    let fallback = start_local_model().await;
+    for _ in 0..4 {
+        fallback.script.push(MockReply::text(
+            r#"{"verdict":"approve","summary":"Fallback approves.","blockers":[]}"#,
+        ));
+    }
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat_with_agents(tmp.path(), vec![], vec![]).await;
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: agent/agy
+  aliases:
+    local/m: {{ base_url: "{}", model: "mock-fallback-reviewer" }}
+conversations:
+  auto_title: false
+exeat:
+  projects: ["{}"]
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    escalate: stop
+    roles:
+      planner: [agent/agy]
+      coder: [agent/agy]
+      reviewer: [agent/agy, local/m]
+      rereviewer: [agent/agy, local/m]
+    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        fallback.base_url,
+        proj.display(),
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    let trace = validate_and_read_trace(&root, &conv);
+    let fallback_calls = fallback.script.requests().len();
+    daemon.stop().await;
+    drop(_agy_guard);
+    (run, trace, fallback_calls)
+}
+
+fn assert_mutating_reviewer_aborted(run: &Value, trace: &[Value], fallback_calls: usize) {
+    let saw_approved_review = trace
+        .iter()
+        .any(|ev| ev["type"] == "workflow.review" && ev["review"]["verdict"] == "approve");
+    assert!(
+        !saw_approved_review,
+        "mutating read-only reviewer (or its fallback) must never approve: run={run}"
+    );
+    assert_eq!(
+        fallback_calls, 0,
+        "fallback reviewer must not be invoked after a reviewer mutated the worktree"
+    );
+    assert_ne!(run["state"], "success", "run must not succeed: {run}");
+    let trace_str = serde_json::to_string(&trace).unwrap();
+    assert!(
+        trace_str.contains("modified repository files during review"),
+        "trace must record read-only reviewer mutation rejection: {trace_str}"
+    );
+}
+
+#[tokio::test]
+async fn host_agy_mutating_reviewer_ok_aborts_without_fallback() {
+    let _guard = ENV_LOCK.lock().await;
+    let (run, trace, fallback_calls) = run_mutating_agy_reviewer_with_fallback(false).await;
+    assert_mutating_reviewer_aborted(&run, &trace, fallback_calls);
+}
+
+#[tokio::test]
+async fn host_agy_mutating_reviewer_err_aborts_without_fallback() {
+    let _guard = ENV_LOCK.lock().await;
+    let (run, trace, fallback_calls) = run_mutating_agy_reviewer_with_fallback(true).await;
+    assert_mutating_reviewer_aborted(&run, &trace, fallback_calls);
 }

@@ -321,6 +321,7 @@ pub struct Engine {
     /// ends, and they would be reported as expired. The newest few hundred are kept.
     answered_approvals: Mutex<std::collections::VecDeque<(String, &'static str)>>,
     exeat_lock: tokio::sync::Mutex<()>,
+    host_agy_cache: tokio::sync::Mutex<crate::agy::HostAgyCache>,
     /// Held while a conversation's name or the list's order is read and written back.
     lists: Mutex<()>,
     /// Conversations whose name is being asked of the model right now.
@@ -542,6 +543,7 @@ impl Engine {
             ended_approvals: Mutex::new(std::collections::VecDeque::new()),
             answered_approvals: Mutex::new(std::collections::VecDeque::new()),
             exeat_lock: tokio::sync::Mutex::new(()),
+            host_agy_cache: tokio::sync::Mutex::new(crate::agy::HostAgyCache::default()),
             lists: Mutex::new(()),
             titling: Mutex::new(HashSet::new()),
             shutdown: CancellationToken::new(),
@@ -931,12 +933,33 @@ impl Engine {
     }
 
     /// Signed-in subscription coding agents (`claude`, `codex`, `grok`, `agy`) currently
-    /// usable through exeat. Empty when exeat is unreachable.
+    /// usable through exeat, supplemented by the unmodified host `agy` CLI (`agy -p`) when
+    /// exeat does not configure `agy`.
     pub(crate) async fn subscription_agents(&self) -> Vec<exeat::SubscriptionAgentInfo> {
-        match exeat::Client::from_env() {
-            Some(c) => c.subscription_agents().await,
-            None => vec![],
+        let (mut agents, agy_disabled_by_setup) = match exeat::Client::from_env() {
+            Some(c) => c.subscription_agents_with_agy_policy().await,
+            None => (vec![], false),
+        };
+        let has_agy = agents.iter().any(|a| a.id == "agy");
+        if !has_agy && !agy_disabled_by_setup {
+            if let Some(host_agy) = self.discover_host_agy_cached().await {
+                agents.push(host_agy);
+            }
         }
+        agents
+    }
+
+    async fn discover_host_agy_cached(&self) -> Option<exeat::SubscriptionAgentInfo> {
+        {
+            let cache = self.host_agy_cache.lock().await;
+            if let Some(hit) = cache.get() {
+                return hit;
+            }
+        }
+        let discovered = crate::agy::discover_host_agent().await;
+        let mut cache = self.host_agy_cache.lock().await;
+        cache.set(discovered.clone());
+        discovered
     }
 
     /// Fetch raw upstream model IDs for every active egress provider in parallel.
@@ -1065,7 +1088,7 @@ impl Engine {
                     "name": sa.name,
                     "provider_name": label,
                     "group": label,
-                    "via": "exeat-agent",
+                    "via": sa.via,
                     "provider": sa.id,
                     "agent": sa.id,
                     "auth": sa.auth,
@@ -1095,7 +1118,7 @@ impl Engine {
                     "name": m.name,
                     "provider_name": label,
                     "group": label,
-                    "via": "exeat-agent",
+                    "via": sa.via,
                     "provider": sa.id,
                     "agent": sa.id,
                     "auth": sa.auth,
@@ -5501,11 +5524,6 @@ impl Engine {
         mode: SubscriptionAgentMode,
         cancel: &CancellationToken,
     ) -> Result<(String, String), ModelError> {
-        let Some(client) = exeat::Client::from_env() else {
-            return Err(ModelError::Connect(
-                "no HOME and no EXEAT_SOCKET; cannot reach exeat".into(),
-            ));
-        };
         let agent_name = agent_display_name(agent);
         let project = cfg
             .and_then(|c| c.exeat.project_folder())
@@ -5528,6 +5546,42 @@ impl Engine {
         if prompt.trim().is_empty() {
             return Err(ModelError::Stream("empty prompt".into()));
         }
+
+        // For Antigravity (agy), prefer exeat when exeat reports agy available & signed in,
+        // and fall back to the unmodified host `agy -p` CLI otherwise (never proxying OAuth).
+        let client_opt = exeat::Client::from_env();
+        if agent == "agy" {
+            let (exeat_has_agy, agy_disabled_by_setup) = match client_opt.as_ref() {
+                Some(c) => {
+                    let (list, disabled) = c.subscription_agents_with_agy_policy().await;
+                    (list.iter().any(|a| a.id == "agy"), disabled)
+                }
+                None => (false, false),
+            };
+            if !exeat_has_agy && !agy_disabled_by_setup && crate::agy::find_binary().is_some() {
+                return self
+                    .run_host_agy_turn(
+                        conv,
+                        run,
+                        alias,
+                        model,
+                        &project,
+                        &prompt,
+                        history,
+                        cfg,
+                        schedule_caps,
+                        mode,
+                        cancel,
+                    )
+                    .await;
+            }
+        }
+
+        let Some(client) = client_opt else {
+            return Err(ModelError::Connect(
+                "no HOME and no EXEAT_SOCKET; cannot reach exeat".into(),
+            ));
+        };
 
         // One exeat run at a time per planloopd keeps approval attribution safe.
         let _one_at_a_time = tokio::select! {
@@ -5812,86 +5866,17 @@ impl Engine {
                 "{agent_name} finished, but part of its output could not be recovered from exeat's log, so the reply may be incomplete"
             )))
         } else if exit_code == Some(0) {
-            let reply = if schedule_caps.any() {
-                let parsed = crate::schedule::parse_subscription_directives(&final_output);
-                let mut reply = parsed.visible_reply;
-                let mut notes: Vec<String> = Vec::new();
-                for dir in parsed.directives {
-                    let sched_tc = crate::util::new_id("tc_");
-                    match schedule_caps.access(&dir.tool) {
-                        crate::schedule::DirectiveAccess::Off => {
-                            notes.push(format!(
-                                "`{}` is turned off (by configuration, or because config.yaml could not be read), so nothing was changed.",
-                                dir.tool
-                            ));
-                            continue;
-                        }
-                        crate::schedule::DirectiveAccess::Ask => {
-                            let timeout = cfg
-                                .map(|c| c.tools.approval_timeout())
-                                .unwrap_or(std::time::Duration::from_secs(300));
-                            let label = approval_label(&dir.tool, &dir.args);
-                            let (approved, by) = self
-                                .ask_person(
-                                    conv, run, &sched_tc, &dir.tool, &label, &dir.args, timeout,
-                                    cancel,
-                                )
-                                .await;
-                            if !approved {
-                                notes.push(format!(
-                                    "Not approved ({by}): `{}` was not run.",
-                                    dir.tool
-                                ));
-                                continue;
-                            }
-                        }
-                        crate::schedule::DirectiveAccess::Allow => {}
-                    }
-                    let (ok, summary, text) =
-                        self.schedule_tool(conv, run, &sched_tc, &dir.tool, &dir.args);
-                    if ok {
-                        if dir.tool == crate::schedule::SCHEDULE_LIST {
-                            notes.push(text);
-                        } else if reply.is_empty() {
-                            if dir.tool == crate::schedule::SCHEDULE_CANCEL {
-                                notes.push(text);
-                            } else {
-                                notes.push(format!("{summary}."));
-                            }
-                        }
-                    } else {
-                        notes.push(format!("Could not complete `{}`: {summary}", dir.tool));
-                    }
-                }
-                for err in parsed.errors {
-                    notes.push(err);
-                }
-                if !notes.is_empty() {
-                    let joined = notes.join(
-                        "
-",
-                    );
-                    if reply.is_empty() {
-                        reply = joined;
-                    } else {
-                        reply.push_str(
-                            "
-
-",
-                        );
-                        reply.push_str(&joined);
-                    }
-                }
-                reply
-            } else {
-                final_output.trim().to_string()
-            };
-            let reply = if reply.is_empty() {
-                format!("{agent_name} completed with no output.")
-            } else {
-                reply
-            };
-            Ok((reply, alias.to_string()))
+            self.finish_subscription_reply(
+                conv,
+                run,
+                &agent_name,
+                alias,
+                &final_output,
+                cfg,
+                schedule_caps,
+                cancel,
+            )
+            .await
         } else {
             let last = final_output
                 .lines()
@@ -5908,6 +5893,299 @@ impl Engine {
             };
             Err(ModelError::Stream(why))
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_subscription_reply(
+        &self,
+        conv: &str,
+        run: &str,
+        agent_name: &str,
+        alias: &str,
+        final_output: &str,
+        cfg: Option<&config::Config>,
+        schedule_caps: crate::schedule::SubscriptionScheduleCaps,
+        cancel: &CancellationToken,
+    ) -> Result<(String, String), ModelError> {
+        let reply = if schedule_caps.any() {
+            let parsed = crate::schedule::parse_subscription_directives(final_output);
+            let mut reply = parsed.visible_reply;
+            let mut notes: Vec<String> = Vec::new();
+            for dir in parsed.directives {
+                let sched_tc = crate::util::new_id("tc_");
+                match schedule_caps.access(&dir.tool) {
+                    crate::schedule::DirectiveAccess::Off => {
+                        notes.push(format!(
+                                "`{}` is turned off (by configuration, or because config.yaml could not be read), so nothing was changed.",
+                                dir.tool
+                            ));
+                        continue;
+                    }
+                    crate::schedule::DirectiveAccess::Ask => {
+                        let timeout = cfg
+                            .map(|c| c.tools.approval_timeout())
+                            .unwrap_or(std::time::Duration::from_secs(300));
+                        let label = approval_label(&dir.tool, &dir.args);
+                        let (approved, by) = self
+                            .ask_person(
+                                conv, run, &sched_tc, &dir.tool, &label, &dir.args, timeout, cancel,
+                            )
+                            .await;
+                        if !approved {
+                            notes.push(format!("Not approved ({by}): `{}` was not run.", dir.tool));
+                            continue;
+                        }
+                    }
+                    crate::schedule::DirectiveAccess::Allow => {}
+                }
+                let (ok, summary, text) =
+                    self.schedule_tool(conv, run, &sched_tc, &dir.tool, &dir.args);
+                if ok {
+                    if dir.tool == crate::schedule::SCHEDULE_LIST {
+                        notes.push(text);
+                    } else if reply.is_empty() {
+                        if dir.tool == crate::schedule::SCHEDULE_CANCEL {
+                            notes.push(text);
+                        } else {
+                            notes.push(format!("{summary}."));
+                        }
+                    }
+                } else {
+                    notes.push(format!("Could not complete `{}`: {summary}", dir.tool));
+                }
+            }
+            for err in parsed.errors {
+                notes.push(err);
+            }
+            if !notes.is_empty() {
+                let joined = notes.join(
+                    "
+",
+                );
+                if reply.is_empty() {
+                    reply = joined;
+                } else {
+                    reply.push_str(
+                        "
+
+",
+                    );
+                    reply.push_str(&joined);
+                }
+            }
+            reply
+        } else {
+            final_output.trim().to_string()
+        };
+        let reply = if reply.is_empty() {
+            format!("{agent_name} completed with no output.")
+        } else {
+            reply
+        };
+        Ok((reply, alias.to_string()))
+    }
+
+    /// Run a headless turn through the unmodified host `agy -p` CLI without proxying OAuth.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_host_agy_turn(
+        &self,
+        conv: &str,
+        run: &str,
+        alias: &str,
+        model: Option<&str>,
+        project: &str,
+        prompt: &str,
+        history: &[Value],
+        cfg: Option<&config::Config>,
+        schedule_caps: crate::schedule::SubscriptionScheduleCaps,
+        mode: SubscriptionAgentMode,
+        cancel: &CancellationToken,
+    ) -> Result<(String, String), ModelError> {
+        let _one_at_a_time = tokio::select! {
+            g = self.exeat_lock.lock() => g,
+            _ = cancel.cancelled() => return Err(ModelError::Cancelled),
+        };
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+
+        let agent_name = agent_display_name("agy");
+        let tc = new_id("tc_");
+        let max = std::time::Duration::from_secs(
+            60 * cfg
+                .and_then(|c| c.exeat.max_minutes)
+                .unwrap_or(60)
+                .clamp(1, 1440),
+        );
+        // When no project folder is configured in cfg, run host agy in an isolated empty
+        // tempdir instead of sessions/<conv> so daemon trace/meta files are never exposed.
+        let _isolated_cwd;
+        let effective_project: String = if cfg.and_then(|c| c.exeat.project_folder()).is_some() {
+            project.to_string()
+        } else {
+            let tmp = tempfile::Builder::new()
+                .prefix("planloop-agy-chat-")
+                .tempdir()
+                .map_err(|e| {
+                    ModelError::Connect(format!("failed to create isolated tempdir: {e}"))
+                })?;
+            let p = tmp.path().display().to_string();
+            _isolated_cwd = Some(tmp);
+            p
+        };
+
+        self.emit(
+            conv,
+            run,
+            json!({
+                "type": "tool",
+                "conv": conv,
+                "run": run,
+                "tc": tc,
+                "tool": "agent.agy",
+                "state": "running",
+                "agent": "agy",
+                "agent_name": agent_name,
+                "via": "host-cli",
+            }),
+        );
+
+        let mut sanitizer = StreamSanitizer::default();
+        let mut directive_filter = schedule_caps
+            .any()
+            .then(crate::schedule::SubscriptionDirectiveStreamFilter::default);
+
+        let effective_model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .or_else(|| Some(mode.default_agy_model()));
+        let staged_images = crate::attachments::stage_agy_images(&self.paths, history);
+        let full_prompt = if staged_images.files.is_empty() {
+            prompt.to_string()
+        } else {
+            let mut note = String::from(
+                "\n\n[Attached images available on disk — inspect them directly if relevant:\n",
+            );
+            for (name, path) in &staged_images.files {
+                note.push_str(&format!("- {name}: {}\n", path.display()));
+            }
+            note.push(']');
+            format!("{prompt}{note}")
+        };
+
+        let res = crate::agy::run_print_turn(
+            &effective_project,
+            &full_prompt,
+            effective_model,
+            mode == SubscriptionAgentMode::CodingWrite,
+            &staged_images.extra_dirs,
+            max,
+            cancel,
+            |raw| {
+                let delta = sanitizer.push(raw);
+                if delta.is_empty() {
+                    return;
+                }
+                let filtered;
+                let to_send = if let Some(f) = directive_filter.as_mut() {
+                    filtered = f.push(&delta);
+                    filtered.as_str()
+                } else {
+                    delta.as_str()
+                };
+                if to_send.is_empty() {
+                    return;
+                }
+                self.emit(
+                    conv,
+                    run,
+                    json!({
+                        "type": "message",
+                        "conv": conv,
+                        "run": run,
+                        "role": "assistant",
+                        "delta": to_send,
+                    }),
+                );
+            },
+        )
+        .await;
+
+        // Only flush trailing buffered bytes when the turn succeeded; on cancel/timeout/error
+        // we must not call sanitizer.finish(), which could leak a truncated partial secret.
+        if res.is_ok() {
+            let tail_delta = sanitizer.finish();
+            if !tail_delta.is_empty() {
+                let filtered;
+                let to_send = if let Some(f) = directive_filter.as_mut() {
+                    filtered = f.push(&tail_delta);
+                    filtered.as_str()
+                } else {
+                    tail_delta.as_str()
+                };
+                if !to_send.is_empty() {
+                    self.emit(
+                        conv,
+                        run,
+                        json!({
+                            "type": "message",
+                            "conv": conv,
+                            "run": run,
+                            "role": "assistant",
+                            "delta": to_send,
+                        }),
+                    );
+                }
+            }
+            if let Some(f) = directive_filter.as_mut() {
+                let rem = f.finish();
+                if !rem.is_empty() {
+                    self.emit(
+                        conv,
+                        run,
+                        json!({
+                            "type": "message",
+                            "conv": conv,
+                            "run": run,
+                            "role": "assistant",
+                            "delta": rem,
+                        }),
+                    );
+                }
+            }
+        }
+
+        let ok = res.is_ok();
+        self.emit(
+            conv,
+            run,
+            json!({
+                "type": "tool",
+                "conv": conv,
+                "run": run,
+                "tc": tc,
+                "tool": "agent.agy",
+                "state": "done",
+                "ok": ok,
+                "agent": "agy",
+                "agent_name": agent_name,
+                "via": "host-cli",
+            }),
+        );
+
+        res?;
+        let final_output = sanitizer.emitted().to_string();
+        self.finish_subscription_reply(
+            conv,
+            run,
+            &agent_name,
+            alias,
+            &final_output,
+            cfg,
+            schedule_caps,
+            cancel,
+        )
+        .await
     }
 
     /// M3: `exeat.run`. Checks the arguments, starts the run with `POST /v1/runs`, forwards
@@ -6797,16 +7075,28 @@ fn subscription_schedule_caps(
     }
 }
 
-/// Execution mode for a subscription-backed CLI agent inside exeat.
+/// Execution mode for a subscription-backed CLI agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SubscriptionAgentMode {
-    /// Default non-coding or read-only turn (main chat, workflow planner).
-    /// Sends no extra permission-escalating CLI flags.
+    /// Conversational / main chat turn (read-only by default; bare `agent/agy` uses
+    /// `gemini-4-neon-medium` for fast chat & vision/receipt handling).
     Default,
-    /// Sandboxed coding workflow implementation/revision stage (`code` / `revise`).
-    /// Grants non-interactive file-write and shell-tool permissions inside the
-    /// exeat container, which already enforces project mount, network, and secret boundaries.
+    /// Coding workflow planning or review stage (read-only; bare `agent/agy` uses
+    /// `gemini-4-neon-high`).
+    PlanOrReview,
+    /// Coding workflow implementation/revision stage (`code` / `revise`; enables
+    /// `--mode accept-edits` for `agy`, bare `agent/agy` uses `gemini-4-hydrogen-high`).
     CodingWrite,
+}
+
+impl SubscriptionAgentMode {
+    pub(crate) fn default_agy_model(self) -> &'static str {
+        match self {
+            SubscriptionAgentMode::Default => crate::agy::DEFAULT_CHAT_MODEL,
+            SubscriptionAgentMode::PlanOrReview => crate::agy::DEFAULT_PLAN_REVIEW_MODEL,
+            SubscriptionAgentMode::CodingWrite => crate::agy::DEFAULT_CODE_MODEL,
+        }
+    }
 }
 
 /// Extra CLI arguments appended to exeat's `POST /v1/sessions` (`body.command`) for a

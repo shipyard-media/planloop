@@ -1007,10 +1007,16 @@ fn select_reviewer_with_availability(
     let coder_family = family_for_alias(cfg, coder);
 
     // Reviewer (respecting cross_family).
-    // Subscription coding agents (agent/*) run with write access to the repo, so they are
-    // never eligible as reviewers or re-reviewers.
-    let is_review_eligible =
-        |c: &str| config::parse_subscription_model_alias(c).is_none() && avail.is_available(cfg, c);
+    // Subscription coding agents with write access (claude/codex/grok) are never eligible as
+    // reviewers or re-reviewers. Unmodified `agent/agy` can run strictly read-only (no
+    // `--mode accept-edits`), so it is eligible when configured or when no API/local reviewer exists.
+    let is_review_eligible = |c: &str| {
+        let allowed = matches!(
+            config::parse_subscription_model_alias(c),
+            None | Some(("agy", _))
+        );
+        allowed && avail.is_available(cfg, c)
+    };
     let reviewer_pool: Vec<String> = if !wf.roles.reviewer.is_empty() {
         let pool: Vec<String> = wf
             .roles
@@ -3234,6 +3240,33 @@ workflows:
             err2,
             RoleSelectError::NoAvailableCandidate { role: "rereviewer" }
         );
+    }
+
+    #[test]
+    fn select_roles_allows_agy_as_reviewer_while_rejecting_other_subscription_agents() {
+        let cfg: Config = serde_yaml_ng::from_str(
+            r#"
+schema: 1
+models:
+  default: agent/agy
+  aliases: {}
+workflows:
+  coding:
+    cross_family: off
+    roles:
+      planner: [agent/agy/gemini-4-neon-high]
+      coder: [agent/agy/gemini-4-hydrogen-high]
+      reviewer: [agent/agy/gemini-4-neon-high]
+      rereviewer: [agent/agy/gemini-4-neon-high]
+"#,
+        )
+        .unwrap();
+        let agents = vec!["agy".to_string()];
+        let sel = select_roles(&cfg, &[], &agents).expect("all-agy roles succeed");
+        assert_eq!(sel.planner, "agent/agy/gemini-4-neon-high");
+        assert_eq!(sel.coder, "agent/agy/gemini-4-hydrogen-high");
+        assert_eq!(sel.reviewer, "agent/agy/gemini-4-neon-high");
+        assert_eq!(sel.rereviewer, "agent/agy/gemini-4-neon-high");
     }
 
     #[test]

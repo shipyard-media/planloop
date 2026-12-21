@@ -2364,7 +2364,9 @@ pub(crate) fn subscription_stage_messages(system_prompt: &str, msgs: &[Value]) -
             } else {
                 format!("{sys}\n\n{content}")
             };
-            out.push(json!({"role": "user", "content": combined}));
+            let mut cloned = m.clone();
+            cloned["content"] = json!(combined);
+            out.push(cloned);
             injected = true;
         } else {
             out.push(m.clone());
@@ -3159,7 +3161,7 @@ impl Engine {
             }
 
             let transition = match ctx.state.stage {
-                Stage::Plan => self.stage_plan(ctx).await?,
+                Stage::Plan => self.stage_plan(ctx, toolbox).await?,
                 Stage::Code => self.stage_code_or_revise(ctx, toolbox, false).await?,
                 Stage::Revise => self.stage_code_or_revise(ctx, toolbox, true).await?,
                 Stage::Verify => {
@@ -3248,7 +3250,11 @@ impl Engine {
         }
     }
 
-    async fn stage_plan(&self, ctx: &mut WorkflowCtx) -> Result<Transition, ModelError> {
+    async fn stage_plan(
+        &self,
+        ctx: &mut WorkflowCtx,
+        toolbox: &mut Toolbox,
+    ) -> Result<Transition, ModelError> {
         let planner_alias = ctx.roles.planner.clone();
         ctx.start_stage(
             self,
@@ -3314,8 +3320,17 @@ Do not modify any files in the repository during planning; output only the markd
                     .map(planner_scope_note)
                     .unwrap_or_default()
             ) + follow_up_note;
+            let before_snap = collect_diff_snapshot(
+                toolbox,
+                ctx.git_scope.as_deref(),
+                &ctx.base,
+                &ctx.initial_untracked,
+                &ctx.cancel,
+            )
+            .await
+            .map_err(|e| map_git_err(e, &ctx.cancel))?;
             let sub_msgs = subscription_stage_messages(&sub_role_prompt, &msgs);
-            let (reply, _) = self
+            let call_res = self
                 .run_subscription_agent_turn(
                     &ctx.conv,
                     &ctx.run,
@@ -3325,10 +3340,30 @@ Do not modify any files in the repository during planning; output only the markd
                     &sub_msgs,
                     Some(&ctx.cfg),
                     crate::schedule::SubscriptionScheduleCaps::default(),
-                    crate::engine::SubscriptionAgentMode::Default,
+                    crate::engine::SubscriptionAgentMode::PlanOrReview,
                     &ctx.cancel,
                 )
-                .await?;
+                .await;
+            // Always verify the read-only planner left the repository untouched, even when
+            // the agent call failed (timeout, non-zero exit, output cap).
+            let after_snap = collect_diff_snapshot(
+                toolbox,
+                ctx.git_scope.as_deref(),
+                &ctx.base,
+                &ctx.initial_untracked,
+                &ctx.cancel,
+            )
+            .await
+            .map_err(|e| map_git_err(e, &ctx.cancel))?;
+            if after_snap.sha256 != before_snap.sha256
+                || after_snap.diff_files != before_snap.diff_files
+                || after_snap.untracked_total != before_snap.untracked_total
+            {
+                return Err(ModelError::Stream(format!(
+                    "read-only planner `{planner_alias}` modified repository files during planning"
+                )));
+            }
+            let (reply, _) = call_res?;
             (
                 redact_secrets(&reply),
                 ctx.usage_accum.record_subscription(),
@@ -4040,12 +4075,14 @@ Do not modify any files in the repository during planning; output only the markd
                 last_err = format!("reviewer alias `{cand_alias}` is unavailable");
                 continue;
             };
-            if chain[0].subscription_agent.is_some() {
-                ctx.finish_stage(self, false, None);
-                last_err = format!(
-                    "reviewer alias `{cand_alias}` is a subscription coding agent with write access and cannot run as reviewer"
-                );
-                continue;
+            if let Some(sub_agent) = chain[0].subscription_agent.as_deref() {
+                if sub_agent != "agy" {
+                    ctx.finish_stage(self, false, None);
+                    last_err = format!(
+                        "reviewer alias `{cand_alias}` is a subscription coding agent with write access and cannot run as reviewer"
+                    );
+                    continue;
+                }
             }
 
             let mut msgs = vec![
@@ -4066,8 +4103,29 @@ Do not modify any files in the repository during planning; output only the markd
                     return Err(ModelError::Cancelled);
                 }
                 let mut notes = crate::engine::CallNotes::default();
-                let call_res = self
-                    .call_model_noted(
+                let call_res = if let Some(sub_agent) = chain[0].subscription_agent.clone() {
+                    let sub_role_prompt = format!(
+                        "{system_prompt}
+
+Do not modify any files in the repository during review; return only the JSON verdict object."
+                    );
+                    let sub_msgs = subscription_stage_messages(&sub_role_prompt, &msgs);
+                    self.run_subscription_agent_turn(
+                        &ctx.conv,
+                        &ctx.run,
+                        &sub_agent,
+                        cand_alias,
+                        chain[0].subscription_model.as_deref(),
+                        &sub_msgs,
+                        Some(&ctx.cfg),
+                        crate::schedule::SubscriptionScheduleCaps::default(),
+                        crate::engine::SubscriptionAgentMode::PlanOrReview,
+                        &ctx.cancel,
+                    )
+                    .await
+                    .map(|(reply, _)| (reply, None))
+                } else {
+                    self.call_model_noted(
                         &ctx.conv,
                         &ctx.run,
                         &chain,
@@ -4090,7 +4148,32 @@ Do not modify any files in the repository during planning; output only the markd
                             estimated: out.estimated,
                         };
                         (out.content, Some(call))
-                    });
+                    })
+                };
+
+                // Check the worktree after EVERY subscription-agent reviewer call, including
+                // failures (timeout, non-zero exit, output cap): a reviewer that modified
+                // files aborts the review stage immediately instead of falling through to a
+                // fallback candidate with rogue edits on disk and a stale snapshot.
+                if chain[0].subscription_agent.is_some() {
+                    let after_snap = collect_diff_snapshot(
+                        toolbox,
+                        ctx.git_scope.as_deref(),
+                        &ctx.base,
+                        &ctx.initial_untracked,
+                        &ctx.cancel,
+                    )
+                    .await
+                    .map_err(|e| map_git_err(e, &ctx.cancel))?;
+                    if after_snap.sha256 != snap.sha256
+                        || after_snap.diff_files != snap.diff_files
+                        || after_snap.untracked_total != snap.untracked_total
+                    {
+                        return Err(ModelError::Stream(format!(
+                            "read-only reviewer `{cand_alias}` modified repository files during review"
+                        )));
+                    }
+                }
 
                 let (reply_text, maybe_call) = match call_res {
                     Ok(pair) => pair,
@@ -4703,6 +4786,25 @@ mod coding_security_tests {
         assert!(content.contains("## Verify"), "{content}");
         assert!(content.contains("## Required tests"), "{content}");
         assert!(content.contains("Add a helper in src/lib.rs"), "{content}");
+    }
+
+    #[test]
+    fn subscription_stage_messages_preserves_planloop_images() {
+        let msgs = vec![
+            json!({"role": "system", "content": "Review the diff."}),
+            json!({
+                "role": "user",
+                "content": "Check this screenshot.",
+                "planloop_images": {
+                    "conv": "conv_01TESTTESTTESTTEST",
+                    "images": [{"id": "att_01TEST", "type": "image/png", "size": 64, "name": "shot.png"}]
+                }
+            }),
+        ];
+        let out = subscription_stage_messages("Review the diff.", &msgs);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["planloop_images"]["conv"], "conv_01TESTTESTTESTTEST");
+        assert_eq!(out[0]["planloop_images"]["images"][0]["name"], "shot.png");
     }
 }
 
