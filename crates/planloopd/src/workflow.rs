@@ -274,7 +274,6 @@ const CODE_NOUNS: &[&str] = &[
     "sql",
     "test",
     "tests",
-    "testing",
     "fixture",
     "fixtures",
     "spec",
@@ -1097,7 +1096,11 @@ impl Scan {
             && CODE_VERBS.contains(&word)
             && self.action_pending
             && !NEGATION_FILLERS.contains(&word);
-        if CODE_NOUNS.contains(&word) && negated && !negated_action_verb {
+        // "unit testing" is a compound code noun; bare "testing" is everyday usage
+        // ("testing out the new pan", "testing soil pH").
+        let is_noun = CODE_NOUNS.contains(&word)
+            || (word == "testing" && self.prev_word.as_deref() == Some("unit"));
+        if is_noun && negated && !negated_action_verb {
             self.suppressed
                 .push((idx, self.clause, ARTIFACT_NOUNS.contains(&word)));
         }
@@ -1105,7 +1108,7 @@ impl Scan {
             clause: self.clause,
             negated,
             is_verb: CODE_VERBS.contains(&word),
-            is_noun: CODE_NOUNS.contains(&word),
+            is_noun,
             is_artifact: ARTIFACT_NOUNS.contains(&word),
         });
     }
@@ -3353,6 +3356,10 @@ models:
         // 6. "unit testing".
         assert!(looks_like_coding("add unit testing"));
         assert!(looks_like_coding("implement unit testing"));
+        assert!(!looks_like_coding(
+            "create a recipe while testing out the new pan"
+        ));
+        assert!(!looks_like_coding("write a guide for testing soil pH"));
     }
 
     #[test]
