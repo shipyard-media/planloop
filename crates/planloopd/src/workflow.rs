@@ -320,7 +320,24 @@ pub fn asks_to_edit(content: &str) -> bool {
         let w = at(i);
         let hit = (EDIT_SUBJECTS.contains(&w) && {
             let next = at(i + 1);
-            matches!(next, "should" | "must" | "needs")
+            (matches!(next, "should" | "must" | "needs") && {
+                // Acceptance remarks, not edits: "that should be fine", "it should work",
+                // "that should do it", "it needs no changes".
+                let (a, b) = (at(i + 2), at(i + 3));
+                match next {
+                    "needs" => !matches!(a, "nothing" | "no"),
+                    _ => {
+                        !(a == "be"
+                            && matches!(
+                                b,
+                                "fine" | "ok" | "okay" | "good" | "great" | "nice" | "enough"
+                                    | "all" | "done"
+                            )
+                            || a == "work"
+                            || (a == "do" && b == "it"))
+                    }
+                }
+            })
                 || (next == "has" && at(i + 2) == "to")
                 // "it would look better in blue" asks for a change; "that would be great"
                 // and "it would be nice to know" are remarks.
@@ -3584,6 +3601,39 @@ mod tests {
         ] {
             assert!(!asks_to_edit(m), "{m}");
             assert!(!continues_coding(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn bosun_review_acceptance_remarks_are_not_edits() {
+        for m in [
+            "that should be fine",
+            "That should be fine.",
+            "it should be ok",
+            "this should be okay",
+            "this should be good",
+            "that should be great",
+            "it should be nice",
+            "it should be enough",
+            "this should be all",
+            "it should be done",
+            "that should work",
+            "that must work",
+            "that should do it",
+            "that needs nothing",
+            "it needs no changes",
+        ] {
+            assert!(!asks_to_edit(m), "{m}");
+            assert!(!continues_coding(m), "{m}");
+        }
+        for m in [
+            "it should be blue",
+            "the page should be responsive",
+            "it should include tax and tip",
+            "the button must be bigger",
+            "the page needs a footer",
+        ] {
+            assert!(asks_to_edit(m), "{m}");
         }
     }
 

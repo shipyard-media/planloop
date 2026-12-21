@@ -3633,6 +3633,8 @@ impl Engine {
             );
             return false;
         }
+        // Keep the folder this coding runs in, so a later project switch doesn't carry it over.
+        crate::workflow::record_coding_folder(&self.paths, conv, &proj_dir);
         let mut roles_map = std::collections::BTreeMap::new();
         roles_map.insert("planner".into(), roles.planner.clone());
         roles_map.insert("coder".into(), roles.coder.clone());
