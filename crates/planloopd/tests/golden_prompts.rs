@@ -378,7 +378,7 @@ async fn start_mock_exeat(
         .route("/v1/addons", get(exeat_addons))
         .route("/v1/events", get(exeat_events))
         .route("/v1/runs", post(exeat_start_run))
-        .route("/v1/sessions", get(exeat_sessions))
+        .route("/v1/sessions", get(exeat_sessions).post(exeat_start_run))
         .route("/v1/sessions/{id}/log", get(exeat_session_log))
         .route("/v1/sandboxes/{id}/log", get(exeat_session_log))
         .route("/v1/sandboxes/{id}/stop", post(exeat_stop_sandbox))
