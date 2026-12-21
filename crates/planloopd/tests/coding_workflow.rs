@@ -3793,6 +3793,147 @@ workflows:
     daemon.stop().await;
 }
 
+/// A project repository made with `git init` and no commits (unborn HEAD) used to fail
+/// right after planning with "ambiguous argument 'HEAD'". It must now run through code,
+/// verify, and review, taking diffs against the empty tree, without committing anything.
+#[tokio::test]
+async fn coding_workflow_runs_on_fresh_git_init_repo_with_no_commits() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join("src/lib.rs"), "pub fn answer() -> i32 { 0 }\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&proj)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )
+    };
+    assert!(git(&["init", "-q"]).0);
+    // Stage the existing file so it is tracked (but never committed).
+    assert!(git(&["add", "src/lib.rs"]).0);
+    assert!(!git(&["rev-parse", "--verify", "--quiet", "HEAD"]).0);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    let planner = start_local_model().await;
+    let coder = start_local_model().await;
+    let reviewer = start_local_model().await;
+
+    planner.script.push(MockReply::text(
+        "## Goal\nReturn 42 from answer().\n\n## Deliverables\n- `src/lib.rs`\n\n## Required tests\n- `src/lib.rs`\n\n## Verify\n- `grep -q 42 src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs to return 42\n",
+    ));
+    coder.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n"}),
+    ));
+    coder
+        .script
+        .push(MockReply::text("Updated src/lib.rs to return 42."));
+    reviewer.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Cleanly returns 42.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/planner
+  aliases:
+    local/planner:  {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+    local/coder:    {{ base_url: "{}", model: "deepseek-r1:7b" }}
+    local/reviewer: {{ base_url: "{}", model: "llama3.3:8b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: auto
+    cross_family: require
+    roles:
+      planner: [local/planner]
+      coder: [local/coder]
+      reviewer: [local/reviewer]
+      rereviewer: [local/reviewer]
+    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        planner.base_url,
+        coder.base_url,
+        reviewer.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Update src/lib.rs to return 42"})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(posted["workflow"], "coding");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+
+    let run = wait_for_run_end(daemon.client(), run_id).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let errors: Vec<String> = evs
+        .iter()
+        .filter(|e| e["type"] == "message" && e["role"] == "system")
+        .map(|e| e["content"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(
+        !errors.iter().any(|m| m.contains("ambiguous argument")),
+        "{errors:?}"
+    );
+    let wf_start = evs
+        .iter()
+        .find(|e| e["type"] == "workflow.start")
+        .expect("workflow.start");
+    assert_eq!(
+        wf_start["base"], "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        "{wf_start}"
+    );
+    let wf_verify = evs.iter().find(|e| e["type"] == "workflow.verify").unwrap();
+    assert_eq!(wf_verify["ok"], true);
+    let wf_review = evs.iter().find(|e| e["type"] == "workflow.review").unwrap();
+    assert_eq!(wf_review["review"]["verdict"], "approve");
+    let wf_end = evs.iter().find(|e| e["type"] == "workflow.end").unwrap();
+    assert_eq!(wf_end["status"], "approved");
+
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/lib.rs")).unwrap(),
+        "pub fn answer() -> i32 { 42 }\n"
+    );
+    // The run did not create a commit on the user's behalf.
+    assert!(!git(&["rev-parse", "--verify", "--quiet", "HEAD"]).0);
+
+    daemon.stop().await;
+}
+
+// ---------- issue #77: review fallback chain on image-bearing requests ----------
 // ---------- issue #77: review fallback chain on image-bearing requests ----------
 
 /// Uploads a tiny PNG to the conversation and returns its attachment id.
