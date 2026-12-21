@@ -4368,6 +4368,13 @@ workflows:
         lines[1]
     );
 
+    for (i, line) in lines.iter().enumerate() {
+        assert!(
+            !line.contains("--settings=") && !line.contains("[--sandbox]"),
+            "coding workflow stage {i} must not get the chat-turn host agy lockdown (#99): {line}"
+        );
+    }
+
     let _ = validate_and_read_trace(&root, &conv);
     daemon.stop().await;
 
@@ -4521,6 +4528,13 @@ workflows:
         "review stage must use gemini-4-neon-high without --mode: {}",
         lines[2]
     );
+
+    for (i, line) in lines.iter().enumerate() {
+        assert!(
+            !line.contains("--settings=") && !line.contains("[--sandbox]"),
+            "coding workflow stage {i} must not get the chat-turn host agy lockdown (#99): {line}"
+        );
+    }
 
     let _ = validate_and_read_trace(&root, &conv);
     daemon.stop().await;

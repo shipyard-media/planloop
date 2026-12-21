@@ -803,13 +803,20 @@ tools:
     assert_eq!(observed["has_planloop_bridge_bin_env"], false);
     assert_eq!(observed["has_exeat_socket_env"], false);
     assert_eq!(observed["settings_mode"], 0o600);
+    let mut expected_deny = vec![json!("command(*)"), json!("write_file(*)")];
+    for rel in planloopd::mcp_bridge::CHAT_SENSITIVE_HOME_PATHS {
+        expected_deny.push(json!(format!(
+            "read_file({})",
+            home_dir.join(rel).display()
+        )));
+    }
     assert_eq!(
         observed["settings_json"],
         json!({
-            "toolPermission": "strict",
+            "toolPermission": "proceed-in-sandbox",
             "permissions": {
                 "allow": ["mcp(planloop/*)"],
-                "deny": ["command(*)"],
+                "deny": expected_deny,
             }
         })
     );

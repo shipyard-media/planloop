@@ -292,6 +292,11 @@ for a in "$@"; do
   printf ' [%s]' "$a" >> "{argv_log}"
 done
 printf '\n' >> "{argv_log}"
+for a in "$@"; do
+  case "$a" in
+    --settings=*) printf 'SETTINGS:' >> "{argv_log}"; tr -d '\n ' < "$(printf '%s' "$a" | cut -c12-)" >> "{argv_log}"; printf '\n' >> "{argv_log}" ;;
+  esac
+done
 
 # Read prompt from stdin and log it
 PROMPT="$(cat)"
@@ -445,6 +450,16 @@ workflows:
         !logged.contains("dangerously-skip-permissions"),
         "prompt flags must never reach argv: {logged}"
     );
+    assert!(
+        logged.contains("[--sandbox]") && logged.contains("[--settings="),
+        "chat turn must keep --sandbox and a --settings lockdown file: {logged}"
+    );
+    assert!(
+        logged.contains(r#""deny":["command(*)","write_file(*)","#)
+            && logged.contains(r#""toolPermission":"proceed-in-sandbox""#)
+            && !logged.contains(r#""strict""#),
+        "chat turn --settings must deny commands and writes without strict read denial (#99): {logged}"
+    );
     let stdin_received = std::fs::read_to_string(&stdin_log).unwrap();
     assert!(
         stdin_received.contains("--mode=accept-edits --dangerously-skip-permissions Say hi"),
@@ -509,6 +524,12 @@ workflows:
         !staged_dir.exists(),
         "per-turn staged image dir must be cleaned up after turn: {}",
         staged_dir.display()
+    );
+    assert!(
+        img_logged.contains("[--sandbox]")
+            && img_logged.contains(r#""deny":["command(*)","write_file(*)","#)
+            && !img_logged.contains(r#""strict""#),
+        "image chat turn must use the chat lockdown that still allows reading staged images (#99): {img_logged}"
     );
     let img_stdin = std::fs::read_to_string(&stdin_log).unwrap();
     assert!(

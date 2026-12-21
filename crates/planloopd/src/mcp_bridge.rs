@@ -745,16 +745,79 @@ impl Drop for AgyMcpConfigGuard {
     }
 }
 
-/// Temporary 0600 lockdown settings file inside a 0700 tempdir for non-write `agy` turns,
-/// permitting `mcp(planloop/*)` only when `allow_planloop_mcp` is true and denying all shell
-/// commands (`command(*)`).
+/// agy `toolPermission` for host chat turns (see [`AgyLockdownSettings`]).
+pub const CHAT_TOOL_PERMISSION: &str = "proceed-in-sandbox";
+/// agy deny rules for host chat turns: no shell commands, no file writes or edits.
+pub const CHAT_DENY_RULES: [&str; 2] = ["command(*)", "write_file(*)"];
+
+/// Home-relative credential and daemon-private locations that host `agy` chat turns may not
+/// read. Unlike `strict`, `proceed-in-sandbox` lets chat turns read files, so these deny rules
+/// keep secrets out of reach while leaving agy's MCP schema directory and staged attachments
+/// readable. Each path is listed as given and, when it resolves elsewhere (symlinks), also in
+/// its canonical form.
+pub const CHAT_SENSITIVE_HOME_PATHS: [&str; 12] = [
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".netrc",
+    ".git-credentials",
+    ".config/gh",
+    ".config/gcloud",
+    ".docker/config.json",
+    ".kube",
+    ".npmrc",
+    ".pypirc",
+    ".exeat",
+];
+
+/// `read_file(...)` deny rules for [`CHAT_SENSITIVE_HOME_PATHS`] under `home`.
+pub fn chat_sensitive_read_denies(home: Option<&Path>) -> Vec<String> {
+    let Some(home) = home.filter(|h| h.is_absolute()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for rel in CHAT_SENSITIVE_HOME_PATHS {
+        let path = home.join(rel);
+        let mut forms = vec![path.clone()];
+        if let Ok(canon) = std::fs::canonicalize(&path) {
+            if canon != path {
+                forms.push(canon);
+            }
+        }
+        for form in forms {
+            let text = form.to_string_lossy();
+            if text.contains(['(', ')']) {
+                // Rule syntax cannot quote parentheses; skip rather than emit a malformed rule.
+                continue;
+            }
+            let rule = format!("read_file({text})");
+            if !out.contains(&rule) {
+                out.push(rule);
+            }
+        }
+    }
+    out
+}
+
+/// Temporary 0600 lockdown settings file inside a 0700 tempdir for host `agy` chat turns
+/// (`SubscriptionAgentMode::Default`), permitting `mcp(planloop/*)` only when
+/// `allow_planloop_mcp` is true and denying all shell commands (`command(*)`) and all file
+/// writes/edits (`write_file(*)`, which agy also checks for `edit_file`).
+///
+/// `toolPermission` is `proceed-in-sandbox`, not `strict`: on agy 1.6.1, `strict` makes every
+/// `read_file` ask for approval (auto-denied in headless mode, which aborts the turn with no
+/// output), and `permissions.allow` `read_file(...)` rules are ignored under `strict` (verified
+/// live with exact paths, directories, `*`, `**`, `~`, and `file://` forms). Under
+/// `proceed-in-sandbox`, agy may read the files a chat turn needs (its own MCP schema files under
+/// `~/.gemini/antigravity-cli/mcp/planloop/` and per-turn staged attachments) while the deny
+/// rules still block commands and writes. Coding workflow stages do not use this lockdown.
 pub struct AgyLockdownSettings {
     _dir: TempDir,
     path: PathBuf,
 }
 
 impl AgyLockdownSettings {
-    pub fn new(allow_planloop_mcp: bool) -> Result<Self, String> {
+    pub fn new(allow_planloop_mcp: bool, home: Option<&Path>) -> Result<Self, String> {
         let dir = tempfile::Builder::new()
             .prefix("plm-agy-")
             .tempdir_in(std::env::temp_dir())
@@ -767,11 +830,13 @@ impl AgyLockdownSettings {
         } else {
             Vec::new()
         };
+        let mut deny: Vec<String> = CHAT_DENY_RULES.iter().map(|r| r.to_string()).collect();
+        deny.extend(chat_sensitive_read_denies(home));
         let payload = json!({
-            "toolPermission": "strict",
+            "toolPermission": CHAT_TOOL_PERMISSION,
             "permissions": {
                 "allow": allow,
-                "deny": ["command(*)"],
+                "deny": deny,
             },
         });
         let bytes = serde_json::to_vec_pretty(&payload)
@@ -1107,8 +1172,10 @@ mod tests {
 
     #[test]
     fn agy_lockdown_settings_permissions_content_and_cleanup() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home_for_test = home_dir.path().to_path_buf();
         let path = {
-            let settings = AgyLockdownSettings::new(true).unwrap();
+            let settings = AgyLockdownSettings::new(true, Some(home_for_test.as_path())).unwrap();
             let p = settings.path().to_path_buf();
             assert_eq!(mode_of(&p), 0o600);
             assert_eq!(mode_of(p.parent().unwrap()), 0o700);
@@ -1116,10 +1183,10 @@ mod tests {
             assert_eq!(
                 v,
                 json!({
-                    "toolPermission": "strict",
+                    "toolPermission": "proceed-in-sandbox",
                     "permissions": {
                         "allow": ["mcp(planloop/*)"],
-                        "deny": ["command(*)"],
+                        "deny": expected_chat_deny(&home_for_test),
                     }
                 })
             );
@@ -1128,20 +1195,65 @@ mod tests {
         assert!(!path.exists());
     }
 
+    fn expected_chat_deny(home: &Path) -> Vec<String> {
+        let mut deny = vec!["command(*)".to_string(), "write_file(*)".to_string()];
+        for rel in CHAT_SENSITIVE_HOME_PATHS {
+            deny.push(format!("read_file({})", home.join(rel).display()));
+        }
+        deny
+    }
+
+    #[test]
+    fn agy_chat_lockdown_denies_sensitive_home_reads_and_symlinked_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let real_ssh = dir.path().join("real-ssh");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&real_ssh).unwrap();
+        std::os::unix::fs::symlink(&real_ssh, home.join(".ssh")).unwrap();
+
+        let denies = chat_sensitive_read_denies(Some(&home));
+        assert!(denies.contains(&format!("read_file({})", home.join(".ssh").display())));
+        assert!(denies.contains(&format!(
+            "read_file({})",
+            std::fs::canonicalize(&real_ssh).unwrap().display()
+        )));
+        assert!(denies.contains(&format!("read_file({})", home.join(".exeat").display())));
+        // agy's own MCP schema directory must stay readable for bridged MCP tools.
+        assert!(!denies.iter().any(|d| d.contains(".gemini")));
+
+        let settings = AgyLockdownSettings::new(true, Some(&home)).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(settings.path()).unwrap()).unwrap();
+        assert_eq!(v["toolPermission"], "proceed-in-sandbox");
+        let deny = v["permissions"]["deny"].as_array().unwrap();
+        assert!(deny.iter().any(|d| d == "command(*)"));
+        assert!(deny.iter().any(|d| d == "write_file(*)"));
+        assert!(deny
+            .iter()
+            .any(|d| d == &format!("read_file({})", real_ssh.canonicalize().unwrap().display())));
+        assert!(!deny
+            .iter()
+            .any(|d| d.as_str().unwrap().starts_with("read_file(*)")));
+
+        // Relative or missing home adds no path rules.
+        assert!(chat_sensitive_read_denies(None).is_empty());
+        assert!(chat_sensitive_read_denies(Some(Path::new("relative"))).is_empty());
+    }
+
     #[test]
     fn agy_lockdown_settings_without_mcp_bridge_sets_empty_allow_list() {
         let path = {
-            let settings = AgyLockdownSettings::new(false).unwrap();
+            let settings = AgyLockdownSettings::new(false, None).unwrap();
             let p = settings.path().to_path_buf();
             assert_eq!(mode_of(&p), 0o600);
             let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
             assert_eq!(
                 v,
                 json!({
-                    "toolPermission": "strict",
+                    "toolPermission": "proceed-in-sandbox",
                     "permissions": {
                         "allow": [],
-                        "deny": ["command(*)"],
+                        "deny": ["command(*)", "write_file(*)"],
                     }
                 })
             );

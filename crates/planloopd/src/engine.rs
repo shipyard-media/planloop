@@ -6273,12 +6273,19 @@ impl Engine {
         let now = jiff::Zoned::now().with_time_zone(tz);
 
         let use_mcp_bridge = !toolbox.is_empty();
+        let home_env = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        // The chat-turn lockdown applies to chat turns only. Coding workflow stages
+        // (plan/review and code/revise) keep their pre-#97 host agy behavior so they can read
+        // project files and run project commands such as `ls` and `git status` (#99).
         let lockdown = match mode {
-            SubscriptionAgentMode::Default | SubscriptionAgentMode::PlanOrReview => Some(
-                crate::mcp_bridge::AgyLockdownSettings::new(use_mcp_bridge)
-                    .map_err(ModelError::Connect)?,
+            SubscriptionAgentMode::Default => Some(
+                crate::mcp_bridge::AgyLockdownSettings::new(
+                    use_mcp_bridge,
+                    self.home.as_deref().or(home_env.as_deref()),
+                )
+                .map_err(ModelError::Connect)?,
             ),
-            SubscriptionAgentMode::CodingWrite => None,
+            SubscriptionAgentMode::PlanOrReview | SubscriptionAgentMode::CodingWrite => None,
         };
         let mut bridge: Option<crate::mcp_bridge::McpBridgeServer> = None;
         let mut mcp_guard: Option<crate::mcp_bridge::AgyMcpConfigGuard> = None;
