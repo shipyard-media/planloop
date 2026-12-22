@@ -31,6 +31,8 @@ struct Fake {
     /// A `tools/call` the agent makes through the bridge, and what came back.
     call: Option<Value>,
     result: Option<Value>,
+    /// Providers with a key saved.
+    providers: Vec<&'static str>,
     runs: Vec<Value>,
     updates: Vec<String>,
 }
@@ -47,6 +49,7 @@ fn fake() -> Shared {
         log: "It works.\n".into(),
         call: None,
         result: None,
+        providers: vec![],
         runs: vec![],
         updates: vec![],
     }))
@@ -92,95 +95,107 @@ async fn answer(st: &Shared, make: impl Fn(&Fake) -> Value) -> Response {
 }
 
 async fn start_exeat(sock: &Path, st: Shared) {
-    let app = Router::new()
-        .route(
-            "/v1/health",
-            get(|| async {
-                axum::Json(json!({"ok": true, "name": "exeat", "session": "ses_1",
+    let app =
+        Router::new()
+            .route(
+                "/v1/health",
+                get(|State(st): State<Shared>| async move {
+                    axum::Json(json!({"ok": true, "name": "exeat", "session": "ses_1",
                     "capabilities": ["approvals", "egress.v1", "mcp_bridge"],
-                    "egress": {"providers": []}}))
-            }),
-        )
-        .route(
-            "/v1/setup",
-            get(|State(st): State<Shared>| async move {
-                answer(&st, |f| {
-                    json!({"ready": true, "mcp_bridge": true, "agents": [
+                    "egress": {"providers": st.lock().unwrap().providers}}))
+                }),
+            )
+            .route(
+                "/v1/setup",
+                get(|State(st): State<Shared>| async move {
+                    answer(&st, |f| {
+                        json!({"ready": true, "mcp_bridge": true, "agents": [
                         {"name": "claude", "available": true, "auth": "none",
                          "subscription_signed_in": f.signed_in}]})
-                })
-                .await
-            }),
-        )
-        .route(
-            "/v1/addons",
-            get(|State(st): State<Shared>| async move {
-                answer(&st, |f| {
-                    json!({"addons": [], "agents": [
+                    })
+                    .await
+                }),
+            )
+            .route(
+                "/v1/addons",
+                get(|State(st): State<Shared>| async move {
+                    answer(&st, |f| {
+                        json!({"addons": [], "agents": [
                         {"name": "claude", "title": "Claude Code", "installed": f.installed,
                          "signed_in": false, "subscription_signed_in": f.signed_in,
                          "outdated": f.outdated}]})
-                })
-                .await
-            }),
-        )
-        .route(
-            "/v1/addons/claude/update",
-            post(|State(st): State<Shared>| async move {
-                st.lock().unwrap().updates.push("claude".into());
-                axum::Json(json!({"building": true}))
-            }),
-        )
-        .route(
-            "/v1/events",
-            get(|| async {
-                Response::builder()
-                    .header("content-type", "text/event-stream")
-                    .body(Body::from_stream(futures_util::stream::pending::<
-                        Result<axum::body::Bytes, std::convert::Infallible>,
-                    >()))
-                    .unwrap()
-            }),
-        )
-        .route(
-            "/v1/sessions",
-            get(|State(st): State<Shared>| async move {
-                let f = st.lock().unwrap();
-                let status = if f.call.is_some() && f.result.is_none() {
-                    "running"
-                } else {
-                    "exited"
-                };
-                let rows: Vec<Value> = (1..=f.runs.len())
-                    .map(|n| {
-                        json!({"id": format!("sbx_test{n:04}"), "status": status,
-                               "agent": "claude", "exit_code": f.exit_code})
                     })
-                    .collect();
-                axum::Json(json!({"sessions": rows}))
-            })
-            .post(
-                |State(st): State<Shared>, axum::Json(body): axum::Json<Value>| async move {
-                    let mut f = st.lock().unwrap();
-                    f.runs.push(body.clone());
-                    if let Some(call) = f.call.clone() {
-                        tokio::spawn(call_tool(Arc::clone(&st), body, call));
-                    }
-                    axum::Json(json!({"id": format!("sbx_test{:04}", f.runs.len()),
+                    .await
+                }),
+            )
+            .route(
+                "/v1/addons/claude/update",
+                post(|State(st): State<Shared>| async move {
+                    st.lock().unwrap().updates.push("claude".into());
+                    axum::Json(json!({"building": true}))
+                }),
+            )
+            .route(
+                "/v1/events",
+                get(|| async {
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(futures_util::stream::pending::<
+                            Result<axum::body::Bytes, std::convert::Infallible>,
+                        >()))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/v1/sessions",
+                get(|State(st): State<Shared>| async move {
+                    let f = st.lock().unwrap();
+                    let status = if f.call.is_some() && f.result.is_none() {
+                        "running"
+                    } else {
+                        "exited"
+                    };
+                    let rows: Vec<Value> = (1..=f.runs.len())
+                        .map(|n| {
+                            json!({"id": format!("sbx_test{n:04}"), "status": status,
+                               "agent": "claude", "exit_code": f.exit_code})
+                        })
+                        .collect();
+                    axum::Json(json!({"sessions": rows}))
+                })
+                .post(
+                    |State(st): State<Shared>, axum::Json(body): axum::Json<Value>| async move {
+                        let mut f = st.lock().unwrap();
+                        f.runs.push(body.clone());
+                        if let Some(call) = f.call.clone() {
+                            tokio::spawn(call_tool(Arc::clone(&st), body, call));
+                        }
+                        axum::Json(json!({"id": format!("sbx_test{:04}", f.runs.len()),
                                       "status": "running"}))
-                },
-            ),
-        )
-        .route(
-            "/v1/sessions/{id}/log",
-            get(|State(st): State<Shared>| async move {
-                (
-                    [("content-type", "text/plain")],
-                    st.lock().unwrap().log.clone(),
-                )
-            }),
-        )
-        .with_state(st);
+                    },
+                ),
+            )
+            .route(
+                "/v1/sessions/{id}/log",
+                get(
+                    |State(st): State<Shared>,
+                     axum::extract::Path(id): axum::extract::Path<String>| async move {
+                        let f = st.lock().unwrap();
+                        let n: usize = id.trim_start_matches("sbx_test").parse().unwrap();
+                        // The one that reviews a coding job is asked for a verdict.
+                        let review = f.runs[n - 1]["prompt"]
+                            .as_str()
+                            .is_some_and(|p| p.contains("\"verdict\""));
+                        let log = if review {
+                            r#"{"verdict":"approve","summary":"Green.","blockers":[]}"#.to_string()
+                        } else {
+                            f.log.clone()
+                        };
+                        ([("content-type", "text/plain")], log)
+                    },
+                ),
+            )
+            .with_state(st);
     let l = tokio::net::UnixListener::bind(sock).unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
 }
@@ -243,7 +258,8 @@ impl Daemon {
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        panic!("run {run} did not finish");
+        let (_, asks) = self.call("GET", "/v1/approvals", None).await;
+        panic!("run {run} did not finish: {asks}");
     }
 
     async fn conversation(&self) -> String {
@@ -577,4 +593,90 @@ async fn a_tool_that_needs_a_yes_still_asks_in_a_claude_chat() {
         assert_eq!(items.to_string().contains("stretch"), allow, "{items}");
         d.stop().await;
     }
+}
+
+/// Enough of `exeat mcp` for a coding job: read, write and run a command in the project folder.
+const EXEAT_MCP: &str = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+args = sys.argv[1:]
+root = args[args.index("--project") + 1] if "--project" in args else os.getcwd()
+def tool(name, *props):
+    return {"name": name, "description": name, "inputSchema": {"type": "object",
+            "properties": {p: {"type": "string"} for p in props}, "required": list(props)}}
+def call(name, a):
+    if name == "exec":
+        p = subprocess.run(["sh", "-c", a["command"]], cwd=root, capture_output=True, text=True)
+        out = p.stdout if not p.stdout or p.stdout.endswith("\n") else p.stdout + "\n"
+        err = "[stderr]\n" + p.stderr if p.stderr.strip() else ""
+        return f"exit code {p.returncode}\n{out}{err}", p.returncode != 0
+    path = os.path.join(root, a["path"].lstrip("/"))
+    try:
+        if name == "write":
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w").write(a["content"])
+            return "wrote", False
+        return open(path).read(), False
+    except OSError as e:
+        return f"error: {e}", True
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "initialize":
+        r = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+             "serverInfo": {"name": "exeat", "version": "0"}}
+    elif m.get("method") == "tools/list":
+        r = {"tools": [tool("read", "path"), tool("write", "path", "content"), tool("exec", "command")]}
+    elif m.get("method") == "tools/call":
+        text, bad = call(m["params"]["name"], m["params"].get("arguments", {}))
+        r = {"content": [{"type": "text", "text": text}], "isError": bad}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+
+/// planloop#142: changing something Kip just made is a coding job. With an xAI key saved, xAI
+/// planned it, and a key that no longer works broke the chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changing_a_page_in_a_claude_chat_stays_on_claude() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    st.lock().unwrap().providers = vec!["xai"];
+    st.lock().unwrap().log =
+        "## Goal\nGreen letters.\n\n## Deliverables\n- `index.html`\n\n## Steps\n- [ ] Change the color\n"
+            .into();
+    let bin = tempfile::tempdir().unwrap();
+    let mcp = bin.path().join("exeat-mcp.py");
+    std::fs::write(&mcp, EXEAT_MCP).unwrap();
+    std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let more = format!(
+        "exeat:\n  tools:\n    project: \"{}\"\n    command: \"{}\"\n",
+        bin.path().display(),
+        mcp.display()
+    );
+    let dir = home_with(&st, &more).await;
+    let d = Daemon::start(dir.path()).await;
+    let conv = d.conversation().await;
+    let page = dir.path().join("workspaces").join(&conv).join("index.html");
+    std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+    std::fs::write(&page, "<h1>Hello</h1>").unwrap();
+
+    let ask = "Change the letters to green. Then tell me the full path of the file you changed and the first heading in it.";
+    let run = d
+        .send(
+            &conv,
+            json!({"content": ask, "client": "kip", "workflow": "auto"}),
+        )
+        .await;
+
+    assert_eq!(run["state"], "success", "{run}");
+    // Planned, coded and reviewed on the Claude subscription, never by a provider with a key.
+    let agents: Vec<Value> = st
+        .lock()
+        .unwrap()
+        .runs
+        .iter()
+        .map(|r| r["agent"].clone())
+        .collect();
+    assert_eq!(agents, ["claude", "claude", "claude"], "{run}");
+    d.stop().await;
 }
