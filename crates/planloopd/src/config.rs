@@ -148,11 +148,30 @@ pub struct Conversations {
     /// wins and is never replaced.
     #[serde(default)]
     pub auto_title: Option<bool>,
+    /// Where a new conversation's files live. `isolated` (the default): a folder of its own,
+    /// `PLANLOOP_HOME/workspaces/<conv>`, that starts empty. `shared`: the folder
+    /// `exeat.tools.project` (else the first of `exeat.projects`) for every conversation, as
+    /// before. A conversation may still be attached to a configured project either way.
+    #[serde(default)]
+    pub workspace: Option<WorkspaceMode>,
+}
+
+/// `conversations.workspace`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceMode {
+    #[default]
+    Isolated,
+    Shared,
 }
 
 impl Conversations {
     pub fn auto_title(&self) -> bool {
         self.auto_title.unwrap_or(true)
+    }
+
+    pub fn workspace(&self) -> WorkspaceMode {
+        self.workspace.unwrap_or_default()
     }
 }
 

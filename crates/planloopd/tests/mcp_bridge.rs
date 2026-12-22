@@ -238,7 +238,7 @@ tools:
     // calling musterbook__memory__delete exercises Policy::Deny inside Engine::exec_tool.
     let mut toolbox = Toolbox::open(&cfg_open).await;
     let engine = Engine::open(paths.clone()).unwrap();
-    let conv = engine.create_conversation().unwrap()["id"]
+    let conv = engine.create_conversation(None).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -486,7 +486,7 @@ tools:
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let (recovered_tb, tool_calls) = bridge.stop().await;
+    let (recovered_tb, tool_calls, _) = bridge.stop().await;
     assert_eq!(tool_calls, 5);
     recovered_tb.stop().await;
 

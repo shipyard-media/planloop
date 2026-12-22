@@ -32,6 +32,7 @@ use crate::tools::{
 };
 use crate::trace::TraceFile;
 use crate::util::{fnv_hex, new_id, now_ts, one_line, squash};
+use crate::workspace;
 
 pub const API_VERSION: u32 = 1;
 pub const CAPABILITIES: &[&str] = &[
@@ -285,6 +286,9 @@ enum QueuedKind {
     Chat {
         chain: Vec<Resolved>,
         toolsets: Option<Vec<String>>,
+        /// Asks the person first whether the message may switch to the coding workflow
+        /// (`workflow.code`); approved runs it there, anything else answers in chat.
+        edit_gate: Option<Box<QueuedCoding>>,
     },
     Coding(Box<QueuedCoding>),
 }
@@ -666,11 +670,15 @@ impl Engine {
     }
 
     fn assets_ctx<'a>(&'a self, conv: &'a str) -> crate::assets::Ctx<'a> {
-        let project = self
-            .load_config()
-            .ok()
-            .and_then(|c| c.exeat.project_folder())
-            .map(std::path::PathBuf::from);
+        // The conversation's own workspace (#104): its isolated folder, an attached project,
+        // or the shared folder for conversations from before workspaces.
+        let project =
+            self.load_config()
+                .ok()
+                .and_then(|c| match workspace::resolve(&self.paths, &c, conv) {
+                    Ok(ws) => ws.map(|w| w.root().to_path_buf()),
+                    Err(_) => None,
+                });
         crate::assets::Ctx {
             paths: &self.paths,
             conv,
@@ -1467,6 +1475,28 @@ impl Engine {
         config::load(&self.paths.config()).map(|c| settings::apply(&self.paths, c))
     }
 
+    /// `cfg` as `conv`'s runs see it: every folder in it is the conversation's own workspace
+    /// (`workspace::scoped_config`). A workspace that can't be used (an attached project no
+    /// longer configured) leaves no folder at all, never another conversation's.
+    pub(crate) fn scope_for_conv(&self, cfg: &config::Config, conv: &str) -> config::Config {
+        match workspace::resolve(&self.paths, cfg, conv) {
+            Ok(ws) => workspace::scoped_config(cfg, ws.as_ref()),
+            Err(_) => workspace::without_folders(cfg),
+        }
+    }
+
+    /// The folder `conv`'s turn works in (its CLI's cwd, `/work`), made again if it was its own
+    /// and went missing. `None`: a conversation from before workspaces with no shared folder.
+    pub(crate) fn turn_root(
+        &self,
+        cfg: Option<&config::Config>,
+        conv: &str,
+    ) -> Option<std::path::PathBuf> {
+        let ws = workspace::resolve(&self.paths, cfg?, conv).ok()??;
+        workspace::ensure(&self.paths, conv, &ws).ok()?;
+        Some(ws.root().to_path_buf())
+    }
+
     /// `PUT /v1/default-agent` `{"agent": "claude"}`: the coding agent used when a request names
     /// none, from any paired device. `{"agent": null}` goes back to `config.yaml`'s choice. The
     /// agent must be one the Mac has added; adding and signing in stay on the Mac.
@@ -1761,11 +1791,117 @@ impl Engine {
         ))
     }
 
-    pub fn create_conversation(&self) -> Result<Value, ApiError> {
+    /// `POST /v1/conversations` `{"project"?: "/abs"}`. The new conversation works in an empty
+    /// folder of its own (`PLANLOOP_HOME/workspaces/<conv>`, no git repository until the coding
+    /// workflow first runs there), or in `project` when that is a configured project folder
+    /// (400 otherwise). `conversations.workspace: shared` keeps the old shared folder instead.
+    pub fn create_conversation(&self, project: Option<&str>) -> Result<Value, ApiError> {
+        let err500 = |e: std::io::Error| ApiError::new(500, e.to_string());
+        let workspace = match project {
+            Some(p) => {
+                let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
+                let real =
+                    workspace::allowed_project(&cfg, p).map_err(|e| ApiError::new(400, e))?;
+                Some(conversations::WorkspaceMeta::Project {
+                    path: real.display().to_string(),
+                })
+            }
+            None => {
+                // An unreadable config.yaml still gets the safe default: a folder of its own.
+                let shared = self
+                    .load_config()
+                    .is_ok_and(|c| c.conversations.workspace() == config::WorkspaceMode::Shared);
+                (!shared).then_some(conversations::WorkspaceMeta::Isolated)
+            }
+        };
         let id = new_id("conv_");
-        fs::create_dir_all(self.paths.conv_dir(&id))
-            .map_err(|e| ApiError::new(500, e.to_string()))?;
-        Ok(json!({"id": id, "created": now_ts()}))
+        fs::create_dir_all(self.paths.conv_dir(&id)).map_err(err500)?;
+        if let Some(ws) = workspace {
+            let isolated = ws == conversations::WorkspaceMeta::Isolated;
+            let meta = conversations::Meta {
+                workspace: Some(ws),
+                ..Default::default()
+            };
+            let made = conversations::write_meta(&self.paths, &id, &meta).and_then(|()| {
+                if isolated {
+                    workspace::create_isolated(&self.paths, &id).map(|_| ())
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(e) = made {
+                let _ = fs::remove_dir_all(self.paths.conv_dir(&id));
+                let _ = workspace::remove_isolated(&self.paths, &id);
+                return Err(err500(e));
+            }
+        }
+        let mut out = json!({"id": id, "created": now_ts()});
+        if let Some(v) = self.workspace_view(&id) {
+            out["workspace"] = v;
+        }
+        Ok(out)
+    }
+
+    /// What `GET`/`PUT …/workspace` and new conversations report about where the files live.
+    fn workspace_view(&self, conv: &str) -> Option<Value> {
+        let cfg = self.load_config().ok()?;
+        workspace::resolve(&self.paths, &cfg, conv)
+            .ok()
+            .flatten()
+            .map(|w| w.view())
+    }
+
+    /// `PUT /v1/conversations/{id}/workspace` `{"project": "/abs" | null}`: attach a configured
+    /// project folder to the conversation, or (null) go back to its own isolated folder. 409
+    /// while it has a run going or queued, so a run never changes folders halfway.
+    pub fn set_conversation_workspace(
+        &self,
+        conv: &str,
+        project: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        self.known_conversation(conv)?;
+        let ws = match project {
+            Some(p) => {
+                let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
+                let real =
+                    workspace::allowed_project(&cfg, p).map_err(|e| ApiError::new(400, e))?;
+                conversations::WorkspaceMeta::Project {
+                    path: real.display().to_string(),
+                }
+            }
+            None => conversations::WorkspaceMeta::Isolated,
+        };
+        {
+            let active = lock(&self.active);
+            let busy = active.get(conv).is_some()
+                || lock(&self.queued)
+                    .get(conv)
+                    .is_some_and(|q| q.iter().any(|m| !m.cancel.is_cancelled()));
+            if busy {
+                return Err(ApiError::new(
+                    409,
+                    format!(
+                        "conversation {conv} has a run going; change its folder when it is done"
+                    ),
+                ));
+            }
+            let _g = lock(&self.lists);
+            let mut meta = conversations::read_meta(&self.paths, conv);
+            meta.workspace = Some(ws.clone());
+            conversations::write_meta(&self.paths, conv, &meta)
+                .map_err(|e| ApiError::new(500, e.to_string()))?;
+        }
+        if ws == conversations::WorkspaceMeta::Isolated {
+            workspace::create_isolated(&self.paths, conv)
+                .map_err(|e| ApiError::new(500, e.to_string()))?;
+        }
+        let view = self.workspace_view(conv).unwrap_or(Value::Null);
+        self.emit(
+            conv,
+            "",
+            json!({"type": "conversation", "change": "workspace", "conv": conv, "workspace": view}),
+        );
+        Ok(json!({"id": conv, "workspace": view}))
     }
 
     /// Every conversation's id, newest first.
@@ -1804,6 +1940,15 @@ impl Engine {
         if meta.title.is_some() {
             v["renamed"] = json!(true);
         }
+        // Where its files live, from meta alone (no config read per row): `isolated`,
+        // `project` with its path, or `legacy` (the shared folder, from before workspaces).
+        v["workspace"] = match &meta.workspace {
+            Some(conversations::WorkspaceMeta::Isolated) => json!({"kind": "isolated"}),
+            Some(conversations::WorkspaceMeta::Project { path }) => {
+                json!({"kind": "project", "path": path})
+            }
+            None => json!({"kind": "legacy"}),
+        };
         if let Some(a) = settings::stored_conv_alias(&self.paths, id) {
             v["alias"] = json!(a);
         }
@@ -1974,6 +2119,12 @@ impl Engine {
         let _g = lock(&self.lists);
         lock(&self.traces).remove(conv);
         fs::remove_dir_all(self.paths.conv_dir(conv)).map_err(err500)?;
+        // The conversation's own folder goes with it, even when it later attached a project;
+        // a project or the shared folder never does (`remove_isolated` only ever removes
+        // `workspaces/<conv>`).
+        if let Err(e) = workspace::remove_isolated(&self.paths, conv) {
+            eprintln!("planloopd: delete the folder of {conv}: {e}");
+        }
         for p in conversations::own_plan_files(&self.paths, &plans)
             .into_iter()
             .chain(pictures)
@@ -2011,7 +2162,7 @@ impl Engine {
         alias: &str,
         reply: &str,
     ) {
-        if !conversations::read_meta(&self.paths, conv).is_empty() || chain.is_empty() {
+        if conversations::read_meta(&self.paths, conv).has_name() || chain.is_empty() {
             return;
         }
         let Some(first) = read_trace(&self.paths, conv)
@@ -2045,7 +2196,7 @@ impl Engine {
             let saved = title.filter(|t| {
                 let _g = lock(&me.lists);
                 let mut meta = conversations::read_meta(&me.paths, &conv);
-                if !meta.is_empty() {
+                if meta.has_name() {
                     return false; // renamed meanwhile: the person's name wins
                 }
                 meta.auto_title = Some(t.clone());
@@ -2609,6 +2760,14 @@ impl Engine {
             }
         };
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
+        // The conversation's own folder (#104): its tools, CLIs, previews and attachment copies
+        // all work there, never in another conversation's.
+        let ws = workspace::resolve(&self.paths, &cfg, conv).map_err(|e| ApiError::new(409, e))?;
+        if let Some(w) = &ws {
+            workspace::ensure(&self.paths, conv, w)
+                .map_err(|e| ApiError::new(500, format!("the conversation's folder: {e}")))?;
+        }
+        let cfg = workspace::scoped_config(&cfg, ws.as_ref());
         // The run's tool sets: the ones the message names, else config's default (none: all).
         let toolsets = toolsets.or_else(|| {
             (!cfg.tools.default_toolsets.is_empty()).then(|| cfg.tools.default_toolsets.clone())
@@ -2633,10 +2792,19 @@ impl Engine {
             }),
         };
 
-        let project_dir = cfg.exeat.project_folder().map(std::path::PathBuf::from);
-        let has_git_project = project_dir
-            .as_ref()
-            .is_some_and(|p| p.join(".git").exists());
+        let project_dir = ws.as_ref().map(|w| w.root().to_path_buf());
+        // An isolated folder can always take the coding workflow: it becomes a git repository
+        // right before the workflow first runs there (`start_coding_run`).
+        let has_git_project = ws.as_ref().is_some_and(|w| w.coding_capable(&cfg));
+        // An earlier coding run in this conversation makes a refinement ("It should include
+        // tax and tip") a follow-up to it, not a chat turn that can't write.
+        let prior_coding = crate::workflow::had_coding_run(
+            &read_trace(&self.paths, conv),
+            conversations::read_meta(&self.paths, conv)
+                .coding_folder
+                .as_deref(),
+            project_dir.as_deref(),
+        );
 
         // Check whether we should enter the built-in coding workflow.
         // Standalone rule: only enter coding workflow when exeat is reachable AND a git project
@@ -2651,6 +2819,7 @@ impl Engine {
             cfg: config::Config,
         }
         let mut coding_setup: Option<CodingSetup> = None;
+        let mut edit_gate: Option<Box<QueuedCoding>> = None;
         // The model this conversation uses: the message's own alias, else its `model.json`,
         // else the app-wide default. A conversation that selected `agent/agy` runs the coding
         // workflow's unconfigured roles on agy (#85).
@@ -2672,12 +2841,13 @@ impl Engine {
                     "coding workflow requires exeat to be running and reachable",
                 ));
             }
-            crate::workflow::decide(
+            crate::workflow::decide_in_conversation(
                 &cfg,
                 content,
                 workflow_override,
                 has_git_project,
                 toolsets_allow_coding,
+                prior_coding,
             )
             .map_err(|e| ApiError::new(409, e.to_string()))?;
 
@@ -2703,38 +2873,92 @@ impl Engine {
         } else if workflow_override == crate::workflow::WorkflowOverride::Auto
             && has_git_project
             && toolsets_allow_coding
-            && matches!(
-                crate::workflow::decide(
-                    &cfg,
-                    content,
-                    workflow_override,
-                    has_git_project,
-                    toolsets_allow_coding,
-                ),
-                Ok(crate::workflow::Decision::Code)
-            )
-            && self.exeat_reachable().await
         {
-            let (bare_egress, avail_egress) = self.available_workflow_egress().await;
-            let avail_agents: Vec<String> = self
-                .subscription_agents()
-                .await
-                .into_iter()
-                .map(|a| a.id)
-                .collect();
-            let role_cfg =
-                crate::workflow::config_for_selected_model(&cfg, &selected_alias, &avail_agents);
-            if let Ok(roles) =
-                crate::workflow::select_roles(&role_cfg, &avail_egress, &avail_agents)
-            {
-                coding_setup = Some(CodingSetup {
-                    roles,
-                    bare_egress,
-                    avail_egress,
-                    avail_agents,
-                    proj_dir: project_dir.clone().expect("checked has_git_project"),
-                    cfg: role_cfg,
-                });
+            // Code: clearly a coding request, or a follow-up to this conversation's coding run.
+            // Otherwise a message that only sounds like an edit ("make it blue") asks the person
+            // first (`workflow.code`, default ask), so nothing ever writes without one of the
+            // three.
+            let route = match crate::workflow::decide_in_conversation(
+                &cfg,
+                content,
+                workflow_override,
+                has_git_project,
+                toolsets_allow_coding,
+                prior_coding,
+            ) {
+                Ok(crate::workflow::Decision::Code) => Some(false),
+                // After a coding run, a follow-up that may or may not ask for a change
+                // ("show the amount per person") and names a file there asks first too.
+                _ if cfg.workflows.coding.enabled == config::WorkflowEnabled::Auto
+                    && prior_coding
+                    && crate::workflow::maybe_continues_coding(content)
+                    && crate::workflow::may_ask_to_edit(content)
+                    && project_dir
+                        .as_deref()
+                        .is_some_and(|d| workspace::names_workspace_file(d, content)) =>
+                {
+                    match crate::workflow::edit_approval_policy(&cfg) {
+                        config::Policy::Allow => Some(false),
+                        config::Policy::Ask => Some(true),
+                        config::Policy::Deny => None,
+                    }
+                }
+                _ if cfg.workflows.coding.enabled == config::WorkflowEnabled::Auto
+                    && project_dir.as_deref().is_some_and(|d| {
+                        // Only when there is something to edit: an empty folder has nothing an
+                        // "it" or "the page" could be.
+                        (crate::workflow::asks_to_edit(content) && workspace::has_files(d))
+                            || (workspace::names_workspace_file(d, content)
+                                && crate::workflow::may_ask_to_edit(content))
+                    }) =>
+                {
+                    match crate::workflow::edit_approval_policy(&cfg) {
+                        config::Policy::Allow => Some(false),
+                        config::Policy::Ask => Some(true),
+                        config::Policy::Deny => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(needs_ok) = route {
+                if self.exeat_reachable().await {
+                    let (bare_egress, avail_egress) = self.available_workflow_egress().await;
+                    let avail_agents: Vec<String> = self
+                        .subscription_agents()
+                        .await
+                        .into_iter()
+                        .map(|a| a.id)
+                        .collect();
+                    let role_cfg = crate::workflow::config_for_selected_model(
+                        &cfg,
+                        &selected_alias,
+                        &avail_agents,
+                    );
+                    if let Ok(roles) =
+                        crate::workflow::select_roles(&role_cfg, &avail_egress, &avail_agents)
+                    {
+                        let setup = CodingSetup {
+                            roles,
+                            bare_egress,
+                            avail_egress,
+                            avail_agents,
+                            proj_dir: project_dir.clone().expect("checked has_git_project"),
+                            cfg: role_cfg,
+                        };
+                        if needs_ok {
+                            edit_gate = Some(Box::new(QueuedCoding {
+                                cfg: setup.cfg,
+                                roles: setup.roles,
+                                bare_egress: setup.bare_egress,
+                                avail_egress: setup.avail_egress,
+                                avail_agents: setup.avail_agents,
+                                proj_dir: setup.proj_dir,
+                            }));
+                        } else {
+                            coding_setup = Some(setup);
+                        }
+                    }
+                }
             }
         }
 
@@ -2964,6 +3188,7 @@ impl Engine {
             Start {
                 chain: Vec<Resolved>,
                 toolsets: Option<Vec<String>>,
+                edit_gate: Option<Box<QueuedCoding>>,
                 atts: Vec<attachments::Meta>,
                 content: String,
                 cancel: CancellationToken,
@@ -2993,7 +3218,11 @@ impl Engine {
                     q.push_back(QueuedMessage {
                         run: run.clone(),
                         content: redacted,
-                        kind: QueuedKind::Chat { chain, toolsets },
+                        kind: QueuedKind::Chat {
+                            chain,
+                            toolsets,
+                            edit_gate,
+                        },
                         atts,
                         voice,
                         scheduled: scheduled.map(str::to_string),
@@ -3027,6 +3256,7 @@ impl Engine {
                     PostAction::Start {
                         chain,
                         toolsets,
+                        edit_gate,
                         atts,
                         content: redacted,
                         cancel,
@@ -3050,12 +3280,14 @@ impl Engine {
             PostAction::Start {
                 chain,
                 toolsets,
+                edit_gate,
                 atts,
                 content,
                 cancel,
             } => {
                 let started = self.start_run(
-                    conv, &run, &content, chain, toolsets, &atts, voice, scheduled, cancel,
+                    conv, &run, &content, chain, toolsets, edit_gate, &atts, voice, scheduled,
+                    cancel,
                 );
                 if started.is_err() {
                     self.drain_next(conv);
@@ -3090,6 +3322,8 @@ impl Engine {
         };
         let alias = roles.planner.clone();
         let err500 = |e: String| ApiError::new(500, e);
+        self.ready_for_coding(&project_dir).map_err(err500)?;
+        crate::workflow::record_coding_folder(&self.paths, conv, &project_dir);
 
         let last_plan = read_trace(&self.paths, conv)
             .iter()
@@ -3219,6 +3453,7 @@ impl Engine {
         content: &str,
         chain: Vec<Resolved>,
         toolsets: Option<Vec<String>>,
+        edit_gate: Option<Box<QueuedCoding>>,
         atts: &[attachments::Meta],
         voice: Voice,
         scheduled: Option<&str>,
@@ -3308,7 +3543,19 @@ impl Engine {
 
         let me = self.clone();
         let (conv_s, run_s, plan_rel) = (conv.to_string(), run.to_string(), doc.rel.clone());
+        let user_text = content.clone();
         tokio::spawn(async move {
+            // The person decides first; approved, this same run becomes a coding run.
+            if let Some(gate) = edit_gate {
+                if me
+                    .ask_to_edit(
+                        &conv_s, &run_s, &plan_rel, &step, &user_text, *gate, voice, &cancel,
+                    )
+                    .await
+                {
+                    return;
+                }
+            }
             me.run_loop(
                 conv_s, run_s, plan_rel, step, chain, toolsets, voice, cancel,
             )
@@ -3323,6 +3570,111 @@ impl Engine {
             "workflow": Value::Null,
             "queued": false,
         }))
+    }
+
+    /// An isolated folder becomes a git repository right before the coding workflow first
+    /// runs in it. Projects and the shared folder are never touched: they reach the workflow
+    /// only when they already are repositories.
+    fn ready_for_coding(&self, project_dir: &std::path::Path) -> Result<(), String> {
+        if project_dir.starts_with(self.paths.workspaces()) {
+            workspace::ensure_git_repo(project_dir)?;
+        }
+        Ok(())
+    }
+
+    /// A chat run whose message only sounds like an edit, in a conversation with no coding run
+    /// yet: asks the person whether to switch to the coding workflow (`workflow.code`).
+    /// Approved, this same run becomes a coding run and `true` comes back (the coding workflow
+    /// ends the run). Denied, expired or cancelled: `false`, and the run answers in chat,
+    /// read-only as always.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_to_edit(
+        self: &Arc<Self>,
+        conv: &str,
+        run: &str,
+        plan_rel: &str,
+        step: &str,
+        user_content: &str,
+        gate: QueuedCoding,
+        voice: Voice,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let tc = new_id("tc_");
+        let timeout = gate.cfg.tools.approval_timeout();
+        let (approved, _) = self
+            .ask_person(
+                conv,
+                run,
+                &tc,
+                crate::workflow::EDIT_APPROVAL_TOOL,
+                "Switch to coding mode to edit files in this conversation's workspace",
+                &json!({}),
+                timeout,
+                cancel,
+            )
+            .await;
+        if !approved || cancel.is_cancelled() {
+            return false;
+        }
+        let QueuedCoding {
+            cfg,
+            roles,
+            bare_egress,
+            avail_egress,
+            avail_agents,
+            proj_dir,
+        } = gate;
+        if let Err(e) = self.ready_for_coding(&proj_dir) {
+            let _ = self.append(
+                conv,
+                run,
+                "message",
+                json!({"role": "system", "content": format!("Workflow error: {}", redact_secrets(&e))}),
+            );
+            return false;
+        }
+        // Keep the folder this coding runs in, so a later project switch doesn't carry it over.
+        crate::workflow::record_coding_folder(&self.paths, conv, &proj_dir);
+        let mut roles_map = std::collections::BTreeMap::new();
+        roles_map.insert("planner".into(), roles.planner.clone());
+        roles_map.insert("coder".into(), roles.coder.clone());
+        roles_map.insert("reviewer".into(), roles.reviewer.clone());
+        roles_map.insert("rereviewer".into(), roles.rereviewer.clone());
+        let info = {
+            let mut runs = lock(&self.runs);
+            runs.get_mut(run).map(|r| {
+                r.alias = roles.planner.clone();
+                r.workflow = Some(WorkflowRunInfo {
+                    kind: "coding".into(),
+                    stage: "plan".into(),
+                    attempt: 1,
+                    max_revisions: cfg.workflows.coding.max_revisions(),
+                    roles: roles_map,
+                });
+                r.clone()
+            })
+        };
+        if let Some(info) = info {
+            self.emit(conv, run, json!({"type": "run", "run": info}));
+        }
+        self.clone()
+            .run_coding_workflow(crate::coding::CodingRunParams {
+                conv: conv.to_string(),
+                run: run.to_string(),
+                plan_rel: plan_rel.to_string(),
+                step: step.to_string(),
+                user_content: user_content.to_string(),
+                cfg,
+                roles,
+                bare_egress,
+                avail_egress,
+                avail_agents,
+                project_dir: proj_dir,
+                voice,
+                cancel: cancel.clone(),
+            })
+            .await;
+        true
     }
 
     pub(crate) fn drain_next(self: &Arc<Self>, conv: &str) {
@@ -3409,12 +3761,17 @@ impl Engine {
                 continue;
             }
             let started = match msg.kind {
-                QueuedKind::Chat { chain, toolsets } => self.start_run(
+                QueuedKind::Chat {
+                    chain,
+                    toolsets,
+                    edit_gate,
+                } => self.start_run(
                     conv,
                     &msg.run,
                     &msg.content,
                     chain,
                     toolsets,
+                    edit_gate,
                     &msg.atts,
                     msg.voice,
                     msg.scheduled.as_deref(),
@@ -3480,8 +3837,11 @@ impl Engine {
     ) {
         let t0 = Instant::now();
         // config.yaml was valid a moment ago (post_message loaded it); a failure here only
-        // means no tools for this run.
-        let cfg = self.load_config().ok();
+        // means no tools for this run. Every folder in it is this conversation's own (#104).
+        let cfg = self
+            .load_config()
+            .ok()
+            .map(|c| self.scope_for_conv(&c, &conv));
         let mut toolbox = match &cfg {
             Some(c) => tokio::select! {
                 tb = Toolbox::open(c) => tb,
@@ -5800,8 +6160,12 @@ impl Engine {
         };
 
         let agent_name = agent_display_name(agent);
-        let project = cfg
-            .and_then(|c| c.exeat.project_folder())
+        // The conversation's own folder (#104). Only a conversation from before workspaces with
+        // no shared folder configured still runs in its sessions folder, as it always did.
+        let ws_root = self.turn_root(cfg, conv);
+        let project = ws_root
+            .as_ref()
+            .map(|p| p.display().to_string())
             .unwrap_or_else(|| self.paths.conv_dir(conv).display().to_string());
         let tz_name = self.time_zone_for(conv);
         let tz = crate::schedule::zone(&tz_name).unwrap_or_else(jiff::tz::TimeZone::system);
@@ -5899,7 +6263,7 @@ impl Engine {
             _ = cancel.cancelled() => return Err(ModelError::Cancelled),
         };
         let before_html = if mode == SubscriptionAgentMode::Default {
-            match cfg.and_then(crate::preview::project_root) {
+            match ws_root.as_deref().and_then(canonical_dir) {
                 Some(root) => {
                     let snap = crate::preview::snapshot_html_files_async(root.clone()).await;
                     Some((root, snap))
@@ -5965,7 +6329,7 @@ impl Engine {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    let (tb, _) = server.stop().await;
+                    let (tb, _, _) = server.stop().await;
                     *toolbox = tb;
                     return Err(ModelError::Connect(e));
                 }
@@ -6314,23 +6678,17 @@ impl Engine {
         drop(cli_mcp_cfg);
         drop(claude_relay_cfg);
         drop(staged_images);
-        let bridged_calls = if let Some(b) = bridge {
-            let (tb, n) = b.stop().await;
+        let (bridged_calls, bridged_writes) = if let Some(b) = bridge {
+            let (tb, n, writes) = b.stop().await;
             *toolbox = tb;
-            n
+            (n, writes)
         } else {
-            0
+            (0, 0)
         };
         drop(_one_at_a_time);
 
         let final_output = session_res?;
-        let changed_html = match before_html {
-            Some((root, before)) => {
-                let after = crate::preview::snapshot_html_files_async(root).await;
-                crate::preview::diff_html_snapshots(&before, &after)
-            }
-            None => Vec::new(),
-        };
+        let changed_html = auto_preview_candidates(before_html, bridged_writes).await;
         let res = self
             .finish_subscription_reply(
                 conv,
@@ -6344,8 +6702,8 @@ impl Engine {
                 mode == SubscriptionAgentMode::Default,
             )
             .await;
-        if res.is_ok() && !changed_html.is_empty() {
-            self.emit_auto_html_previews(conv, run, cfg, &changed_html, cancel)
+        if let (true, Some((root, changed))) = (res.is_ok(), &changed_html) {
+            self.emit_auto_html_previews(conv, run, root, changed, cancel)
                 .await;
         }
         res.map(|(reply, used_alias)| (reply, used_alias, bridged_calls))
@@ -7581,6 +7939,27 @@ mod call_clock_tests {
 }
 
 /// A path compared the way exeat records it: resolved when it exists.
+fn canonical_dir(p: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::canonicalize(p).ok().filter(|r| r.is_dir())
+}
+
+/// The pages a read-only (Default-mode) turn gets preview cards for: the HTML files that
+/// changed in the conversation's folder during the turn, but only when one of the turn's
+/// own bridged tools could have written them. Default mode can't write by itself, so with no
+/// write tool any change is someone else's and is never shown as this turn's work.
+async fn auto_preview_candidates(
+    before: Option<(std::path::PathBuf, crate::preview::HtmlSnapshot)>,
+    bridged_writes: u64,
+) -> Option<(std::path::PathBuf, Vec<String>)> {
+    let (root, before) = before?;
+    if bridged_writes == 0 {
+        return None;
+    }
+    let after = crate::preview::snapshot_html_files_async(root.clone()).await;
+    let changed = crate::preview::diff_html_snapshots(&before, &after);
+    (!changed.is_empty()).then_some((root, changed))
+}
+
 fn same_path(p: &str) -> String {
     std::path::Path::new(p)
         .canonicalize()

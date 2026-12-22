@@ -660,6 +660,7 @@ fn init_git_repo(dir: &Path) -> String {
 // ---------- daemon harness ----------
 
 struct Daemon {
+    root: PathBuf,
     socket: PathBuf,
     stop: Option<oneshot::Sender<()>>,
     handle: tokio::task::JoinHandle<Result<(), String>>,
@@ -680,6 +681,7 @@ impl Daemon {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         Self {
+            root: root.to_path_buf(),
             socket: sock,
             stop: Some(tx),
             handle,
@@ -722,6 +724,21 @@ fn validate_and_read_trace(root: &Path, conv: &str) -> Vec<Value> {
         events.push(v);
     }
     events
+}
+
+/// The project folder a test's config.yaml configures (`exeat.tools.project`, else the first of
+/// `exeat.projects`). New conversations get an empty folder of their own (#104); these tests
+/// are about a configured project, so they attach their conversation to it, as a person
+/// choosing that folder does.
+fn cfg_project(root: &Path) -> String {
+    let v: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(root.join("config.yaml")).unwrap())
+            .unwrap();
+    v["exeat"]["tools"]["project"]
+        .as_str()
+        .or_else(|| v["exeat"]["projects"][0].as_str())
+        .expect("a configured project")
+        .to_string()
 }
 
 fn write_cfg(root: &Path, yaml: &str) {
@@ -814,7 +831,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
 
     let c2 = daemon.client();
     let conv2 = conv.clone();
@@ -942,7 +960,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -1044,7 +1063,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -1144,7 +1164,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -1251,7 +1272,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -1331,7 +1353,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -1461,7 +1484,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -1625,6 +1649,7 @@ models:
     local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
 conversations:
   auto_title: false
+  workspace: shared
 "#,
         local.base_url
     );
@@ -1632,6 +1657,8 @@ conversations:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
+    // `workspace: shared`: the conversation uses the shared folder (none is configured), so
+    // there is no git project at all, as before conversations had folders of their own.
     let conv = blocking(move || c.create_conversation().unwrap()).await;
 
     // 1. Invalid workflow value -> 400.
@@ -1843,7 +1870,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -1935,7 +1963,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -2027,7 +2056,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -2134,7 +2164,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
 
     let c1 = daemon.client();
     let conv1 = conv.clone();
@@ -2258,7 +2289,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -2395,7 +2427,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -2523,7 +2556,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -2635,7 +2669,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -2723,7 +2758,8 @@ workflows:
 
 async fn post_code_message(daemon: &Daemon, content: &str) -> (String, Value) {
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&daemon.root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let content = content.to_string();
@@ -3135,7 +3171,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -3250,7 +3287,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -3370,7 +3408,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
 
     // Upload a tiny valid PNG receipt photo via the conversation attachment endpoint.
     let sock = root.join(".run/planloop.sock");
@@ -3627,7 +3666,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
 
     let posted = post_code(
         daemon.socket.clone(),
@@ -3747,7 +3787,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -3848,7 +3889,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -3960,7 +4002,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
 
     let c2 = daemon.client();
     let conv2 = conv.clone();
@@ -4112,7 +4155,8 @@ async fn run_review_fallback(with_image: bool, egress_replies: Vec<MockReply>) -
     );
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
 
     let mut body = json!({"content": "Return 42 in src/lib.rs", "workflow": "code"});
     if with_image {
@@ -4390,7 +4434,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -4590,7 +4635,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -4740,7 +4786,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -4880,7 +4927,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -5016,7 +5064,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let _ = post_code(daemon.socket.clone(), conv.clone(), request).await;
     let run = run_coding_wait_approving(&root, daemon.socket.clone(), &conv).await;
     let trace = validate_and_read_trace(&root, &conv);
@@ -5301,7 +5350,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     if let Some(sel) = selected {
         let c1 = daemon.client();
         let conv1 = conv.clone();
@@ -5565,7 +5615,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -5596,6 +5647,445 @@ workflows:
     let trace_raw = std::fs::read_to_string(Paths::under(root.clone()).trace(&conv)).unwrap();
     let violations = planloop_contract::validate_trace_replay(&trace_raw);
     assert!(violations.is_empty(), "trace violations: {violations:?}");
+
+    daemon.stop().await;
+}
+
+// ---------- #104: edit intent in a conversation's own folder ----------
+
+/// The coding script for one planned, written, approved change of `index.html`.
+fn push_index_html_change(model: &LocalModelServer, html: &str) {
+    model.script.push(MockReply::text(
+        "## Goal\nUpdate the bill splitter page.\n\n## Deliverables\n- `index.html`\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write index.html\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "index.html", "content": html}),
+    ));
+    model.script.push(MockReply::text("Updated index.html."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"index.html updated.","blockers":[]}"#,
+    ));
+}
+
+async fn post_in(daemon: &Daemon, conv: &str, content: &str) -> Value {
+    let c = daemon.client();
+    let (conv, content) = (conv.to_string(), content.to_string());
+    blocking(move || {
+        c.call(
+            "POST",
+            &format!("/v1/conversations/{conv}/messages"),
+            Some(&json!({ "content": content })),
+        )
+        .unwrap()
+    })
+    .await
+}
+
+/// The pending `workflow.code` approval for `run`, waited for.
+async fn edit_approval(daemon: &Daemon, run: &str) -> Value {
+    let c = daemon.client();
+    let run = run.to_string();
+    blocking(move || {
+        for _ in 0..400 {
+            let v = c.call("GET", "/v1/approvals", None).unwrap();
+            if let Some(a) = v["approvals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["run"] == run.as_str() && a["tool"] == "workflow.code")
+            {
+                return a.clone();
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("no workflow.code approval for {run}");
+    })
+    .await
+}
+
+fn workflow_started(root: &Path, conv: &str, run: &str) -> bool {
+    validate_and_read_trace(root, conv)
+        .iter()
+        .any(|e| e["type"] == "workflow.start" && e["run"] == run)
+}
+
+#[tokio::test]
+async fn edit_intent_follow_ups_code_greetings_chat_and_unclear_edits_ask_first() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&shared);
+    // A leftover from some other piece of work, in the shared folder.
+    std::fs::write(shared.join("leftover.html"), "<title>Old</title>").unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: auto
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        shared.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+    let daemon = Daemon::start(&root).await;
+
+    // --- A: a greeting stays chat, a build request codes, and its follow-up codes too. ---
+    let c = daemon.client();
+    let a = blocking(move || c.create_conversation().unwrap()).await;
+    let a_dir = root.join("workspaces").join(&a);
+    assert!(a_dir.is_dir());
+    assert_eq!(
+        std::fs::read_dir(&a_dir).unwrap().count(),
+        0,
+        "empty, no .git"
+    );
+
+    model.script.push(MockReply::text("Hi! All good here."));
+    let posted = post_in(&daemon, &a, "hi, how's it?").await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(run["workflow"].is_null(), "{run}");
+    let trace = validate_and_read_trace(&root, &a);
+    assert!(!trace.iter().any(|e| e["type"] == "workflow.start"));
+    assert!(
+        !trace
+            .iter()
+            .any(|e| e["type"] == "tool.call" && e["tool"] == "exeat.write"),
+        "a greeting writes nothing"
+    );
+    // Still empty: a chat turn never makes the git repository.
+    assert!(!a_dir.join(".git").exists());
+    // The greeting's model request saw no leftover from the shared folder.
+    assert!(!model.script.requests()[0].to_string().contains("leftover"));
+
+    push_index_html_change(&model, "<title>Split the Bill</title>\n");
+    let posted = post_in(&daemon, &a, "Build a bill splitter web page in index.html").await;
+    assert_eq!(posted["workflow"], "coding", "{posted}");
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    // Made a git repository right before the workflow ran, in A's own folder.
+    assert!(a_dir.join(".git").is_dir());
+    assert!(a_dir.join("index.html").is_file());
+    assert!(
+        !shared.join("index.html").exists(),
+        "the shared folder is untouched"
+    );
+
+    push_index_html_change(
+        &model,
+        "<title>Split the Bill</title>\n<p>Tax and tip</p>\n",
+    );
+    let posted = post_in(&daemon, &a, "It should include tax and tip").await;
+    assert_eq!(
+        posted["workflow"], "coding",
+        "a refinement after a coding run continues it: {posted}"
+    );
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(workflow_started(&root, &a, &run_id));
+    assert!(std::fs::read_to_string(a_dir.join("index.html"))
+        .unwrap()
+        .contains("Tax and tip"));
+
+    // --- B: no coding run yet, but there is a page: an unclear edit asks first. ---
+    let c = daemon.client();
+    let b = blocking(move || c.create_conversation().unwrap()).await;
+    let b_dir = root.join("workspaces").join(&b);
+    std::fs::write(b_dir.join("index.html"), "<title>Mine</title>").unwrap();
+    // B sees none of A's files.
+    assert!(!b_dir.join(".git").exists());
+
+    // Denied: answered in chat, read-only, no workflow.
+    model
+        .script
+        .push(MockReply::text("I'd change the background colour to blue."));
+    let posted = post_in(&daemon, &b, "make it blue").await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let approval = edit_approval(&daemon, &run_id).await;
+    assert_eq!(approval["state"], "pending");
+    assert_eq!(approval["conv"], b.as_str());
+    let id = approval["id"].as_str().unwrap().to_string();
+    let c = daemon.client();
+    blocking(move || {
+        c.call("POST", &format!("/v1/approvals/{id}/deny"), None)
+            .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(run["workflow"].is_null(), "{run}");
+    assert!(!workflow_started(&root, &b, &run_id));
+    assert!(
+        !b_dir.join(".git").exists(),
+        "denied: nothing set up for coding"
+    );
+    assert_eq!(
+        std::fs::read_to_string(b_dir.join("index.html")).unwrap(),
+        "<title>Mine</title>"
+    );
+
+    // Approved: the same run becomes a coding run in B's folder.
+    push_index_html_change(
+        &model,
+        "<title>Mine</title>\n<style>body{background:green}</style>\n",
+    );
+    let posted = post_in(&daemon, &b, "make it green").await;
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let approval = edit_approval(&daemon, &run_id).await;
+    let id = approval["id"].as_str().unwrap().to_string();
+    let c = daemon.client();
+    blocking(move || {
+        c.call("POST", &format!("/v1/approvals/{id}/approve"), None)
+            .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert_eq!(run["workflow"]["kind"], "coding", "{run}");
+    assert!(workflow_started(&root, &b, &run_id));
+    assert!(b_dir.join(".git").is_dir());
+    assert!(std::fs::read_to_string(b_dir.join("index.html"))
+        .unwrap()
+        .contains("green"));
+    // A's page is A's alone.
+    assert!(!std::fs::read_to_string(a_dir.join("index.html"))
+        .unwrap()
+        .contains("green"));
+    // The trace of the approved run holds the approval, then the workflow, and replays cleanly.
+    let trace = validate_and_read_trace(&root, &b);
+    let asked = trace
+        .iter()
+        .position(|e| e["type"] == "approval.requested" && e["run"] == run_id.as_str())
+        .unwrap();
+    let started = trace
+        .iter()
+        .position(|e| e["type"] == "workflow.start" && e["run"] == run_id.as_str())
+        .unwrap();
+    assert!(asked < started);
+
+    daemon.stop().await;
+}
+
+/// Bosun's review of #108: ordinary follow-ups after a coding run stay in chat, compliments
+/// don't ask, greeting-prefixed edits still reach coding, questions naming a file don't ask,
+/// and coding done before a workspace switch doesn't carry over to the new folder.
+#[tokio::test]
+async fn bosun_review_follow_ups_greetings_questions_and_workspace_switches() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&shared);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: auto
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        shared.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+    let daemon = Daemon::start(&root).await;
+
+    let pending_edit_approval = |run: String| {
+        let c = daemon.client();
+        blocking(move || {
+            let v = c.call("GET", "/v1/approvals", None).unwrap();
+            v["approvals"].as_array().unwrap().iter().any(|a| {
+                a["run"] == run.as_str() && a["tool"] == "workflow.code" && a["state"] == "pending"
+            })
+        })
+    };
+    // Sends the message and checks it stayed in chat with no coding workflow and no edit
+    // approval.
+    macro_rules! stays_chat {
+        ($conv:expr, $content:expr) => {{
+            let conv: String = $conv;
+            let content: &str = $content;
+            model.script.push(MockReply::text("Sure, here you go."));
+            let posted = post_in(&daemon, &conv, content).await;
+            assert!(posted["workflow"].is_null(), "{content}: {posted}");
+            let run_id = posted["run"].as_str().unwrap().to_string();
+            let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+            assert_eq!(run["state"], "success", "{content}: {run}");
+            assert!(run["workflow"].is_null(), "{content}: {run}");
+            assert!(!workflow_started(&root, &conv, &run_id), "{content}");
+            assert!(!pending_edit_approval(run_id).await, "{content} asked");
+        }};
+    }
+
+    // --- A: build a page, then ordinary follow-ups and compliments stay chat. ---
+    let c = daemon.client();
+    let a = blocking(move || c.create_conversation().unwrap()).await;
+    let a_dir = root.join("workspaces").join(&a);
+    push_index_html_change(&model, "<title>Split the Bill</title>\n");
+    let posted = post_in(&daemon, &a, "Build a bill splitter web page in index.html").await;
+    assert_eq!(posted["workflow"], "coding", "{posted}");
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    for m in [
+        "let me think",
+        "show me the error",
+        "can you list the files?",
+        "could you give me a summary?",
+        "ok, keep that in mind",
+        "list the files",
+        "try again",
+        "use the second option",
+        "That would be great, thanks!",
+        "It would be nice to know",
+    ] {
+        stays_chat!(a.clone(), m);
+    }
+
+    // Greeting-prefixed follow-up edits still continue coding.
+    for (m, marker) in [
+        ("Hi, it should include tax and tip", "Tax and tip"),
+        ("Hey, add a reset button", "Reset"),
+    ] {
+        push_index_html_change(
+            &model,
+            &format!("<title>Split the Bill</title>\n<p>{marker}</p>\n"),
+        );
+        let posted = post_in(&daemon, &a, m).await;
+        assert_eq!(posted["workflow"], "coding", "{m}: {posted}");
+        let run_id = posted["run"].as_str().unwrap().to_string();
+        let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+        assert_eq!(run["state"], "success", "{m}: {run}");
+        assert!(workflow_started(&root, &a, &run_id), "{m}");
+        assert!(
+            std::fs::read_to_string(a_dir.join("index.html"))
+                .unwrap()
+                .contains(marker),
+            "{m}"
+        );
+    }
+
+    // --- B: no coding run yet; a question naming a file doesn't ask to edit. ---
+    let c = daemon.client();
+    let b = blocking(move || c.create_conversation().unwrap()).await;
+    let b_dir = root.join("workspaces").join(&b);
+    std::fs::write(b_dir.join("index.html"), "<title>Mine</title>").unwrap();
+    stays_chat!(b.clone(), "What does index.html do?");
+    stays_chat!(b.clone(), "That would be great, thanks!");
+
+    // A greeting-prefixed unclear edit with a page there asks first (denied: chat).
+    model
+        .script
+        .push(MockReply::text("I'd change the background colour to blue."));
+    let posted = post_in(&daemon, &b, "Hi, make it blue").await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let approval = edit_approval(&daemon, &run_id).await;
+    assert_eq!(approval["state"], "pending");
+    let id = approval["id"].as_str().unwrap().to_string();
+    let c = daemon.client();
+    blocking(move || {
+        c.call("POST", &format!("/v1/approvals/{id}/deny"), None)
+            .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(!workflow_started(&root, &b, &run_id));
+
+    // --- C: coding in the isolated folder, then attach a project: no carry-over. ---
+    std::fs::write(shared.join("index.html"), "<title>Project</title>").unwrap();
+    let c = daemon.client();
+    let shared_s = shared.display().to_string();
+    let a_put = a.clone();
+    blocking(move || {
+        c.call(
+            "PUT",
+            &format!("/v1/conversations/{a_put}/workspace"),
+            Some(&json!({"project": shared_s})),
+        )
+        .unwrap()
+    })
+    .await;
+    let trace = validate_and_read_trace(&root, &a);
+    // The latest coding run's folder is kept, and it is the isolated one, not the project.
+    let meta: Value = serde_json::from_slice(
+        &std::fs::read(root.join("sessions").join(&a).join("meta.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        meta["coding_folder"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("workspaces/{a}")),
+        "{meta}"
+    );
+    assert!(trace.iter().any(|e| e["type"] == "workflow.start"));
+    // The refinement now asks first instead of coding in the project unasked.
+    model
+        .script
+        .push(MockReply::text("I'd add tax and tip to the total."));
+    let posted = post_in(&daemon, &a, "It should include tax and tip").await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let approval = edit_approval(&daemon, &run_id).await;
+    assert_eq!(approval["state"], "pending");
+    let id = approval["id"].as_str().unwrap().to_string();
+    let c = daemon.client();
+    blocking(move || {
+        c.call("POST", &format!("/v1/approvals/{id}/deny"), None)
+            .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(!workflow_started(&root, &a, &run_id));
+    assert_eq!(
+        std::fs::read_to_string(shared.join("index.html")).unwrap(),
+        "<title>Project</title>"
+    );
 
     daemon.stop().await;
 }

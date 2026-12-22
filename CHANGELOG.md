@@ -10,6 +10,37 @@ added when it is tagged.
 
 ### Fixed
 
+- Each conversation works in a folder of its own (fixes #104). A new conversation used to share
+  one project folder with every other one, so a plain greeting could be answered about an
+  unrelated leftover project and show its preview card. New conversations now get an empty
+  `$PLANLOOP_HOME/workspaces/<conv>/` (no git repository until the coding workflow first runs
+  there); the exeat tools, subscription CLIs, host agy, the coding workflow, attachment copies,
+  `user.show`, `user.send_file`, page checks and share links all use it. A configured project can
+  be attached on purpose (`POST /v1/conversations {"project"}`, `PUT
+  /v1/conversations/{id}/workspace`); conversations from before keep the shared folder, and
+  `conversations.workspace: shared` keeps the old behaviour for new ones. Deleting a conversation
+  removes only its own folder. Files are served per conversation at
+  `GET /v1/conversations/{id}/files/{path}`; preview cards and page checks carry that `url`.
+- A read-only chat turn no longer gets preview cards for pages it didn't write: with no write
+  tool used in the turn, nothing that changed in the folder is shown as its work. The HTML scan
+  behind auto-previews no longer counts hidden, secret or linked entries toward its cap, and a
+  page missing from a capped scan is never reported as new.
+- An edit asked for in chat no longer dead-ends with "write permission was denied". A follow-up
+  to a coding run in the same conversation ("It should include tax and tip") goes to the coding
+  workflow; a message that only sounds like an edit, with no coding run yet and something in the
+  folder to edit, asks the person first (`workflow.code`, default ask in `tools.approvals`),
+  and answers in chat when denied. Chat turns are told they are read-only and never to ask for
+  file permissions.
+- Edit-intent routing for conversation workspaces no longer starts coding on ordinary
+  follow-ups or compliments ("let me think", "show me the error", "can you list the files?",
+  "That would be great, thanks!"), and greeting-prefixed edits ("Hi, it should include tax and
+  tip") still reach coding. Questions that name a file ("What does index.html do?") don't ask
+  to edit. Coding done before a project was attached or detached doesn't make a later message
+  a follow-up in the new folder. Deleting a conversation removes its own folder even after it
+  attached a project. A new page is still previewed when only the later HTML scan hit its cap,
+  and automatic preview cards count only successful calls to tools that can write files. The
+  conversation inspector lists files from the conversation's own workspace.
+
 - A date format that a step names (`month/day/year`, `mm/dd/yyyy`, `YYYY/MM/DD`) no longer decides which write satisfies the step (fixes #13). `step_targets` still lists it, as on main, so a reply step that names one stays a write; the check of a write step now uses the targets without date formats. "Write the corrected dates to out/dates.txt, dates formatted as mm/dd/yyyy" is satisfied by the write to out/dates.txt, and a write step whose only target is a date format takes any landed write since the step began instead of waiting for a write to a path called mm/dd/yyyy.
 - The guard that ends a run after plan.done refuses the same step four times in a row for the same reason counts on the step and the reason without the list of places the writes so far went to (fixes #15). That list changed after every write to another path, which reset the count.
 - Documented in SPEC.md that a GET, HEAD, Query or Fetch on a path whose segments include a write verb ("Query /api/cache/clear", "Fetch /api/jobs/9/archive", "Get /api/orders/7/close") is a write, as on main, since the noun-use exception was removed; POST, PUT, PATCH and DELETE on such a path are writes too (fixes #14). Unit and daemon tests pin it.

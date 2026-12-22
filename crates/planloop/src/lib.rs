@@ -262,7 +262,17 @@ impl Client {
     }
 
     pub fn create_conversation(&self) -> Result<String, String> {
-        let v = self.call("POST", "/v1/conversations", Some(&json!({})))?;
+        self.create_conversation_in(None)
+    }
+
+    /// A new conversation that works in `project`, one of the configured project folders,
+    /// instead of an empty folder of its own (`None`).
+    pub fn create_conversation_in(&self, project: Option<&str>) -> Result<String, String> {
+        let body = match project {
+            Some(p) => json!({"project": p}),
+            None => json!({}),
+        };
+        let v = self.call("POST", "/v1/conversations", Some(&body))?;
         v["id"]
             .as_str()
             .map(str::to_string)
