@@ -62,8 +62,21 @@ pub enum EscalatePolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlannerCommands {
+    /// Run some planner `## Verify` commands without asking, when the `exeat.exec` tool policy
+    /// is `allow` (#115). Everywhere, that is commands that only read or check files
+    /// (`test -s page.html`, `grep -q total page.html`, `node --check app.js`). In an isolated
+    /// per-conversation workspace (`PLANLOOP_HOME/workspaces/<conv>`) it also includes
+    /// sandbox-local commands that run project code, such as `node --test tests/x.test.js`,
+    /// `node -e '...'`, `cargo test`, `pytest` or `npm test`, trusting the exeat container
+    /// and egress policy as the boundary. Installs, network programs, paths outside the
+    /// workspace and shell features that hide what runs always ask; in shared, legacy and
+    /// attached projects running project code (`node --test`, `node -e`) asks too. Commands
+    /// run without asking get a fixed system `PATH`. See `verify_check`.
     #[default]
+    Auto,
+    /// Ask before every planner command.
     Ask,
+    /// Never run planner commands.
     Never,
 }
 
@@ -340,8 +353,8 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
     .collect()
 }
 
-pub const DEFAULT_MAX_STEPS: u32 = 25;
-pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_MAX_STEPS: u32 = 100;
+pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 1800;
 
 /// What happens when the model calls a tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,7 +458,7 @@ impl Tools {
         self.plan_steps.unwrap_or(false)
     }
     pub fn max_steps(&self) -> u32 {
-        self.max_steps.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 200)
+        self.max_steps.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 500)
     }
     pub fn approval_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(
@@ -1102,6 +1115,43 @@ mod tests {
     }
 
     #[test]
+    fn tool_step_and_approval_timeout_defaults_and_clamping() {
+        let models = "models:\n  default: local/coder\n  aliases:\n    local/coder: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\n";
+        let parse = |extra: &str| -> Config {
+            serde_yaml_ng::from_str(&format!("{models}{extra}")).unwrap()
+        };
+        let cfg = parse("");
+        assert_eq!(DEFAULT_MAX_STEPS, 100);
+        assert_eq!(DEFAULT_APPROVAL_TIMEOUT_SECS, 1800);
+        assert_eq!(cfg.tools.max_steps(), 100);
+        assert_eq!(
+            cfg.tools.approval_timeout(),
+            std::time::Duration::from_secs(1800)
+        );
+
+        let set = parse("tools:\n  max_steps: 300\n  approval_timeout_secs: 7200\n");
+        assert_eq!(set.tools.max_steps(), 300);
+        assert_eq!(
+            set.tools.approval_timeout(),
+            std::time::Duration::from_secs(7200)
+        );
+
+        let high = parse("tools:\n  max_steps: 9999\n  approval_timeout_secs: 999999\n");
+        assert_eq!(high.tools.max_steps(), 500);
+        assert_eq!(
+            high.tools.approval_timeout(),
+            std::time::Duration::from_secs(86_400)
+        );
+
+        let low = parse("tools:\n  max_steps: 0\n  approval_timeout_secs: 0\n");
+        assert_eq!(low.tools.max_steps(), 1);
+        assert_eq!(
+            low.tools.approval_timeout(),
+            std::time::Duration::from_secs(1)
+        );
+    }
+
+    #[test]
     fn workflow_config_defaults_and_clamping() {
         let cfg: Config = serde_yaml_ng::from_str(
             "models:\n  default: local/coder\n  aliases:\n    local/coder: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\n",
@@ -1111,7 +1161,8 @@ mod tests {
         assert_eq!(w.enabled, WorkflowEnabled::Auto);
         assert_eq!(w.cross_family, CrossFamily::Prefer);
         assert_eq!(w.escalate, EscalatePolicy::ModelThenAsk);
-        assert_eq!(w.verify.planner_commands, PlannerCommands::Ask);
+        // #115: read-only planner checks run without asking by default.
+        assert_eq!(w.verify.planner_commands, PlannerCommands::Auto);
         assert_eq!(w.max_revisions(), 2);
         assert_eq!(w.max_verify_fixes(), 3);
         assert_eq!(w.timeout_minutes(), 20);
@@ -1126,6 +1177,16 @@ mod tests {
         assert_eq!(cw.cross_family, CrossFamily::Require);
         assert_eq!(cw.escalate, EscalatePolicy::Stop);
         assert_eq!(cw.verify.planner_commands, PlannerCommands::Never);
+        for (text, want) in [
+            ("auto", PlannerCommands::Auto),
+            ("ask", PlannerCommands::Ask),
+        ] {
+            let c: Config = serde_yaml_ng::from_str(&format!(
+                "models:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"http://127.0.0.1:11434/v1\", model: q }}\nworkflows:\n  coding:\n    verify:\n      planner_commands: {text}\n"
+            ))
+            .unwrap();
+            assert_eq!(c.workflows.coding.verify.planner_commands, want, "{text}");
+        }
         assert_eq!(cw.max_revisions(), 5);
         assert_eq!(cw.max_verify_fixes(), 1);
         assert_eq!(cw.timeout_minutes(), 240);

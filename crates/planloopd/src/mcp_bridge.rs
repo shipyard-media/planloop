@@ -683,10 +683,39 @@ fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Extra time past `tools.approval_timeout_secs` a bridged CLI should keep waiting on one
+/// MCP tool call, so an approval answered just before it expires still gets its result back
+/// and the tool itself has time to run.
+pub const BRIDGED_TOOL_TIMEOUT_MARGIN: Duration = Duration::from_secs(900);
+
+/// Per-call MCP tool timeout for bridged subscription CLIs: the configured approval timeout
+/// plus `BRIDGED_TOOL_TIMEOUT_MARGIN`. Without it, Codex (default 300s per tool call) and
+/// Claude Code (default 30 min idle timeout for stdio servers) cut off calls that are still
+/// waiting for a person to answer.
+pub fn bridged_tool_timeout(approval_timeout: Duration) -> Duration {
+    approval_timeout.saturating_add(BRIDGED_TOOL_TIMEOUT_MARGIN)
+}
+
+/// Claude Code per-server `timeout` in milliseconds: a hard wall-clock limit per call that
+/// also raises the stdio idle timeout to at least this value (Claude Code 2.1.325; progress
+/// notifications do not extend the hard limit, so an explicit timeout is the reliable fix).
+fn claude_timeout_ms(tool_timeout: Duration) -> u64 {
+    u64::try_from(tool_timeout.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn mcp_server_entry(bin: &Path, socket: &Path) -> Value {
     json!({
         "command": bin.to_string_lossy(),
         "args": ["mcp-bridge", "--socket", socket.to_string_lossy()],
+    })
+}
+
+/// Claude Code stdio server entry with the per-server `timeout` (milliseconds).
+fn claude_mcp_server_entry(command: &str, args: Value, tool_timeout: Duration) -> Value {
+    json!({
+        "command": command,
+        "args": args,
+        "timeout": claude_timeout_ms(tool_timeout),
     })
 }
 
@@ -833,7 +862,11 @@ impl AgyLockdownSettings {
     }
 }
 
-fn write_mcp_servers_tempdir(bin: &Path, socket: &Path) -> Result<(TempDir, PathBuf), String> {
+fn write_mcp_servers_tempdir(
+    bin: &Path,
+    socket: &Path,
+    claude_tool_timeout: Option<Duration>,
+) -> Result<(TempDir, PathBuf), String> {
     let dir = tempfile::Builder::new()
         .prefix("plm-cli-")
         .tempdir_in(std::env::temp_dir())
@@ -841,9 +874,17 @@ fn write_mcp_servers_tempdir(bin: &Path, socket: &Path) -> Result<(TempDir, Path
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("failed to chmod cli mcp tempdir: {e}"))?;
     let path = dir.path().join("mcp.json");
+    let entry = match claude_tool_timeout {
+        Some(t) => claude_mcp_server_entry(
+            &bin.to_string_lossy(),
+            json!(["mcp-bridge", "--socket", socket.to_string_lossy()]),
+            t,
+        ),
+        None => mcp_server_entry(bin, socket),
+    };
     let payload = json!({
         "mcpServers": {
-            "planloop": mcp_server_entry(bin, socket),
+            "planloop": entry,
         },
     });
     let bytes = serde_json::to_vec_pretty(&payload)
@@ -861,8 +902,13 @@ pub struct ClaudeMcpConfigGuard {
 }
 
 impl ClaudeMcpConfigGuard {
-    pub fn new(bin: &Path, socket: &Path, mode: SubscriptionAgentMode) -> Result<Self, String> {
-        let (dir, path) = write_mcp_servers_tempdir(bin, socket)?;
+    pub fn new(
+        bin: &Path,
+        socket: &Path,
+        mode: SubscriptionAgentMode,
+        tool_timeout: Duration,
+    ) -> Result<Self, String> {
+        let (dir, path) = write_mcp_servers_tempdir(bin, socket, Some(tool_timeout))?;
         Ok(Self {
             _dir: dir,
             path,
@@ -910,7 +956,7 @@ pub fn toml_basic_string(s: &str) -> String {
 }
 
 /// CLI `-c` overrides wiring Codex to the `planloop` MCP bridge.
-pub fn codex_mcp_args(bin: &Path, socket: &Path) -> Vec<String> {
+pub fn codex_mcp_args(bin: &Path, socket: &Path, tool_timeout: Duration) -> Vec<String> {
     let bin_toml = toml_basic_string(&bin.to_string_lossy());
     let sock_toml = toml_basic_string(&socket.to_string_lossy());
     vec![
@@ -918,6 +964,11 @@ pub fn codex_mcp_args(bin: &Path, socket: &Path) -> Vec<String> {
         format!("mcp_servers.planloop.command={bin_toml}"),
         "-c".to_string(),
         format!("mcp_servers.planloop.args=[\"mcp-bridge\",\"--socket\",{sock_toml}]"),
+        "-c".to_string(),
+        format!(
+            "mcp_servers.planloop.tool_timeout_sec={}",
+            tool_timeout.as_secs().max(1)
+        ),
     ]
 }
 
@@ -929,7 +980,7 @@ pub struct GrokMcpConfigGuard {
 
 impl GrokMcpConfigGuard {
     pub fn new(bin: &Path, socket: &Path) -> Result<Self, String> {
-        let (dir, path) = write_mcp_servers_tempdir(bin, socket)?;
+        let (dir, path) = write_mcp_servers_tempdir(bin, socket, None)?;
         Ok(Self { _dir: dir, path })
     }
 
@@ -964,7 +1015,7 @@ pub struct ContainerClaudeMcpConfig {
 }
 
 impl ContainerClaudeMcpConfig {
-    pub fn new(mode: SubscriptionAgentMode) -> Result<Self, String> {
+    pub fn new(mode: SubscriptionAgentMode, tool_timeout: Duration) -> Result<Self, String> {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::Builder::new()
             .prefix("plm-claude-")
@@ -974,10 +1025,11 @@ impl ContainerClaudeMcpConfig {
             .map_err(|e| format!("failed to chmod claude mcp config tempdir: {e}"))?;
         let payload = json!({
             "mcpServers": {
-                "planloop": {
-                    "command": CONTAINER_MCP_RELAY,
-                    "args": ["--socket", CONTAINER_MCP_BRIDGE_SOCK],
-                },
+                "planloop": claude_mcp_server_entry(
+                    CONTAINER_MCP_RELAY,
+                    json!(["--socket", CONTAINER_MCP_BRIDGE_SOCK]),
+                    tool_timeout,
+                ),
             },
         });
         let bytes = serde_json::to_vec_pretty(&payload)
@@ -1027,12 +1079,16 @@ impl CliMcpConfig {
         bin: &Path,
         socket: &Path,
         mode: SubscriptionAgentMode,
+        tool_timeout: Duration,
     ) -> Result<Option<Self>, String> {
         match agent {
             "claude" => Ok(Some(Self::Claude(ClaudeMcpConfigGuard::new(
-                bin, socket, mode,
+                bin,
+                socket,
+                mode,
+                tool_timeout,
             )?))),
-            "codex" => Ok(Some(Self::Codex(codex_mcp_args(bin, socket)))),
+            "codex" => Ok(Some(Self::Codex(codex_mcp_args(bin, socket, tool_timeout)))),
             "grok" => Ok(Some(Self::Grok(GrokMcpConfigGuard::new(bin, socket)?))),
             _ => Ok(None),
         }
@@ -1060,8 +1116,13 @@ mod tests {
         let bin = Path::new("/usr/local/bin/planloopd");
         let sock = Path::new("/tmp/plm-abc/bridge.sock");
 
-        let default_guard =
-            ClaudeMcpConfigGuard::new(bin, sock, SubscriptionAgentMode::Default).unwrap();
+        let default_guard = ClaudeMcpConfigGuard::new(
+            bin,
+            sock,
+            SubscriptionAgentMode::Default,
+            bridged_tool_timeout(Duration::from_secs(1800)),
+        )
+        .unwrap();
         let default_path = default_guard.path().to_path_buf();
         assert_eq!(mode_of(&default_path), 0o600);
         assert_eq!(
@@ -1080,6 +1141,7 @@ mod tests {
                     "planloop": {
                         "command": "/usr/local/bin/planloopd",
                         "args": ["mcp-bridge", "--socket", "/tmp/plm-abc/bridge.sock"],
+                        "timeout": 2_700_000,
                     }
                 }
             })
@@ -1087,8 +1149,13 @@ mod tests {
         drop(default_guard);
         assert!(!default_path.exists());
 
-        let coding_guard =
-            ClaudeMcpConfigGuard::new(bin, sock, SubscriptionAgentMode::CodingWrite).unwrap();
+        let coding_guard = ClaudeMcpConfigGuard::new(
+            bin,
+            sock,
+            SubscriptionAgentMode::CodingWrite,
+            bridged_tool_timeout(Duration::from_secs(1800)),
+        )
+        .unwrap();
         assert_eq!(
             coding_guard.args(),
             vec![
@@ -1098,8 +1165,13 @@ mod tests {
         );
 
         // A single-artifact turn is a writing turn: non-strict, like CodingWrite.
-        let artifact_guard =
-            ClaudeMcpConfigGuard::new(bin, sock, SubscriptionAgentMode::ArtifactWrite).unwrap();
+        let artifact_guard = ClaudeMcpConfigGuard::new(
+            bin,
+            sock,
+            SubscriptionAgentMode::ArtifactWrite,
+            bridged_tool_timeout(Duration::from_secs(1800)),
+        )
+        .unwrap();
         assert_eq!(
             artifact_guard.args(),
             vec![
@@ -1113,8 +1185,8 @@ mod tests {
     fn codex_mcp_args_escapes_toml_basic_strings() {
         let bin = Path::new("/opt/my \"bin\"\\planloopd");
         let sock = Path::new("/tmp/dir with spaces\t1/bridge.sock");
-        let args = codex_mcp_args(bin, sock);
-        assert_eq!(args.len(), 4);
+        let args = codex_mcp_args(bin, sock, bridged_tool_timeout(Duration::from_secs(1800)));
+        assert_eq!(args.len(), 6);
         assert_eq!(args[0], "-c");
         assert_eq!(
             args[1],
@@ -1125,6 +1197,203 @@ mod tests {
             args[3],
             r#"mcp_servers.planloop.args=["mcp-bridge","--socket","/tmp/dir with spaces\t1/bridge.sock"]"#
         );
+        assert_eq!(args[4], "-c");
+        assert_eq!(args[5], "mcp_servers.planloop.tool_timeout_sec=2700");
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    fn codex_tool_timeout_arg(args: &[String]) -> u64 {
+        let i = args
+            .iter()
+            .position(|a| a.starts_with("mcp_servers.planloop.tool_timeout_sec="))
+            .expect("codex tool_timeout_sec override");
+        args[i]
+            .trim_start_matches("mcp_servers.planloop.tool_timeout_sec=")
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn bosun_review_bridged_cli_tool_timeouts_cover_approval_timeout_plus_margin() {
+        let bin = Path::new("/usr/local/bin/planloopd");
+        let sock = Path::new("/tmp/plm-abc/bridge.sock");
+        for approval_secs in [1800u64, 7200, 86_400] {
+            let approval = Duration::from_secs(approval_secs);
+            let t = bridged_tool_timeout(approval);
+            assert!(t >= approval + Duration::from_secs(60), "{approval_secs}");
+            let want_secs = approval_secs + BRIDGED_TOOL_TIMEOUT_MARGIN.as_secs();
+
+            // Host Claude Code: per-server "timeout" in milliseconds.
+            let claude =
+                ClaudeMcpConfigGuard::new(bin, sock, SubscriptionAgentMode::Default, t).unwrap();
+            let v = read_json(claude.path());
+            let ms = v["mcpServers"]["planloop"]["timeout"].as_u64().unwrap();
+            assert_eq!(ms, want_secs * 1000);
+            assert!(ms >= (approval_secs + 60) * 1000);
+
+            // Container Claude Code: the mounted claude-mcp.json.
+            let container =
+                ContainerClaudeMcpConfig::new(SubscriptionAgentMode::Default, t).unwrap();
+            let v = read_json(&container.dir().join("claude-mcp.json"));
+            assert_eq!(
+                v["mcpServers"]["planloop"]["timeout"].as_u64().unwrap(),
+                want_secs * 1000
+            );
+            assert_eq!(
+                v["mcpServers"]["planloop"]["command"],
+                json!(CONTAINER_MCP_RELAY)
+            );
+
+            // Codex: tool_timeout_sec in seconds, through CliMcpConfig too.
+            assert_eq!(
+                codex_tool_timeout_arg(&codex_mcp_args(bin, sock, t)),
+                want_secs
+            );
+            let built = CliMcpConfig::build("codex", bin, sock, SubscriptionAgentMode::Default, t)
+                .unwrap()
+                .unwrap();
+            assert_eq!(codex_tool_timeout_arg(&built.args()), want_secs);
+            let built = CliMcpConfig::build("claude", bin, sock, SubscriptionAgentMode::Default, t)
+                .unwrap()
+                .unwrap();
+            let CliMcpConfig::Claude(g) = &built else {
+                panic!("claude config expected");
+            };
+            assert_eq!(
+                read_json(g.path())["mcpServers"]["planloop"]["timeout"]
+                    .as_u64()
+                    .unwrap(),
+                want_secs * 1000
+            );
+        }
+        // Defaults: 1800s approval -> 2700s, above Codex's 300s and Claude's 30 min idle.
+        assert_eq!(
+            bridged_tool_timeout(Duration::from_secs(
+                crate::config::DEFAULT_APPROVAL_TIMEOUT_SECS
+            )),
+            Duration::from_secs(2700)
+        );
+    }
+
+    async fn wait_for_pending(engine: &Engine) -> String {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let list = engine.list_approvals().await;
+                if let Some(id) = list["approvals"][0]["id"].as_str() {
+                    return id.to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("pending approval")
+    }
+
+    async fn ask_bridge(approval_secs: u64) -> (tempfile::TempDir, Arc<Engine>, McpBridgeServer) {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(crate::paths::Paths::under(dir.path())).unwrap();
+        let cfg: Config = serde_yaml_ng::from_str(&format!(
+            "schema: 1\nmodels:\n  default: local/qwen3\n  aliases:\n    local/qwen3: {{ base_url: \"http://127.0.0.1:11434/v1\", model: qwen3 }}\ntools:\n  approval_timeout_secs: {approval_secs}\n"
+        ))
+        .unwrap();
+        let mut tb = Toolbox::named(&[("user__ask", crate::tools::USER_ASK)]);
+        let server = McpBridgeServer::start(
+            Arc::clone(&engine),
+            "conv_01ABCD".to_string(),
+            "run_01ABCE".to_string(),
+            &mut tb,
+            None,
+            Some(cfg),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        (dir, engine, server)
+    }
+
+    async fn send_ask(write_half: &mut tokio::net::unix::OwnedWriteHalf) {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "user__ask", "arguments": { "question": "Ship it?" } }
+        });
+        write_half
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        write_half.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bosun_review_bridged_call_waiting_on_approval_resolves_when_answered() {
+        let (_dir, engine, server) = ask_bridge(4).await;
+        let stream = UnixStream::connect(server.socket_path()).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut lines = BufReader::new(read_half).lines();
+        send_ask(&mut write_half).await;
+        let id = wait_for_pending(&engine).await;
+
+        // Still waiting well into the approval window: nothing cut the call off.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let list = engine.list_approvals().await;
+        assert_eq!(list["approvals"][0]["id"], json!(id), "{list}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), lines.next_line())
+                .await
+                .is_err(),
+            "no response before the person answers"
+        );
+
+        engine.answer_question(&id, "yes, ship it").await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("response after answer")
+            .unwrap()
+            .expect("bridge open");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["result"]["isError"], json!(false), "{v}");
+        assert!(
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("yes, ship it"),
+            "{v}"
+        );
+        assert!(engine.list_approvals().await["approvals"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let _ = server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn bosun_review_bridged_cli_disconnect_mid_approval_cleans_pending_approval() {
+        let (_dir, engine, server) = ask_bridge(1800).await;
+        let stream = UnixStream::connect(server.socket_path()).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        send_ask(&mut write_half).await;
+        let id = wait_for_pending(&engine).await;
+
+        // The CLI goes away while the question is pending.
+        drop(read_half);
+        drop(write_half);
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let list = engine.list_approvals().await;
+                if list["approvals"].as_array().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("pending approval cleaned up after the CLI disconnected");
+        assert!(engine.answer_question(&id, "late").await.is_err());
+        let _ = server.stop().await;
     }
 
     #[test]
@@ -1145,31 +1414,51 @@ mod tests {
         drop(grok);
         assert!(!grok_path.exists());
 
-        assert!(
-            CliMcpConfig::build("claude", bin, sock, SubscriptionAgentMode::Default)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            CliMcpConfig::build("codex", bin, sock, SubscriptionAgentMode::Default)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            CliMcpConfig::build("grok", bin, sock, SubscriptionAgentMode::Default)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            CliMcpConfig::build("opencode", bin, sock, SubscriptionAgentMode::Default)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            CliMcpConfig::build("agy", bin, sock, SubscriptionAgentMode::Default)
-                .unwrap()
-                .is_none()
-        );
+        assert!(CliMcpConfig::build(
+            "claude",
+            bin,
+            sock,
+            SubscriptionAgentMode::Default,
+            bridged_tool_timeout(Duration::from_secs(1800))
+        )
+        .unwrap()
+        .is_some());
+        assert!(CliMcpConfig::build(
+            "codex",
+            bin,
+            sock,
+            SubscriptionAgentMode::Default,
+            bridged_tool_timeout(Duration::from_secs(1800))
+        )
+        .unwrap()
+        .is_some());
+        assert!(CliMcpConfig::build(
+            "grok",
+            bin,
+            sock,
+            SubscriptionAgentMode::Default,
+            bridged_tool_timeout(Duration::from_secs(1800))
+        )
+        .unwrap()
+        .is_some());
+        assert!(CliMcpConfig::build(
+            "opencode",
+            bin,
+            sock,
+            SubscriptionAgentMode::Default,
+            bridged_tool_timeout(Duration::from_secs(1800))
+        )
+        .unwrap()
+        .is_none());
+        assert!(CliMcpConfig::build(
+            "agy",
+            bin,
+            sock,
+            SubscriptionAgentMode::Default,
+            bridged_tool_timeout(Duration::from_secs(1800))
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]

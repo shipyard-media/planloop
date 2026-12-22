@@ -290,6 +290,10 @@ struct WorkflowCtx {
     last_verdict: Option<ReviewVerdict>,
     user_guidance: Option<String>,
     approved_planner_cmds: BTreeMap<String, bool>,
+    /// Planner commands in `approved_planner_cmds` that ran without a person approving them
+    /// ([`planner_command_auto_runs`]). They get the fixed system `PATH`
+    /// ([`wrap_system_verify_command`]) instead of the project toolchains.
+    auto_approved_planner_cmds: BTreeSet<String>,
     /// Standalone-web classification, latched the first time it is needed (planning, before
     /// any code is written) so files the coder creates later, such as a `package.json`, do
     /// not change it at verify time.
@@ -1005,10 +1009,53 @@ fn strip_scope_prefix(path: &str, scope: &str) -> String {
     }
 }
 
+/// Error code for a coding run stopped because the coder was refused write permission (#114).
+pub(crate) const CODER_WRITE_PERMISSION_DENIED: &str = "coder_write_permission_denied";
+
+/// What to check after a coder reported missing write permissions.
+fn write_permission_hint(coder_alias: &str) -> &'static str {
+    match config::parse_subscription_model_alias(coder_alias) {
+        Some(("claude", _)) => "Claude Code needs `--permission-mode acceptEdits` to write in the sandbox. Update planloopd and exeat, and make sure the exeat claude policy's prompt_args are [\"--permission-mode\", \"acceptEdits\", \"-p\"].",
+        Some(_) => "Check that the agent's sandbox can write to the project folder (the exeat policy and the agent's edit mode).",
+        None => "Check that the coder's file-writing tools are allowed (tools.approvals) and that the project folder is writable.",
+    }
+}
+
+/// The fallback coder to use after `refused` reported a write-permission refusal, removed
+/// from `fallbacks`. Skipped (and dropped, so a later quota fallback does not reach them
+/// either): the same subscription CLI with another model, which runs in the same sandbox with
+/// the same flags and would be refused the same way, and paid coders the person did not list
+/// in `workflows.coding.roles.coder`. `None` when no such coder remains.
+fn take_write_refusal_fallback(
+    cfg: &Config,
+    refused: &str,
+    fallbacks: &mut Vec<String>,
+) -> Option<String> {
+    let cli = |alias: &str| {
+        (!cfg.models.aliases.contains_key(alias))
+            .then(|| config::parse_subscription_model_alias(alias).map(|(c, _)| c.to_string()))
+            .flatten()
+    };
+    let refused_cli = cli(refused);
+    while !fallbacks.is_empty() {
+        let next = fallbacks.remove(0);
+        if refused_cli.is_some() && cli(&next) == refused_cli {
+            continue;
+        }
+        if workflow::is_unmetered_coder(cfg, &next) || workflow::is_configured_coder(cfg, &next) {
+            return Some(next);
+        }
+    }
+    None
+}
+
 /// Detect when a coder exited with zero file changes because it refused to write due to
 /// missing sandbox write permissions instead of making edits or prompting the user.
 fn detect_write_permission_refusal(reply: &str) -> Option<&'static str> {
-    let lower = reply.to_ascii_lowercase();
+    // Coders often write curly apostrophes ("weren\u{2019}t"); match them like `'`.
+    let lower = reply
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
         "write permission",
         "permission to write",
@@ -1023,9 +1070,43 @@ fn detect_write_permission_refusal(reply: &str) -> Option<&'static str> {
         "unable to write to",
         "permission denied",
         "every write was blocked",
+        // #114: Claude Code's code-stage wording when its permission prompts went unanswered.
+        "writes were blocked",
+        "write was blocked",
+        "writes were denied",
+        "write was denied",
     ];
     if let Some(p) = PATTERNS.iter().copied().find(|p| lower.contains(p)) {
         return Some(p);
+    }
+    // "the permission prompts for `a.js` and `b.html` weren't approved": an unanswered or
+    // refused permission prompt. File names hold dots, so split sentences only at a `.`, `!`
+    // or `?` followed by whitespace (or the end), never inside `split-check.js`.
+    const PROMPT_MARKERS: &[&str] = &["permission prompt", "permission request"];
+    const NOT_APPROVED: &[&str] = &[
+        "weren't approved",
+        "were not approved",
+        "wasn't approved",
+        "was not approved",
+        "not been approved",
+        "weren't granted",
+        "were not granted",
+        "wasn't granted",
+        "was not granted",
+        "were denied",
+        "was denied",
+        "were rejected",
+        "was rejected",
+        "went unanswered",
+        "were blocked",
+        "was blocked",
+    ];
+    for sentence in prose_sentences(&lower) {
+        if PROMPT_MARKERS.iter().any(|m| sentence.contains(m)) {
+            if let Some(n) = NOT_APPROVED.iter().copied().find(|n| sentence.contains(n)) {
+                return Some(n);
+            }
+        }
     }
     // Bare "need(s) your approval" / "hasn't been given" also show up in ordinary
     // zero-change questions ("I need your approval on the API shape before making
@@ -1055,7 +1136,7 @@ fn detect_write_permission_refusal(reply: &str) -> Option<&'static str> {
         "delet",
         "patch",
     ];
-    for sentence in lower.split(['.', '!', '?', '\n', ';']) {
+    for sentence in prose_sentences(&lower) {
         if let Some(marker) = APPROVAL_MARKERS
             .iter()
             .copied()
@@ -1067,6 +1148,28 @@ fn detect_write_permission_refusal(reply: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Split prose into sentences at `.`, `!`, `?` or `;` followed by whitespace or the end, and at
+/// line breaks, so dotted file names (`split-check.js`) stay inside their sentence.
+fn prose_sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let end_here = match c {
+            '\n' => true,
+            '.' | '!' | '?' | ';' => chars.peek().is_none_or(|(_, n)| n.is_whitespace()),
+            _ => false,
+        };
+        if end_here {
+            out.push(&text[start..i]);
+            start = i + c.len_utf8();
+        }
+    }
+    out.push(&text[start..]);
+    out.retain(|s| !s.trim().is_empty());
+    out
 }
 
 /// Strip a redundant `cd <scope>` prefix (or drop a bare standalone `cd <scope>` line)
@@ -1108,10 +1211,105 @@ fn normalize_verify_command_for_scope(cmd: &str, scope: Option<&str>) -> Option<
     Some(trimmed.to_string())
 }
 
-/// Wrap a verification command so sandbox toolchains (`.kip-tools/*/bin`,
-/// `.kip-tools/*/*/bin`, `tools/*/bin`, `/work/.kip-tools/...`, `/work/tools/...`,
-/// and local `./node_modules/.bin`) are on `PATH` before executing `cmd` in `cwd`.
+/// Where verify commands run: the configured `verify.cwd`, else this task's project folder.
+fn verify_cwd(ctx: &WorkflowCtx) -> Option<&str> {
+    ctx.cfg
+        .workflows
+        .coding
+        .verify
+        .cwd
+        .as_deref()
+        .or(ctx.git_scope.as_deref())
+}
+
+/// Whether a run's `project_dir` is an isolated per-conversation workspace
+/// (`PLANLOOP_HOME/workspaces/<conv>`, see `Paths::conv_workspace`): strictly below
+/// `workspaces`, with only plain path components, so `workspaces/../projects/x` or the
+/// `workspaces` folder itself do not count.
+///
+/// The check is also made on the real file system, failing closed: `workspaces` and the
+/// conversation folder directly below it must be plain directories (not symlinks), and the
+/// canonical `project_dir` must be strictly below the canonical `workspaces`. So a
+/// `workspaces/<conv>` symlink to a shared project, or a project folder that does not exist,
+/// is not isolated.
+fn is_isolated_workspace(project_dir: &Path, workspaces: &Path) -> bool {
+    let Ok(rest) = project_dir.strip_prefix(workspaces) else {
+        return false;
+    };
+    let mut parts = rest.components().peekable();
+    let Some(std::path::Component::Normal(conv)) = parts.peek().copied() else {
+        return false;
+    };
+    if !parts.all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return false;
+    }
+    let plain_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+    if !plain_dir(workspaces) || !plain_dir(&workspaces.join(conv)) {
+        return false;
+    }
+    match (
+        std::fs::canonicalize(workspaces),
+        std::fs::canonicalize(project_dir),
+    ) {
+        (Ok(ws), Ok(dir)) => dir
+            .strip_prefix(&ws)
+            .is_ok_and(|r| r.components().next().is_some()),
+        _ => false,
+    }
+}
+
+/// A verify `cwd` that keeps relative paths inside the workspace: none, or a relative path
+/// without `..` and without a segment that `cd` reads as an option or `$OLDPWD` (`-`, `-P`,
+/// `-L`: `cd -P` alone goes to `$HOME`).
+fn verify_cwd_stays_in_project(cwd: Option<&str>) -> bool {
+    cwd.map(str::trim)
+        .filter(|d| !d.is_empty())
+        .is_none_or(|d| {
+            !d.starts_with('/')
+                && !d.starts_with('~')
+                && !d.split('/').any(|seg| seg == ".." || seg.starts_with('-'))
+        })
+}
+
+/// Whether a planner `## Verify` command runs without asking a person.
+///
+/// `auto_read_only` is `planner_commands: auto` with the `exeat.exec` policy set to allow;
+/// without it nothing runs unasked. Read-only checks
+/// ([`crate::verify_check::is_read_only_check`]) run unasked everywhere. In an `isolated`
+/// per-conversation workspace, sandbox-local checks
+/// ([`crate::verify_check::is_sandbox_local_check`]: tests, builds and inline scripts, but no
+/// installs, network or outside paths) also run unasked; in shared, legacy and attached
+/// projects they ask.
+fn planner_command_auto_runs(cmd: &str, isolated: bool, auto_read_only: bool) -> bool {
+    auto_read_only
+        && (crate::verify_check::is_read_only_check(cmd)
+            || (isolated && crate::verify_check::is_sandbox_local_check(cmd)))
+}
+
+/// Wrap one verify command: `auto_approved` (ran without a person approving it) always gets
+/// the fixed system `PATH` ([`wrap_system_verify_command`]); configured and person-approved
+/// commands go through [`wrap_verify_command`] and keep the project toolchains.
+fn wrap_planner_or_configured_command(cmd: &str, cwd: Option<&str>, auto_approved: bool) -> String {
+    if auto_approved {
+        wrap_system_verify_command(cmd, cwd)
+    } else {
+        wrap_verify_command(cmd, cwd)
+    }
+}
+
+/// Wrap a verification command for the verify shell, run in `cwd`.
+///
+/// A command that [`crate::verify_check::is_read_only_check`] accepts runs without asking, so
+/// it gets a fixed system `PATH` ([`system_path_setup`]) that holds no project directory:
+/// otherwise a project file such as `./node_modules/.bin/grep` or `./tools/bin/cat` would run
+/// in place of the real program. Every other command was configured or approved by a person
+/// and keeps the project toolchains (`.kip-tools/*/bin`, `.kip-tools/*/*/bin`, `tools/*/bin`,
+/// `/work/.kip-tools/...`, `/work/tools/...`, and local `./node_modules/.bin`) ahead of the
+/// inherited `PATH`.
 fn wrap_verify_command(cmd: &str, cwd: Option<&str>) -> String {
+    if crate::verify_check::is_read_only_check(cmd) {
+        return wrap_system_verify_command(cmd, cwd);
+    }
     let path_setup = r#"_root=$(pwd); for _d in "$_root/.kip-tools/bin" "$_root/.kip-tools"/*/bin "$_root/.kip-tools"/*/*/bin "$_root/tools/bin" "$_root/tools"/*/bin "$_root/tools"/*/*/bin /work/.kip-tools/bin /work/.kip-tools/*/bin /work/.kip-tools/*/*/bin /work/tools/bin /work/tools/*/bin /work/tools/*/*/bin; do [ -d "$_d" ] && PATH="$_d:$PATH"; done"#;
     let local_bin = format!(
         r#"{}; [ -d ./node_modules/.bin ] && PATH="$(pwd)/node_modules/.bin:$PATH"; export PATH"#,
@@ -1126,6 +1324,47 @@ fn wrap_verify_command(cmd: &str, cwd: Option<&str>) -> String {
         ),
         None => format!("{path_setup}; {local_bin}; {cmd}"),
     }
+}
+
+/// Wrap a command that runs without a person approving it (read-only planner checks,
+/// sandbox-local planner checks in isolated workspaces, and the generated static page checks)
+/// so it only finds programs in system directories; see [`system_path_setup`].
+///
+/// `CDPATH` is unset first, so `cd app` in the command (or the wrapper's own `cd`) cannot land
+/// outside the project through an inherited `CDPATH`.
+///
+/// `PATH` is replaced inside the wrapper, so the exit-127 retry's [`prepend_path_dir`] (which
+/// prefixes the whole wrapped command) cannot put any directory ahead of the system ones.
+fn wrap_system_verify_command(cmd: &str, cwd: Option<&str>) -> String {
+    let path_setup = system_path_setup();
+    match cwd.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(dir) => format!(
+            // `_root` is taken before `cd` so project directories above `cwd` are excluded too.
+            // The newline before the closing brace keeps a trailing `# comment` in `cmd` from
+            // commenting out the brace.
+            "unset CDPATH; _root=$(pwd -P); cd {} && {{ {path_setup}; {cmd}\n}}",
+            shell_quote(dir)
+        ),
+        None => format!("unset CDPATH; _root=$(pwd -P); {path_setup}; {cmd}\n"),
+    }
+}
+
+/// Shell that replaces `PATH` (never inheriting it) with `/usr/bin:/bin:/usr/sbin:/sbin`, then
+/// appends the existing [`STANDARD_RUNTIME_DIRS`] and the per-user runtime directories under
+/// `$HOME` (including `$HOME/.cargo/bin`, so `cargo test` is found). Only absolute directories are appended, never one inside the project (`$_root`,
+/// the current directory, or `/work`), so no project file can shadow a system program.
+fn system_path_setup() -> String {
+    let dirs = STANDARD_RUNTIME_DIRS.join(" ");
+    format!(
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin; _here=$(pwd -P); \
+         for _d in {dirs} \"$HOME/.volta/bin\" \"$HOME/.local/bin\" \"$HOME/.cargo/bin\" \"$HOME/.nvm/versions/node\"/*/bin; do \
+         case \"$_d\" in /*) ;; *) continue ;; esac; \
+         [ -d \"$_d\" ] || continue; \
+         _p=$(cd \"$_d\" 2>/dev/null && pwd -P) || continue; \
+         case \"$_p/\" in \"${{_root:-$_here}}\"/*|\"$_here\"/*|/work/*) continue ;; esac; \
+         case \":$PATH:\" in *\":$_p:\"*) ;; *) PATH=\"$PATH:$_p\" ;; esac; done; \
+         export PATH"
+    )
 }
 
 /// Standard runtime directories that a sandbox or host `PATH` may lack (for example when
@@ -1268,9 +1507,84 @@ fn mentions_framework_or_backend(lower: &str) -> bool {
     })
 }
 
+/// Phrases that ask for one new HTML file by name ("a quick html file", "a single html page",
+/// "a self-contained page").
+fn asks_for_standalone_html_file(lower: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "html file",
+        "html page",
+        "html document",
+        "single html",
+        "single-file",
+        "single file",
+        "standalone",
+        "stand-alone",
+        "self-contained",
+        "self contained",
+    ];
+    PHRASES.iter().any(|p| lower.contains(p))
+}
+
+/// Words that tie a request to the code already in the folder.
+fn refers_to_existing_code(lower: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "existing",
+        "codebase",
+        "this repo",
+        "the repo",
+        "our repo",
+        "my repo",
+        "our app",
+        "my app",
+        "the app",
+        "this app",
+        "this project",
+        "the project",
+        "our project",
+        "my project",
+    ];
+    WORDS.iter().any(|w| lower.contains(w))
+}
+
+/// Whether the request names a non-HTML file that already exists in `scope_dir`
+/// (`src/app.js`, `package.json`): then the task touches the project's own code. HTML pages
+/// (a follow-up to "fix split-check.html") and hidden paths such as `.kip/uploads/...`
+/// attachments do not count.
+fn names_existing_file(texts: &[&str], scope_dir: &Path) -> bool {
+    texts.iter().any(|t| {
+        t.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | ','))
+            .map(|w| w.trim_end_matches(['.', ':', ';', '!', '?']))
+            .map(|w| w.trim_start_matches("./"))
+            .filter(|w| {
+                let lw = w.to_ascii_lowercase();
+                !w.is_empty()
+                    && (w.contains('.') || w.contains('/'))
+                    && !w.starts_with('/')
+                    && !w.split('/').any(|seg| seg.starts_with('.'))
+                    && !lw.ends_with(".html")
+                    && !lw.ends_with(".htm")
+            })
+            .any(|w| scope_dir.join(w).exists())
+    })
+}
+
 /// True when the user asks for a standalone web page or browser interactive tool and the
 /// project is not already a Node/web-framework project.
+///
+/// #115: a project marker (`package.json`, ...) in the folder normally means the request edits
+/// that project. A request that plainly asks for a new HTML file ("Make me a quick html file
+/// to split this check") keeps the single-file default anyway, so a stray `package.json` in a
+/// shared or legacy folder does not turn a quick page into a Node project, unless the request
+/// names a file that already exists there or refers to the existing code.
 fn is_standalone_web_request(texts: &[&str], scope_dir: &Path) -> bool {
+    let lower = texts
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let explicit_new_file = asks_for_standalone_html_file(&lower)
+        && !refers_to_existing_code(&lower)
+        && !names_existing_file(texts, scope_dir);
     for marker in [
         "package.json",
         "vite.config.js",
@@ -1285,15 +1599,10 @@ fn is_standalone_web_request(texts: &[&str], scope_dir: &Path) -> bool {
         "go.mod",
         "Package.swift",
     ] {
-        if scope_dir.join(marker).exists() {
+        if !explicit_new_file && scope_dir.join(marker).exists() {
             return false;
         }
     }
-    let lower = texts
-        .iter()
-        .map(|t| t.to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join("\n");
     if lower.trim().is_empty() || mentions_framework_or_backend(&lower) {
         return false;
     }
@@ -3244,6 +3553,7 @@ impl Engine {
             last_verdict: None,
             user_guidance: None,
             approved_planner_cmds: BTreeMap::new(),
+            auto_approved_planner_cmds: BTreeSet::new(),
             standalone_web_latched: None,
             limit_hit: None,
             final_error: None,
@@ -3506,6 +3816,10 @@ impl Engine {
 
         let base_verify_commands = if !ctx.cfg.workflows.coding.verify.commands.is_empty() {
             ctx.cfg.workflows.coding.verify.commands.clone()
+        } else if ctx.standalone_web() {
+            // #115: a standalone page is checked statically (and by the plan's own checks).
+            // An unrelated project's `npm test` in the same folder says nothing about it.
+            Vec::new()
         } else {
             workflow::detect_verify_commands(&git_scope_dir(ctx))
         };
@@ -4121,35 +4435,45 @@ Do not modify any files in the repository during planning; output only the markd
         if after_snap.sha256 == before_hash {
             if let Some(phrase) = detect_write_permission_refusal(&coder_reply) {
                 ctx.finish_stage(self, false, Some(stage_usage));
-                let has_fallback = !ctx.roles.coder_fallbacks.is_empty();
-                let note = if has_fallback {
-                    format!(
-                        "Coder {coder_alias} made no file changes because it reported missing write permissions ({phrase}); falling back to {}.",
-                        ctx.roles.coder_fallbacks[0]
-                    )
-                } else {
-                    format!(
-                        "Coder {coder_alias} made no file changes because it reported missing write permissions ({phrase}) and no approval prompt was emitted."
-                    )
-                };
-                ctx.emit_trace_and_sse(self, "message", json!({"role": "system", "content": note}));
-                if has_fallback {
-                    ctx.next_stage_reason = Some("fallback");
-                    return Ok(Transition::FallbackCoder {
-                        stage: ctx.state.stage,
-                        state: ctx.state.clone(),
-                    });
+                // #114: a write-permission refusal is a sandbox problem, not a model problem.
+                // Never switch to a paid coder for it unless the person listed that coder in
+                // `workflows.coding.roles.coder`; free fallbacks (another subscription agent, a
+                // local model) are still tried, with a note naming the cause.
+                match take_write_refusal_fallback(
+                    &ctx.cfg,
+                    &coder_alias,
+                    &mut ctx.roles.coder_fallbacks,
+                ) {
+                    Some(next) => {
+                        let note = format!(
+                            "Coder {coder_alias} made no file changes because it reported missing write permissions ({phrase}); falling back to {next}. {}",
+                            write_permission_hint(&coder_alias)
+                        );
+                        ctx.emit_trace_and_sse(
+                            self,
+                            "message",
+                            json!({"role": "system", "content": note}),
+                        );
+                        // The transition handler takes the first fallback.
+                        ctx.roles.coder_fallbacks.insert(0, next);
+                        ctx.next_stage_reason = Some("fallback");
+                        return Ok(Transition::FallbackCoder {
+                            stage: ctx.state.stage,
+                            state: ctx.state.clone(),
+                        });
+                    }
+                    None => {
+                        let note = format!(
+                            "{CODER_WRITE_PERMISSION_DENIED}: coder {coder_alias} made no file changes because it reported missing write permissions ({phrase}). Stopped instead of switching to another coder: this is a sandbox permission problem, not a model problem. {}",
+                            write_permission_hint(&coder_alias)
+                        );
+                        return Ok(Transition::End {
+                            status: WorkflowStatus::Failed,
+                            reason: Some(note),
+                            state: ctx.state.clone(),
+                        });
+                    }
                 }
-                ctx.final_error = Some(note);
-                let action = match ctx.state.escalate {
-                    EscalatePolicy::Stop => EscalationAction::Stop,
-                    EscalatePolicy::ModelThenAsk | EscalatePolicy::Ask => EscalationAction::AskUser,
-                };
-                return Ok(Transition::Escalate {
-                    reason: EscalationReason::VerifyNoProgress,
-                    action,
-                    state: ctx.state.clone(),
-                });
             }
         }
 
@@ -4255,7 +4579,17 @@ Do not modify any files in the repository during planning; output only the markd
 
         // Build command list: config/detected commands + user-approved planner commands.
         let mut commands: Vec<String> = base_commands.to_vec();
-        if ctx.cfg.workflows.coding.verify.planner_commands == PlannerCommands::Ask {
+        let planner_mode = ctx.cfg.workflows.coding.verify.planner_commands;
+        if planner_mode != PlannerCommands::Never {
+            // #115: with `auto`, a planner check that provably only reads files inside the
+            // sandbox runs without a prompt, as long as sandbox commands (`exeat.exec`) are
+            // themselves allowed without asking. In an isolated per-conversation workspace a
+            // sandbox-local check (tests, builds, inline scripts; no installs, network or
+            // outside paths) also runs without a prompt. Anything else still asks.
+            let auto_read_only = planner_mode == PlannerCommands::Auto
+                && ctx.cfg.tools.policy("exeat.exec") == config::Policy::Allow;
+            let isolated = is_isolated_workspace(&ctx.project_dir, &self.paths.workspaces())
+                && verify_cwd_stays_in_project(verify_cwd(ctx));
             let proposed = ctx.parsed_plan.verify_commands.clone();
             for cmd in proposed {
                 if commands.iter().any(|c| c == &cmd) {
@@ -4263,6 +4597,10 @@ Do not modify any files in the repository during planning; output only the markd
                 }
                 let approved = if let Some(&decided) = ctx.approved_planner_cmds.get(&cmd) {
                     decided
+                } else if planner_command_auto_runs(&cmd, isolated, auto_read_only) {
+                    ctx.approved_planner_cmds.insert(cmd.clone(), true);
+                    ctx.auto_approved_planner_cmds.insert(cmd.clone());
+                    true
                 } else {
                     let tc = new_id("tc_");
                     let (ok, _) = self
@@ -4345,14 +4683,7 @@ Do not modify any files in the repository during planning; output only the markd
         let standalone_web = ctx.standalone_web();
         let timeout = Duration::from_secs(ctx.cfg.workflows.coding.timeout_minutes() as u64 * 60);
         // Configured verify.cwd wins; otherwise verify inside this task's project folder.
-        let cwd = ctx
-            .cfg
-            .workflows
-            .coding
-            .verify
-            .cwd
-            .as_deref()
-            .or(ctx.git_scope.as_deref());
+        let cwd = verify_cwd(ctx);
         let mut results = Vec::with_capacity(commands.len());
         let mut all_cmds_ok = true;
 
@@ -4369,14 +4700,21 @@ Do not modify any files in the repository during planning; output only the markd
             .collect();
 
         // (label shown in results, shell to run)
+        // Planner commands that ran without a person approving them get the system PATH;
+        // configured and person-approved commands keep the project toolchains.
         let mut to_run: Vec<(String, String)> = commands
             .iter()
-            .map(|c| (c.clone(), wrap_verify_command(c, cwd)))
+            .map(|c| {
+                let auto = !base_commands.contains(c) && ctx.auto_approved_planner_cmds.contains(c);
+                (c.clone(), wrap_planner_or_configured_command(c, cwd, auto))
+            })
             .collect();
         for (f, check) in html_files.iter().zip(static_checks.iter()) {
+            // Generated here and run without asking, so only system programs (awk, grep,
+            // printf) may run, never a project file on PATH.
             to_run.push((
                 format!("static html check: {f}"),
-                wrap_verify_command(check, cwd),
+                wrap_system_verify_command(check, cwd),
             ));
         }
 
@@ -5848,6 +6186,133 @@ mod project_git_scope_tests {
     }
 
     #[test]
+    fn write_permission_refusal_detector_matches_claude_code_stage_and_revise_replies_114() {
+        // Exact replies from the #114 trace (exeat sandbox logs).
+        let code = "I didn't create any files because all three writes were blocked: the permission prompts for `split-check.js`, `split-check.html` and `tests/split-check.test.js` weren't approved.";
+        let revise = "Both writes, to `split-check.js` and `split-check.html`, were blocked because permission to write in `/work` hasn't been granted.";
+        assert_eq!(
+            detect_write_permission_refusal(code),
+            Some("writes were blocked")
+        );
+        assert!(detect_write_permission_refusal(revise).is_some());
+        // The permission-prompt wording alone, with dotted file names in the sentence.
+        for reply in [
+            "The permission prompts for `split-check.js` and `split-check.html` weren't approved.",
+            "Nothing changed: the permission prompt for index.html was not approved.",
+            "My permission request to edit src/app.ts was denied, so I stopped.",
+        ] {
+            assert!(
+                detect_write_permission_refusal(reply).is_some(),
+                "write refusal not detected: {reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_permission_refusal_detector_normalizes_curly_apostrophes() {
+        for reply in [
+            "the permission prompts for split-check.js weren\u{2019}t approved",
+            "Permission to modify split-check.js hasn\u{2019}t been given.",
+            "Permission to modify split-check.js hasn\u{2018}t been given.",
+            "I don\u{2019}t have permission to create index.html.",
+        ] {
+            assert!(
+                detect_write_permission_refusal(reply).is_some(),
+                "write refusal not detected: {reply}"
+            );
+        }
+        // The approval marker and the write context share one sentence even with a dotted
+        // file name between them.
+        assert_eq!(
+            detect_write_permission_refusal(
+                "Edits to split-check.js need your approval before I continue."
+            ),
+            Some("need your approval")
+        );
+    }
+
+    #[test]
+    fn write_permission_refusal_detector_ignores_normal_replies_114() {
+        for reply in [
+            "Done. Created split-check.html with a checkbox per item and a running total.",
+            "The tests were blocked on a missing fixture earlier; I added tests/fixtures/receipt.json and they pass now.",
+            "No changes needed: the existing split-check.html already handles tips.",
+            "The design wasn't approved by the reviewer last round, so I reworked the layout.",
+            "I added a permission prompt to the UI before the camera opens.",
+        ] {
+            assert!(
+                detect_write_permission_refusal(reply).is_none(),
+                "normal reply misclassified as a write refusal: {reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn prose_sentences_keep_dotted_file_names_together() {
+        assert_eq!(
+            prose_sentences("edit a.js and b.html. then stop!\nnext; last"),
+            vec!["edit a.js and b.html", " then stop", "next", " last"]
+        );
+        assert_eq!(prose_sentences("v1.2 works."), vec!["v1.2 works"]);
+    }
+
+    #[test]
+    fn write_refusal_fallback_skips_paid_coders_unless_configured_114() {
+        let mut cfg: Config = serde_yaml_ng::from_str(
+            "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: { base_url: \"http://127.0.0.1:11434/v1\", model: qwen }\n    paid/or: { via: exeat, provider: openrouter, model: \"deepseek/deepseek-v4-pro-0813\" }\n",
+        )
+        .unwrap();
+        // Default chain: paid entries are skipped (and dropped); a free agent is taken.
+        let mut fb = vec![
+            "openrouter/deepseek/deepseek-v4-pro-0813".to_string(),
+            "paid/or".to_string(),
+            "agent/agy".to_string(),
+            "openrouter/minimax/minimax-m4".to_string(),
+        ];
+        assert_eq!(
+            take_write_refusal_fallback(&cfg, "agent/claude", &mut fb).as_deref(),
+            Some("agent/agy")
+        );
+        assert_eq!(fb, vec!["openrouter/minimax/minimax-m4".to_string()]);
+        // Only paid fallbacks left: none, so the run stops with coder_write_permission_denied.
+        assert_eq!(
+            take_write_refusal_fallback(&cfg, "agent/claude", &mut fb),
+            None
+        );
+        assert!(fb.is_empty());
+        // Local models are free.
+        let mut fb = vec!["local/m".to_string()];
+        assert_eq!(
+            take_write_refusal_fallback(&cfg, "agent/claude", &mut fb).as_deref(),
+            Some("local/m")
+        );
+        // The same CLI with another model would be refused the same way.
+        let mut fb = vec![
+            "agent/claude/claude-opus-5-5".to_string(),
+            "agent/codex".to_string(),
+        ];
+        assert_eq!(
+            take_write_refusal_fallback(&cfg, "agent/claude", &mut fb).as_deref(),
+            Some("agent/codex")
+        );
+        // A paid coder the person listed in roles.coder is an explicit opt-in.
+        cfg.workflows.coding.roles.coder = vec!["agent/claude".into(), "paid/or".into()];
+        let mut fb = vec!["paid/or".to_string()];
+        assert_eq!(
+            take_write_refusal_fallback(&cfg, "agent/claude", &mut fb).as_deref(),
+            Some("paid/or")
+        );
+    }
+
+    #[test]
+    fn write_permission_hint_names_accept_edits_for_claude() {
+        assert!(write_permission_hint("agent/claude").contains("acceptEdits"));
+        assert!(write_permission_hint("agent/claude/claude-opus-5-5").contains("acceptEdits"));
+        assert!(!write_permission_hint("agent/agy").contains("acceptEdits"));
+        assert!(write_permission_hint("local/m").contains("tools.approvals"));
+    }
+
+    #[test]
     fn normalize_verify_command_strips_redundant_cd_scope() {
         assert_eq!(
             normalize_verify_command_for_scope("cd split", Some("split")),
@@ -5979,6 +6444,400 @@ mod project_git_scope_tests {
             .contains("Write the file inside your container"));
         // Prior user turn carries planloop_images for attachments::for_model.
         assert!(ctx.prior_turns[0].get("planloop_images").is_some());
+    }
+
+    #[test]
+    fn read_only_verify_commands_ignore_project_tools_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let split = t.path().join("split");
+        let hijack = |path: std::path::PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "#!/bin/sh\necho HIJACK\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // Project-writable tool directories both above and inside the verify folder.
+        for root in [t.path(), split.as_path()] {
+            hijack(root.join("node_modules/.bin/grep"));
+            hijack(root.join("tools/bin/cat"));
+            hijack(root.join(".kip-tools/bin/test"));
+            hijack(root.join(".kip-tools/n/bin/wc"));
+            hijack(root.join("tools/x/bin/head"));
+        }
+        // Per-user runtime dirs inside the project are not used either.
+        hijack(t.path().join("home/.local/bin/grep"));
+        std::fs::write(split.join("index.html"), "<p>total</p>\n").unwrap();
+
+        for (cmd, expect) in [
+            ("grep -q total index.html", ""),
+            ("grep -c total index.html", "1"),
+            ("cat index.html", "<p>total</p>"),
+            ("test -s index.html", ""),
+            ("wc -l index.html", "1 index.html"),
+            ("head -n 1 index.html", "<p>total</p>"),
+            ("test -s index.html && grep -q total index.html", ""),
+        ] {
+            assert!(crate::verify_check::is_read_only_check(cmd), "{cmd}");
+            let wrapped = wrap_verify_command(cmd, Some("split"));
+            for bad in ["node_modules", ".kip-tools", "tools/bin", "tools\"/*"] {
+                assert!(!wrapped.contains(bad), "{bad} on PATH for {cmd}: {wrapped}");
+            }
+            for inherited in [
+                // Inherited PATH holding project dirs, relative entries and empty entries.
+                format!(
+                    "{}:{}:.:node_modules/.bin::/usr/bin:/bin",
+                    split.join("node_modules/.bin").display(),
+                    t.path().join("tools/bin").display()
+                ),
+                ":/usr/bin:/bin".to_string(),
+            ] {
+                let out = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&wrapped)
+                    .current_dir(t.path())
+                    .env("PATH", &inherited)
+                    .env("HOME", t.path().join("home"))
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success(),
+                    "{cmd}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    !stdout.contains("HIJACK"),
+                    "{cmd} ran a project tool: {stdout}"
+                );
+                assert!(stdout.contains(expect), "{cmd}: {stdout}");
+            }
+        }
+        // The real `test` ran: a missing file fails instead of the hijack's `exit 0`.
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(wrap_verify_command("test -s missing.html", Some("split")))
+            .current_dir(t.path())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("HIJACK"));
+
+        // The PATH a read-only check sees starts with the system dirs and holds nothing
+        // relative, empty, or inside the project.
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(wrap_system_verify_command(
+                "printf '%s\\n' \"$PATH\"",
+                Some("split"),
+            ))
+            .current_dir(t.path())
+            .env("PATH", ".:node_modules/.bin:/usr/bin:/bin")
+            .env("HOME", t.path().join("home"))
+            .output()
+            .unwrap();
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(path.starts_with("/usr/bin:/bin:/usr/sbin:/sbin"), "{path}");
+        let root = t.path().canonicalize().unwrap();
+        for entry in path.split(':') {
+            assert!(
+                entry.starts_with('/'),
+                "relative or empty PATH entry in {path}"
+            );
+            assert!(
+                !std::path::Path::new(entry).starts_with(&root),
+                "project dir on PATH: {path}"
+            );
+        }
+
+        // An approved, non-read-only command keeps the project toolchains.
+        let wrapped = wrap_verify_command("npm test", Some("split"));
+        assert!(wrapped.contains("node_modules/.bin"), "{wrapped}");
+        assert!(wrapped.contains(".kip-tools"), "{wrapped}");
+    }
+
+    #[test]
+    fn planner_command_auto_run_decision_depends_on_isolation() {
+        // Isolated per-conversation workspace: sandbox-local checks run without asking.
+        for cmd in [
+            "node --test tests/split-check.test.js",
+            "node -e 'console.log(1)'",
+            "node -p '1+1'",
+            "cargo test",
+            "pytest",
+            "python -m pytest",
+            "npm test",
+            "test -s index.html",
+        ] {
+            assert!(
+                planner_command_auto_runs(cmd, true, true),
+                "isolated: {cmd}"
+            );
+        }
+        // ...but installs, network and outside paths still ask there.
+        for cmd in [
+            "npm install",
+            "pip install x",
+            "cargo install x",
+            "curl http://x",
+            "git push",
+            "cat /etc/passwd",
+            "node --test ../x.test.js",
+            "node -e \"require('fs').readFileSync('/etc/passwd')\"",
+            "echo $(curl x)",
+        ] {
+            assert!(
+                !planner_command_auto_runs(cmd, true, true),
+                "isolated must ask: {cmd}"
+            );
+        }
+        // Shared, legacy and attached workspaces: only read-only checks run unasked.
+        for cmd in [
+            "node --test tests/split-check.test.js",
+            "node -e 'console.log(1)'",
+            "node -p '1+1'",
+            "cargo test",
+            "pytest",
+            "npm test",
+            // Security review PoCs.
+            "grep -f/etc/passwd index.html",
+            "wc --files0-from=/etc/passwd",
+            "diff --output=x a b",
+            "tail -f log.txt",
+            "cat ''*",
+        ] {
+            assert!(
+                !planner_command_auto_runs(cmd, false, true),
+                "shared must ask: {cmd}"
+            );
+        }
+        for cmd in [
+            "test -s index.html",
+            "grep -q total index.html",
+            "node --check app.js",
+        ] {
+            assert!(
+                planner_command_auto_runs(cmd, false, true),
+                "shared read-only: {cmd}"
+            );
+        }
+        // `planner_commands: ask`/`never`, or `exeat.exec` not allowed: nothing runs unasked.
+        for cmd in ["test -s index.html", "node --test", "cargo test"] {
+            assert!(!planner_command_auto_runs(cmd, true, false), "{cmd}");
+            assert!(!planner_command_auto_runs(cmd, false, false), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn isolated_workspace_detection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".planloop");
+        let ws = home.join("workspaces");
+        for d in [
+            ws.join("conv_1/app"),
+            home.join("workspaces2/c"),
+            home.join("projects/x"),
+            home.join("shared"),
+            tmp.path().join("code/project"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let ws = ws.as_path();
+        assert!(is_isolated_workspace(&ws.join("conv_1"), ws));
+        assert!(is_isolated_workspace(&ws.join("conv_1/app"), ws));
+        assert!(!is_isolated_workspace(ws, ws));
+        assert!(!is_isolated_workspace(&ws.join("../projects/x"), ws));
+        assert!(!is_isolated_workspace(&ws.join("conv_1/../../x"), ws));
+        assert!(!is_isolated_workspace(&home.join("workspaces2/c"), ws));
+        assert!(!is_isolated_workspace(&tmp.path().join("code/project"), ws));
+        assert!(!is_isolated_workspace(&home.join("shared"), ws));
+        // A folder that does not exist cannot be checked, so it is not isolated.
+        assert!(!is_isolated_workspace(&ws.join("conv_missing"), ws));
+        assert!(!is_isolated_workspace(&ws.join("conv_1/missing"), ws));
+
+        assert!(verify_cwd_stays_in_project(None));
+        assert!(verify_cwd_stays_in_project(Some("")));
+        assert!(verify_cwd_stays_in_project(Some("split")));
+        assert!(!verify_cwd_stays_in_project(Some("/")));
+        assert!(!verify_cwd_stays_in_project(Some("..")));
+        assert!(!verify_cwd_stays_in_project(Some("a/../..")));
+        assert!(!verify_cwd_stays_in_project(Some("~")));
+    }
+
+    #[test]
+    fn isolated_workspace_detection_rejects_symlinks_out() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".planloop");
+        let ws = home.join("workspaces");
+        let outside = tmp.path().join("code/project");
+        std::fs::create_dir_all(ws.join("conv_ok/app")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // `workspaces/<conv>` is a symlink to a shared project.
+        symlink(&outside, ws.join("conv_link")).unwrap();
+        assert!(!is_isolated_workspace(&ws.join("conv_link"), &ws));
+        // A symlink deeper down that leaves the workspaces folder.
+        symlink(&outside, ws.join("conv_ok/out")).unwrap();
+        assert!(!is_isolated_workspace(&ws.join("conv_ok/out"), &ws));
+        // A symlink deeper down that stays inside is still isolated.
+        symlink(ws.join("conv_ok/app"), ws.join("conv_ok/alias")).unwrap();
+        assert!(is_isolated_workspace(&ws.join("conv_ok/alias"), &ws));
+        assert!(is_isolated_workspace(&ws.join("conv_ok/app"), &ws));
+
+        // The workspaces folder itself is a symlink: nothing below it counts.
+        let real_ws = tmp.path().join("real_ws");
+        std::fs::create_dir_all(real_ws.join("conv_1")).unwrap();
+        let link_ws = home.join("ws_link");
+        symlink(&real_ws, &link_ws).unwrap();
+        assert!(!is_isolated_workspace(&link_ws.join("conv_1"), &link_ws));
+
+        // A symlinked ancestor above `workspaces` is fine: both sides are canonicalized.
+        let alias_home = tmp.path().join("alias_home");
+        symlink(&home, &alias_home).unwrap();
+        let alias_ws = alias_home.join("workspaces");
+        assert!(is_isolated_workspace(
+            &alias_ws.join("conv_ok/app"),
+            &alias_ws
+        ));
+    }
+
+    #[test]
+    fn verify_cwd_rejects_oldpwd_and_cd_options() {
+        for d in ["-", " - ", "-P", "-L", "a/-", "a/-P", "-/a"] {
+            assert!(!verify_cwd_stays_in_project(Some(d)), "{d:?}");
+        }
+        for d in ["a-b", "split/x-y", "app"] {
+            assert!(verify_cwd_stays_in_project(Some(d)), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn auto_approved_sandbox_local_commands_get_system_path_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let split = t.path().join("split");
+        let hijack = |path: std::path::PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "#!/bin/sh\necho HIJACK\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for root in [t.path(), split.as_path()] {
+            hijack(root.join("node_modules/.bin/node"));
+            hijack(root.join("tools/bin/node"));
+            hijack(root.join(".kip-tools/bin/node"));
+            hijack(root.join(".kip-tools/n/bin/node"));
+        }
+        // A per-user cargo dir outside the project is appended; one inside it is not.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".cargo/bin")).unwrap();
+        hijack(t.path().join("home/.cargo/bin/node"));
+
+        let cmd = "node --test x.test.js";
+        assert!(planner_command_auto_runs(cmd, true, true));
+        assert!(!crate::verify_check::is_read_only_check(cmd));
+        let auto = wrap_planner_or_configured_command(cmd, Some("split"), true);
+        for bad in ["node_modules", ".kip-tools", "tools/bin", "tools\"/*"] {
+            assert!(!auto.contains(bad), "{bad} on PATH: {auto}");
+        }
+        let run = |shell: &str, home: &Path| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(shell)
+                .current_dir(t.path())
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:.:node_modules/.bin:/usr/bin:/bin",
+                        split.join("node_modules/.bin").display()
+                    ),
+                )
+                .env("HOME", home)
+                .output()
+                .unwrap()
+        };
+        let out = run(&auto, home.path());
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("HIJACK"),
+            "auto-approved command ran a project tool"
+        );
+        // The exit-127 retry prefixes the wrapped command; the wrapper still replaces PATH,
+        // so not even a project directory handed to `prepend_path_dir` gets ahead.
+        let retried = prepend_path_dir(
+            &auto,
+            &split.join("node_modules/.bin").display().to_string(),
+        );
+        let out = run(&retried, home.path());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("HIJACK"));
+        for h in [home.path(), &t.path().join("home")] {
+            let probe = prepend_path_dir(
+                &wrap_planner_or_configured_command(
+                    "printf '%s\\n' \"$PATH\"",
+                    Some("split"),
+                    true,
+                ),
+                &split.join("node_modules/.bin").display().to_string(),
+            );
+            let path = String::from_utf8_lossy(&run(&probe, h).stdout)
+                .trim()
+                .to_string();
+            assert!(path.starts_with("/usr/bin:/bin:/usr/sbin:/sbin"), "{path}");
+            let root = t.path().canonicalize().unwrap();
+            for entry in path.split(':') {
+                assert!(entry.starts_with('/'), "relative PATH entry in {path}");
+                assert!(
+                    !Path::new(entry).starts_with(&root),
+                    "project dir on PATH: {path}"
+                );
+            }
+            let cargo_bin = h.join(".cargo/bin").canonicalize().unwrap();
+            let has_cargo = path.split(':').any(|e| Path::new(e) == cargo_bin);
+            assert_eq!(
+                has_cargo,
+                h == home.path(),
+                "$HOME/.cargo/bin handling: {path}"
+            );
+        }
+
+        // The same command approved by a person keeps the project toolchains.
+        let approved = wrap_planner_or_configured_command(cmd, Some("split"), false);
+        assert_eq!(approved, wrap_verify_command(cmd, Some("split")));
+        assert!(approved.contains("node_modules/.bin"), "{approved}");
+        assert!(approved.contains(".kip-tools"), "{approved}");
+        assert!(approved.contains("tools/bin"), "{approved}");
+        let out = run(&approved, home.path());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("HIJACK"));
+    }
+
+    #[test]
+    fn static_html_checks_run_with_system_path_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        for tool in ["grep", "awk", "printf", "echo"] {
+            let p = t.path().join("node_modules/.bin").join(tool);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "#!/bin/sh\necho HIJACK\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            t.path().join("index.html"),
+            "<script type=\"module\">import x from './x.js'</script>",
+        )
+        .unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(wrap_system_verify_command(
+                &static_html_verify_command("index.html"),
+                None,
+            ))
+            .current_dir(t.path())
+            .env("PATH", "./node_modules/.bin:/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "module page must fail the real check"
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("HIJACK"));
     }
 
     #[test]
@@ -6687,6 +7546,75 @@ mod verify_runtime_and_static_html_tests {
         ));
         std::fs::write(d.join("package.json"), "{}").unwrap();
         assert!(!is_standalone_web_request(&["Make a web page"], d));
+    }
+
+    #[test]
+    fn standalone_web_explicit_html_file_request_ignores_stray_project_markers_115() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        // A leftover project in a shared/legacy folder.
+        std::fs::write(
+            d.join("package.json"),
+            r#"{"scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/app.js"), "").unwrap();
+        std::fs::write(d.join("index.html"), "").unwrap();
+        let issue =
+            "Make me a quick html file to split this check. Let me check the items that are mine.";
+        assert!(is_standalone_web_request(&[issue], d), "{issue}");
+        for yes in [
+            "Create a single html page with a countdown timer",
+            "Build a self-contained tip calculator page",
+            "I need a standalone html page for my bills",
+        ] {
+            assert!(is_standalone_web_request(&[yes], d), "{yes}");
+        }
+        // Real repo edits keep the project marker in charge.
+        for no in [
+            "Make a web page that splits this bill",
+            "Add a timeout timer to src/app.js",
+            "Update src/app.js so the html page shows the total",
+            "Make an html file that loads package.json",
+            "Add an html page to the existing app",
+            "Add an html page to this project",
+            "Make an html page with React",
+            "Write a node script and an html file",
+        ] {
+            assert!(!is_standalone_web_request(&[no], d), "{no}");
+        }
+        // Rust repo: same rule.
+        let t2 = tempfile::tempdir().unwrap();
+        std::fs::write(t2.path().join("Cargo.toml"), "[package]\n").unwrap();
+        assert!(is_standalone_web_request(
+            &["Make me a quick html file for a tip calculator"],
+            t2.path()
+        ));
+        assert!(!is_standalone_web_request(
+            &["Add a timeout timer"],
+            t2.path()
+        ));
+    }
+
+    #[test]
+    fn names_existing_file_only_matches_relative_paths_inside_scope() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/app.js"), "").unwrap();
+        assert!(names_existing_file(&["Fix `src/app.js`."], d));
+        assert!(names_existing_file(&["fix ./src/app.js, please"], d));
+        assert!(!names_existing_file(&["Make split-check.html"], d));
+        assert!(!names_existing_file(&["read /etc/passwd"], d));
+        assert!(!names_existing_file(&["../src/app.js"], d));
+        assert!(!names_existing_file(&["Split this check."], d));
+        // HTML pages and hidden upload paths do not tie the request to the project's code.
+        std::fs::write(d.join("index.html"), "").unwrap();
+        std::fs::create_dir_all(d.join(".kip/uploads")).unwrap();
+        std::fs::write(d.join(".kip/uploads/Photo.jpeg"), "").unwrap();
+        assert!(!names_existing_file(&["Make index.html show tax"], d));
+        assert!(!names_existing_file(&["See .kip/uploads/Photo.jpeg"], d));
     }
 
     #[test]

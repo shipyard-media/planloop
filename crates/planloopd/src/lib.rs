@@ -39,6 +39,7 @@ pub mod trace;
 pub mod transcript;
 pub mod usage;
 pub mod util;
+mod verify_check;
 pub mod voice;
 mod web_search;
 pub mod workflow;

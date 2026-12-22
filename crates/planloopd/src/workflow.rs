@@ -14,8 +14,9 @@ use serde_json::Value;
 
 use crate::config::{self, CodingWorkflow, Config, CrossFamily, EscalatePolicy, WorkflowEnabled};
 
-/// Default ordered OpenRouter coding models used when subscription coding agents are absent
-/// or exhausted.
+/// Default ordered OpenRouter coding models, used when no subscription coding agent is signed
+/// in. A default chain led by an agent never falls back to them (#114): they are paid, so the
+/// person opts in by listing them in `workflows.coding.roles.coder`.
 pub const DEFAULT_OPENROUTER_CODERS: &[&str] = &[
     "deepseek/deepseek-v4-pro-0813",
     "minimax/minimax-m4",
@@ -2242,8 +2243,16 @@ pub fn select_roles(
                 push_unique(&mut coder_chain, &mut coder_seen, (*agent).to_string());
             }
         }
+        // #114: a chain led by a subscription agent never falls back into paid models on its
+        // own. Paid OpenRouter coders lead the default chain only when no subscription agent is
+        // signed in; to fall back from an agent to a paid model, list it in
+        // `workflows.coding.roles.coder`. When the agents run out, the workflow asks the person.
+        let subscription_led = !coder_chain.is_empty();
         // OpenRouter coding models in canonical order.
         for or_model in DEFAULT_OPENROUTER_CODERS {
+            if subscription_led {
+                break;
+            }
             if let Some((name, _)) = cfg.models.aliases.iter().find(|(_, a)| {
                 a.egress_provider() == Some("openrouter")
                     && a.model == *or_model
@@ -2263,8 +2272,10 @@ pub fn select_roles(
                 push_unique(&mut coder_chain, &mut coder_seen, name.clone());
             }
         }
-        // Finally models.default if available.
-        if avail.is_available(cfg, &cfg.models.default) {
+        // Finally models.default if available (unless it is paid and an agent leads).
+        if avail.is_available(cfg, &cfg.models.default)
+            && (!subscription_led || is_unmetered_coder(cfg, &cfg.models.default))
+        {
             push_unique(
                 &mut coder_chain,
                 &mut coder_seen,
@@ -2290,6 +2301,23 @@ pub fn select_roles(
         reviewer_fallbacks: rev.reviewer_fallbacks,
         cross_family_satisfied: rev.cross_family_satisfied,
     })
+}
+
+/// Whether a coder alias runs without per-token API billing: a subscription CLI agent
+/// (`agent/<cli>` or `agent/<cli>/<model>`, unless a config.yaml alias shadows that name) or a
+/// loopback local model. Everything else (exeat egress aliases, discovered `provider/model`
+/// aliases such as `openrouter/deepseek/...`) counts as paid.
+pub fn is_unmetered_coder(cfg: &Config, alias: &str) -> bool {
+    match cfg.models.aliases.get(alias) {
+        Some(a) => a.egress_provider().is_none() && a.is_local(),
+        None => config::parse_subscription_model_alias(alias.trim()).is_some(),
+    }
+}
+
+/// Whether the person listed `alias` in `workflows.coding.roles.coder` themselves, which opts
+/// it in as a fallback coder even when it is paid.
+pub fn is_configured_coder(cfg: &Config, alias: &str) -> bool {
+    cfg.workflows.coding.roles.coder.iter().any(|c| c == alias)
 }
 
 /// Whether `alias` names the unmodified `agy` subscription agent, bare (`agent/agy`) or with
@@ -4584,17 +4612,10 @@ models:
         let roles = select_roles(&cfg, &egress, &agents).unwrap();
         // Planner prefers configured anthropic alias over discovered.
         assert_eq!(roles.planner, "frontier/claude");
-        // Coder picks agent/claude first, with full fallback chain.
+        // Coder picks agent/claude first. #114: a chain led by a subscription agent never falls
+        // back into paid OpenRouter coders on its own, only into other agents and local models.
         assert_eq!(roles.coder, "agent/claude");
-        assert_eq!(
-            roles.coder_fallbacks,
-            vec![
-                "agent/codex",
-                "openrouter/deepseek/deepseek-v4-pro-0813",
-                "openrouter/minimax/minimax-m4",
-                "local/coder",
-            ]
-        );
+        assert_eq!(roles.coder_fallbacks, vec!["agent/codex", "local/coder"]);
         // Reviewer skips anthropic (same family as agent/claude) and picks configured openai.
         assert_eq!(roles.reviewer, "frontier/gpt");
         assert!(roles.cross_family_satisfied);
@@ -4681,6 +4702,82 @@ models:
         assert!(roles.cross_family_satisfied);
         // minimax-m4 must NOT match "mini" keyword, so rereviewer falls back to reviewer.
         assert_eq!(roles.rereviewer, "anthropic/claude-sonnet-4-5");
+    }
+
+    #[test]
+    fn select_roles_default_chain_never_crosses_from_agent_into_paid_models_114() {
+        // models.default is a paid egress alias and OpenRouter coders are available.
+        let mut cfg = parse_cfg(
+            r#"
+models:
+  default: frontier/gpt
+  aliases:
+    frontier/gpt: { via: exeat, provider: openai, model: "gpt-5" }
+"#,
+        );
+        let egress = vec![
+            "openai".to_string(),
+            "openrouter/deepseek/deepseek-v4-pro-0813".to_string(),
+        ];
+        let agents = vec!["claude".to_string()];
+        let roles = select_roles(&cfg, &egress, &agents).unwrap();
+        assert_eq!(roles.coder, "agent/claude");
+        assert!(
+            roles.coder_fallbacks.is_empty(),
+            "no silent subscription -> paid fallback: {:?}",
+            roles.coder_fallbacks
+        );
+        assert!(roles
+            .coder_fallbacks
+            .iter()
+            .all(|c| is_unmetered_coder(&cfg, c)));
+
+        // Without a signed-in agent the paid models still lead the default chain.
+        let roles = select_roles(&cfg, &egress, &[]).unwrap();
+        assert_eq!(roles.coder, "openrouter/deepseek/deepseek-v4-pro-0813");
+        assert_eq!(roles.coder_fallbacks, vec!["frontier/gpt"]);
+
+        // Listing a paid model in roles.coder opts it in as a fallback.
+        cfg.workflows.coding.roles.coder = vec![
+            "agent/claude".into(),
+            "openrouter/deepseek/deepseek-v4-pro-0813".into(),
+        ];
+        let roles = select_roles(&cfg, &egress, &agents).unwrap();
+        assert_eq!(
+            roles.coder_fallbacks,
+            vec!["openrouter/deepseek/deepseek-v4-pro-0813"]
+        );
+        assert!(is_configured_coder(
+            &cfg,
+            "openrouter/deepseek/deepseek-v4-pro-0813"
+        ));
+    }
+
+    #[test]
+    fn is_unmetered_coder_classifies_agents_local_and_paid_aliases() {
+        let cfg = parse_cfg(
+            r#"
+models:
+  default: local/coder
+  aliases:
+    local/coder: { base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b" }
+    remote/box:  { base_url: "http://10.0.0.5:11434/v1", model: "qwen" }
+    frontier/gpt: { via: exeat, provider: openai, model: "gpt-5" }
+    agent/custom: { via: exeat, provider: openai, model: "gpt-5" }
+"#,
+        );
+        assert!(is_unmetered_coder(&cfg, "agent/claude"));
+        assert!(is_unmetered_coder(&cfg, "agent/claude/claude-opus-5-5"));
+        assert!(is_unmetered_coder(&cfg, "agent/agy"));
+        assert!(is_unmetered_coder(&cfg, "local/coder"));
+        assert!(!is_unmetered_coder(&cfg, "remote/box"));
+        assert!(!is_unmetered_coder(&cfg, "frontier/gpt"));
+        assert!(!is_unmetered_coder(&cfg, "agent/custom"));
+        assert!(!is_unmetered_coder(
+            &cfg,
+            "openrouter/deepseek/deepseek-v4-pro-0813"
+        ));
+        assert!(!is_unmetered_coder(&cfg, "agent/unknown-cli"));
     }
 
     #[test]

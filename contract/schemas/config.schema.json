@@ -48,9 +48,9 @@
           "propertyNames": { "$ref": "urn:planloop:schema:1:common#/$defs/toolRef" },
           "additionalProperties": { "enum": ["allow", "ask", "deny"] }
         },
-        "max_steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "PROPOSED: model calls per run (default 25)." },
+        "max_steps": { "type": "integer", "minimum": 1, "maximum": 500, "description": "PROPOSED: model calls per run (default 100)." },
         "plan_steps": { "type": "boolean", "description": "PROPOSED: the enforced plan loop: plan first, then work one checked step at a time (default false: the plain tool loop, where plan.update is a tool the model may call). Only runs with tools use it." },
-        "approval_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "PROPOSED: an unanswered ask is refused after this (default 300)." },
+        "approval_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "PROPOSED: an unanswered ask is refused after this (default 1800)." },
         "toolsets": {
           "description": "Named sets of tools (server.tool or server.*). They add to, or replace, the built-in sets: files, web, exec, delegate, memory, ask, notify, plan, schedule, transcript.",
           "type": "object",
@@ -151,7 +151,7 @@
             "timeout_minutes": { "type": "integer", "minimum": 1, "maximum": 240 },
             "profile": { "type": "string", "minLength": 1 },
             "cwd": { "type": "string", "pattern": "^/" },
-            "planner_commands": { "enum": ["ask", "never"] }
+            "planner_commands": { "enum": ["auto", "ask", "never"] }
           }
         }
       }

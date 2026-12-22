@@ -1053,27 +1053,28 @@ workflows:
         .filter(|(_, a)| a.as_str() == "--permission-mode")
         .map(|(i, _)| i)
         .collect();
-    // planloop passes --permission-mode acceptEdits itself, so writes work even with a stale
-    // host policy; exeat may add the same flag again from the Claude policy's prompt_args
-    // (since exeat e071409). Every occurrence must say acceptEdits.
-    let policy_text = std::fs::read_to_string(&policy_src).unwrap();
-    let expected =
-        if policy_text.contains("--permission-mode") && policy_text.contains("acceptEdits") {
-            1..=2
-        } else {
-            1..=1
-        };
+    // #114: planloop sends --permission-mode acceptEdits itself, so file writes never depend
+    // on the host policy. exeat also adds it from the Claude policy's prompt_args since exeat
+    // e071409 (after the 65d84eb pin); then the flag appears twice with the same value, and
+    // Claude Code keeps the last one.
     assert!(
-        expected.contains(&modes.len()),
-        "--permission-mode acceptEdits must be passed by planloop (and at most once more by exeat)\n{context}"
+        !modes.is_empty(),
+        "planloop must send --permission-mode\n{context}"
     );
-    for m in &modes {
-        assert_eq!(
-            argv.get(m + 1).map(String::as_str),
-            Some("acceptEdits"),
-            "{context}"
-        );
-    }
+    assert!(
+        modes
+            .iter()
+            .all(|m| argv.get(m + 1).map(String::as_str) == Some("acceptEdits")),
+        "every --permission-mode must be acceptEdits\n{context}"
+    );
+    let policy_text = std::fs::read_to_string(&policy_src).unwrap();
+    let policy_adds =
+        policy_text.contains("--permission-mode") && policy_text.contains("acceptEdits");
+    assert_eq!(
+        modes.len(),
+        if policy_adds { 2 } else { 1 },
+        "--permission-mode: once from planloop, plus once from the exeat policy when it adds it\n{context}"
+    );
     let p = argv.iter().position(|a| a == "-p").expect("-p");
     assert!(
         tools < p && modes.iter().all(|m| *m < p),
