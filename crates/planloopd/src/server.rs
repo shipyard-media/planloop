@@ -603,8 +603,14 @@ async fn sign_in_coding_agent(
 async fn sign_out_coding_agent(
     State(e): State<Arc<Engine>>,
     Path((id, method)): Path<(String, String)>,
+    RawQuery(raw): RawQuery,
 ) -> Api {
-    ok(e.sign_out_coding_agent(&id, &method).await?)
+    // `?cancel_only=true` stops a sign-in that is waiting without signing the agent out.
+    let cancel_only = raw.as_deref().is_some_and(|q| {
+        q.split('&')
+            .any(|pair| matches!(pair, "cancel_only=true" | "cancel_only=1"))
+    });
+    ok(e.sign_out_coding_agent(&id, &method, cancel_only).await?)
 }
 
 /// The sign-in routes alone: what the Mac's loopback door serves.
