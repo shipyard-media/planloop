@@ -10,7 +10,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Rust 1.89 or newer (`rusqlite` 0.41 needs it). `cargo deny check` checks advisories and dependency licenses against `deny.toml`. CI runs the same three commands on Linux and macOS, plus a locked release build, `cargo package --workspace`, `cargo deny check` and an end-to-end job against the real exeat egress code at a pinned commit. Opt-in tests (`musterbook_copies_match`, `exeat_real`) are `#[ignore]`d; the README says how to run them.
+Rust 1.89 or newer (`rusqlite` 0.41 needs it). `cargo deny check` checks advisories and dependency licenses against `deny.toml`. CI runs the same three commands on Linux only, so run them on a Mac too before merging. CI also runs a locked release build, `cargo package --workspace`, `cargo deny check` and an end-to-end job against the real exeat egress code at a pinned commit. Opt-in tests (`musterbook_copies_match`, `exeat_real`) are `#[ignore]`d; the README says how to run them.
 
 ## Ground rules
 
