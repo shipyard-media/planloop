@@ -17,6 +17,22 @@ added when it is tagged.
 
 ### Added
 
+- Family spaces (shipyard-media/kip#32). The Mac's owner can add people (`POST /v1/people`,
+  owner's Mac only), and each gets a space of their own: a planloopd that the owner's planloopd
+  starts, watches and restarts, with its own home under `<home>/people/<id>/` (conversations,
+  plans, settings, schedule, workspaces), its own socket and cache, its own Musterbook root
+  (`--root <space>/memory`) and its own work folder. A space reads the owner's `config.yaml` for
+  models and limits, but gets no other host MCP server and none of the owner's project folders.
+  Every device and pairing code now belongs to one person (`person`, the owner for everything
+  paired before). A member's device is served only from their space: the network listener
+  passes its requests to that space's socket and streams the answer back, so one person's
+  devices never see another's conversations, approvals or live events. `GET /v1/me` says whose
+  space a device works in; `GET /v1/people` lists everyone by name; `PATCH` and `DELETE
+  /v1/people/{id}` rename and remove (their devices stop at once, their files stay);
+  `POST /v1/people/{id}/pairing` makes a code for their next device, with `local_url` when the
+  listener is on loopback, for Kip in another Mac login. Members see and manage only their own
+  devices. A space sends `X-Exeat-Person` with every exeat request and lists only exeat
+  approvals that name its person.
 - A chat turn knows when GitHub is connected (fixes #105). planloopd checks exeat's `GET /v1/health` (`github_egress` capability) and `GET /v1/connections/github` once per turn and, when connected, offers the read-only `github.overview`, `github.list_repos`, `github.list_projects` and `github.read_project` tools and a short connected-account note, on direct model turns and on subscription CLI turns over the MCP bridge. All GitHub REST (`GET /v1/egress/github/<rest-path>`) and read-only GraphQL (`POST /v1/egress/github/graphql`) calls route through exeat's Unix socket with `Authorization: Bearer exeat-egress-github-placeholder` and `x-exeat-client: planloopd`; planloopd makes zero direct `https://api.github.com` calls, holds no GitHub token, bounds egress responses to 8 MiB, and runs `redact_secrets` on `github.*` outputs.
 
 ### Fixed

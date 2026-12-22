@@ -36,6 +36,8 @@ libc = "0.2"
 sha2 = "0.10"
 tempfile.workspace = true
 tracing = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 [dev-dependencies]
 planloop = { path = "../planloop" }

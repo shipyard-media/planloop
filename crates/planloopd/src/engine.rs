@@ -2178,7 +2178,11 @@ impl Engine {
     /// `config.yaml`, with the choices made in the apps (`settings.json`) applied.
     /// Cached by `(mtime, len)` of `config.yaml` and `settings.json` for sub-ms reads.
     pub(crate) fn load_config(&self) -> Result<config::Config, String> {
-        let cfg_path = self.paths.config();
+        // A family member's space reads the owner's config.yaml, with their own memory and
+        // folders put in (`spaces::member_config`).
+        let owner_config = std::env::var_os(crate::spaces::OWNER_CONFIG_ENV).map(PathBuf::from);
+        let member = owner_config.is_some();
+        let cfg_path = owner_config.unwrap_or_else(|| self.paths.config());
         let settings_path = settings::settings_path(&self.paths);
         let stamp_of = |p: &Path| -> FileStamp {
             fs::metadata(p)
@@ -2196,7 +2200,15 @@ impl Engine {
                 }
             }
         }
-        let cfg = config::load(&cfg_path).map(|c| settings::apply(&self.paths, c))?;
+        let cfg = config::load(&cfg_path)
+            .map(|c| {
+                if member {
+                    crate::spaces::member_config(c, &self.paths.home)
+                } else {
+                    c
+                }
+            })
+            .map(|c| settings::apply(&self.paths, c))?;
         if cfg_stamp.0.is_some() {
             *lock(&self.config_cache) = Some(ConfigCacheEntry {
                 cfg_stamp,
@@ -2331,11 +2343,15 @@ impl Engine {
             match c.request("GET", "/v1/approvals", None).await {
                 Ok(r) if r.ok() => {
                     let ended = lock(&self.ended_approvals);
+                    let me = crate::spaces::this_person();
                     let list: Vec<Value> = r.json()["approvals"]
                         .as_array()
                         .cloned()
                         .unwrap_or_default()
                         .into_iter()
+                        // Only this person's own: exeat names whose sandbox asked, and an
+                        // ask with no name is the owner's (exeat from before people).
+                        .filter(|a| a["person"].as_str().unwrap_or(crate::people::OWNER) == me)
                         .filter(|a| {
                             !a["id"]
                                 .as_str()

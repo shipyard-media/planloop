@@ -23,6 +23,8 @@ pub mod links;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod model;
+pub mod people;
+pub mod spaces;
 pub use planloop_contract::paths;
 pub mod plan;
 pub mod preview;
