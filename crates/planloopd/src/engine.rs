@@ -3984,10 +3984,18 @@ impl Engine {
             }
             tentative_workflow_coding = true;
         } else {
-            // Fast alias validation for non-coding or auto mode (zero blocking IPC).
+            // Fast alias validation for non-coding or auto mode (zero blocking IPC). A single
+            // standalone file request is one ordinary turn, not a coding run (`crate::artifact`).
             if workflow_override == crate::workflow::WorkflowOverride::Auto
                 && has_git_project
                 && toolsets_allow_coding
+                && !crate::artifact::takes_fast_path(
+                    &cfg,
+                    workflow_override,
+                    has_git_project,
+                    toolsets_allow_coding,
+                    content,
+                )
                 && matches!(
                     crate::workflow::decide_in_conversation(
                         &cfg,
@@ -5333,6 +5341,17 @@ impl Engine {
             .or_else(|| settings::conv_alias(&self.paths, &cfg, &conv))
             .unwrap_or_else(|| settings::effective_default(&self.paths, &cfg));
 
+        // A clearly standalone one-off file ("Make me a quick html file …") is one ordinary
+        // turn that may write in the workspace, never the four-stage coding workflow. An
+        // explicit `workflow: code` still runs the full workflow (`crate::artifact`).
+        let artifact_turn = crate::artifact::takes_fast_path(
+            &cfg,
+            msg.workflow,
+            has_git_project,
+            toolsets_allow_coding,
+            &msg.content,
+        );
+
         // Edit-intent routing (#104): a message that only sounds like an edit asks the person
         // first; Some(true) asks, Some(false) codes right away.
         let mut edit_gate: Option<Box<QueuedCoding>> = None;
@@ -5361,6 +5380,7 @@ impl Engine {
         } else if msg.workflow == crate::workflow::WorkflowOverride::Auto
             && has_git_project
             && toolsets_allow_coding
+            && !artifact_turn
         {
             // Code: clearly a coding request, or a follow-up to this conversation's coding run.
             // Otherwise a message that only sounds like an edit ("make it blue") asks the person
@@ -5565,6 +5585,14 @@ impl Engine {
             ActiveBackend::DirectToolLoop
         };
         self.set_active_backend(&conv, &run, backend);
+        if artifact_turn {
+            if let Some(proj_dir) = &project_dir {
+                if let Err(e) = self.ready_for_coding(proj_dir) {
+                    fail_run(&self, e, None);
+                    return;
+                }
+            }
+        }
         // The person decides first; approved, this same run becomes a coding run (#104).
         if let Some(gate) = edit_gate {
             if self
@@ -5592,6 +5620,7 @@ impl Engine {
             msg.toolsets,
             msg.voice,
             msg.cancel,
+            artifact_turn,
         )
         .await;
     }
@@ -5930,6 +5959,7 @@ impl Engine {
         toolsets: Option<Vec<String>>,
         voice: Voice,
         cancel: CancellationToken,
+        artifact: bool,
     ) {
         let t0 = Instant::now();
         // config.yaml was valid a moment ago (post_message loaded it); a failure here only
@@ -5945,6 +5975,10 @@ impl Engine {
             },
             None => Toolbox::empty(),
         };
+
+        // A single-artifact turn's workspace snapshot, taken inside the prepared block below.
+        let mut artifact_before: Option<(std::path::PathBuf, crate::artifact::WorkspaceSnapshot)> =
+            None;
 
         let (outcome, totals, run_steps, proven, coverage_gap) = match self
             .prepare_conversation_context(&conv, &run, cfg.as_ref(), &chain, &cancel)
@@ -6047,6 +6081,30 @@ impl Engine {
                     .filter_map(|e| e["steer_id"].as_str().map(str::to_string))
                     .collect();
 
+                // A single-artifact turn (`crate::artifact`): the focused instruction, and a snapshot
+                // of the workspace so the files it creates get `file.change` and `preview` events.
+                if artifact {
+                    crate::artifact::add_instruction(&mut history);
+                    artifact_before = match self
+                        .turn_root(cfg.as_ref(), &conv)
+                        .as_deref()
+                        .and_then(canonical_dir)
+                    {
+                        Some(root) => {
+                            let snap =
+                                crate::artifact::snapshot_workspace_async(root.clone()).await;
+                            Some((root, snap))
+                        }
+                        None => None,
+                    };
+                }
+                // A subscription agent may write only in a single-artifact turn; chat stays read-only.
+                let sub_mode = if artifact {
+                    SubscriptionAgentMode::CodingWrite
+                } else {
+                    SubscriptionAgentMode::Default
+                };
+
                 if let Some(agent) = chain[0].subscription_agent.clone() {
                     let schedule_caps = subscription_schedule_caps(cfg.as_ref());
                     // The conversation's own folder, where its attachment placeholders were reserved
@@ -6070,7 +6128,7 @@ impl Engine {
                                 &mut toolbox,
                                 plan_view,
                                 schedule_caps,
-                                SubscriptionAgentMode::Default,
+                                sub_mode,
                                 &cancel,
                             )
                             .await
@@ -6194,6 +6252,21 @@ impl Engine {
                     )
                 }
             }
+        };
+        let outcome = match artifact_before {
+            Some((root, before)) => {
+                self.finish_artifact_turn(
+                    &conv,
+                    &run,
+                    &root,
+                    &before,
+                    outcome,
+                    chain[0].subscription_agent.as_deref(),
+                    &cancel,
+                )
+                .await
+            }
+            None => outcome,
         };
         // A plan that cannot be read cannot show that its steps were done: fail closed.
         let plan_unreadable =
@@ -10529,7 +10602,12 @@ pub(crate) fn subscription_agent_command_args(
     mode: SubscriptionAgentMode,
 ) -> Vec<String> {
     match (agent, mode) {
+        // `--permission-mode acceptEdits` is passed here too, so claude can write even when
+        // the host's exeat claude policy (`~/.exeat/policies/claude.yaml`) is stale and does
+        // not add it; a repeated flag with the same value is harmless.
         ("claude", SubscriptionAgentMode::CodingWrite) => vec![
+            "--permission-mode".to_string(),
+            "acceptEdits".to_string(),
             "--allowedTools".to_string(),
             "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit".to_string(),
         ],
@@ -12614,16 +12692,23 @@ mod subscription_agent_command_args_tests {
         assert_eq!(
             coding,
             vec![
+                "--permission-mode",
+                "acceptEdits",
                 "--allowedTools",
                 "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit",
             ]
         );
         assert!(
-            !coding
-                .iter()
-                .any(|a| a == "claude" || a == "--permission-mode" || a == "acceptEdits"),
-            "exeat prepends the claude binary and adds --permission-mode acceptEdits itself: {coding:?}"
+            !coding.iter().any(|a| a == "claude"),
+            "exeat prepends the claude binary itself: {coding:?}"
         );
+        // Writes work even when the host's exeat claude policy is stale and adds no
+        // permission mode of its own.
+        let mode = coding
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .unwrap();
+        assert_eq!(coding[mode + 1], "acceptEdits");
         assert!(
             !coding
                 .iter()

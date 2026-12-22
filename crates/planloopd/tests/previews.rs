@@ -842,7 +842,9 @@ printf 'Built your interactive bill splitter.\n'
             Method::POST,
             &format!("/v1/conversations/{conv}/messages"),
         )
-        .json(&json!({"content": "Make a bill splitter HTML page"}))
+        // An explicit chat turn: a single-file request on `auto` would take the writing
+        // single-turn artifact fast path (tests/artifact_fast_path.rs) instead.
+        .json(&json!({"content": "Make a bill splitter HTML page", "workflow": "chat"}))
         .send()
         .await
         .unwrap();

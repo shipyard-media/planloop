@@ -17,6 +17,7 @@ workflows:
     cross_family: prefer
     max_revisions: 2
     max_verify_fixes: 3
+    single_turn_artifacts: true
     escalate: model_then_ask
     verify:
       commands: ["cargo build --locked", "cargo test --workspace --locked"]

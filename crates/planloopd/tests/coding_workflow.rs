@@ -3219,6 +3219,8 @@ workflows:
     assert_eq!(
         sub_reqs[0]["command"],
         json!([
+            "--permission-mode",
+            "acceptEdits",
             "--allowedTools",
             "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit"
         ]),
@@ -3813,6 +3815,8 @@ workflows:
         "expected plan, code, and revise runs via exeat: {sub_reqs:?}"
     );
     let expected_flags = json!([
+        "--permission-mode",
+        "acceptEdits",
         "--allowedTools",
         "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit"
     ]);
@@ -5742,6 +5746,9 @@ exeat:
 workflows:
   coding:
     enabled: auto
+    # These tests are about follow-ups to a coding run; a one-file page request would
+    # otherwise take the single-turn artifact fast path (tests/artifact_fast_path.rs).
+    single_turn_artifacts: false
     cross_family: off
     verify:
       commands: ["true"]
@@ -5923,6 +5930,9 @@ exeat:
 workflows:
   coding:
     enabled: auto
+    # These tests are about follow-ups to a coding run; a one-file page request would
+    # otherwise take the single-turn artifact fast path (tests/artifact_fast_path.rs).
+    single_turn_artifacts: false
     cross_family: off
     verify:
       commands: ["true"]

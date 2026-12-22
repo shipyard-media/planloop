@@ -1053,29 +1053,25 @@ workflows:
         .filter(|(_, a)| a.as_str() == "--permission-mode")
         .map(|(i, _)| i)
         .collect();
-    // exeat adds --permission-mode acceptEdits from the Claude policy's prompt_args, but only
-    // since exeat e071409 (after the 65d84eb pin). Check it when the policy supplies it, and
-    // always check planloop did not add a duplicate.
+    // planloop passes --permission-mode acceptEdits itself, so writes work even with a stale
+    // host policy; exeat may add the same flag again from the Claude policy's prompt_args
+    // (since exeat e071409). Every occurrence must say acceptEdits.
     let policy_text = std::fs::read_to_string(&policy_src).unwrap();
-    if policy_text.contains("--permission-mode") && policy_text.contains("acceptEdits") {
+    let expected =
+        if policy_text.contains("--permission-mode") && policy_text.contains("acceptEdits") {
+            1..=2
+        } else {
+            1..=1
+        };
+    assert!(
+        expected.contains(&modes.len()),
+        "--permission-mode acceptEdits must be passed by planloop (and at most once more by exeat)\n{context}"
+    );
+    for m in &modes {
         assert_eq!(
-            modes.len(),
-            1,
-            "--permission-mode acceptEdits must come from exeat exactly once\n{context}"
-        );
-        assert_eq!(
-            argv.get(modes[0] + 1).map(String::as_str),
+            argv.get(m + 1).map(String::as_str),
             Some("acceptEdits"),
             "{context}"
-        );
-    } else {
-        assert!(
-            modes.is_empty(),
-            "planloop must not send --permission-mode itself\n{context}"
-        );
-        eprintln!(
-            "note: {} does not add --permission-mode acceptEdits; checked that planloop sends none",
-            policy_src.display()
         );
     }
     let p = argv.iter().position(|a| a == "-p").expect("-p");

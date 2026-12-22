@@ -1,0 +1,2053 @@
+//! Single-turn artifact fast path.
+//!
+//! A clearly standalone, one-off file request ("Make me a quick html file to split this
+//! check", "Build a single-page HTML calculator", "Write a standalone SVG diagram of …") is
+//! answered in ONE ordinary turn in the conversation's workspace, with writing allowed, instead
+//! of the four-stage `plan -> code -> verify -> revise` coding workflow. That workflow is for
+//! engineering work on a codebase; for a single self-contained file it only adds planner calls,
+//! invented test suites and `workflow.verify` prompts.
+//!
+//! This module holds everything the fast path needs, so the engine only routes to it:
+//! - [`looks_like_single_turn_artifact`]: the conservative, intent-only classifier;
+//! - [`takes_fast_path`]: the routing rule (`workflow` override, config, workspace, toolsets);
+//! - [`add_instruction`]: the focused single-artifact instruction for the turn;
+//! - [`snapshot_workspace`] / [`changed_files`]: what the turn created or modified;
+//! - [`write_refusal`]: a subscription agent that said it could not write;
+//! - `Engine::finish_artifact_turn`: `file.change` (`root: "project"`) and `preview` events.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Config, WorkflowEnabled};
+use crate::engine::Engine;
+use crate::model::ModelError;
+use crate::workflow::WorkflowOverride;
+
+/// The focused instruction a single-artifact turn gets.
+pub const SINGLE_ARTIFACT_INSTRUCTION: &str = "Create the requested standalone self-contained file directly in the workspace. Keep it self-contained (inline CSS/JS for HTML) with no test harness, package.json, build tooling, or boilerplate. After writing the file, summarize what you created and its filename.";
+
+/// The instruction block appended to the request of a single-artifact turn.
+pub fn system_instruction() -> String {
+    format!(
+        "[Single-file request]\n{SINGLE_ARTIFACT_INSTRUCTION}\n\
+Save exactly one file in the current workspace folder with your file-writing tool (for example `index.html`, `diagram.svg` or `notes.md`) unless the request names another filename or folder. \
+Use any attached images (such as a receipt photo) as input. \
+Refer to the file by its name or workspace-relative path, never a file:// link.\n\
+[/Single-file request]"
+    )
+}
+
+/// Appends [`system_instruction`] to the latest user message of a turn's history (a text part
+/// is added when the message carries images, so attachments reach the model unchanged). The
+/// trace keeps the person's own words; only the turn's prompt carries the instruction.
+pub fn add_instruction(history: &mut Vec<Value>) {
+    let note = system_instruction();
+    let Some(last) = history.iter_mut().rev().find(|m| m["role"] == "user") else {
+        history.push(json!({"role": "user", "content": note}));
+        return;
+    };
+    match &mut last["content"] {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                s.push_str("\n\n");
+            }
+            s.push_str(&note);
+        }
+        Value::Array(parts) => parts.push(json!({"type": "text", "text": note})),
+        other => *other = json!(note),
+    }
+}
+
+/// Whether a message takes the single-turn artifact fast path: `workflow: auto` (an explicit
+/// `code` always runs the full coding workflow, `chat` always stays in chat), the coding
+/// workflow is not turned off, `workflows.coding.single_turn_artifacts` is on (default), the
+/// conversation has a workspace the coding workflow could use and tool sets that allow writing,
+/// and the request is a clearly standalone single-file artifact.
+pub fn takes_fast_path(
+    cfg: &Config,
+    workflow: WorkflowOverride,
+    has_git_project: bool,
+    toolsets_allow_coding: bool,
+    content: &str,
+) -> bool {
+    workflow == WorkflowOverride::Auto
+        && cfg.workflows.coding.enabled != WorkflowEnabled::Never
+        && cfg.workflows.coding.single_turn_artifacts()
+        && has_git_project
+        && toolsets_allow_coding
+        && looks_like_single_turn_artifact(content)
+}
+
+// ---------- classifier ----------
+
+/// Longer requests are specifications, not quick one-off files.
+const MAX_REQUEST_CHARS: usize = 2000;
+
+/// Imperative verbs that ask for something new to be made.
+const CREATION_VERBS: &[&str] = &[
+    "make", "build", "create", "write", "generate", "draft", "design", "code", "produce", "craft",
+    "prepare", "whip", "mock", "give", "put", "throw",
+];
+
+/// Creation verbs in other forms: negated ("without writing", "avoid creating") they still
+/// govern the artifact.
+const CREATION_FORMS: &[&str] = &[
+    "making",
+    "building",
+    "creating",
+    "writing",
+    "generating",
+    "drafting",
+    "designing",
+    "coding",
+    "producing",
+    "made",
+    "built",
+    "created",
+    "written",
+    "generated",
+];
+
+/// Nouns that follow "build" when it is not a verb ("no build step").
+const BUILD_NOUN_FOLLOWERS: &[&str] = &[
+    "tool",
+    "tools",
+    "tooling",
+    "step",
+    "steps",
+    "system",
+    "process",
+    "setup",
+    "pipeline",
+    "config",
+    "chain",
+    "toolchain",
+];
+
+/// File formats a single self-contained artifact comes in.
+const FORMATS: &[&str] = &["html", "htm", "svg", "markdown", "md", "css", "webpage"];
+/// Filenames of those formats ("index.html", "notes.md") name a single file too.
+const FORMAT_EXTENSIONS: &[&str] = &[".html", ".htm", ".svg", ".md", ".markdown", ".css"];
+
+/// Words that say the result is one self-contained file.
+const SINGLE_MARKERS: &[&str] = &[
+    "standalone",
+    "stand-alone",
+    "self-contained",
+    "single-page",
+    "single-file",
+];
+const SINGLE_PHRASES: &[&[&str]] = &[
+    &["self", "contained"],
+    &["single", "page"],
+    &["single", "file"],
+    &["web", "page"],
+];
+
+/// Markdown is also how chat replies are written ("a summary in markdown"): it names a file only
+/// together with one of these (or a `.md` filename, or "standalone").
+const MARKDOWN_CONTAINERS: &[&str] = &["file", "document", "doc", "readme", "page"];
+
+/// What a single artifact is: a file, a page, or a small tool or picture in one.
+const CONTAINERS: &[&str] = &[
+    "file",
+    "page",
+    "webpage",
+    "document",
+    "doc",
+    "diagram",
+    "chart",
+    "graph",
+    "graphic",
+    "illustration",
+    "icon",
+    "logo",
+    "image",
+    "drawing",
+    "poster",
+    "flyer",
+    "card",
+    "invitation",
+    "invite",
+    "resume",
+    "cv",
+    "report",
+    "readme",
+    "checklist",
+    "cheatsheet",
+    "cheat-sheet",
+    "guide",
+    "template",
+    "form",
+    "calculator",
+    "splitter",
+    "converter",
+    "tracker",
+    "timer",
+    "stopwatch",
+    "countdown",
+    "clock",
+    "game",
+    "quiz",
+    "tool",
+    "app",
+    "widget",
+    "dashboard",
+    "viewer",
+    "visualizer",
+    "visualization",
+    "visualisation",
+    "animation",
+    "generator",
+    "planner",
+    "menu",
+    "slideshow",
+    "gallery",
+    "portfolio",
+    "landing",
+    "site",
+    "website",
+    "demo",
+    "prototype",
+    "mockup",
+    "playground",
+    "counter",
+    "editor",
+    "board",
+    "map",
+    "presentation",
+    "slides",
+    "banner",
+    "badge",
+];
+
+/// Engineering work on a codebase, repositories and multi-file stacks: never the fast path.
+const EXCLUDED_WORDS: &[&str] = &[
+    // Changing or checking existing code.
+    "fix",
+    "fixes",
+    "fixing",
+    "bug",
+    "bugs",
+    "bugfix",
+    "debug",
+    "debugging",
+    "refactor",
+    "refactoring",
+    "migrate",
+    "migrating",
+    "migration",
+    "optimize",
+    "optimise",
+    "optimizing",
+    "optimising",
+    "regression",
+    "crash",
+    "crashes",
+    "traceback",
+    "stacktrace",
+    "existing",
+    "codebase",
+    "repo",
+    "repos",
+    "repository",
+    "monorepo",
+    // Tests, CI and linting.
+    "tests",
+    "testing",
+    "unittest",
+    "pytest",
+    "jest",
+    "vitest",
+    "mocha",
+    "cypress",
+    "playwright",
+    "ci",
+    "lint",
+    "linting",
+    "linter",
+    "clippy",
+    "eslint",
+    "prettier",
+    "benchmark",
+    "benchmarks",
+    // Toolchains and package managers.
+    "cargo",
+    "rustc",
+    "npm",
+    "npx",
+    "pnpm",
+    "yarn",
+    "pip",
+    "poetry",
+    "makefile",
+    "dockerfile",
+    "docker",
+    "kubernetes",
+    "k8s",
+    "terraform",
+    "install",
+    "dependency",
+    "dependencies",
+    "scaffold",
+    "scaffolding",
+    "boilerplate",
+    // Git and pull requests.
+    "git",
+    "github",
+    "gitlab",
+    "commit",
+    "commits",
+    "rebase",
+    "pr",
+    "prs",
+    "deploy",
+    "deploying",
+    "deployment",
+    // Backends, APIs and databases.
+    "backend",
+    "back-end",
+    "server",
+    "servers",
+    "endpoint",
+    "endpoints",
+    "database",
+    "databases",
+    "db",
+    "sql",
+    "postgres",
+    "postgresql",
+    "mysql",
+    "sqlite",
+    "mongodb",
+    "mongo",
+    "redis",
+    "graphql",
+    "orm",
+    "oauth",
+    "microservice",
+    "microservices",
+    // Frameworks and multi-file stacks.
+    "react",
+    "next.js",
+    "nextjs",
+    "vue",
+    "vue.js",
+    "nuxt",
+    "svelte",
+    "sveltekit",
+    "angular",
+    "express",
+    "express.js",
+    "django",
+    "flask",
+    "fastapi",
+    "rails",
+    "laravel",
+    "spring",
+    "tailwind",
+    "tailwindcss",
+    "vite",
+    "webpack",
+    "rollup",
+    "esbuild",
+    "parcel",
+    "typescript",
+    "node.js",
+    "nodejs",
+    "deno",
+    "electron",
+    "framework",
+    "frameworks",
+    "full-stack",
+    "fullstack",
+    "multi-file",
+    "multi-page",
+    "multipage",
+    "files",
+    "pages",
+    "sdk",
+    "cli",
+    "terminal",
+    "python",
+    "rust",
+    "golang",
+    "java",
+    "kotlin",
+    "php",
+    "c++",
+    "c#",
+    "csharp",
+    "swiftui",
+    "xcode",
+    "ios",
+    "android",
+];
+
+/// Multi-word forms of the same.
+const EXCLUDED_PHRASES: &[&[&str]] = &[
+    &["unit", "test"],
+    &["integration", "test"],
+    &["e2e", "test"],
+    &["end-to-end", "test"],
+    &["test", "suite"],
+    &["test", "harness"],
+    &["test", "case"],
+    &["test", "cases"],
+    &["test", "coverage"],
+    &["go", "test"],
+    &["pull", "request"],
+    &["merge", "request"],
+    &["feature", "branch"],
+    &["new", "branch"],
+    &["this", "branch"],
+    &["the", "branch"],
+    &["main", "branch"],
+    &["rest", "api"],
+    &["an", "api"],
+    &["the", "api"],
+    &["api", "server"],
+    &["api", "endpoint"],
+    &["command", "line"],
+    &["mobile", "app"],
+    &["node", "app"],
+    &["node", "server"],
+    &["node", "script"],
+    &["multiple", "files"],
+    &["multiple", "pages"],
+    &["several", "files"],
+    &["separate", "files"],
+    &["separate", "pages"],
+    &["the", "project"],
+    &["this", "project"],
+    &["our", "project"],
+    &["my", "project"],
+    &["the", "app"],
+    &["this", "app"],
+    &["our", "app"],
+    &["my", "app"],
+    &["the", "site"],
+    &["our", "site"],
+    &["my", "site"],
+    &["the", "website"],
+    &["our", "website"],
+    &["my", "website"],
+];
+
+/// Source-code and project-file extensions: a request naming one is about a codebase.
+const CODE_EXTENSIONS: &[&str] = &[
+    "rs",
+    "ts",
+    "tsx",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "py",
+    "go",
+    "swift",
+    "java",
+    "kt",
+    "rb",
+    "php",
+    "c",
+    "h",
+    "cc",
+    "cpp",
+    "hpp",
+    "cs",
+    "toml",
+    "yaml",
+    "yml",
+    "json",
+    "lock",
+    "sh",
+    "sql",
+    "gradle",
+    "vue",
+    "svelte",
+    "xcodeproj",
+    "plist",
+    "ipynb",
+];
+
+/// Top-level folders of a codebase ("src/…", "crates/…").
+const SOURCE_DIRS: &[&str] = &[
+    "src",
+    "crates",
+    "lib",
+    "app",
+    "apps",
+    "packages",
+    "tests",
+    "test",
+    "scripts",
+    "bin",
+    "cmd",
+    "internal",
+    "pkg",
+    "components",
+    "public",
+    "static",
+    "assets",
+    "docs",
+    "server",
+    "client",
+    "frontend",
+    "backend",
+    "api",
+];
+
+/// Project files with no code extension.
+const PROJECT_FILES: &[&str] = &[
+    "makefile",
+    "dockerfile",
+    "gemfile",
+    "procfile",
+    "go.mod",
+    "go.sum",
+    "requirements.txt",
+    "cmakelists.txt",
+    "build.gradle",
+];
+
+/// Extensions of photos and documents a person attaches or mentions as input.
+const ATTACHMENT_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "heic", "heif", "gif", "webp", "avif", "bmp", "tif", "tiff", "pdf",
+    "txt", "csv",
+];
+
+/// Words in front of the request that don't change it ("hey", "please", "can you").
+const LEAD_FILLERS: &[&str] = &[
+    "hey", "hi", "hello", "yo", "ok", "okay", "so", "please", "pls", "plz", "now", "quickly",
+    "just", "also", "then", "alright", "quick",
+];
+
+/// Determiners and pronouns that point at something that already exists ("make the button
+/// blue", "make it an html page"): an edit, not a new artifact.
+const DEFINITE: &[&str] = &[
+    "the", "this", "that", "these", "those", "it", "its", "it's", "my", "our", "your", "his",
+    "her", "their", "them",
+];
+
+#[derive(Debug)]
+struct Word {
+    text: String,
+    clause: usize,
+    /// The sentence the word sits in (sentences end at `.!?`, line breaks and dashes).
+    sentence: usize,
+}
+
+/// Lower-cased words, with their clause and sentence, and for each sentence whether it ends
+/// with `?`. Clauses end at `,;:!?`, line breaks, dashes (`—`, `–`) and a full stop that ends a
+/// sentence (not the dot in `index.html`); all but `,;:` also end the sentence. `/` separates
+/// words, so "HTML/CSS/Markdown" is three formats.
+fn words_of(lower: &str) -> (Vec<Word>, Vec<bool>) {
+    let mut out = Vec::new();
+    let mut questions = vec![false];
+    let mut clause = 0usize;
+    let mut sentence = 0usize;
+    let mut cur = String::new();
+    let chars: Vec<char> = lower.chars().collect();
+    let flush = |cur: &mut String, clause: usize, sentence: usize, out: &mut Vec<Word>| {
+        let t = cur
+            .trim_matches(|c: char| matches!(c, '.' | '\'' | '-' | '_'))
+            .to_string();
+        if !t.is_empty() {
+            out.push(Word {
+                text: t,
+                clause,
+                sentence,
+            });
+        }
+        cur.clear();
+    };
+    for (i, &c) in chars.iter().enumerate() {
+        let sentence_dot = c == '.' && chars.get(i + 1).is_none_or(|n| n.is_whitespace());
+        let ends_sentence = matches!(c, '!' | '?' | '\n' | '\u{2014}' | '\u{2013}') || sentence_dot;
+        if matches!(c, ',' | ';' | ':') || ends_sentence {
+            flush(&mut cur, clause, sentence, &mut out);
+            clause += 1;
+            if ends_sentence {
+                if c == '?' {
+                    // "this?? Make …": a `?` after an ended sentence still belongs to it.
+                    if out.last().is_some_and(|w| w.sentence == sentence) {
+                        questions[sentence] = true;
+                    } else if sentence > 0 {
+                        questions[sentence - 1] = true;
+                    }
+                }
+                // A sentence with words in it is over; empty ones ("?!", "...") merge.
+                if out.last().is_some_and(|w| w.sentence == sentence) {
+                    sentence += 1;
+                    questions.push(false);
+                }
+            }
+        } else if c.is_whitespace()
+            || matches!(
+                c,
+                '/' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '`' | '<' | '>' | '=' | '*' | '|'
+            )
+        {
+            flush(&mut cur, clause, sentence, &mut out);
+        } else {
+            cur.push(c);
+        }
+    }
+    flush(&mut cur, clause, sentence, &mut out);
+    (out, questions)
+}
+
+/// Lower-cases `s` and folds the apostrophes phones and editors type (`’`, `‘`, `ʼ`, `＇`, `′`)
+/// into `'`, so "don’t" and "can’t" read as negations.
+pub fn fold_apostrophes_lower(s: &str) -> String {
+    s.to_lowercase().replace(
+        ['\u{2019}', '\u{2018}', '\u{02BC}', '\u{FF07}', '\u{2032}'],
+        "'",
+    )
+}
+
+fn is_negation(w: &str) -> bool {
+    matches!(
+        w,
+        "no" | "not"
+            | "never"
+            | "without"
+            | "don't"
+            | "dont"
+            | "avoid"
+            | "avoiding"
+            | "skip"
+            | "skipping"
+            | "instead"
+            | "rather"
+            | "nor"
+            | "neither"
+            | "none"
+            | "cant"
+            | "wont"
+            | "shouldnt"
+            | "doesnt"
+            | "didnt"
+            | "stop"
+    ) || w.ends_with("n't")
+}
+
+/// A negation within the `window` words before `at`, in the same clause.
+fn negated(words: &[Word], at: usize, window: usize) -> bool {
+    let clause = words[at].clause;
+    words[at.saturating_sub(window)..at]
+        .iter()
+        .any(|w| w.clause == clause && is_negation(&w.text))
+}
+
+fn is_creation_verb(words: &[Word], i: usize) -> bool {
+    let w = words[i].text.as_str();
+    let next = words.get(i + 1).map(|n| n.text.as_str());
+    match w {
+        // "no build step" is a noun.
+        "build" => !next.is_some_and(|n| BUILD_NOUN_FOLLOWERS.contains(&n)),
+        "put" | "throw" => next == Some("together"),
+        "mock" | "whip" => next == Some("up"),
+        "give" => matches!(next, Some("me" | "us")),
+        _ => CREATION_VERBS.contains(&w),
+    }
+}
+
+fn is_format(w: &str) -> bool {
+    FORMATS.contains(&w)
+        || FORMAT_EXTENSIONS
+            .iter()
+            .any(|e| w.len() > e.len() && w.ends_with(e))
+}
+
+fn phrase_at(words: &[Word], i: usize, phrase: &[&str]) -> bool {
+    phrase.iter().enumerate().all(|(k, p)| {
+        words
+            .get(i + k)
+            .is_some_and(|w| w.text == *p && w.clause == words[i].clause)
+    })
+}
+
+/// The creation verb the sentence starting at word `start` opens with, after greetings and
+/// "please", "can you", "I need you to" and the like; "I need a …" / "I want an …" count as
+/// asking for one.
+fn lead_creation_verb(words: &[Word], start: usize) -> Option<usize> {
+    let mut i = start;
+    let at = |i: usize| words.get(i).map(|w| w.text.as_str());
+    loop {
+        match at(i) {
+            Some(w) if LEAD_FILLERS.contains(&w) => i += 1,
+            Some("can" | "could" | "would" | "will") if matches!(at(i + 1), Some("you" | "u")) => {
+                i += 2
+            }
+            // "I need you to", "I want you to", "I'd like you to", "I would like you to".
+            Some("i") | Some("i'd") | Some("id") => {
+                let mut j = i + 1;
+                if at(i) == Some("i") && at(j) == Some("would") {
+                    j += 1;
+                }
+                if !matches!(at(j), Some("need" | "want" | "like")) {
+                    return None;
+                }
+                j += 1;
+                if at(j) == Some("you") && at(j + 1) == Some("to") {
+                    i = j + 2;
+                } else if matches!(at(j), Some("a" | "an" | "one")) {
+                    // "I need a quick html file …": the need is the request.
+                    return Some(j - 1);
+                } else {
+                    return None;
+                }
+            }
+            Some("need" | "want") if matches!(at(i + 1), Some("a" | "an" | "one")) => {
+                return Some(i);
+            }
+            Some("help") if at(i + 1) == Some("me") => i += 2,
+            Some("let's") | Some("lets") => i += 1,
+            Some("go") if at(i + 1) == Some("ahead") => {
+                i += 2;
+                if at(i) == Some("and") {
+                    i += 1;
+                }
+            }
+            Some(_) if is_creation_verb(words, i) => return Some(i),
+            _ => return None,
+        }
+    }
+}
+
+/// Whether the thing the verb asks for is new ("make me a …"), not one that already exists
+/// ("make the button …", "make it …").
+fn object_is_new(words: &[Word], verb: usize) -> bool {
+    let mut j = verb + 1;
+    while words.get(j).is_some_and(|w| {
+        matches!(
+            w.text.as_str(),
+            "me" | "us" | "up" | "together" | "out" | "please" | "quickly" | "just"
+        )
+    }) {
+        j += 1;
+    }
+    let Some(obj) = words.get(j).map(|w| w.text.as_str()) else {
+        return false;
+    };
+    // "write to index.html …" adds to a file that is there.
+    if DEFINITE.contains(&obj) || matches!(obj, "to" | "into" | "onto") {
+        return false;
+    }
+    // "make index.html responsive", "make split.html work on mobile": changes that file.
+    // ("create index.html with …" names the new file.)
+    if words[verb].text == "make" && names_file(obj) {
+        return false;
+    }
+    true
+}
+
+/// A word that is a filename with an extension (`index.html`, `split.html`, `app.rs`).
+fn names_file(w: &str) -> bool {
+    w.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && !ext.is_empty()
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && ext.chars().any(|c| c.is_ascii_alphabetic())
+    })
+}
+
+/// Verbs that change a file that already exists.
+const EDIT_VERBS: &[&str] = &[
+    "update",
+    "edit",
+    "modify",
+    "change",
+    "rewrite",
+    "patch",
+    "tweak",
+    "adjust",
+    "amend",
+    "overwrite",
+    "replace",
+    "extend",
+    "append",
+    "rename",
+    "delete",
+    "remove",
+    "redo",
+    "revise",
+];
+
+/// Nouns that, after "the"/"my"/"this" and an edit verb, name an existing file ("update my
+/// html file"). "the page" is left out: "an html page that lets me change the page color"
+/// describes the new page.
+const EDITED_FILE_NOUNS: &[&str] = &[
+    "file", "html", "htm", "svg", "markdown", "css", "document", "doc", "readme",
+];
+
+/// An edit verb at `i` aimed at an existing file: `update index.html`, `edit my html file`,
+/// `change the html`.
+fn edits_existing_file(words: &[Word], i: usize) -> bool {
+    if !EDIT_VERBS.contains(&words[i].text.as_str()) {
+        return false;
+    }
+    let clause = words[i].clause;
+    let mut j = i + 1;
+    let mut definite = false;
+    while words.get(j).is_some_and(|w| {
+        w.clause == clause
+            && (DEFINITE.contains(&w.text.as_str())
+                || matches!(w.text.as_str(), "existing" | "current" | "old"))
+    }) {
+        definite = true;
+        j += 1;
+    }
+    let Some(target) = words.get(j).filter(|w| w.clause == clause) else {
+        return false;
+    };
+    if names_file(&target.text) {
+        return true;
+    }
+    definite
+        && words[j..]
+            .iter()
+            .take(3)
+            .take_while(|w| w.clause == clause)
+            .any(|w| EDITED_FILE_NOUNS.contains(&w.text.as_str()))
+}
+
+/// A whitespace-separated token that names a file or folder of a codebase: `src/app.rs`,
+/// `crates/…`, `./…`, `package.json`, `Cargo.toml`, `main.py`.
+fn names_code_path(token: &str) -> bool {
+    let t = token
+        .trim_start_matches(['`', '\'', '"', '(', '[', '<'])
+        .trim_end_matches(['`', '\'', '"', ')', ']', '>', ',', ';', ':', '.', '!', '?']);
+    if t.is_empty() || t.contains("://") {
+        return false;
+    }
+    let segments: Vec<&str> = t.split('/').filter(|s| !s.is_empty()).collect();
+    // `src/…`, `crates/…`, and the folder itself (`src/`).
+    if SOURCE_DIRS.contains(&segments.first().copied().unwrap_or(""))
+        && (segments.len() > 1 || t.ends_with('/'))
+    {
+        return true;
+    }
+    // An attached photo or document named by its name or path (`Photo.jpeg`,
+    // `IMG_1234.HEIC`, `~/Downloads/receipt.png`, `.heic`) is input, not a project file.
+    let last = segments.last().copied().unwrap_or("");
+    if last
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ATTACHMENT_EXTENSIONS.contains(&ext))
+    {
+        return false;
+    }
+    if t.starts_with("./") || t.starts_with("../") || t.starts_with("~/") {
+        return true;
+    }
+    if PROJECT_FILES.contains(&t) {
+        return true;
+    }
+    // A dotfile or dot-folder (`.github`, `.env`, `.gitignore`), not an artifact extension
+    // like `.html` on its own.
+    if let Some(rest) = t.strip_prefix('.') {
+        if !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            && !FORMAT_EXTENSIONS.contains(&t)
+        {
+            return true;
+        }
+    }
+    if segments.len() > 1 && t.starts_with('/') {
+        return true;
+    }
+    segments.iter().any(|s| {
+        s.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && stem
+                    .chars()
+                    .any(|c| c.is_ascii_alphabetic() || c == '_' || c == '-')
+                && CODE_EXTENSIONS.contains(&ext)
+        })
+    })
+}
+
+/// Conservative, intent-only classifier for the single-turn artifact fast path.
+///
+/// True only for a request that clearly asks for ONE new self-contained file: it opens with a
+/// creation verb whose object is new ("make me a …", "build a …", "can you write a …"), names
+/// a single-file format (HTML, SVG, Markdown, CSS, a web page, `index.html`) together with what
+/// it is (a file, page, calculator, diagram, …) or says it is standalone / single-page /
+/// self-contained, and nothing in it points at engineering work: existing project paths
+/// (`src/app.rs`, `package.json`, `./…`), fixing, debugging, refactoring, tests and CI, git and
+/// pull requests, backends, APIs, databases, frameworks or multi-file apps. Questions ("how do
+/// I write an html file?") and negated requests ("don't make an html file", "no html or css",
+/// "without writing code") are never artifacts. Like [`crate::workflow::looks_like_coding`],
+/// negations only suppress the words they govern ("no build step", "no frameworks" don't
+/// stop a request). Files already in the workspace play no part: a stray `package.json` there
+/// doesn't change what the person asked for.
+pub fn looks_like_single_turn_artifact(content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_REQUEST_CHARS {
+        return false;
+    }
+    let lower = fold_apostrophes_lower(trimmed);
+    let (words, questions) = words_of(&lower);
+    // The request may follow a question or a remark ("Can you read this receipt? Make me a
+    // quick html file …", "Here's Photo.jpeg — make me …"): the first sentence that opens
+    // with a creation verb is the request.
+    let Some(verb) = (0..words.len())
+        .filter(|&i| i == 0 || words[i].sentence != words[i - 1].sentence)
+        .find_map(|start| lead_creation_verb(&words, start))
+    else {
+        return false;
+    };
+    let sentence = words[verb].sentence;
+    let start = words
+        .iter()
+        .position(|w| w.sentence == sentence)
+        .unwrap_or(0);
+    // "Can you build an html calculator?" is a request; "how do I write an html file?" and
+    // "what is an SVG?" are questions.
+    let polite = matches!(
+        words.get(start).map(|w| w.text.as_str()),
+        Some("can" | "could" | "would" | "will" | "please")
+    ) || words
+        .get(start + 1)
+        .filter(|w| w.sentence == sentence)
+        .is_some_and(|w| matches!(w.text.as_str(), "can" | "could" | "would" | "will"));
+    let question = if start == 0 {
+        crate::workflow::is_question_message(&lower)
+    } else {
+        // Only the request's own sentence counts; the question before it was asked aside.
+        let mut text = words
+            .iter()
+            .filter(|w| w.sentence == sentence)
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if questions[sentence] {
+            text.push('?');
+        }
+        crate::workflow::is_question_message(&text)
+    };
+    if !polite && question {
+        return false;
+    }
+    if negated(&words, verb, 4) || !object_is_new(&words, verb) {
+        return false;
+    }
+    if crate::coding::asks_for_new_project(trimmed) {
+        return false;
+    }
+
+    // Existing codebase paths ("src/app.rs", "package.json", "./build.sh").
+    let raw: Vec<&str> = lower.split_whitespace().collect();
+    for (i, tok) in raw.iter().enumerate() {
+        if names_code_path(tok) {
+            let before = &raw[i.saturating_sub(2)..i];
+            let neg = before.iter().any(|w| {
+                is_negation(w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\''))
+            });
+            if !neg {
+                return false;
+            }
+        }
+    }
+
+    // A format other than Markdown, Markdown, a file/page noun, "standalone" and the like.
+    let mut format = false;
+    let mut markdown = false;
+    let mut single = false;
+    let mut container = false;
+    let mut md_container = false;
+    for i in 0..words.len() {
+        let w = words[i].text.as_str();
+        let parts: Vec<&str> = if w.contains('-') {
+            std::iter::once(w).chain(w.split('-')).collect()
+        } else {
+            vec![w]
+        };
+        let neg3 = negated(&words, i, 3);
+        if !neg3
+            && (parts.iter().any(|p| EXCLUDED_WORDS.contains(p))
+                || EXCLUDED_PHRASES.iter().any(|p| phrase_at(&words, i, p)))
+        {
+            return false;
+        }
+        let neg = negated(&words, i, 4);
+        // "… and update index.html", "edit my html file": a change to a file that is there.
+        if !neg && edits_existing_file(&words, i) {
+            return false;
+        }
+        // Any other creation verb ("… and don't make an html file") is checked too.
+        if i != verb
+            && neg
+            && (CREATION_FORMS.contains(&w) || is_creation_verb(&words, i) || w == "code")
+        {
+            return false;
+        }
+        // What is asked for is in the request's sentence and after it, not in a question
+        // asked before it ("Should I make an html page? Write me a summary.").
+        if neg || words[i].sentence < sentence {
+            continue;
+        }
+        if is_format(w) {
+            let md =
+                matches!(w, "markdown" | "md") || w.ends_with(".md") || w.ends_with(".markdown");
+            if md {
+                markdown = true;
+            } else {
+                format = true;
+            }
+            // `index.html` / `notes.md` is both the format and the file.
+            if w.contains('.') {
+                container = true;
+                md_container |= md;
+            }
+        }
+        if w == "webpage" {
+            container = true;
+        }
+        if SINGLE_MARKERS.contains(&w) || SINGLE_PHRASES.iter().any(|p| phrase_at(&words, i, p)) {
+            single = true;
+            if phrase_at(&words, i, &["web", "page"]) {
+                format = true;
+                container = true;
+            }
+        }
+        if CONTAINERS.contains(&w) {
+            container = true;
+        }
+        if MARKDOWN_CONTAINERS.contains(&w) {
+            md_container = true;
+        }
+    }
+    (format && container)
+        || (markdown && md_container)
+        || (single && (format || markdown || container))
+}
+
+// ---------- workspace snapshot ----------
+
+const MAX_SCAN_ENTRIES: usize = 4000;
+const MAX_SCAN_DEPTH: usize = 6;
+/// At most this many files are reported as one turn's work.
+pub const MAX_CHANGED_FILES: usize = 20;
+/// Folders a single-file turn never writes into on purpose; their churn is not its work.
+const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "vendor",
+    "__pycache__",
+    "venv",
+];
+
+/// A file modified this close to a scan may be rewritten within the same timestamp tick
+/// (coarse filesystems: 1 s, FAT 2 s) without its size or times changing, so the scan also
+/// hashes its content ("racy" files, as git does).
+const RACY_WINDOW: Duration = Duration::from_secs(3);
+/// At most this many racy files are hashed per scan, each at most this large.
+const MAX_RACY_HASHES: usize = 64;
+const MAX_RACY_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Fingerprint of a regular file in the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileSig {
+    pub len: u64,
+    pub mtime_nanos: u128,
+    /// Status-change time: any write moves it, and `touch -m` cannot set it back.
+    pub ctime_nanos: i128,
+    pub ino: u64,
+}
+
+/// The regular files under a workspace folder, and whether the scan stopped early.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceSnapshot {
+    pub files: BTreeMap<String, FileSig>,
+    /// Content hashes of the files that were modified just before the scan (see
+    /// [`RACY_WINDOW`]), so a same-size rewrite within one timestamp tick is still seen.
+    pub hashes: BTreeMap<String, String>,
+    /// The scan reached its cap, so a file missing from `files` may still be there.
+    pub truncated: bool,
+}
+
+/// Bounded, symlink-safe snapshot of the regular files under `root`. Hidden entries (`.git`,
+/// `.env`, …), symlinks and dependency folders are skipped; at most [`MAX_SCAN_ENTRIES`]
+/// entries, [`MAX_SCAN_DEPTH`] folders deep, are visited.
+pub fn snapshot_workspace(root: &Path) -> WorkspaceSnapshot {
+    snapshot_with(root, None)
+}
+
+/// The snapshot after a turn: also hashes every file `before` hashed, so a racy file is
+/// compared by content however long the turn took.
+pub fn snapshot_after(root: &Path, before: &WorkspaceSnapshot) -> WorkspaceSnapshot {
+    snapshot_with(root, Some(before))
+}
+
+fn snapshot_with(root: &Path, before: Option<&WorkspaceSnapshot>) -> WorkspaceSnapshot {
+    let started = SystemTime::now();
+    let racy_since = started.checked_sub(RACY_WINDOW).unwrap_or(UNIX_EPOCH);
+    let racy_nanos = racy_since
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
+    let mut out = WorkspaceSnapshot::default();
+    let mut racy: Vec<String> = Vec::new();
+    let mut visited = 0usize;
+    let mut queue: VecDeque<(PathBuf, String, usize)> =
+        VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
+    'scan: while let Some((dir, prefix, depth)) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            visited += 1;
+            if visited > MAX_SCAN_ENTRIES {
+                out.truncated = true;
+                break 'scan;
+            }
+            let rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if ft.is_dir() {
+                if !SKIP_DIRS.contains(&name) && depth < MAX_SCAN_DEPTH {
+                    queue.push_back((entry.path(), rel, depth + 1));
+                }
+            } else if ft.is_file() {
+                if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
+                    if !meta.file_type().is_file() {
+                        continue;
+                    }
+                    let mtime_nanos = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let ctime_nanos =
+                        meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128;
+                    let recent = (mtime_nanos as i128).max(ctime_nanos) >= racy_nanos;
+                    let rehash = before.is_some_and(|b| b.hashes.contains_key(&rel));
+                    if (recent || rehash) && meta.len() <= MAX_RACY_BYTES {
+                        racy.push(rel.clone());
+                    }
+                    out.files.insert(
+                        rel,
+                        FileSig {
+                            len: meta.len(),
+                            mtime_nanos,
+                            ctime_nanos,
+                            ino: meta.ino(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    // Files `before` hashed first, so the comparison never loses them to the cap.
+    racy.sort_by_key(|r| !before.is_some_and(|b| b.hashes.contains_key(r)));
+    for rel in racy.into_iter().take(MAX_RACY_HASHES) {
+        if let Some(h) = file_hash(root, &rel) {
+            out.hashes.insert(rel, h);
+        }
+    }
+    out
+}
+
+pub async fn snapshot_workspace_async(root: PathBuf) -> WorkspaceSnapshot {
+    tokio::task::spawn_blocking(move || snapshot_workspace(&root))
+        .await
+        .unwrap_or_default()
+}
+
+pub async fn snapshot_after_async(root: PathBuf, before: WorkspaceSnapshot) -> WorkspaceSnapshot {
+    tokio::task::spawn_blocking(move || snapshot_after(&root, &before))
+        .await
+        .unwrap_or_default()
+}
+
+/// Files created or modified between two snapshots, shallowest first, at most
+/// [`MAX_CHANGED_FILES`]. A file `before` lacks counts as new only when the `before` scan was
+/// complete, so a truncated scan never reports a file that was there all along.
+pub fn changed_files(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot) -> Vec<String> {
+    let mut changed: Vec<String> = after
+        .files
+        .iter()
+        .filter_map(|(path, sig)| match before.files.get(path) {
+            // Same size and times: changed only if a content hash says so.
+            Some(prev) if prev == sig => match (before.hashes.get(path), after.hashes.get(path)) {
+                (Some(a), Some(b)) if a != b => Some(path.clone()),
+                _ => None,
+            },
+            Some(_) => Some(path.clone()),
+            None if !before.truncated => Some(path.clone()),
+            None => None,
+        })
+        .collect();
+    changed.sort_by(|a, b| {
+        a.matches('/')
+            .count()
+            .cmp(&b.matches('/').count())
+            .then_with(|| a.cmp(b))
+    });
+    changed.truncate(MAX_CHANGED_FILES);
+    changed
+}
+
+/// Whether a workspace path is an HTML page (gets a preview card).
+pub fn is_html(rel: &str) -> bool {
+    matches!(
+        rel.rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("html" | "htm")
+    )
+}
+
+/// FNV-1a hash of the plain file `rel` under `root`, for `file.change`; very large files hash
+/// their size and modification time instead. The file is opened one folder at a time without
+/// following any link (`crate::preview::open`), so a file or folder swapped for a symlink
+/// after the scan never leads outside the workspace: `None`.
+pub fn file_hash(root: &Path, rel: &str) -> Option<String> {
+    use std::io::Read;
+    let parts = crate::preview::split(rel).ok()?;
+    let opened = crate::preview::open(root, &parts).ok()?;
+    // A folder opens its index.html; only the file itself counts.
+    if opened.rel != rel {
+        return None;
+    }
+    let mut file = opened.file;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    if meta.len() > 64 * 1024 * 1024 {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        return Some(crate::util::fnv_hex(
+            format!("{}:{mtime}", meta.len()).as_bytes(),
+        ));
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    Some(format!("{h:016x}"))
+}
+
+// ---------- write-permission refusals ----------
+
+/// Phrases that only a refusal uses: the agent saying its writes were not allowed.
+const REFUSAL_PHRASES: &[&str] = &[
+    "permission hasn't been granted",
+    "permission has not been granted",
+    "permissions haven't been granted",
+    "permissions have not been granted",
+    "permission wasn't granted",
+    "permission was not granted",
+    "write was blocked",
+    "writes were blocked",
+    "writes are blocked",
+    "write was denied",
+    "writes were denied",
+    "edit was denied",
+    "edits were denied",
+    "read-only file system",
+    "approve the write",
+    "grant write permission",
+    "grant me write",
+    "grant permission to write",
+    "grant permission to create",
+    "need write permission",
+    "needs write permission",
+    "need permission to write",
+    "need permission to create",
+    "need write access",
+    "needs write access",
+];
+
+/// The agent saying it could not do something ("I can't", "I'm unable", "I don't have").
+const INABILITY: &[&str] = &[
+    "i can't",
+    "i cannot",
+    "i can not",
+    "i couldn't",
+    "i could not",
+    "i'm unable",
+    "i am unable",
+    "i was unable",
+    "i wasn't able",
+    "i was not able",
+    "i'm not able",
+    "i am not able",
+    "i don't have",
+    "i do not have",
+    "i didn't have",
+    "i did not have",
+    "i lack",
+    "i'm not allowed",
+    "i am not allowed",
+    "i wasn't allowed",
+    "i was not allowed",
+    "i'm not permitted",
+    "i am not permitted",
+    // Without a subject, only when writing follows at once ("unable to write index.html");
+    // "Viewers can't edit" in a permissions page is not the agent speaking.
+    "unable to",
+    "failed to",
+];
+
+/// What the inability must be about, in the same clause right after it: writing, creating or
+/// saving a file, or the permission to.
+const WRITE_WORDS: &[&str] = &[
+    "write",
+    "writing",
+    "create",
+    "creating",
+    "save",
+    "saving",
+    "edit",
+    "editing",
+    "modify",
+    "permission",
+    "permissions",
+];
+
+/// A reply that says the agent could not write (missing permission, blocked writes), when it
+/// changed no file. Returns the sentence that says so.
+///
+/// Real refusal phrasing only, never bare keywords: a reply about permissions ("here is your
+/// permissions matrix: Editors have write access, Viewers get Permission denied") is not a
+/// refusal. Fenced code blocks (an inline page or table) are ignored.
+pub fn write_refusal(reply: &str) -> Option<String> {
+    let lower = fold_apostrophes_lower(reply);
+    // Drop fenced code: what the agent quotes is not what it says.
+    let mut prose = String::new();
+    for (k, part) in lower.split("```").enumerate() {
+        if k % 2 == 0 {
+            prose.push_str(part);
+            prose.push('\n');
+        }
+    }
+    let quote = |s: &str| crate::util::one_line(s, 160);
+    // Sentences end at `.!?` and line breaks, not at the dot in `index.html`.
+    let mut sentences: Vec<&str> = Vec::new();
+    let mut begin = 0;
+    for (i, c) in prose.char_indices() {
+        let next = prose[i + c.len_utf8()..].chars().next();
+        if matches!(c, '!' | '?' | '\n') || (c == '.' && next.is_none_or(char::is_whitespace)) {
+            sentences.push(&prose[begin..i]);
+            begin = i + c.len_utf8();
+        }
+    }
+    sentences.push(&prose[begin..]);
+    for sentence in sentences {
+        let sentence = sentence.trim();
+        if REFUSAL_PHRASES.iter().any(|p| sentence.contains(p)) {
+            return Some(quote(sentence));
+        }
+        // "I got a permission denied error", "the write failed: EACCES (permission denied)".
+        if sentence.contains("permission denied")
+            && [
+                "error", "failed", "eacces", "i got", "i hit", "returned", "refused",
+            ]
+            .iter()
+            .any(|w| sentence.contains(w))
+        {
+            return Some(quote(sentence));
+        }
+        // "I can't create the file", "I don't have permission to write", "I was unable to
+        // save": an inability followed, in the same clause and within a few words, by writing.
+        for marker in INABILITY {
+            let mut from = 0;
+            while let Some(at) = sentence[from..].find(marker) {
+                let start = from + at;
+                let end = start + marker.len();
+                from = end;
+                // Whole words only ("scan't" is not "can't").
+                let before_ok = sentence[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric());
+                if !before_ok {
+                    continue;
+                }
+                let clause = sentence[end..]
+                    .split([',', ';', ':', '(', ')'])
+                    .next()
+                    .unwrap_or("");
+                let bare = !marker.starts_with("i ");
+                let near: Vec<&str> = clause
+                    .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+                    .filter(|w| !w.is_empty())
+                    .take(if bare { 1 } else { 5 })
+                    .collect();
+                let hit = if bare {
+                    near.iter()
+                        .any(|w| matches!(*w, "write" | "create" | "save"))
+                } else {
+                    near.iter().any(|w| WRITE_WORDS.contains(w))
+                };
+                if hit {
+                    return Some(quote(sentence));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The error a single-artifact turn ends with when a subscription agent could not write. The
+/// turn never switches to another (paid) model on its own.
+pub fn refusal_error(agent: &str, said: &str) -> String {
+    format!(
+        "agent/{agent} did not create the file: it reported missing write permission (\"{said}\"). \
+Nothing was written, and planloop did not switch to another model. \
+Check that exeat lets {agent} write in this conversation's folder (its policy should allow edits, for example `--permission-mode acceptEdits` for claude), then send the request again."
+    )
+}
+
+// ---------- the turn's file events ----------
+
+impl Engine {
+    /// After a single-artifact turn: every file the turn created or modified in the workspace
+    /// gets a `file.change` (`root: "project"`, traced once per run and sent to clients), and
+    /// HTML pages get the same automatic `preview` cards a coding run shows. A subscription
+    /// agent that changed nothing and said it could not write fails the turn with a clear
+    /// error instead of reporting success (and nothing falls back to another model).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn finish_artifact_turn(
+        &self,
+        conv: &str,
+        run: &str,
+        root: &Path,
+        before: &WorkspaceSnapshot,
+        outcome: Result<(String, String), ModelError>,
+        subscription_agent: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(String, String), ModelError> {
+        let (reply, alias) = outcome?;
+        if cancel.is_cancelled() {
+            return Ok((reply, alias));
+        }
+        let after = snapshot_after_async(root.to_path_buf(), before.clone()).await;
+        let changed = changed_files(before, &after);
+        if changed.is_empty() {
+            if let Some(agent) = subscription_agent {
+                if let Some(said) = write_refusal(&reply) {
+                    return Err(ModelError::Stream(refusal_error(agent, &said)));
+                }
+            }
+            return Ok((reply, alias));
+        }
+
+        // A write tool of this run may already have traced the same file and content.
+        let traced: HashSet<(String, String)> = crate::engine::read_trace(&self.paths, conv)
+            .iter()
+            .filter(|e| e["run"] == run && e["type"] == "file.change" && e["root"] == "project")
+            .filter_map(|e| Some((e["path"].as_str()?.into(), e["hash"].as_str()?.into())))
+            .collect();
+        let root_c = root.to_path_buf();
+        let rels = changed.clone();
+        let hashes: Vec<(String, Option<String>)> = tokio::task::spawn_blocking(move || {
+            rels.into_iter()
+                .map(|rel| {
+                    let h = file_hash(&root_c, &rel);
+                    (rel, h)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        for (rel, hash) in hashes {
+            let Some(hash) = hash else { continue };
+            if !traced.contains(&(rel.clone(), hash.clone())) {
+                let _ = self.append(
+                    conv,
+                    run,
+                    "file.change",
+                    json!({"path": rel, "hash": hash, "root": "project"}),
+                );
+            }
+            self.emit(
+                conv,
+                run,
+                json!({
+                    "type": "file.change",
+                    "conv": conv,
+                    "run": run,
+                    "path": rel,
+                    "hash": hash,
+                    "root": "project",
+                }),
+            );
+        }
+        let pages: Vec<String> = changed.into_iter().filter(|r| is_html(r)).collect();
+        if !pages.is_empty() {
+            self.emit_auto_html_previews(conv, run, root, &pages, cancel)
+                .await;
+        }
+        Ok((reply, alias))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn yes(s: &str) {
+        assert!(
+            looks_like_single_turn_artifact(s),
+            "should be an artifact: {s:?}"
+        );
+    }
+
+    fn no(s: &str) {
+        assert!(
+            !looks_like_single_turn_artifact(s),
+            "should NOT be an artifact: {s:?}"
+        );
+    }
+
+    #[test]
+    fn standalone_single_file_requests_are_artifacts() {
+        yes("Make me a quick html file to split this check between the 3 of us, 20% tip");
+        yes("make me a quick html file to split this check...");
+        yes("Build a single-page HTML calculator");
+        yes("Write a standalone SVG diagram of the water cycle");
+        yes("Create a standalone HTML/CSS/Markdown file for my reading list");
+        yes("Create a standalone Markdown file for the trip packing checklist");
+        yes("Make a quick interactive HTML bill splitter");
+        yes("Can you make me a single-file HTML page that converts Celsius to Fahrenheit?");
+        yes("Please build an interactive single-file html stopwatch");
+        yes("Hey, could you build a simple HTML tip calculator for this receipt?");
+        yes("I need a quick html page to track my water intake");
+        yes("I'd like you to create a one-page HTML invitation for Saturday's party");
+        yes("Generate an SVG logo for a coffee shop called Bean There");
+        yes("Write a markdown cheatsheet file for vim shortcuts");
+        yes("Make a self-contained web page that shows a countdown to New Year");
+        yes("Create index.html with a pomodoro timer");
+        yes("Build a standalone calculator page");
+        yes("Whip up a quick html quiz about the solar system");
+    }
+
+    #[test]
+    fn artifacts_with_trailing_constraints_stay_artifacts() {
+        yes("Make an html bill splitter, no frameworks or build step");
+        yes("Build a single-page HTML calculator with no external dependencies");
+        yes("Make a standalone html page without any javascript libraries");
+        yes("Make me a quick HTML file to split this check, no package.json or test harness");
+        yes("Make me an html page, no tip included in the split");
+    }
+
+    #[test]
+    fn negated_requests_are_not_artifacts() {
+        no("Don't make an html file, just tell me the total");
+        no("don't make an html file");
+        no("Please summarize the receipt, no html or css");
+        no("Write a summary without writing code");
+        no("Write a short note and avoid creating a web page");
+        no("Do not create a standalone html page for this");
+        no("Never build an html page for me");
+        no("Give me the totals, I don't want an html file");
+    }
+
+    #[test]
+    fn questions_are_not_artifacts() {
+        no("how do I write an html file?");
+        no("What is an SVG?");
+        no("Explain how to make a single-page html calculator");
+        no("why does my html file not load?");
+        no("Should I make an html page for this?");
+    }
+
+    #[test]
+    fn engineering_work_on_a_codebase_is_not_an_artifact() {
+        no("Fix the bug in src/app.rs");
+        no("Build a page that fixes the bug in src/app.rs");
+        no("Create an html report from crates/planloopd/src/engine.rs");
+        no("Make an html page and add it to package.json");
+        no("Write an html page that reads ./data/config.yaml");
+        no("Add unit tests for the html calculator");
+        no("Build an html calculator with unit tests");
+        no("Make an html calculator and run cargo test");
+        no("Create an html page and then run npm test");
+        no("Write an html dashboard and add pytest coverage");
+        no("Refactor the repo into a single-page html app");
+        no("Create a Next.js app with an html landing page");
+        no("Build a React single-page calculator");
+        no("Make a multi-file html app with separate css and js files");
+        no("Create a full-stack todo app with an html frontend and a REST API");
+        no("Build an html page backed by a sqlite database");
+        no("Create an html page and open a pull request");
+        no("Make an html page and commit it to a new branch");
+        no("Build an html page for the existing project");
+        no("Make a Tailwind html landing page");
+        no("Build a standalone python script that writes an html file");
+        no("Create a new project with an html page");
+        no("Debug the html page");
+        no("Optimize our app's html page");
+        no("Build an html page with a Django backend");
+        no("Create an html page that calls our Express server");
+        no("Make an html page in the existing codebase");
+        no("Write a standalone CLI calculator in Rust");
+    }
+
+    #[test]
+    fn edits_and_chat_are_not_artifacts() {
+        no("Make the button in index.html blue");
+        no("Make it an html page");
+        no("Update index.html to show the tip");
+        no("Change the page title");
+        no("Thanks, that looks great");
+        no("Make me a sandwich");
+        no("Write me a poem about the sea");
+        no("Build a birdhouse");
+        // Markdown is how chat replies are written: no file unless one is asked for.
+        no("Write me a summary in markdown");
+        no("Write me a one page summary of this article");
+        no("Write an html email to my team about Friday");
+        no("");
+        no("   ");
+    }
+
+    #[test]
+    fn long_specifications_are_not_quick_artifacts() {
+        let long = format!("Make an html page that {}", "does a thing and ".repeat(200));
+        no(&long);
+    }
+
+    #[test]
+    fn code_paths_are_detected() {
+        for t in [
+            "src/app.rs",
+            "crates/planloopd/src/lib.rs",
+            "./build.sh",
+            "../x",
+            "package.json",
+            "Cargo.toml",
+            "main.py",
+            "`src/main.rs`",
+            ".github",
+            "Makefile",
+        ] {
+            assert!(names_code_path(&t.to_lowercase()), "{t}");
+        }
+        for t in [
+            "html/css/markdown",
+            "index.html",
+            "notes.md",
+            "1/3",
+            "$45.20",
+            "https://example.com/app.js",
+            ".html",
+            "photo.jpeg",
+            "e.g.",
+        ] {
+            assert!(!names_code_path(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn instruction_is_appended_to_the_latest_user_message() {
+        let mut h = vec![
+            json!({"role": "user", "content": "earlier"}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "user", "content": "Make me a quick html file"}),
+        ];
+        add_instruction(&mut h);
+        let last = h[2]["content"].as_str().unwrap();
+        assert!(last.starts_with("Make me a quick html file\n\n[Single-file request]"));
+        assert!(last.contains(SINGLE_ARTIFACT_INSTRUCTION));
+        assert_eq!(h[0]["content"], "earlier");
+
+        // Image attachments keep their parts; the instruction is one more text part.
+        let mut h = vec![json!({"role": "user", "content": [
+            {"type": "text", "text": "Split this check"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+        ]})];
+        add_instruction(&mut h);
+        let parts = h[0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[2]["text"]
+            .as_str()
+            .unwrap()
+            .contains(SINGLE_ARTIFACT_INSTRUCTION));
+    }
+
+    #[test]
+    fn snapshot_diff_reports_new_and_modified_files_only() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("old.html"), "<p>old</p>").unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
+        let before = snapshot_workspace(root);
+        assert!(before.files.contains_key("package.json"));
+
+        std::fs::write(root.join("index.html"), "<title>Split</title>").unwrap();
+        std::fs::write(root.join("old.html"), "<p>old, but longer now</p>").unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref").unwrap();
+        std::fs::write(root.join("node_modules/x/i.js"), "x").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/notes.md"), "# n").unwrap();
+        std::os::unix::fs::symlink(root.join("index.html"), root.join("link.html")).unwrap();
+        let after = snapshot_workspace(root);
+        let changed = changed_files(&before, &after);
+        assert_eq!(changed, vec!["index.html", "old.html", "sub/notes.md"]);
+        assert!(is_html("index.html") && is_html("A.HTM") && !is_html("sub/notes.md"));
+
+        // A truncated "before" never reports files that were simply not reached.
+        let truncated = WorkspaceSnapshot {
+            truncated: true,
+            ..Default::default()
+        };
+        assert!(changed_files(&truncated, &after).is_empty());
+    }
+
+    #[test]
+    fn file_hash_matches_fnv_of_contents() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.html");
+        std::fs::write(&p, "<p>hi</p>").unwrap();
+        assert_eq!(
+            file_hash(d.path(), "a.html").unwrap(),
+            crate::util::fnv_hex(b"<p>hi</p>")
+        );
+        assert!(file_hash(d.path(), "missing").is_none());
+    }
+
+    #[test]
+    fn write_refusals_are_detected() {
+        assert!(write_refusal(
+            "I can't create the file: write permission hasn't been granted for /work."
+        )
+        .is_some());
+        assert!(write_refusal("I don't have permission to write files here.").is_some());
+        assert!(write_refusal("Every write was blocked by the sandbox.").is_some());
+        assert!(write_refusal("Created index.html with a tip calculator.").is_none());
+        let msg = refusal_error("claude", "write permission hasn't been granted");
+        assert!(msg.contains("agent/claude"));
+        assert!(msg.contains("did not switch to another model"));
+    }
+
+    #[test]
+    fn curly_apostrophes_negate_like_straight_ones() {
+        no("Don’t make an html file, just tell me the total");
+        no("don‘t make an html file");
+        no("Please summarize it, I donʼt want an html file");
+        no("Give me the totals, I won’t need an html page");
+        // A curly negation still only suppresses the words it governs.
+        yes("Make me a quick html file, I won’t need a build step");
+        yes("I can’t use frameworks. Make a quick html file");
+        yes("Make an html bill splitter, don’t use frameworks");
+    }
+
+    #[test]
+    fn attachment_filenames_are_not_project_paths() {
+        yes("Here's Photo.jpeg — make me a quick html file to split this check");
+        yes("Make me a quick html file from IMG_1234.HEIC to split this check");
+        yes("Make me a quick html file to split receipt.png");
+        yes("Make me a quick html file to split /Users/me/Desktop/receipt.png");
+        yes("Make me a quick html file to split ~/Downloads/receipt.jpg");
+        yes("Make me a quick html page from the .HEIC I attached");
+        yes("Make a quick html file to split the check in scan.pdf");
+        for t in [
+            "photo.jpeg",
+            "img_1234.heic",
+            "receipt.png",
+            "/users/me/desktop/receipt.png",
+            "~/downloads/receipt.jpg",
+            "./receipt.png",
+            ".heic",
+            "(receipt.png)",
+        ] {
+            assert!(!names_code_path(t), "{t}");
+        }
+        // A project folder stays a project path whatever the file is.
+        assert!(names_code_path("src/assets/logo.png"));
+        assert!(names_code_path("src/"));
+        no("Make an html page in src/");
+        no("Make an html gallery of src/assets/logo.png");
+    }
+
+    #[test]
+    fn edits_of_existing_files_are_not_artifacts() {
+        no("update index.html");
+        no("Update index.html to show the tip");
+        no("fix split.html");
+        no("edit my html file");
+        no("Edit the html file so the tip is 18%");
+        no("Make index.html responsive");
+        no("Make split.html work on mobile");
+        no("make me split.html with a darker theme");
+        no("Write to index.html a tip calculator");
+        no("Create an html page and update index.html");
+        no("Build an html calculator, then change the existing html file");
+        no("Rewrite my html file as a standalone page");
+        // Naming the new file, or describing what the new page does, is fine.
+        yes("Create index.html with a pomodoro timer");
+        yes("Write split.html: a quick bill splitter");
+        yes("Make a quick html file to split the check and update the total when I change the tip");
+        yes("Make an html calculator that lets me change the page color");
+    }
+
+    #[test]
+    fn engineering_signals_reject_even_with_html() {
+        no("Make an html page and add a script to package.json");
+        no("Make an html page listing Cargo.toml deps");
+        no("Build an html page under src/pages");
+        no("Make an html page and open a PR");
+        no("Make an html page and add tests");
+        no("Make a Vue html page");
+        no("Make a quick html file and push it to git");
+    }
+
+    #[test]
+    fn a_request_after_a_question_is_still_a_request() {
+        yes("Can you read this receipt? Make me a quick html file to split this check");
+        yes("Can you read this receipt?? Then make me a quick html file to split this check.");
+        yes("What's the total? Make me a quick html file to split it");
+        yes("Thanks! Now build a single-page HTML calculator");
+        // The question is the request, or the request is itself a question.
+        no("What's the total? How do I make an html file to split it?");
+        no("How do I write an html file? Explain it.");
+        // A format in an earlier question does not make a later request a file.
+        no("Should I make an html page for this? Write me a summary.");
+        // Negations still win across sentences.
+        no("Don't make an html file. Just tell me the total");
+        no("Don’t make an html file — make a markdown note instead");
+    }
+
+    #[test]
+    fn racy_same_size_rewrites_are_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let p = root.join("index.html");
+        std::fs::write(&p, "<p>aaaa</p>").unwrap();
+        let before = snapshot_workspace(root);
+        let sig = before.files["index.html"];
+        // Freshly written, so its content is hashed.
+        assert!(before.hashes.contains_key("index.html"), "{before:?}");
+
+        // Same length, same mtime (a coarse filesystem's single tick), same inode.
+        let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+        std::fs::write(&p, "<p>bbbb</p>").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let after = snapshot_after(root, &before);
+        assert_eq!(after.files["index.html"].len, sig.len);
+        assert_eq!(after.files["index.html"].mtime_nanos, sig.mtime_nanos);
+        assert_eq!(changed_files(&before, &after), vec!["index.html"]);
+
+        // Even if size and every time matched, differing content hashes report the file.
+        let mut fake_after = before.clone();
+        fake_after
+            .hashes
+            .insert("index.html".into(), "different".into());
+        assert_eq!(changed_files(&before, &fake_after), vec!["index.html"]);
+        // And identical content is not a change.
+        let same = snapshot_after(root, &after);
+        assert!(changed_files(&after, &same).is_empty());
+    }
+
+    #[test]
+    fn snapshot_never_follows_symlinks_out_of_the_workspace() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.html"), "<p>secret</p>").unwrap();
+        std::fs::create_dir_all(outside.path().join("deep")).unwrap();
+        std::fs::write(outside.path().join("deep/x.html"), "<p>x</p>").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let before = snapshot_workspace(root);
+        std::os::unix::fs::symlink(outside.path(), root.join("linkdir")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.html"), root.join("secret.html"))
+            .unwrap();
+        std::fs::write(root.join("index.html"), "<p>mine</p>").unwrap();
+        let after = snapshot_after(root, &before);
+        assert_eq!(changed_files(&before, &after), vec!["index.html"]);
+        assert!(after
+            .files
+            .keys()
+            .all(|k| !k.contains("secret") && !k.starts_with("linkdir")));
+        // A path through a link (a folder swapped for one after the scan) is never hashed.
+        assert!(file_hash(root, "linkdir/secret.html").is_none());
+        assert!(file_hash(root, "linkdir/deep/x.html").is_none());
+        assert!(file_hash(root, "secret.html").is_none());
+        assert!(file_hash(root, "../secret.html").is_none());
+        assert!(file_hash(root, "index.html").is_some());
+    }
+
+    #[test]
+    fn snapshot_skips_heavy_folders_and_is_capped() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        for dir in [".git/objects", "node_modules/pkg", "target/debug"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            for k in 0..50 {
+                std::fs::write(root.join(dir).join(format!("f{k}")), "x").unwrap();
+            }
+        }
+        let snap = snapshot_workspace(root);
+        assert!(snap.files.is_empty(), "{:?}", snap.files.keys());
+        assert!(!snap.truncated);
+
+        // A huge shared folder stops at the cap instead of stalling.
+        let big = root.join("big");
+        std::fs::create_dir_all(&big).unwrap();
+        for k in 0..(MAX_SCAN_ENTRIES + 10) {
+            std::fs::write(big.join(format!("f{k}.txt")), "").unwrap();
+        }
+        let snap = snapshot_workspace(root);
+        assert!(snap.truncated);
+        assert!(snap.files.len() <= MAX_SCAN_ENTRIES);
+        assert!(snap.hashes.len() <= MAX_RACY_HASHES);
+    }
+
+    #[test]
+    fn write_refusals_need_refusal_phrasing() {
+        // Curly apostrophes.
+        assert!(write_refusal("I can’t write to the workspace, it’s read-only for me.").is_some());
+        assert!(write_refusal("I don’t have permission to create files here.").is_some());
+        assert!(write_refusal("I wasn’t able to save index.html.").is_some());
+        assert!(write_refusal("The write failed with EACCES (permission denied).").is_some());
+        assert!(write_refusal("Unable to write index.html: blocked by policy.").is_some());
+        assert!(write_refusal("Please approve the write so I can save it.").is_some());
+
+        // About permissions, not a refusal.
+        for reply in [
+            "Here is your HTML permissions matrix. Admins have write access; Viewers get Permission denied.",
+            "Created permissions.html: a matrix of who has write permission, with a 'grant permission' button.",
+            "Viewers can't edit or create files, and Editors cannot delete them.",
+            "I can't wait for you to try it! I created matrix.html.",
+            "I couldn't read the date on the receipt, so I left it blank.",
+            "```html\n<td>Permission denied</td><td>I don't have permission to write</td>\n```\nThat's the table.",
+        ] {
+            assert!(write_refusal(reply).is_none(), "{reply}");
+        }
+    }
+
+    fn cfg(extra: &str) -> Config {
+        serde_yaml_ng::from_str(&format!(
+            "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: {{ base_url: \"http://127.0.0.1:11434/v1\", model: m }}\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn routing_respects_override_config_and_workspace() {
+        let req = "Build a single-page HTML calculator";
+        let on = cfg("");
+        assert!(on.workflows.coding.single_turn_artifacts());
+        assert!(takes_fast_path(
+            &on,
+            WorkflowOverride::Auto,
+            true,
+            true,
+            req
+        ));
+        // An explicit `code` runs the full coding workflow; `chat` stays in chat.
+        assert!(!takes_fast_path(
+            &on,
+            WorkflowOverride::Code,
+            true,
+            true,
+            req
+        ));
+        assert!(!takes_fast_path(
+            &on,
+            WorkflowOverride::Chat,
+            true,
+            true,
+            req
+        ));
+        // No workspace that can take writes, or tool sets that can't write.
+        assert!(!takes_fast_path(
+            &on,
+            WorkflowOverride::Auto,
+            false,
+            true,
+            req
+        ));
+        assert!(!takes_fast_path(
+            &on,
+            WorkflowOverride::Auto,
+            true,
+            false,
+            req
+        ));
+        // Not an artifact request.
+        assert!(!takes_fast_path(
+            &on,
+            WorkflowOverride::Auto,
+            true,
+            true,
+            "Fix the bug in src/app.rs"
+        ));
+
+        let off = cfg("workflows:\n  coding:\n    single_turn_artifacts: false\n");
+        assert!(!off.workflows.coding.single_turn_artifacts());
+        assert!(!takes_fast_path(
+            &off,
+            WorkflowOverride::Auto,
+            true,
+            true,
+            req
+        ));
+        let never = cfg("workflows:\n  coding:\n    enabled: never\n");
+        assert!(!takes_fast_path(
+            &never,
+            WorkflowOverride::Auto,
+            true,
+            true,
+            req
+        ));
+        let always = cfg("workflows:\n  coding:\n    enabled: always\n");
+        assert!(takes_fast_path(
+            &always,
+            WorkflowOverride::Auto,
+            true,
+            true,
+            req
+        ));
+    }
+}
