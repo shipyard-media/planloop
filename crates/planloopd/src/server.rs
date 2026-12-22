@@ -721,6 +721,25 @@ async fn profile(
     ok(e.profile(caller.as_deref()).await?)
 }
 
+/// Kip on the Mac's latest health report, for every paired device.
+async fn doctor(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.doctor())
+}
+
+/// Kip on the Mac sends its health report (the socket or an admin device only).
+async fn set_doctor(
+    State(e): State<Arc<Engine>>,
+    caller: Option<axum::Extension<crate::devices::Caller>>,
+    body: Bytes,
+) -> Api {
+    ok(e.set_doctor(caller.as_deref(), &parse_body(&body)?)?)
+}
+
+/// Another device asks Kip on the Mac to run a fix its report offers them.
+async fn request_doctor_fix(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    ok(e.request_doctor_fix(&parse_body(&body)?)?)
+}
+
 async fn set_profile(
     State(e): State<Arc<Engine>>,
     caller: Option<axum::Extension<crate::devices::Caller>>,
@@ -956,6 +975,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/approvals/{id}/deny", post(deny))
         .route("/v1/approvals/{id}/answer", post(answer))
         .route("/v1/profile", get(profile).put(set_profile))
+        .route("/v1/doctor", get(doctor).put(set_doctor))
+        .route("/v1/doctor/fixes", post(request_doctor_fix))
         .route("/v1/usage", get(usage))
         .route("/v1/usage/limit", put(set_usage_limit))
         .route("/v1/usage/raise", post(raise_usage_limit))
