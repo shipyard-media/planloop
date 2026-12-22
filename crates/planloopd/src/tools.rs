@@ -154,6 +154,11 @@ pub fn subscription_sign_in_words(agent: &str) -> String {
     )
 }
 
+/// Whether a run's error is `subscription_sign_in_words`: the CLI refused the saved login.
+pub fn is_sign_in_refusal(error: &str) -> bool {
+    error.contains("subscription agent `agent/") && error.contains("` is not signed in")
+}
+
 /// Whether the end of a failed CLI run reads as a sign-in problem (an expired or missing
 /// subscription login), so the person is asked to sign in again instead of shown the CLI's
 /// own words.

@@ -3330,7 +3330,7 @@ workflows:
             "--permission-mode",
             "acceptEdits",
             "--allowedTools",
-            "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit"
+            "Bash,Edit,Write,Read,Glob,Grep,NotebookEdit"
         ]),
         "sandboxed code stage must pass root-safe Claude Code write/tool flags"
     );
@@ -3926,16 +3926,13 @@ workflows:
         "--permission-mode",
         "acceptEdits",
         "--allowedTools",
-        "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit"
+        "Bash,Edit,Write,Read,Glob,Grep,NotebookEdit"
     ]);
     // 1. Read-only planner stage must NOT pass write-enabling flags.
     assert_eq!(sub_reqs[0]["agent"], "claude");
     assert_eq!(
         sub_reqs[0]["command"],
-        json!([
-            "--disallowedTools",
-            "Bash,Edit,Write,MultiEdit,NotebookEdit"
-        ]),
+        json!(["--disallowedTools", "Bash,Edit,Write,NotebookEdit"]),
         "read-only plan stage must deny writing tools, got: {}",
         sub_reqs[0]
     );

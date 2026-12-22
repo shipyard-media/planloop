@@ -19,6 +19,20 @@ added when it is tagged.
 
 ### Changed
 
+- A message refused before its run did anything (not signed in, for one) counts as unsent.
+  Sending it again with the same `client_message_id` starts a new run and may carry the same
+  attachments; until now it got the refused run's receipt back and was never answered. Its
+  `run.end` has `refused: true`, and the conversation lists the message once
+  (shipyard-media/kip#142).
+- Only a missing or refused sign-in is reported as one. An agent that isn't added, is still
+  being added, or couldn't be checked says that instead. When exeat is slow to answer, as right
+  after it builds an image, planloopd goes by what it knew, and waits up to 10 seconds before it
+  refuses a message (#139).
+- An agent whose image exeat marks `outdated` is rebuilt once per start of planloopd, when the
+  person is signed in to it. Until that is done its turns run without the MCP bridge, so the
+  model never meets a tool server its image can't reach (shipyard-media/exeat#67).
+- Claude Code's notices about its own command line stay out of the reply, and planloopd no
+  longer names `MultiEdit`, a tool Claude Code doesn't have (#138).
 - A saved default whose subscription isn't ready gives the same plain `why` and `needs` in
   `GET /v1/models` as the agent's own row, and `GET /v1/coding-agents` passes
   `subscription_signed_in` on, so an API key alone no longer reads as signed in (#136).

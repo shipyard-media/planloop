@@ -983,7 +983,7 @@ async fn subscription_agent_single_artifact_writes_with_accept_edits() {
             "--permission-mode",
             "acceptEdits",
             "--allowedTools",
-            "Edit,Write,Read,Glob,Grep,MultiEdit",
+            "Edit,Write,Read,Glob,Grep",
             "--disallowedTools",
             "Bash,NotebookEdit"
         ]),

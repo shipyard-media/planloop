@@ -68,6 +68,11 @@ const MAX_MESSAGE: usize = 64 * 1024;
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(15);
 const HEALTH_CACHE_STALE_MAX: Duration = Duration::from_secs(60);
 const SUB_AGENTS_CACHE_TTL: Duration = Duration::from_secs(30);
+/// How long a list waits for exeat when an older answer is at hand.
+const SUB_AGENTS_QUICK_PROBE: Duration = Duration::from_secs(2);
+/// How long to wait when refusing a message is the alternative. exeat allows its engine three
+/// seconds per look, and a Mac that just built an image is slow to answer (planloop#139).
+const SUB_AGENTS_PATIENT_PROBE: Duration = Duration::from_secs(10);
 const SUB_AGENTS_CACHE_STALE_MAX: Duration = Duration::from_secs(60);
 const MODEL_LIST_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_CONV_IDEM_ENTRIES: usize = 512;
@@ -463,6 +468,7 @@ struct CachedSubAgents {
     agents: Vec<exeat::SubscriptionAgentInfo>,
     /// The subscription agents a person may use that aren't ready, and why.
     gaps: Vec<(String, exeat::SubscriptionGap)>,
+    outdated: Vec<exeat::OutdatedAgent>,
     #[allow(dead_code)]
     agy_disabled_by_setup: bool,
     fetched_at: Instant,
@@ -486,6 +492,8 @@ struct ExeatProbeCache {
     sub_refreshing: bool,
     model_lists: HashMap<String, CachedModelList>,
     model_lists_refreshing: HashSet<String>,
+    /// Agents whose outdated image this planloopd already asked exeat to rebuild.
+    updates_started: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -493,6 +501,8 @@ struct IdemEntry {
     content: String,
     attachment_ids: BTreeSet<String>,
     receipt: Value,
+    /// Its run was refused before the agent did anything: the message counts as unsent.
+    refused: bool,
 }
 
 #[derive(Default)]
@@ -882,8 +892,10 @@ impl Engine {
     pub(crate) fn invalidate_exeat_cache(&self) {
         let mut cache = lock(&self.exeat_cache);
         let generation = cache.generation.wrapping_add(1);
+        let updates_started = std::mem::take(&mut cache.updates_started);
         *cache = ExeatProbeCache {
             generation,
+            updates_started,
             ..Default::default()
         };
     }
@@ -910,6 +922,7 @@ impl Engine {
                         content: rec.content.clone(),
                         attachment_ids: rec.attachment_ids.iter().cloned().collect(),
                         receipt: rec.receipt.clone(),
+                        refused: rec.refused,
                     },
                 );
             }
@@ -1513,7 +1526,59 @@ impl Engine {
         providers
     }
 
+    /// Rebuilds a signed-in agent's image, once per start of planloopd, when it was built from
+    /// an older recipe than exeat ships now: nothing else would, and until then Kip's tools
+    /// can't be reached from inside it (exeat#67). The old image keeps answering meanwhile.
+    async fn update_outdated_agents(
+        &self,
+        client: &exeat::Client,
+        probe: &exeat::SubscriptionProbe,
+    ) {
+        for old in &probe.outdated {
+            if old.building
+                || !probe.agents.iter().any(|a| a.id == old.id)
+                || !lock(&self.exeat_cache)
+                    .updates_started
+                    .insert(old.id.clone())
+            {
+                continue;
+            }
+            let path = format!("/v1/addons/{}/update", old.id);
+            match client.request("POST", &path, Some(&json!({}))).await {
+                Ok(r) if r.ok() => eprintln!(
+                    "planloopd: updating {}, whose image is older than exeat's recipe for it",
+                    agent_display_name(&old.id)
+                ),
+                Ok(r) => eprintln!(
+                    "planloopd: update {}: {}",
+                    old.id,
+                    redact_secrets(&r.error())
+                ),
+                Err(e) => eprintln!("planloopd: update {}: {}", old.id, redact_secrets(&e)),
+            }
+        }
+    }
+
+    /// Whether `agent`'s image lacks what this exeat's recipe has, from the last probe.
+    fn agent_outdated(&self, agent: &str) -> bool {
+        let sock = exeat::socket_path();
+        lock(&self.exeat_cache)
+            .sub_agents
+            .as_ref()
+            .filter(|e| e.socket_path == sock)
+            .is_some_and(|e| e.outdated.iter().any(|o| o.id == agent))
+    }
+
     async fn refresh_sub_agents_live(&self) -> Vec<exeat::SubscriptionAgentInfo> {
+        self.refresh_sub_agents_within(false).await
+    }
+
+    /// `must_know`: a message is waiting on the answer, so give a busy exeat time rather than
+    /// go by an older answer.
+    async fn refresh_sub_agents_within(
+        &self,
+        must_know: bool,
+    ) -> Vec<exeat::SubscriptionAgentInfo> {
         let generation = lock(&self.exeat_cache).generation;
         let sock = exeat::socket_path();
         let Some(client) = sock
@@ -1528,26 +1593,54 @@ impl Engine {
                     socket_path: sock,
                     agents: Vec::new(),
                     gaps: Vec::new(),
+                    outdated: Vec::new(),
                     agy_disabled_by_setup: false,
                     fetched_at: Instant::now(),
                 });
             }
             return Vec::new();
         };
-        let (agents, gaps, agy_disabled_by_setup, probe_ok) =
-            client.subscription_agents_probe_uncached().await;
+        let known = lock(&self.exeat_cache)
+            .sub_agents
+            .as_ref()
+            .is_some_and(|e| e.socket_path == sock);
+        let limit = if known && !must_know {
+            SUB_AGENTS_QUICK_PROBE
+        } else {
+            SUB_AGENTS_PATIENT_PROBE
+        };
+        let probe = client.subscription_agents_probe_uncached(limit).await;
+        self.update_outdated_agents(&client, &probe).await;
+        let exeat::SubscriptionProbe {
+            agents,
+            gaps,
+            outdated,
+            agy_disabled_by_setup,
+            answered: probe_ok,
+        } = probe;
         let mut cache = lock(&self.exeat_cache);
         if cache.generation == generation {
             cache.sub_refreshing = false;
             if probe_ok {
                 cache.sub_agents = Some(CachedSubAgents {
-                    socket_path: sock,
+                    socket_path: sock.clone(),
                     agents: agents.clone(),
                     gaps,
+                    outdated,
                     agy_disabled_by_setup,
                     fetched_at: Instant::now(),
                 });
             }
+        }
+        if !probe_ok {
+            // No answer, as when the Mac is busy, says nothing about the sign-ins: keep what
+            // was known rather than report every agent as signed out (planloop#139).
+            return cache
+                .sub_agents
+                .as_ref()
+                .filter(|e| e.socket_path == sock)
+                .map(|e| e.agents.clone())
+                .unwrap_or_default();
         }
         agents
     }
@@ -1655,6 +1748,7 @@ impl Engine {
                 socket_path: sock,
                 agents: Vec::new(),
                 gaps: Vec::new(),
+                outdated: Vec::new(),
                 agy_disabled_by_setup: false,
                 fetched_at: Instant::now(),
             });
@@ -1828,6 +1922,20 @@ impl Engine {
             .filter(|e| e.socket_path == sock)
             .map(|e| e.gaps.clone())
             .unwrap_or_default()
+    }
+
+    /// Why `agent` can't take a message right now, from the last probe.
+    fn subscription_refusal(&self, agent: &str) -> String {
+        // With no exeat on this Mac at all, there is no sign-in either.
+        let gap = if exeat::socket_path().is_none_or(|p| !p.exists()) {
+            Some(exeat::SubscriptionGap::NotSignedIn)
+        } else {
+            self.subscription_gaps()
+                .into_iter()
+                .find(|(id, _)| id == agent)
+                .map(|(_, gap)| gap)
+        };
+        config::subscription_refusal(agent, gap)
     }
 
     /// Fetch raw upstream model IDs for every active egress provider in parallel.
@@ -2233,7 +2341,7 @@ impl Engine {
             if subs.iter().any(|a| a.id == agent) {
                 return Ok("subscription");
             }
-            return Err(ApiError::new(409, config::subscription_agent_error(agent)));
+            return Err(ApiError::new(409, self.subscription_refusal(agent)));
         }
         if let Some((provider, model_id)) = config::parse_discovered_alias(alias) {
             let active = egress.iter().any(|e| e == provider);
@@ -2674,7 +2782,7 @@ impl Engine {
         if let Some((agent, _)) = config::parse_subscription_model_alias(alias) {
             if let Some(subs) = self.cached_sub_agents_nonblocking() {
                 if !subs.agents.iter().any(|a| a.id == agent) {
-                    return Err(ApiError::new(409, config::subscription_agent_error(agent)));
+                    return Err(ApiError::new(409, self.subscription_refusal(agent)));
                 }
             }
             return Ok("subscription");
@@ -3296,7 +3404,9 @@ impl Engine {
         };
         let trace = read_trace(&self.paths, conv);
         let previews = crate::preview::history(&trace);
-        let mut messages = transcript(&reorder_promoted_steers(trace.clone()));
+        let mut messages = transcript(&without_resent_refusals(reorder_promoted_steers(
+            trace.clone(),
+        )));
         // Hydrate attachment `path` from meta.json when background copy finished after trace write.
         for msg in &mut messages {
             if let Some(atts) = msg.get_mut("attachments").and_then(Value::as_array_mut) {
@@ -3971,8 +4081,22 @@ impl Engine {
                 content: redacted_content.to_string(),
                 attachment_ids: att_ids.clone(),
                 receipt: receipt.clone(),
+                refused: false,
             },
         );
+    }
+
+    /// The run was refused before the agent did anything (not signed in, for one). A retry
+    /// with the same `client_message_id` must start a new run: repeating the first receipt
+    /// would leave the message unanswered for good (shipyard-media/kip#142).
+    fn mark_refused(&self, conv: &str, run: &str) {
+        if let Some(st) = lock(&self.conv_states).get_mut(conv) {
+            for entry in st.idempotency.values_mut() {
+                if entry.receipt["run"] == run {
+                    entry.refused = true;
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4082,11 +4206,13 @@ impl Engine {
         // check idempotency BEFORE claiming attachments so exact retries never 409 on sent atts.
         self.ensure_conv_state(conv)
             .map_err(|e| ApiError::new(500, e))?;
+        let mut sent_before = false;
         if let Some(cid) = client_message_id {
             let found = lock(&self.conv_states)
                 .get(conv)
                 .and_then(|s| s.idempotency.get(cid).cloned());
-            if let Some(entry) = found {
+            sent_before = found.as_ref().is_some_and(|e| e.refused);
+            if let Some(entry) = found.filter(|e| !e.refused) {
                 if entry.content == redacted && entry.attachment_ids == att_id_set {
                     return Ok(entry.receipt);
                 }
@@ -4272,6 +4398,12 @@ impl Engine {
                 {
                     if let Some(subs) = &subs_snap {
                         let avail: Vec<String> = subs.agents.iter().map(|a| a.id.clone()).collect();
+                        if let Some((agent, _)) =
+                            config::parse_subscription_model_alias(explicit_or_selected)
+                                .filter(|(agent, _)| !avail.iter().any(|a| a == agent))
+                        {
+                            return Err(ApiError::new(409, self.subscription_refusal(agent)));
+                        }
                         cfg.resolve_with_agents(Some(explicit_or_selected), &[], &avail)
                             .map_err(|e| ApiError::new(409, e))?;
                     }
@@ -4320,6 +4452,9 @@ impl Engine {
             ));
         }
 
+        if sent_before {
+            attachments::unclaim(&self.paths, conv, &attachments, project_dir.as_deref());
+        }
         // Claim attachments synchronously without reading/copying attachment bytes.
         let atts = attachments::claim(&self.paths, conv, &attachments, project_dir.as_deref())
             .map_err(|(status, e)| ApiError::new(status, e))?;
@@ -5341,13 +5476,19 @@ impl Engine {
             let redacted_err = redact_secrets(&err_msg);
             let mut note = json!({"role": "system", "content": redacted_err});
             let ms = t0.elapsed().as_millis() as u64;
-            let mut end = json!({"status": "error", "totals": Totals::default().json(ms)});
+            // Nothing ran yet, so the same message may be sent again.
+            let mut end = json!({
+                "status": "error",
+                "refused": true,
+                "totals": Totals::default().json(ms),
+            });
             if let Some(r) = reason {
                 note["reason"] = json!(r);
                 end["reason"] = json!(r);
             }
             let _ = me.append(&conv, &run, "message", note);
             let _ = me.append_run_end(&conv, &run, end);
+            me.mark_refused(&conv, &run);
             let info = {
                 let mut runs = lock(&me.runs);
                 runs.get_mut(&run).map(|r| {
@@ -5773,12 +5914,17 @@ impl Engine {
         {
             let subs: Vec<String> = match self.cached_sub_agents_nonblocking() {
                 Some(s) if s.fetched_at.elapsed() <= SUB_AGENTS_CACHE_TTL => s.agents,
-                _ => self.subscription_agents().await,
+                _ => self.refresh_sub_agents_within(true).await,
             }
             .into_iter()
             .map(|a| a.id)
             .collect();
-            cfg.resolve_with_agents(Some(&alias), &egress, &subs)
+            match config::parse_subscription_model_alias(&alias) {
+                Some((agent, _)) if !subs.iter().any(|s| s == agent) => {
+                    Err(self.subscription_refusal(agent))
+                }
+                _ => cfg.resolve_with_agents(Some(&alias), &egress, &subs),
+            }
         } else {
             cfg.resolve(Some(&alias), &egress)
         };
@@ -6641,8 +6787,19 @@ impl Engine {
                     end["limit"] = hit.clone();
                     limit_hit = Some(hit);
                 }
+                // The CLI turned the saved login down before it did anything.
+                let refused = crate::tools::is_sign_in_refusal(&msg)
+                    && !read_trace(&self.paths, &conv)
+                        .iter()
+                        .any(|e| e["type"] == "tool.call" && e["run"] == run.as_str());
+                if refused {
+                    end["refused"] = json!(true);
+                }
                 let _ = self.append(&conv, &run, "message", note);
                 let _ = self.append_run_end(&conv, &run, end);
+                if refused {
+                    self.mark_refused(&conv, &run);
+                }
                 ("error", Some(msg))
             }
         };
@@ -9208,9 +9365,13 @@ impl Engine {
             Ok(caps) => caps,
             Err(e) => return Err(ModelError::Connect(redact_secrets(&e))),
         };
+        // An image without the relay would show the model a broken tool server, which it then
+        // reports to the person in the CLI's own words (exeat#67).
+        let tools_updating = container_subscription && self.agent_outdated(agent);
         let can_mcp_bridge = !toolbox.is_empty()
             && (crate::mcp_bridge::CliMcpConfig::is_supported(agent) || container_subscription)
-            && exeat_caps.mcp_bridge;
+            && exeat_caps.mcp_bridge
+            && !tools_updating;
         if can_mcp_bridge {
             toolbox.remove_tool(EXEAT_RUN);
         }
@@ -9237,6 +9398,11 @@ impl Engine {
                 schedule_caps,
                 mode == SubscriptionAgentMode::Default,
             )
+        };
+        let preamble = if tools_updating {
+            format!("{preamble}\n\n{}", crate::schedule::TOOLS_UPDATING_NOTE)
+        } else {
+            preamble
         };
         let mut prompt = Self::format_subscription_prompt_with_context(
             history,
@@ -10923,7 +11089,7 @@ pub(crate) fn artifact_subscription_mode(
 }
 
 /// Tools a single-artifact claude turn may use without prompting: file tools only, no shell.
-pub(crate) const CLAUDE_ARTIFACT_ALLOWED_TOOLS: &str = "Edit,Write,Read,Glob,Grep,MultiEdit";
+pub(crate) const CLAUDE_ARTIFACT_ALLOWED_TOOLS: &str = "Edit,Write,Read,Glob,Grep";
 
 /// Tools a single-artifact claude turn may never use (deny rules win over the permission mode).
 pub(crate) const CLAUDE_ARTIFACT_DISALLOWED_TOOLS: &str = "Bash,NotebookEdit";
@@ -10938,7 +11104,7 @@ pub(crate) const AGY_READ_ONLY_SETTINGS: &str =
 pub(crate) const CLAUDE_CODING_PERMISSION_MODE: &str = "acceptEdits";
 
 /// Tools a read-only claude turn (chat, plan, review) may not use.
-pub(crate) const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,MultiEdit,NotebookEdit";
+pub(crate) const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,NotebookEdit";
 
 /// Extra CLI arguments appended to exeat's `POST /v1/sessions` (`body.command`) for a
 /// subscription agent. `POST /v1/sessions` (the `exeat run` endpoint) is used instead of
@@ -10973,7 +11139,7 @@ pub(crate) fn subscription_agent_command_args(
             "--permission-mode".to_string(),
             CLAUDE_CODING_PERMISSION_MODE.to_string(),
             "--allowedTools".to_string(),
-            "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit".to_string(),
+            "Bash,Edit,Write,Read,Glob,Grep,NotebookEdit".to_string(),
         ],
         // A single-artifact turn writes files but never runs shell commands: file tools are
         // auto-approved, and `Bash` / `NotebookEdit` are denied outright (deny rules win over
@@ -11490,6 +11656,38 @@ pub(crate) fn work(events: &[Value]) -> Vec<Value> {
         }
     }
     rows
+}
+
+/// Drops a refused run's copy of a message that was sent again later, so the conversation
+/// shows it once, where it was answered.
+fn without_resent_refusals(mut events: Vec<Value>) -> Vec<Value> {
+    let refused: HashSet<String> = events
+        .iter()
+        .filter(|e| e["type"] == "run.end" && e["refused"] == true)
+        .filter_map(|e| e["run"].as_str().map(str::to_string))
+        .collect();
+    if refused.is_empty() {
+        return events;
+    }
+    let cid = |e: &Value| {
+        (e["type"] == "message" && e["role"] == "user")
+            .then(|| e["client_message_id"].as_str().map(str::to_string))
+            .flatten()
+    };
+    let mut last: HashMap<String, usize> = HashMap::new();
+    for (i, e) in events.iter().enumerate() {
+        if let Some(c) = cid(e) {
+            last.insert(c, i);
+        }
+    }
+    let mut i = 0;
+    events.retain(|e| {
+        let at = i;
+        i += 1;
+        !(e["run"].as_str().is_some_and(|r| refused.contains(r))
+            && cid(e).is_some_and(|c| last[&c] != at))
+    });
+    events
 }
 
 /// The rows of `GET /v1/conversations/{id}/messages`, oldest first: every user and assistant
@@ -12064,6 +12262,42 @@ pub(crate) struct StreamSanitizer {
     emitted: String,
 }
 
+/// How a coding agent's CLI opens the notices it prints about its own command line, before the
+/// reply. They go to stderr, which the run's log holds together with the reply, and mean
+/// nothing to the person (planloop#138).
+const CLI_NOTICES: &[&str] = &[
+    "Permission allow rule \"",
+    "Permission ask rule \"",
+    "Permission deny rule \"",
+    "Warning: no stdin data received in ",
+];
+
+/// `text` after the CLI's own notices at its start. `None` while the last line so far could
+/// still turn out to be one, unless the output is `done`. Only leading lines are dropped, so
+/// a reply that quotes a notice keeps it.
+fn without_cli_notices(text: &str, done: bool) -> Option<&str> {
+    let mut rest = text;
+    let mut dropped = false;
+    loop {
+        let (line, after) = match rest.split_once('\n') {
+            Some((line, after)) => (line, Some(after)),
+            None => (rest, None),
+        };
+        let notice = CLI_NOTICES.iter().any(|n| line.starts_with(n));
+        match after {
+            // The blank line after a notice goes with it.
+            Some(after) if notice || (dropped && line.trim().is_empty()) => {
+                dropped = true;
+                rest = after;
+            }
+            Some(_) => return Some(rest),
+            None if notice => return done.then_some(""),
+            None if !done && CLI_NOTICES.iter().any(|n| n.starts_with(line)) => return None,
+            None => return Some(rest),
+        }
+    }
+}
+
 impl StreamSanitizer {
     pub fn emitted(&self) -> &str {
         &self.emitted
@@ -12078,7 +12312,10 @@ impl StreamSanitizer {
         self.raw.push_str(chunk);
         let ansi_end = Self::ansi_complete_prefix_end(&self.raw);
         let stripped = exeat::strip_ansi(&self.raw[..ansi_end]);
-        let pem_end = planloop_contract::pem_complete_prefix_end(&stripped);
+        let Some(stripped) = without_cli_notices(&stripped, false) else {
+            return String::new();
+        };
+        let pem_end = planloop_contract::pem_complete_prefix_end(stripped);
         let safe_end = Self::safe_secret_boundary(&stripped[..pem_end]);
         let redacted_safe = redact_secrets(&stripped[..safe_end]);
         self.advance(&redacted_safe)
@@ -12087,7 +12324,7 @@ impl StreamSanitizer {
     /// Flush all remaining buffered bytes at EOF and return the final delta.
     pub fn finish(&mut self) -> String {
         let stripped = exeat::strip_ansi(&self.raw);
-        let redacted = redact_secrets(&stripped);
+        let redacted = redact_secrets(without_cli_notices(&stripped, true).unwrap_or(""));
         self.advance(&redacted)
     }
 
@@ -13070,7 +13307,7 @@ mod subscription_agent_command_args_tests {
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
-                "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit",
+                "Bash,Edit,Write,Read,Glob,Grep,NotebookEdit",
             ]
         );
         assert!(
@@ -13167,7 +13404,7 @@ mod subscription_agent_command_args_tests {
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
-                "Edit,Write,Read,Glob,Grep,MultiEdit",
+                "Edit,Write,Read,Glob,Grep",
                 "--disallowedTools",
                 "Bash,NotebookEdit",
             ]
@@ -13179,7 +13416,7 @@ mod subscription_agent_command_args_tests {
                 "{tool} must not be auto-approved: {args:?}"
             );
         }
-        for tool in ["Edit", "Write", "Read", "Glob", "Grep", "MultiEdit"] {
+        for tool in ["Edit", "Write", "Read", "Glob", "Grep"] {
             assert!(allowed.split(',').any(|t| t == tool), "{tool}: {args:?}");
         }
         assert!(
