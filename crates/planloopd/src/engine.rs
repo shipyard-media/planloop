@@ -3491,7 +3491,16 @@ impl Engine {
         };
         // Reminders and scheduled tasks: before the run's tool sets narrow what it gets.
         if let Some(c) = &cfg {
-            toolbox.add_schedule_tools(c, voice.is_product());
+            // A subscription CLI turn whose only tool is web.search gets the MCP bridge, which
+            // turns off the `[[planloop:schedule.*]]` directives. Offer the schedule tools there
+            // too, so reminders keep working as they did when such a turn had no tools.
+            let subscription_search_only = chain[0].subscription_agent.is_some()
+                && !toolbox.is_empty()
+                && toolbox
+                    .tool_names()
+                    .iter()
+                    .all(|name| name == "web__search");
+            toolbox.add_schedule_tools(c, voice.is_product() || subscription_search_only);
         }
         if let (Some(c), Some(sets)) = (&cfg, &toolsets) {
             if let Ok(patterns) = c.tools.toolset_patterns(sets) {
