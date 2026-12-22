@@ -66,6 +66,10 @@ struct Code {
     /// The person the device that redeems it will belong to.
     #[serde(default = "owner")]
     person: String,
+    /// The device that redeems it is an admin device: Kip in the own Mac login of the person
+    /// who set Kip up, when Kip runs in a Mac login of its own.
+    #[serde(default)]
+    admin: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -272,6 +276,16 @@ impl Devices {
 
     /// A pairing code whose device lands in `person`'s space.
     pub fn new_code_for(&self, person: &str) -> Result<PairingCode, String> {
+        self.make_code(person, false)
+    }
+
+    /// A pairing code for an admin device in the owner's space: Kip in the own Mac login of
+    /// the person who set Kip up, when Kip runs in a Mac login of its own.
+    pub fn new_admin_code(&self) -> Result<PairingCode, String> {
+        self.make_code(crate::people::OWNER, true)
+    }
+
+    fn make_code(&self, person: &str, admin: bool) -> Result<PairingCode, String> {
         let mut c = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         self.refresh(&mut c)?;
         let now = unix_now();
@@ -282,6 +296,7 @@ impl Devices {
             code_sha256: sha256_hex(code.as_bytes()),
             expires,
             person: person.to_string(),
+            admin,
         });
         self.save(&mut c)?;
         Ok(PairingCode { code, expires })
@@ -303,9 +318,9 @@ impl Devices {
         let Some(i) = hit else {
             return Ok(None);
         };
-        let person = c.store.codes.remove(i).person;
+        let code = c.store.codes.remove(i);
         c.store.codes.retain(|k| k.expires > now);
-        let new = new_device(name, false, &person)?;
+        let new = new_device(name, code.admin, &code.person)?;
         c.store.devices.push(new.1);
         self.save(&mut c)?;
         Ok(Some(new.0))
@@ -531,6 +546,23 @@ mod tests {
         assert_eq!(devices.remove_person("p_sam1").unwrap(), 1);
         assert!(devices.check(&new.token).is_none());
         assert!(devices.check(&mine.token).is_some());
+    }
+
+    #[test]
+    fn an_admin_code_pairs_an_admin_device_in_the_owners_space() {
+        let (_d, devices) = devices();
+        let code = devices.new_admin_code().unwrap();
+        let new = devices
+            .redeem(&code.code, "Todd's Mac login")
+            .unwrap()
+            .unwrap();
+        assert!(new.device.admin);
+        assert_eq!(new.device.person, crate::people::OWNER);
+        let phone = devices
+            .redeem(&devices.new_code().unwrap().code, "iPhone")
+            .unwrap()
+            .unwrap();
+        assert!(!phone.device.admin, "an ordinary code never makes an admin");
     }
 
     #[test]

@@ -1217,10 +1217,17 @@ fn is_owner_mac(caller: &CallerExt) -> bool {
     caller.as_ref().is_none_or(|c| c.0.admin)
 }
 
+/// Who may add and remove people: the owner's Mac, and every device of the person who set Kip
+/// up, so they can do it from their phone or their own Mac login when Kip runs in a login of
+/// its own.
+fn manages_people(caller: &CallerExt) -> bool {
+    is_owner_mac(caller) || person_of(caller) == crate::people::OWNER
+}
+
 fn owner_only() -> ApiError {
     ApiError(
         403,
-        "only the Mac's owner can change who uses this Mac".into(),
+        "only the person who set up Kip can change who uses it".into(),
     )
 }
 
@@ -1241,7 +1248,7 @@ async fn me(State(s): State<DeviceState>, caller: CallerExt) -> Api {
     ok(json!({
         "person": {"id": person, "name": name, "owner": owner},
         "device": caller.as_ref().map(|c| json!({"id": c.0.id, "admin": c.0.admin})),
-        "manages_people": is_owner_mac(&caller),
+        "manages_people": manages_people(&caller),
     }))
 }
 
@@ -1261,9 +1268,9 @@ async fn list_people(State(s): State<DeviceState>, caller: CallerExt) -> Api {
 }
 
 /// `POST /v1/people` `{"name": "Sam"}`: someone new gets a space, and a pairing code for their
-/// first device (Kip in their own Mac login, or their phone). Owner's Mac only.
+/// first device (Kip in their own Mac login, or their phone). Only the person who set up Kip.
 async fn add_person(State(s): State<DeviceState>, caller: CallerExt, body: Bytes) -> Api {
-    if !is_owner_mac(&caller) {
+    if !manages_people(&caller) {
         return Err(owner_only());
     }
     let v = parse_body(&body)?;
@@ -1284,7 +1291,7 @@ async fn rename_person(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Api {
-    if !is_owner_mac(&caller) {
+    if !manages_people(&caller) {
         return Err(owner_only());
     }
     let v = parse_body(&body)?;
@@ -1305,7 +1312,7 @@ async fn remove_person(
     caller: CallerExt,
     Path(id): Path<String>,
 ) -> Response {
-    if !is_owner_mac(&caller) {
+    if !manages_people(&caller) {
         return owner_only().into_response();
     }
     if id == crate::people::OWNER {
@@ -1331,7 +1338,7 @@ async fn person_pairing_code(
     caller: CallerExt,
     Path(id): Path<String>,
 ) -> Api {
-    if !is_owner_mac(&caller) {
+    if !manages_people(&caller) {
         return Err(owner_only());
     }
     if !s.people.exists(&id) {
@@ -1347,6 +1354,14 @@ async fn pairing_offer(s: &DeviceState, person: &str) -> Result<Value, ApiError>
         .devices
         .new_code_for(person)
         .map_err(|e| ApiError(500, e))?;
+    offer_json(s, person, code).await
+}
+
+async fn offer_json(
+    s: &DeviceState,
+    person: &str,
+    code: crate::devices::PairingCode,
+) -> Result<Value, ApiError> {
     let expires = jiff::Timestamp::from_second(code.expires as i64)
         .map(|t| t.to_string())
         .unwrap_or_default();
@@ -1399,9 +1414,20 @@ async fn list_devices(
 }
 
 /// Body optional: `{"person": "p_…"}` from the owner's Mac pairs a device into that person's
-/// space. Anyone else's code is always for their own space.
+/// space. Anyone else's code is always for their own space. `{"admin": true}` from the owner's
+/// Mac pairs another admin device: Kip in the own Mac login of the person who set Kip up, when
+/// Kip runs in a Mac login of its own.
 async fn new_pairing_code(State(s): State<DeviceState>, caller: CallerExt, body: Bytes) -> Api {
     let v = parse_body(&body)?;
+    if v["admin"].as_bool() == Some(true) {
+        if !is_owner_mac(&caller) {
+            return Err(owner_only());
+        }
+        let code = s.devices.new_admin_code().map_err(|e| ApiError(500, e))?;
+        let mut out = offer_json(&s, crate::people::OWNER, code).await?;
+        out["admin"] = json!(true);
+        return Ok((StatusCode::CREATED, Json(out)));
+    }
     let person = match v["person"].as_str() {
         Some(p) if is_owner_mac(&caller) => {
             if !s.people.exists(p) {

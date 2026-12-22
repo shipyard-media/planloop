@@ -299,6 +299,83 @@ async fn a_family_member_gets_a_space_of_their_own() {
         "a member can't pair into the owner's space"
     );
 
+    // Nobody but the owner's Mac makes an admin code.
+    let (s, _) = d
+        .json(
+            &sam,
+            Method::POST,
+            "/v1/devices/pairing",
+            json!({"admin": true}),
+        )
+        .await;
+    assert_eq!(s, 403, "a member can't make an admin device");
+
+    // When Kip runs in a Mac login of its own, the person who set it up pairs Kip in their own
+    // Mac login as an admin device, and their phone as an ordinary one. Both manage people.
+    let (s, code) = d
+        .json(
+            &d.mac,
+            Method::POST,
+            "/v1/devices/pairing",
+            json!({"admin": true}),
+        )
+        .await;
+    assert_eq!(s, 201, "{code}");
+    assert_eq!(code["person"], json!("owner"));
+    let (_, todds_login) = d
+        .json(
+            "",
+            Method::POST,
+            "/v1/pair",
+            json!({"code": code["code"], "name": "Todd's Mac login"}),
+        )
+        .await;
+    assert_eq!(todds_login["device"]["admin"], json!(true));
+    let todds_login = todds_login["token"].as_str().unwrap().to_string();
+    let (_, code) = d
+        .json(&d.mac, Method::POST, "/v1/devices/pairing", json!({}))
+        .await;
+    let (_, phone) = d
+        .json(
+            "",
+            Method::POST,
+            "/v1/pair",
+            json!({"code": code["code"], "name": "Todd's iPhone"}),
+        )
+        .await;
+    assert_ne!(phone["device"]["admin"], json!(true));
+    let phone = phone["token"].as_str().unwrap().to_string();
+    for token in [&todds_login, &phone] {
+        let (_, me) = d.json(token, Method::GET, "/v1/me", Value::Null).await;
+        assert_eq!(me["manages_people"], json!(true), "{me}");
+    }
+    let (_, me) = d.json(&sam, Method::GET, "/v1/me", Value::Null).await;
+    assert_eq!(me["manages_people"], json!(false));
+    let (s, eve) = d
+        .json(&phone, Method::POST, "/v1/people", json!({"name": "Eve"}))
+        .await;
+    assert_eq!(s, 201, "the owner's phone adds people: {eve}");
+    let eve_id = eve["person"]["id"].as_str().unwrap().to_string();
+    let r = d
+        .req(
+            &todds_login,
+            Method::DELETE,
+            &format!("/v1/people/{eve_id}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204, "the owner's own login removes people");
+    let (s, _) = d
+        .json(
+            &phone,
+            Method::POST,
+            "/v1/devices/pairing",
+            json!({"admin": true}),
+        )
+        .await;
+    assert_eq!(s, 403, "a phone never makes an admin device");
+
     // Everyone can see who's on the Mac, by name.
     let (_, people) = d.json(&sam, Method::GET, "/v1/people", Value::Null).await;
     assert_eq!(people["people"].as_array().unwrap().len(), 2);
