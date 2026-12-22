@@ -329,8 +329,21 @@ fn shrink_text_to_json_budget(
     best
 }
 
+fn redact_json_value(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(redact_secrets(s)),
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_json_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, val)| (k.clone(), redact_json_value(val)))
+                .collect(),
+        ),
+        _ => v.clone(),
+    }
+}
+
 fn finalize_bounded_json(v: &Value) -> String {
-    let s = redact_secrets(&v.to_string());
+    let s = redact_json_value(v).to_string();
     if s.len() <= MAX_TRANSCRIPT_HARD_BYTES {
         s
     } else {
@@ -1024,5 +1037,36 @@ mod tests {
             !snippet.contains("sk-ant"),
             "partial secret leaked: {snippet}"
         );
+    }
+    #[test]
+    fn finalize_does_not_merge_adjacent_turns_across_url_and_at_mention() {
+        let d = tempfile::tempdir().unwrap();
+        let conv = "conv_01URLAT";
+        let paths = Paths::under(d.path());
+        std::fs::create_dir_all(paths.conv_dir(conv)).unwrap();
+        let lines = [
+            json!({"v": 1, "ts": "2026-12-21T17:00:00.000-08:00", "conv": conv, "run": "run_01", "seq": 1, "type": "run.start", "alias": "local/q", "plan": "plans/p.md"}),
+            json!({"v": 1, "ts": "2026-12-21T17:00:01.000-08:00", "conv": conv, "run": "run_01", "seq": 2, "type": "message", "role": "user", "content": "Docs are at https://example.com"}),
+            json!({"v": 1, "ts": "2026-12-21T17:00:02.000-08:00", "conv": conv, "run": "run_01", "seq": 3, "type": "message", "role": "assistant", "content": "@alice see above"}),
+            json!({"v": 1, "ts": "2026-12-21T17:00:03.000-08:00", "conv": conv, "run": "run_01", "seq": 4, "type": "run.end", "status": "success"}),
+        ];
+        std::fs::write(
+            paths.trace(conv),
+            lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let (ok, _, raw) = exec_read(&paths, conv, &json!({"offset": 0, "limit": 5}));
+        assert!(ok, "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        let turns = v["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 2, "adjacent turns were merged: {raw}");
+        assert_eq!(turns[0]["content"], "Docs are at https://example.com");
+        assert_eq!(turns[1]["content"], "@alice see above");
     }
 }
