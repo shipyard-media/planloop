@@ -347,6 +347,8 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ("schedule", &["schedule.*"][..]),
         ("transcript", &["transcript.*"][..]),
         ("github", &["github.*"][..]),
+        ("google", &["google.*"][..]),
+        ("apple", &["contacts.*", "notes.*", "reminders.*"][..]),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
@@ -365,9 +367,14 @@ pub enum Policy {
     Deny,
 }
 
-/// Tools that always need a person, whatever config.yaml says (config can only tighten these).
+/// Tools that always need a person, whatever config.yaml says (config can only tighten these):
+/// memory and skill writes, Hashmark exports, and Google sends, trash and calendar changes.
 pub fn builtin_ask(tool: &str) -> bool {
     let t = tool.split_once('.').map(|(_, t)| t).unwrap_or(tool);
+    // Sending mail, trashing it and changing the calendar: every time.
+    if tool.starts_with("google.") && crate::google::ASK_EVERY_TIME.contains(&t) {
+        return true;
+    }
     matches!(
         t,
         "memory.write"
@@ -419,8 +426,9 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// Policy for a dotted tool name. Built-in asks (memory and skill writes, Hashmark exports and
-    /// `open_in_hashmark`) can be tightened to `deny` but never loosened to `allow`.
+    /// Policy for a dotted tool name. Built-in asks (memory and skill writes, Hashmark exports,
+    /// `open_in_hashmark`, and changes to Apple Contacts, Notes and Reminders) can be tightened
+    /// to `deny` but never loosened to `allow`.
     pub fn policy(&self, tool: &str) -> Policy {
         let server = tool.split('.').next().unwrap_or("");
         let configured = self
@@ -429,7 +437,8 @@ impl Tools {
             .or_else(|| self.approvals.get(&format!("{server}.*")))
             .or_else(|| self.approvals.get("*"))
             .and_then(|s| parse_policy(s));
-        match (builtin_ask(tool), configured) {
+        let always_asks = builtin_ask(tool) || crate::apple::always_asks(tool);
+        match (always_asks, configured) {
             (true, Some(Policy::Deny)) => Policy::Deny,
             (true, _) => Policy::Ask,
             (false, Some(p)) => p,
@@ -617,6 +626,27 @@ pub fn subscription_provider_label(agent: &str) -> &'static str {
         "grok" => "Grok Build",
         "agy" => "Antigravity",
         _ => "Subscription",
+    }
+}
+
+/// Why a subscription agent can't be picked, in plain words, and the step that fixes it
+/// (`sign_in` or `add`), for `GET /v1/models`. Never names the building blocks.
+pub fn subscription_gap_words(
+    agent: &str,
+    gap: crate::exeat::SubscriptionGap,
+) -> (String, &'static str) {
+    let name = subscription_provider_label(agent);
+    match gap {
+        crate::exeat::SubscriptionGap::NotSignedIn => (
+            format!("Sign in to {name} in Kip on your Mac to use it."),
+            "sign_in",
+        ),
+        crate::exeat::SubscriptionGap::NotAdded => (
+            format!(
+                "{name} isn't added on your Mac yet. Add it under Coding Agents in Kip's settings."
+            ),
+            "add",
+        ),
     }
 }
 

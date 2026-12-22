@@ -8,7 +8,29 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Added
+
+- Gmail and Google Calendar tools (`google.*`) when Google is connected in exeat and exeat advertises
+  `google_egress`: search and read mail, write drafts, send, trash, and list, add, change or
+  delete events. Sending, trash and every calendar change are built-in approvals that config
+  can't loosen. All calls go through exeat's socket with a placeholder; planloopd holds no
+  Google token. `/v1/connections/google` routes pass through to exeat (disconnect is Mac-only).
+
 ### Changed
+
+- Kip offers and runs exactly the agent and subscription chosen (planloop#127, fixes #124).
+  `GET /v1/models` lists every subscription a person may use (Claude Code, Codex, Grok Build,
+  Antigravity), signed in or not: one that isn't ready is a single `available: false` row
+  with a plain-words `why` and `needs` (`sign_in` or `add`), so an app can offer Sign In
+  instead of hiding it. An agent that is signed in but whose image isn't on the Mac
+  (`installed: false` in exeat's `/v1/addons`) is no longer counted as ready. The coding
+  workflow's coder follows the person's choice: the conversation's own subscription agent,
+  else the default coding agent, then Claude Code, Grok Build, Codex and Antigravity (Grok
+  Build is now a coder too). Claude Code stays the default and Grok Build is the first
+  fallback, for `exeat.run` too. A run that exeat can't start, or a CLI whose sign-in
+  expired, reads in plain words (Kip shows its Sign In card for the latter), never as a
+  container error. `tests/agent_selection_e2e.rs` covers every agent signed in, signed out,
+  expired and not added; `docs/agent-selection-check.md` is the same check on a real Mac.
 
 - Longer default runs and approval waits. `tools.max_steps` defaults to 100 model calls per run
   (was 25) and can be set up to 500 (was 200); `tools.approval_timeout_secs` defaults to 1800
@@ -33,6 +55,7 @@ added when it is tagged.
   listener is on loopback, for Kip in another Mac login. Members see and manage only their own
   devices. A space sends `X-Exeat-Person` with every exeat request and lists only exeat
   approvals that name its person.
+- Kip's Doctor reaches iPhone and iPad (kip#123). Kip on the Mac sends its health report with `PUT /v1/doctor` (socket or admin device only); every paired device reads it with `GET /v1/doctor` and can ask the Mac to run a fix the report offers them with `POST /v1/doctor/fixes`. planloopd only relays: it checks the request against the report, broadcasts `doctor.fix`, and drops the request once the Mac's next report lists it as handled. Capability `doctor`.
 - A chat turn knows when GitHub is connected (fixes #105). planloopd checks exeat's `GET /v1/health` (`github_egress` capability) and `GET /v1/connections/github` once per turn and, when connected, offers the read-only `github.overview`, `github.list_repos`, `github.list_projects` and `github.read_project` tools and a short connected-account note, on direct model turns and on subscription CLI turns over the MCP bridge. All GitHub REST (`GET /v1/egress/github/<rest-path>`) and read-only GraphQL (`POST /v1/egress/github/graphql`) calls route through exeat's Unix socket with `Authorization: Bearer exeat-egress-github-placeholder` and `x-exeat-client: planloopd`; planloopd makes zero direct `https://api.github.com` calls, holds no GitHub token, bounds egress responses to 8 MiB, and runs `redact_secrets` on `github.*` outputs.
 
 ### Fixed

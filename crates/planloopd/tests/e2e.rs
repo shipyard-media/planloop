@@ -439,6 +439,92 @@ async fn paired_device_updates_shared_profile_and_name_survives_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kip_doctor_report_reaches_paired_devices_and_they_can_ask_for_offered_fixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, base) = network_daemon(dir.path()).await;
+    let socket = daemon.client();
+    let empty = socket.call("GET", "/v1/doctor", None).unwrap();
+    assert_eq!(empty["report"], Value::Null);
+
+    let pairing = socket.call("POST", "/v1/devices/pairing", None).unwrap();
+    let http = reqwest::Client::new();
+    let paired: Value = http
+        .post(format!("{base}/v1/pair"))
+        .json(&json!({"code":pairing["code"],"name":"Phone"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = paired["token"].as_str().unwrap().to_string();
+    let report = json!({"checks": [
+        {"id": "memory", "title": "Memory", "status": "problem", "summary": "Isn't running",
+         "fix": {"action": "restart_services", "label": "Restart", "remote": true}}
+    ], "checked_at": "2026-12-22T19:00:00Z"});
+
+    // A phone can't send the Mac's report.
+    let refused = http
+        .put(format!("{base}/v1/doctor"))
+        .bearer_auth(&token)
+        .json(&json!({"report": report}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+
+    // Kip on the Mac sends it over the socket; the phone reads it and asks for the fix.
+    socket
+        .call("PUT", "/v1/doctor", Some(&json!({"report": report})))
+        .unwrap();
+    let seen: Value = http
+        .get(format!("{base}/v1/doctor"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seen["report"]["checks"][0]["title"], "Memory");
+    let asked = http
+        .post(format!("{base}/v1/doctor/fixes"))
+        .bearer_auth(&token)
+        .json(&json!({"fix": "restart_services"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asked.status(), 200);
+    let asked: Value = asked.json().await.unwrap();
+    let not_offered = http
+        .post(format!("{base}/v1/doctor/fixes"))
+        .bearer_auth(&token)
+        .json(&json!({"fix": "build_workspace"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_offered.status(), 409);
+
+    // The Mac sees the request waiting, runs it, and says so with its next report.
+    let waiting = socket.call("GET", "/v1/doctor", None).unwrap();
+    assert_eq!(waiting["pending"][0]["id"], asked["id"]);
+    let after = socket
+        .call(
+            "PUT",
+            "/v1/doctor",
+            Some(&json!({"report": report, "handled": [asked["id"]]})),
+        )
+        .unwrap();
+    assert_eq!(after["pending"], json!([]));
+    let health = socket.call("GET", "/v1/health", None).unwrap();
+    assert!(health["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("doctor")));
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chat_roundtrip_writes_valid_trace_plan_summary_and_index() {
     let (dir, mock, d) = setup().await;
     let root = dir.path().to_path_buf();
