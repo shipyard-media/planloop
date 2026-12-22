@@ -730,6 +730,57 @@ fn subscription_models_for(sa: &exeat::SubscriptionAgentInfo) -> Vec<Subscriptio
         .collect()
 }
 
+/// Removes a pending approval or question if the waiting future is dropped before it
+/// resolves (for example when a bridged CLI disconnects and the bridge aborts the
+/// in-flight call), so an aborted call never leaves a stale pending approval behind.
+struct PendingWaitGuard<'a> {
+    engine: &'a Engine,
+    conv: &'a str,
+    run: &'a str,
+    tc: &'a str,
+    view: &'a Value,
+    question: bool,
+    armed: bool,
+}
+
+impl Drop for PendingWaitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Already answered or declined by the person: nothing stale is left.
+        if lock(&self.engine.approvals).remove(self.tc).is_none() {
+            return;
+        }
+        let by = "the tool call ended before it was answered";
+        if self.question {
+            let _ = self.engine.append(
+                self.conv,
+                self.run,
+                "question.answered",
+                json!({"tc": self.tc, "state": "expired"}),
+            );
+        } else {
+            let _ = self.engine.append(
+                self.conv,
+                self.run,
+                "approval.resolved",
+                json!({"approval": self.tc, "state": "expired", "by": by}),
+            );
+        }
+        let mut done = self.view.clone();
+        done["state"] = json!("expired");
+        if !self.question {
+            done["by"] = json!(by);
+        }
+        self.engine.emit(
+            self.conv,
+            self.run,
+            json!({"type": "approval", "conv": self.conv, "run": self.run, "approval": done}),
+        );
+    }
+}
+
 impl Engine {
     /// Prepare the root, recover interrupted runs, and bring the index up to date.
     pub fn open(paths: Paths) -> Result<Arc<Self>, String> {
@@ -8086,9 +8137,9 @@ impl Engine {
                 );
             }
             config::Policy::Ask => {
-                let timeout = cfg
-                    .map(|c| c.tools.approval_timeout())
-                    .unwrap_or(std::time::Duration::from_secs(300));
+                let timeout = cfg.map(|c| c.tools.approval_timeout()).unwrap_or(
+                    std::time::Duration::from_secs(config::DEFAULT_APPROVAL_TIMEOUT_SECS),
+                );
                 let label = approval_label(&tool, &args);
                 let (approved, by) = self
                     .ask_person(conv, run, tc, &tool, &label, &args, timeout, cancel)
@@ -8221,9 +8272,11 @@ impl Engine {
                 finish(false, "no question", json!({}));
                 return ("Error: the question is empty.".into(), false);
             }
-            let timeout = cfg
-                .map(|c| c.tools.approval_timeout())
-                .unwrap_or(std::time::Duration::from_secs(300));
+            let timeout =
+                cfg.map(|c| c.tools.approval_timeout())
+                    .unwrap_or(std::time::Duration::from_secs(
+                        config::DEFAULT_APPROVAL_TIMEOUT_SECS,
+                    ));
             let (answered, text) = self
                 .ask_user(conv, run, tc, &question, timeout, cancel)
                 .await;
@@ -8554,6 +8607,15 @@ impl Engine {
             run,
             json!({"type": "approval", "conv": conv, "run": run, "approval": view}),
         );
+        let mut guard = PendingWaitGuard {
+            engine: self,
+            conv,
+            run,
+            tc,
+            view: &view,
+            question: true,
+            armed: true,
+        };
         let (state, text) = tokio::select! {
             r = rx => match r {
                 Ok((true, answer)) => ("answered", answer),
@@ -8563,6 +8625,8 @@ impl Engine {
             _ = tokio::time::sleep(timeout) => ("expired", format!("nobody answered within {}s", timeout.as_secs())),
             _ = cancel.cancelled() => ("expired", "the run was cancelled".to_string()),
         };
+        guard.armed = false;
+        drop(guard);
         lock(&self.approvals).remove(tc);
         let answer = redact_secrets(&text);
         let mut ev = json!({"tc": tc, "state": state});
@@ -8651,6 +8715,15 @@ impl Engine {
             run,
             json!({"type": "approval", "conv": conv, "run": run, "approval": view}),
         );
+        let mut guard = PendingWaitGuard {
+            engine: self,
+            conv,
+            run,
+            tc,
+            view: &view,
+            question: false,
+            armed: true,
+        };
         let (state, by) = tokio::select! {
             r = rx => match r {
                 Ok((true, by)) => ("approved", by),
@@ -8660,6 +8733,8 @@ impl Engine {
             _ = tokio::time::sleep(timeout) => ("expired", format!("nobody answered within {}s", timeout.as_secs())),
             _ = cancel.cancelled() => ("expired", "the run was cancelled".to_string()),
         };
+        guard.armed = false;
+        drop(guard);
         lock(&self.approvals).remove(tc);
         let _ = self.append(
             conv,
@@ -8962,9 +9037,20 @@ impl Engine {
                 cancel.clone(),
             )
             .map_err(ModelError::Connect)?;
+            // Bridged CLIs must wait at least as long as a person may take to answer an
+            // approval (plus margin), or their own MCP tool timeouts cut the call off.
+            let bridge_tool_timeout = crate::mcp_bridge::bridged_tool_timeout(
+                cfg.map(|c| c.tools.approval_timeout())
+                    .unwrap_or(std::time::Duration::from_secs(
+                        config::DEFAULT_APPROVAL_TIMEOUT_SECS,
+                    )),
+            );
             let built = if container_subscription {
                 if agent == "claude" {
-                    match crate::mcp_bridge::ContainerClaudeMcpConfig::new(mode) {
+                    match crate::mcp_bridge::ContainerClaudeMcpConfig::new(
+                        mode,
+                        bridge_tool_timeout,
+                    ) {
                         Ok(c) => {
                             extra_args.extend(c.args());
                             mounts.push(json!({
@@ -8988,6 +9074,7 @@ impl Engine {
                     &bridge_bin,
                     server.socket_path(),
                     mode,
+                    bridge_tool_timeout,
                 )
             };
             match built {
@@ -9410,9 +9497,9 @@ impl Engine {
                         continue;
                     }
                     crate::schedule::DirectiveAccess::Ask => {
-                        let timeout = cfg
-                            .map(|c| c.tools.approval_timeout())
-                            .unwrap_or(std::time::Duration::from_secs(300));
+                        let timeout = cfg.map(|c| c.tools.approval_timeout()).unwrap_or(
+                            std::time::Duration::from_secs(config::DEFAULT_APPROVAL_TIMEOUT_SECS),
+                        );
                         let label = approval_label(&dir.tool, &dir.args);
                         let (approved, by) = self
                             .ask_person(
