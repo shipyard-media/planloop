@@ -673,6 +673,23 @@ async fn set_conversation_model(
     ok(e.set_conversation_model(&conv, alias.as_deref()).await?)
 }
 
+/// Change on a settings card: applies what Kip offered in that conversation (kip#99). Any
+/// paired device may tap it, as any may change these settings in Settings.
+async fn apply_settings_offer(
+    State(e): State<Arc<Engine>>,
+    Path((conv, tc)): Path<(String, String)>,
+) -> Api {
+    ok(e.apply_settings_offer(&conv, &tc).await?)
+}
+
+/// Not Now on a settings card.
+async fn dismiss_settings_offer(
+    State(e): State<Arc<Engine>>,
+    Path((conv, tc)): Path<(String, String)>,
+) -> Api {
+    ok(e.dismiss_settings_offer(&conv, &tc).await?)
+}
+
 async fn approvals(State(e): State<Arc<Engine>>) -> Api {
     ok(e.list_approvals().await)
 }
@@ -902,6 +919,14 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route(
             "/v1/conversations/{id}/workspace",
             axum::routing::put(set_conversation_workspace),
+        )
+        .route(
+            "/v1/conversations/{id}/settings-offers/{tc}/apply",
+            post(apply_settings_offer),
+        )
+        .route(
+            "/v1/conversations/{id}/settings-offers/{tc}/dismiss",
+            post(dismiss_settings_offer),
         )
         .route("/v1/tools", get(tools))
         .route(

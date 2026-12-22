@@ -17,6 +17,14 @@ added when it is tagged.
 
 ### Added
 
+- Kip can change some of its own settings from a conversation (shipyard-media/kip#99). Kip runs
+  get `kip__settings`, which reads the default model, daily limit, today's limit, default coding
+  agent and the person's name, and `kip__change_settings`, which checks the requested changes and
+  sends a `settings.offer` event with each setting's old and new value. Nothing changes until the
+  person taps Change on the card (`POST /v1/conversations/{id}/settings-offers/{tc}/apply`; Not Now
+  is `…/dismiss`). Each offer applies once, expires after a day, and goes through the same calls
+  as Settings, so every paired device updates at once. Pairing, devices, connections, websites,
+  software, sign-ins and keys can't be offered.
 - A chat turn knows when GitHub is connected (fixes #105). planloopd checks exeat's `GET /v1/health` (`github_egress` capability) and `GET /v1/connections/github` once per turn and, when connected, offers the read-only `github.overview`, `github.list_repos`, `github.list_projects` and `github.read_project` tools and a short connected-account note, on direct model turns and on subscription CLI turns over the MCP bridge. All GitHub REST (`GET /v1/egress/github/<rest-path>`) and read-only GraphQL (`POST /v1/egress/github/graphql`) calls route through exeat's Unix socket with `Authorization: Bearer exeat-egress-github-placeholder` and `x-exeat-client: planloopd`; planloopd makes zero direct `https://api.github.com` calls, holds no GitHub token, bounds egress responses to 8 MiB, and runs `redact_secrets` on `github.*` outputs.
 
 ### Fixed

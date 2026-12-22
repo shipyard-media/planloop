@@ -7584,6 +7584,185 @@ async fn kip_looks_up_its_guide_and_offers_a_switch_button() {
     d.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kip_changes_its_settings_only_when_the_person_taps_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    write_two_models(&root, &model);
+    let d = Daemon::start(&root).await;
+
+    // The model reads the settings, is refused a model that isn't there, then offers two
+    // changes on one card.
+    model.push(call("kip__settings", json!({})));
+    model.push(call(
+        "kip__change_settings",
+        json!({"changes": [{"setting": "default_model", "value": "gpt-9"}]}),
+    ));
+    model.push(call(
+        "kip__change_settings",
+        json!({"changes": [{"setting": "api_key", "value": "x"}]}),
+    ));
+    model.push(call(
+        "kip__change_settings",
+        json!({"changes": [
+            {"setting": "default_model", "value": "mock-big"},
+            {"setting": "your_name", "value": "  Todd  "},
+        ]}),
+    ));
+    model.push(Turn::Text("Tap Change to switch."));
+    let c = d.client();
+    let (conv, r, offer, applied, again, events) = blocking(move || {
+        let conv = c.create_conversation().unwrap();
+        let mut events = c.events(&format!("conv={conv}")).unwrap();
+        let r = kip_chat(&c, &conv, "Make the big model my default and call me Todd");
+        let offer = loop {
+            let e = events.next().unwrap().unwrap();
+            if e["type"] == "settings.offer" {
+                break e;
+            }
+        };
+        // Offering changed nothing yet.
+        assert_eq!(
+            c.call("GET", "/v1/models", None).unwrap()["default"],
+            "local/coder"
+        );
+        assert_eq!(
+            c.call("GET", "/v1/profile", None).unwrap()["user"]["display_name"],
+            Value::Null
+        );
+        let tc = offer["tc"].as_str().unwrap().to_string();
+        let mut all = c.events("").unwrap();
+        let applied = c
+            .call(
+                "POST",
+                &format!("/v1/conversations/{conv}/settings-offers/{tc}/apply"),
+                Some(&json!({})),
+            )
+            .unwrap();
+        let mut seen = Vec::new();
+        while !seen.iter().any(|e: &Value| e["type"] == "settings.applied") {
+            seen.push(all.next().unwrap().unwrap());
+        }
+        let again = c.call(
+            "POST",
+            &format!("/v1/conversations/{conv}/settings-offers/{tc}/apply"),
+            Some(&json!({})),
+        );
+        (conv, r, offer, applied, again, seen)
+    })
+    .await;
+    assert_eq!(r["state"], "success", "{r}");
+    assert_eq!(
+        offer["changes"],
+        json!([
+            {"setting": "default_model", "label": "Default model", "value": "local/big",
+             "from": "mock-coder", "to": "mock-big"},
+            {"setting": "your_name", "label": "Your name", "value": "Todd",
+             "from": "Not set", "to": "Todd"},
+        ])
+    );
+
+    let reqs = model.requests();
+    let system = system_of(&reqs[0]);
+    assert!(system.contains("kip__change_settings"), "{system}");
+    let names: Vec<&str> = reqs[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"kip__settings") && names.contains(&"kip__change_settings"));
+    let tool_text = |i: usize| {
+        reqs[i]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let read = tool_text(1);
+    assert!(
+        read.contains("Default model (default_model): mock-coder"),
+        "{read}"
+    );
+    assert!(leaks(&read).is_empty(), "{:?}: {read}", leaks(&read));
+    assert!(
+        tool_text(2).contains("isn't set up on this Mac"),
+        "{}",
+        tool_text(2)
+    );
+    assert!(
+        tool_text(3).contains("can't change that"),
+        "{}",
+        tool_text(3)
+    );
+    let offered = tool_text(4);
+    assert!(
+        offered.contains("Nothing changes until they tap Change"),
+        "{offered}"
+    );
+    assert!(leaks(&offered).is_empty(), "{:?}", leaks(&offered));
+
+    // Change applied both, and every device heard the usual events.
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(applied["changes"].as_array().unwrap().len(), 2);
+    let types: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+    assert!(types.contains(&"models.default"), "{types:?}");
+    assert!(types.contains(&"profile"), "{types:?}");
+    let settings = std::fs::read_to_string(root.join("settings.json")).unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["default_alias"], "local/big");
+    assert_eq!(settings["display_name"], "Todd");
+
+    // A card applies once.
+    assert_eq!(again.unwrap_err(), "These settings were changed already.");
+
+    // Not Now: a later Change is refused and nothing changes.
+    model.push(call(
+        "kip__change_settings",
+        json!({"changes": [{"setting": "default_model", "value": "local/coder"}]}),
+    ));
+    model.push(Turn::Text("Tap Change."));
+    let c = d.client();
+    let conv2 = conv.clone();
+    let (dismissed, after, unknown) = blocking(move || {
+        let r = kip_chat(&c, &conv2, "Back to the small one");
+        assert_eq!(r["state"], "success", "{r}");
+        let evs = trace(&root, &conv2);
+        let tc = of_type(&evs, "settings.offer").last().unwrap()["tc"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let dismissed = c
+            .call(
+                "POST",
+                &format!("/v1/conversations/{conv2}/settings-offers/{tc}/dismiss"),
+                Some(&json!({})),
+            )
+            .unwrap();
+        let after = c.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/settings-offers/{tc}/apply"),
+            Some(&json!({})),
+        );
+        let unknown = c.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/settings-offers/tc_nothere/apply"),
+            Some(&json!({})),
+        );
+        assert_eq!(
+            c.call("GET", "/v1/models", None).unwrap()["default"],
+            "local/big",
+            "Not Now changes nothing"
+        );
+        (dismissed, after, unknown)
+    })
+    .await;
+    assert_eq!(dismissed["dismissed"], true);
+    assert_eq!(after.unwrap_err(), "This card was put away. Ask Kip again.");
+    assert_eq!(unknown.unwrap_err(), "unknown settings card");
+    d.stop().await;
+}
+
 #[test]
 fn kips_guide_names_no_building_blocks() {
     let text = planloopd::tools::KIP_GUIDE_TEXT;

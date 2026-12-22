@@ -53,6 +53,11 @@ fn display_name(body: &Value) -> Result<Option<String>, ApiError> {
     Ok(Some(devices::clean_name(name)))
 }
 
+/// A name for Your Name, checked and cleaned as Settings does: a string, or null to clear it.
+pub(crate) fn clean_display_name(v: &Value) -> Result<Option<String>, ApiError> {
+    display_name(&json!({ "display_name": v }))
+}
+
 impl Engine {
     fn profile_device(&self, caller: Option<&Caller>) -> Result<Option<Device>, ApiError> {
         let Some(caller) = caller else {
