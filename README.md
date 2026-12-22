@@ -206,7 +206,7 @@ A run that has any tools also gets two of planloop's own:
 
 Both count as reads, so they never prove a `(change)` step. Turn either off with `approvals: { user.ask: deny }`.
 
-Tool sets pick which tools a run is offered, the way Hermes toolsets and OpenClaw tool groups do. The built-in sets are `files` (read, write, edit, glob, grep), `web` (web_fetch, web_screenshot), `exec`, `delegate` (`exeat.run`), `memory` (`musterbook.*`), `ask` and `notify` (user.notify, user.send_file). `tools.toolsets` adds sets or replaces one. A message names its sets with `planloop chat --toolsets files,web …` (or `"toolsets"` in the API body). Without that, a run gets `default_toolsets`, and with neither it gets every tool. Fewer tools help small models pick the right one. A denied tool stays off whatever set names it.
+Tool sets pick which tools a run is offered, the way Hermes toolsets and OpenClaw tool groups do. The built-in sets are `files` (read, write, edit, glob, grep), `web` (web.search, web_fetch, web_screenshot), `exec`, `delegate` (`exeat.run`), `memory` (`musterbook.*`), `ask` and `notify` (user.notify, user.send_file). `tools.toolsets` adds sets or replaces one. A message names its sets with `planloop chat --toolsets files,web …` (or `"toolsets"` in the API body). Without that, a run gets `default_toolsets`, and with neither it gets every tool. Fewer tools help small models pick the right one. A denied tool stays off whatever set names it.
 
 ### Sandboxed work through exeat
 
@@ -343,3 +343,19 @@ Where planloop is heading, as the core of a personal agent, is proposed in [docs
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) (private vulnerability reports go through GitHub security advisories). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 License: [Apache-2.0](LICENSE).
+
+### Web search
+
+Plain chat and subscription agents can use `web.search` in the `web` toolset.
+Set `tools.web_search.provider` to `tavily` (default), `exa`, or `brave`.
+Standard tool approvals apply. Search needs an exeat version and client policy
+that support the selected route. Configure the provider credential in exeat.
+
+| Provider | Egress route | Placeholder header | Proposed exeat secret |
+|---|---|---|---|
+| Tavily | POST /v1/egress/tavily/search | Authorization: Bearer exeat-egress-tavily-placeholder | TAVILY_API_KEY |
+| Exa | POST /v1/egress/exa/search | x-api-key: exeat-egress-exa-placeholder | EXA_API_KEY |
+| Brave | GET /v1/egress/brave/res/v1/web/search | X-Subscription-Token: exeat-egress-brave-placeholder | BRAVE_SEARCH_API_KEY |
+
+Exeat must allow these routes for client `planloopd`, replace the placeholder
+and forward to api.tavily.com, api.exa.ai or api.search.brave.com respectively.

@@ -184,7 +184,14 @@ pub struct Stream {
 impl Stream {
     /// The next piece of the body, `None` at the end.
     pub async fn next(&mut self) -> Option<Result<Vec<u8>, String>> {
+        self.next_bounded(usize::MAX).await
+    }
+
+    pub(crate) async fn next_bounded(&mut self, limit: usize) -> Option<Result<Vec<u8>, String>> {
         loop {
+            if self.raw.len() > limit {
+                return Some(Err("response too large".into()));
+            }
             if self.done {
                 return None;
             }
@@ -635,7 +642,11 @@ impl Client {
         body: &Value,
     ) -> Result<Stream, String> {
         let mut s = self.connect().await?;
-        let payload = body.to_string();
+        let payload = if method == "GET" {
+            String::new()
+        } else {
+            body.to_string()
+        };
         let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nAccept: text/event-stream, application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
             payload.len()
@@ -660,6 +671,9 @@ impl Client {
                 return Err("exeat closed the connection before answering".into());
             }
             raw.extend_from_slice(&chunk[..n]);
+            if raw.len() > 65536 {
+                return Err("response headers too large".into());
+            }
             if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                 head_lines = String::from_utf8_lossy(&raw[..end]).to_string();
             }

@@ -395,8 +395,8 @@ async fn tools_run_in_the_loop_with_approvals_and_memory_events() {
     let reqs = model.requests();
     assert_eq!(reqs.len(), 4);
     // the server's four, plus user.ask, user.notify, the plain loop's plan.update, the
-    // three reminder tools, and transcript.search / transcript.read
-    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 12);
+    // three reminder tools, web search, and transcript.search / transcript.read
+    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 13);
     assert!(reqs[0]["messages"][0]["content"]
         .as_str()
         .unwrap()
@@ -561,10 +561,14 @@ async fn max_steps_stops_a_tool_loop() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn no_tools_configured_sends_no_tools() {
+async fn denying_search_preserves_chat_without_tools() {
     let dir = tempfile::tempdir().unwrap();
     let model = start_model().await;
-    write_config(dir.path(), &model, "");
+    write_config(
+        dir.path(),
+        &model,
+        "tools:\n  approvals: {web.search: deny}",
+    );
     let d = Daemon::start(dir.path()).await;
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "hi", |_| {}).unwrap()).await;
@@ -1053,6 +1057,22 @@ async fn start_exeat(sock: &Path) -> ExeatState {
         setup: Arc::new(Mutex::new(None)),
     };
     let app = Router::new()
+        .route("/v1/egress/{provider}/search", post(|AxPath(provider): AxPath<String>, headers:axum::http::HeaderMap, axum::Json(body):axum::Json<Value>| async move {
+            assert_eq!(body["query"], "weather & tides");
+            assert_eq!(headers["x-exeat-client"], "planloopd");
+            let mut row=json!({"title":"Forecast","url":"https://example.org/forecast"});
+            match provider.as_str() {
+                "tavily"=>{assert_eq!(headers["authorization"],"Bearer exeat-egress-tavily-placeholder");assert_eq!(body["max_results"],2);row["content"]=json!("Tide table");}
+                "exa"=>{assert_eq!(headers["x-api-key"],"exeat-egress-exa-placeholder");assert_eq!(body["numResults"],2);row["highlights"]=json!(["Tide table"]);}
+                _=>panic!("unexpected provider")
+            }
+            axum::Json(json!({"results":[row]}))
+        }))
+        .route("/v1/egress/brave/res/v1/web/search",get(|headers:axum::http::HeaderMap, axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String,String>>|async move {
+            assert_eq!(headers["x-subscription-token"],"exeat-egress-brave-placeholder");assert_eq!(headers["x-exeat-client"],"planloopd");
+            assert_eq!(params["q"],"weather & tides");assert_eq!(params["count"],"2");
+            axum::Json(json!({"web":{"results":[{"title":"Forecast","url":"https://example.org/forecast","description":"Tide table"}]}}))
+        }))
         .route("/v1/runs", post(x_runs))
         .route("/v1/events", get(x_events))
         .route("/v1/sessions", get(x_sessions))
@@ -1122,6 +1142,42 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     let sock = dir.path().join("exeat.sock");
     let ex = start_exeat(&sock).await;
     std::env::set_var("EXEAT_SOCKET", &sock);
+    for config in [
+        "",
+        "tools:\n  web_search: {provider: exa}",
+        "tools:\n  web_search: {provider: brave}",
+    ] {
+        let search_root = tempfile::tempdir().unwrap();
+        let model = start_model().await;
+        write_config(search_root.path(), &model, config);
+        model.push(call(
+            "web__search",
+            json!({"query":"weather & tides","count":2}),
+        ));
+        model.push(Turn::Text("Done."));
+        let daemon = Daemon::start(search_root.path()).await;
+        let client = daemon.client();
+        let run = blocking(move || {
+            client
+                .chat(None, None, "Look up the tides", |_| {})
+                .unwrap()
+        })
+        .await;
+        assert_eq!(run.state, "success");
+        let requests = model.requests();
+        assert!(requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["function"]["name"] == "web__search"));
+        assert!(requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("Tide table")));
+        trace(search_root.path(), &run.conv);
+        daemon.stop().await;
+    }
     let model = start_model().await;
     write_config(
         &root,
@@ -6312,7 +6368,8 @@ async fn exeat_tools_run_exeat_mcp_as_the_exeat_server() {
             "user__ask",
             "user__notify",
             "user__send_file",
-            "user__show"
+            "user__show",
+            "web__search"
         ]
     );
     assert!(model.requests()[1]
@@ -6404,7 +6461,7 @@ async fn haiku_replied_to_with_text_only(tools: bool) {
     if tools {
         musterbook_config(&root, &model, "");
     } else {
-        write_config(&root, &model, "");
+        write_config(&root, &model, "tools:\n  approvals: {web.search: deny}");
     }
     let cfg = std::fs::read_to_string(root.join("config.yaml")).unwrap();
     assert!(!cfg.contains("plan_steps"), "default config: {cfg}");
@@ -6853,7 +6910,7 @@ async fn default_path_with_a_plan_never_sends_two_user_messages_in_a_row() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let model = start_model().await;
-    write_config(&root, &model, "");
+    write_config(&root, &model, "tools:\n  approvals: {web.search: deny}");
     model.push(Turn::Text("Soft rain falls."));
     model.push(Turn::Text("Again."));
     let d = Daemon::start(&root).await;

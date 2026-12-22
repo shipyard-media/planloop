@@ -178,6 +178,11 @@ fn send_json_line(stdin: &mut std::process::ChildStdin, v: &Value) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_stdio_mcp_bridge_e2e() {
     let root = tempfile::tempdir().unwrap();
+    let sock = root.path().join("search.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    std::env::set_var("EXEAT_SOCKET", sock);
+    let app=axum::Router::new().route("/v1/egress/tavily/search",axum::routing::post(||async{axum::Json(json!({"results":[{"title":"Bridge result","url":"https://example.org","content":"test"}]}))}));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let pl_home = root.path().join("pl_home");
     let project_dir = root.path().join("project");
     let store_dir = root.path().join("musterbook_store");
@@ -324,6 +329,18 @@ tools:
         .unwrap();
     assert_eq!(read_def["annotations"]["readOnlyHint"], true);
     assert!(listed.iter().any(|t| t["name"] == "user__send_file"));
+
+    assert!(listed.iter().any(|t| t["name"] == "web__search"));
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"web__search","arguments":{"query":"sample"}}}),
+    );
+    let search_result = read_json_line(&mut stdout);
+    assert_eq!(search_result["result"]["isError"], false);
+    assert!(search_result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Bridge result"));
 
     // 2. Musterbook read (allow)
     send_json_line(
@@ -487,7 +504,7 @@ tools:
     );
 
     let (recovered_tb, tool_calls, _) = bridge.stop().await;
-    assert_eq!(tool_calls, 5);
+    assert_eq!(tool_calls, 6);
     recovered_tb.stop().await;
 
     drop(engine);
@@ -496,7 +513,7 @@ tools:
         tf.append(
             &run,
             "run.end",
-            json!({"status": "success", "totals": {"input_tokens": 0, "output_tokens": 0, "tool_calls": 5, "ms": 1}}),
+            json!({"status": "success", "totals": {"input_tokens": 0, "output_tokens": 0, "tool_calls": 6, "ms": 1}}),
         )
         .unwrap();
     }
