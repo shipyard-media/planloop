@@ -38,6 +38,10 @@ pub const BRIDGE_BIN_ENV: &str = "PLANLOOP_MCP_BRIDGE_BIN";
 
 /// Maximum Unix domain socket path length (macOS `sun_path` limit is 104 bytes including NUL).
 const MAX_UNIX_SOCKET_LEN: usize = 103;
+/// Bridged tools that can change files in the workspace. Only a successful call to one of
+/// these counts as a write for automatic preview cards; notifications, questions to the
+/// person, reminders and failed or denied writes don't.
+const FILE_WRITE_TOOLS: &[&str] = &["exeat.write", "exeat.edit", "exeat.exec"];
 
 /// Short Unix socket filename inside the bridge tempdir to stay under `MAX_UNIX_SOCKET_LEN`.
 const SOCKET_FILENAME: &str = "b.sock";
@@ -87,6 +91,8 @@ struct BridgeRuntime {
     cancel: CancellationToken,
     state: Mutex<Option<BridgeState>>,
     tool_calls: AtomicU64,
+    /// Calls to tools that didn't declare `readOnlyHint: true` (unknown tools count).
+    write_calls: AtomicU64,
 }
 
 /// Unix-socket MCP bridge server active for a single subscription agent turn.
@@ -129,6 +135,9 @@ impl McpBridgeServer {
             .prefix("plm-")
             .tempdir_in(base_dir)
             .map_err(|e| format!("failed to create mcp bridge tempdir: {e}"))?;
+        // 0700: exeat bind-mounts the socket file itself into the container, so the
+        // container never traverses this host dir. Other local users cannot reach b.sock
+        // (#101, Bosun review on PR #102).
         std::fs::set_permissions(tempdir.path(), std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("failed to chmod mcp bridge tempdir: {e}"))?;
 
@@ -146,10 +155,16 @@ impl McpBridgeServer {
                 socket_path.display()
             )
         })?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).map_err(
+        // 0666 is required on macOS: Apple `container` (exeat's backend) presents the
+        // bind-mounted socket as owned by root inside the VM, and the sandbox runs as uid
+        // 65534, so a 0600 socket is refused with EACCES (verified live with Apple
+        // container 1.7.1 and exeat-agy:local). Host-side access is still limited to this
+        // user by the 0700 directory, and every accepted connection is checked against the
+        // peer uid in the accept loop (Bosun review on PR #102).
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666)).map_err(
             |e| {
                 format!(
-                    "failed to chmod 0600 mcp bridge socket {}: {e}",
+                    "failed to chmod 0666 mcp bridge socket {}: {e}",
                     socket_path.display()
                 )
             },
@@ -173,6 +188,7 @@ impl McpBridgeServer {
                 plan_view,
             })),
             tool_calls: AtomicU64::new(0),
+            write_calls: AtomicU64::new(0),
         });
 
         let accept_task = tokio::spawn(run_accept_loop(
@@ -196,9 +212,14 @@ impl McpBridgeServer {
         &self.socket_path
     }
 
+    /// How many calls so far went to a tool that may write (no `readOnlyHint: true`).
+    pub fn write_calls(&self) -> u64 {
+        self.runtime.write_calls.load(Ordering::Relaxed)
+    }
+
     /// Stop the accept loop, drain active handlers cleanly (bounded), recover `(Toolbox,
     /// tool_calls)`, and remove the temporary socket directory.
-    pub async fn stop(mut self) -> (Toolbox, u64) {
+    pub async fn stop(mut self) -> (Toolbox, u64, u64) {
         self.stop_token.cancel();
         self.bridge_cancel.cancel();
 
@@ -219,8 +240,9 @@ impl McpBridgeServer {
                 .unwrap_or_else(Toolbox::empty)
         };
         let tool_calls = self.runtime.tool_calls.load(Ordering::Relaxed);
+        let write_calls = self.runtime.write_calls.load(Ordering::Relaxed);
         let _ = self.tempdir.take();
-        (toolbox, tool_calls)
+        (toolbox, tool_calls, write_calls)
     }
 }
 
@@ -232,6 +254,17 @@ impl Drop for McpBridgeServer {
             task.abort();
         }
         let _ = self.tempdir.take();
+    }
+}
+
+/// Whether the connecting peer runs as this user. Apple `container` forwards connections
+/// from the sandbox (uid 65534 inside the VM) as the host user that owns the VM, so the
+/// owner uid is the expected peer there; any other local uid is refused. A peer whose
+/// credentials cannot be read is refused.
+fn peer_is_allowed(stream: &UnixStream) -> bool {
+    match stream.peer_cred() {
+        Ok(cred) => cred.uid() == unsafe { libc::geteuid() },
+        Err(_) => false,
     }
 }
 
@@ -248,6 +281,10 @@ async fn run_accept_loop(
             res = listener.accept() => {
                 match res {
                     Ok((stream, _)) => {
+                        if !peer_is_allowed(&stream) {
+                            drop(stream);
+                            continue;
+                        }
                         let m = Arc::clone(&manifest);
                         let r = Arc::clone(&runtime);
                         let s = stop_token.clone();
@@ -440,7 +477,12 @@ async fn handle_connection(
                                     ("Error: cancelled".to_string(), false)
                                 } else if let Some(st) = guard.as_mut() {
                                     rt.tool_calls.fetch_add(1, Ordering::Relaxed);
-                                    rt.engine
+                                    let may_write_files = st
+                                        .toolbox
+                                        .resolve(&call.name)
+                                        .is_some_and(|d| FILE_WRITE_TOOLS.contains(&d.as_str()));
+                                    let result = rt
+                                        .engine
                                         .exec_bridged_tool(
                                             &rt.conv,
                                             &rt.run,
@@ -451,7 +493,13 @@ async fn handle_connection(
                                             st.plan_view.as_mut(),
                                             &rt.cancel,
                                         )
-                                        .await
+                                        .await;
+                                    // Only a write that succeeded: a denied, refused or failed
+                                    // call changed nothing.
+                                    if may_write_files && result.1 {
+                                        rt.write_calls.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    result
                                 } else {
                                     ("Error: MCP bridge is closed.".to_string(), false)
                                 }
@@ -897,6 +945,70 @@ impl GrokMcpConfigGuard {
     }
 }
 
+/// In-container directory where the per-turn Claude MCP config is mounted read-only.
+pub const CONTAINER_MCP_CONFIG_DIR: &str = "/run/planloop-mcp";
+/// In-container path of the Claude MCP config file.
+pub const CONTAINER_CLAUDE_MCP_CONFIG: &str = "/run/planloop-mcp/claude-mcp.json";
+/// Linux stdio-to-Unix-socket relay baked into exeat's agent images.
+pub const CONTAINER_MCP_RELAY: &str = "/usr/local/bin/exeat-mcp-relay";
+/// In-container path of the mounted bridge socket.
+pub const CONTAINER_MCP_BRIDGE_SOCK: &str = "/run/exeat/mcp-bridge.sock";
+
+/// Per-turn `claude-mcp.json` for containerized subscription `claude` (#101). The file points
+/// Claude Code at exeat's in-container relay, never at the host `planloopd` binary (which is
+/// Mach-O on macOS and cannot run inside the Linux container). The directory is mounted
+/// read-only at `/run/planloop-mcp`.
+pub struct ContainerClaudeMcpConfig {
+    dir: TempDir,
+    strict: bool,
+}
+
+impl ContainerClaudeMcpConfig {
+    pub fn new(mode: SubscriptionAgentMode) -> Result<Self, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("plm-claude-")
+            .tempdir_in(std::env::temp_dir())
+            .map_err(|e| format!("failed to create claude mcp config tempdir: {e}"))?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("failed to chmod claude mcp config tempdir: {e}"))?;
+        let payload = json!({
+            "mcpServers": {
+                "planloop": {
+                    "command": CONTAINER_MCP_RELAY,
+                    "args": ["--socket", CONTAINER_MCP_BRIDGE_SOCK],
+                },
+            },
+        });
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("failed to serialize claude-mcp.json: {e}"))?;
+        let path = dir.path().join("claude-mcp.json");
+        std::fs::write(&path, &bytes)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("failed to chmod {}: {e}", path.display()))?;
+        Ok(Self {
+            dir,
+            strict: mode == SubscriptionAgentMode::Default,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn args(&self) -> Vec<String> {
+        let mut out = vec![
+            "--mcp-config".to_string(),
+            CONTAINER_CLAUDE_MCP_CONFIG.to_string(),
+        ];
+        if self.strict {
+            out.push("--strict-mcp-config".to_string());
+        }
+        out
+    }
+}
+
 /// Unified per-CLI MCP bridge flag & guard holder for exeat-managed subscription CLIs.
 /// Returns `None` for unsupported CLIs so text directives remain the fallback.
 pub enum CliMcpConfig {
@@ -1240,6 +1352,68 @@ mod tests {
         assert_eq!(bridge_tempdir_base(mac_tmpdir), Path::new("/tmp"));
     }
 
+    #[test]
+    fn bosun_review_only_file_writing_tools_count_as_writes() {
+        // Notifications, questions to the person and reads never count; the tools that can
+        // change files do.
+        for t in [
+            "user.notify",
+            "user.ask",
+            "user.show",
+            "exeat.read",
+            "exeat.glob",
+        ] {
+            assert!(!FILE_WRITE_TOOLS.contains(&t), "{t}");
+        }
+        for t in ["exeat.write", "exeat.edit", "exeat.exec"] {
+            assert!(FILE_WRITE_TOOLS.contains(&t), "{t}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bosun_review_notify_calls_are_not_writes_and_stop_reports_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(crate::paths::Paths::under(dir.path())).unwrap();
+        let cfg: Config = serde_yaml_ng::from_str(
+            "schema: 1\nmodels:\n  default: local/qwen3\n  aliases:\n    local/qwen3: { base_url: \"http://127.0.0.1:11434/v1\", model: qwen3 }\n",
+        )
+        .unwrap();
+        let mut tb = Toolbox::named(&[("user__notify", crate::tools::USER_NOTIFY)]);
+        let cancel = CancellationToken::new();
+        let server = McpBridgeServer::start(
+            Arc::clone(&engine),
+            "conv_01ABCD".to_string(),
+            "run_01ABCE".to_string(),
+            &mut tb,
+            None,
+            Some(cfg),
+            cancel.clone(),
+        )
+        .unwrap();
+        let stream = UnixStream::connect(server.socket_path()).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut lines = BufReader::new(read_half).lines();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "user__notify", "arguments": { "message": "hello" } }
+        });
+        write_half
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        write_half.flush().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("response")
+            .unwrap();
+        // user.notify declares no readOnlyHint, but it writes no files.
+        let (_, calls, writes) = server.stop().await;
+        assert_eq!(calls, 1);
+        assert_eq!(writes, 0);
+    }
+
     #[tokio::test]
     async fn queued_second_tools_call_does_not_execute_after_runtime_cancel() {
         let dir = tempfile::tempdir().unwrap();
@@ -1345,7 +1519,7 @@ mod tests {
             .to_ascii_lowercase();
         assert!(r2_text.contains("cancelled"), "{r2:?}");
 
-        let (recovered_tb, tool_calls) = server.stop().await;
+        let (recovered_tb, tool_calls, _) = server.stop().await;
         recovered_tb.stop().await;
         assert_eq!(
             tool_calls, 1,

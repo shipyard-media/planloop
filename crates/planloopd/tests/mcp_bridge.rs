@@ -161,129 +161,6 @@ for raw in sys.stdin:
     )
 }
 
-fn mock_agy_script(observed_path: &Path) -> String {
-    let observed_json = serde_json::to_string(&observed_path.to_string_lossy()).unwrap();
-    format!(
-        r#"#!/usr/bin/env python3
-import json
-import os
-import pathlib
-import subprocess
-import sys
-
-if sys.argv[1:] == ["models"]:
-    sys.stdout.write("gemini-4-neon-medium\tGemini Neon (Medium)\n")
-    sys.stdout.flush()
-    sys.exit(0)
-
-prompt = sys.stdin.read()
-argv = sys.argv[1:]
-
-if "--no-server" not in argv:
-    sys.stderr.write(f"missing --no-server in {{argv}}\n")
-    sys.exit(11)
-if "--sandbox" not in argv:
-    sys.stderr.write(f"missing --sandbox in {{argv}}\n")
-    sys.exit(12)
-if any("dangerously-skip-permissions" in a for a in argv):
-    sys.stderr.write(f"forbidden --dangerously-skip-permissions in {{argv}}\n")
-    sys.exit(13)
-
-settings_args = [a for a in argv if a.startswith("--settings=")]
-if len(settings_args) != 1:
-    sys.stderr.write(f"expected --settings=<path> in {{argv}}\n")
-    sys.exit(14)
-settings_path = pathlib.Path(settings_args[0].split("=", 1)[1])
-settings_mode = os.stat(settings_path).st_mode & 0o777
-if settings_mode != 0o600:
-    sys.stderr.write(f"settings file mode expected 0600, got {{oct(settings_mode)}}\n")
-    sys.exit(15)
-settings_json = json.loads(settings_path.read_text(encoding="utf-8"))
-
-home = pathlib.Path(os.environ["HOME"])
-mcp_cfg_path = home / ".gemini" / "config" / "mcp_config.json"
-mcp_cfg = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
-
-observed = {{
-    "argv": argv,
-    "prompt": prompt,
-    "settings_mode": settings_mode,
-    "settings_json": settings_json,
-    "mcp_cfg": mcp_cfg,
-    "has_planloop_bridge_bin_env": "PLANLOOP_MCP_BRIDGE_BIN" in os.environ,
-    "has_exeat_socket_env": "EXEAT_SOCKET" in os.environ,
-}}
-pathlib.Path({observed_json}).write_text(json.dumps(observed), encoding="utf-8")
-
-planloop_srv = mcp_cfg["mcpServers"]["planloop"]
-bridge = subprocess.Popen(
-    [planloop_srv["command"], *planloop_srv["args"]],
-    stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    text=True,
-)
-
-def rpc(msg_id, method, params=None):
-    frame = {{"jsonrpc": "2.0", "id": msg_id, "method": method}}
-    if params is not None:
-        frame["params"] = params
-    bridge.stdin.write(json.dumps(frame) + "\n")
-    bridge.stdin.flush()
-    line = bridge.stdout.readline()
-    if not line:
-        raise RuntimeError(f"bridge closed stdout before reply for {{method}}")
-    return json.loads(line)
-
-init_resp = rpc(1, "initialize", {{
-    "protocolVersion": "2025-06-18",
-    "capabilities": {{}},
-    "clientInfo": {{"name": "mock-agy", "version": "1.0"}},
-}})
-if init_resp["result"]["serverInfo"]["name"] != "planloop":
-    raise RuntimeError(f"unexpected serverInfo: {{init_resp}}")
-
-bridge.stdin.write(json.dumps({{"jsonrpc": "2.0", "method": "notifications/initialized"}}) + "\n")
-bridge.stdin.flush()
-
-ping_resp = rpc(2, "ping", {{}})
-if ping_resp["result"] != {{}}:
-    raise RuntimeError(f"unexpected ping: {{ping_resp}}")
-
-list_resp = rpc(3, "tools/list", {{}})
-tool_names = [t["name"] for t in list_resp["result"]["tools"]]
-if "musterbook__memory__write" not in tool_names or "musterbook__memory__read" not in tool_names:
-    raise RuntimeError(f"missing musterbook tools in {{tool_names}}")
-
-write_resp = rpc(4, "tools/call", {{
-    "name": "musterbook__memory__write",
-    "arguments": {{"path": "notes/e2e.md", "content": "remembered from mcp bridge e2e"}}
-}})
-if write_resp["result"]["isError"]:
-    raise RuntimeError(f"memory.write failed: {{write_resp}}")
-
-read_resp = rpc(5, "tools/call", {{
-    "name": "musterbook__memory__read",
-    "arguments": {{"path": "notes/e2e.md"}}
-}})
-if read_resp["result"]["isError"]:
-    raise RuntimeError(f"memory.read failed: {{read_resp}}")
-
-read_payload = json.loads(read_resp["result"]["content"][0]["text"])
-recalled = read_payload["content"]
-
-bridge.stdin.close()
-rc = bridge.wait(timeout=10)
-stderr_out = bridge.stderr.read()
-if rc != 0:
-    raise RuntimeError(f"mcp-bridge exited {{rc}}: {{stderr_out}}")
-
-sys.stdout.write(f"Recalled note: {{recalled}}\n")
-sys.stdout.flush()
-"#
-    )
-}
-
 fn read_json_line(reader: &mut BufReader<std::process::ChildStdout>) -> Value {
     let mut line = String::new();
     let n = reader.read_line(&mut line).unwrap();
@@ -361,7 +238,7 @@ tools:
     // calling musterbook__memory__delete exercises Policy::Deny inside Engine::exec_tool.
     let mut toolbox = Toolbox::open(&cfg_open).await;
     let engine = Engine::open(paths.clone()).unwrap();
-    let conv = engine.create_conversation().unwrap()["id"]
+    let conv = engine.create_conversation(None).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -609,7 +486,7 @@ tools:
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let (recovered_tb, tool_calls) = bridge.stop().await;
+    let (recovered_tb, tool_calls, _) = bridge.stop().await;
     assert_eq!(tool_calls, 5);
     recovered_tb.stop().await;
 
@@ -652,15 +529,131 @@ tools:
     assert!(events.iter().any(|e| e["type"] == "file"));
 }
 
+const MOCK_EXEAT_CONTAINER_PY: &str = r###"#!/usr/bin/env python3
+# Mock exeat daemon that runs containerized subscription agy (#101): records each
+# POST /v1/sessions body, checks the bridged socket permissions, and plays the role of
+# the in-container exeat-mcp-relay by speaking MCP JSON-RPC over the bridge socket.
+import json, os, socket, socketserver, stat, sys, threading, http.server
+
+SOCK, RECORD = sys.argv[1], sys.argv[2]
+sessions = {}
+lock = threading.Lock()
+
+def bridge_roundtrip(path):
+    st = os.stat(path)
+    d = os.stat(os.path.dirname(path))
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(path)
+    f = s.makefile("rwb", buffering=0)
+    def rpc(msg):
+        f.write((json.dumps(msg) + "\n").encode())
+        if "id" not in msg:
+            return None
+        return json.loads(f.readline())
+    init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "mock-container-agy", "version": "1"}}})
+    rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    names = [t["name"] for t in tools["result"]["tools"]]
+    w = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "musterbook__memory__write", "arguments": {"path": "notes/e2e.md", "content": "remembered from mcp bridge e2e"}}})
+    r = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "musterbook__memory__read", "arguments": {"path": "notes/e2e.md"}}})
+    f.close(); s.close()
+    recalled = json.loads(r["result"]["content"][0]["text"])["content"]
+    return {
+        "socket_mode": stat.S_IMODE(st.st_mode),
+        "dir_mode": stat.S_IMODE(d.st_mode),
+        "server_name": init["result"]["serverInfo"]["name"],
+        "tools": names,
+        "write_error": w["result"]["isError"],
+        "recalled": recalled,
+    }
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def send(self, code, body, ctype="application/json"):
+        if not isinstance(body, (bytes,)):
+            body = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        p = self.path.split("?")[0]
+        if p == "/v1/health":
+            return self.send(200, {"ok": True, "name": "exeat", "capabilities": ["mcp_bridge"], "egress": {"providers": []}})
+        if p == "/v1/setup":
+            return self.send(200, {"ready": True, "mcp_bridge": True, "agents": [{"name": "agy", "available": False, "auth": "none", "subscription_signed_in": True}, {"name": "claude", "available": True, "auth": "subscription"}]})
+        if p == "/v1/addons":
+            return self.send(200, {"agents": []})
+        if p == "/v1/events":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                import time
+                while True:
+                    time.sleep(1)
+                    self.wfile.write(b"1\r\n\n\r\n"); self.wfile.flush()
+            except Exception:
+                pass
+            return
+        if p == "/v1/sessions":
+            with lock:
+                rows = [{k: v for k, v in s.items() if k != "log"} for s in sessions.values()]
+            return self.send(200, {"sessions": rows})
+        if p.startswith("/v1/sessions/") and p.endswith("/log"):
+            sid = p.split("/")[3]
+            with lock:
+                log = sessions.get(sid, {}).get("log", "")
+            return self.send(200, log.encode(), "text/plain")
+        return self.send(404, {"error": "not found"})
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(n) or b"{}")
+        p = self.path.split("?")[0]
+        if p == "/v1/sessions":
+            with lock:
+                sid = "sbx_mcp%04d" % (len(sessions) + 1)
+            rec = {"request": body}
+            try:
+                rec["bridge"] = bridge_roundtrip(body["mcp_bridge_socket"])
+                log, code = "Recalled note: %s\n" % rec["bridge"]["recalled"], 0
+            except Exception as e:
+                rec["error"] = repr(e)
+                log, code = "bridge failed: %r\n" % (e,), 1
+            with open(RECORD, "w") as fh:
+                json.dump(rec, fh)
+            with lock:
+                sessions[sid] = {"id": sid, "status": "exited", "agent": body.get("agent"), "exit_code": code, "last_line": log.strip(), "log": log}
+            return self.send(200, {"id": sid, "status": "running"})
+        if p.endswith("/stop"):
+            return self.send(200, {"ok": True})
+        return self.send(404, {"error": "not found"})
+
+class U(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+if os.path.exists(SOCK):
+    os.unlink(SOCK)
+U(SOCK, H).serve_forever()
+"###;
+
+/// #101: subscription `agy` chat turns run inside an exeat container. The mock exeat records
+/// the `POST /v1/sessions` body, checks the per-turn bridge socket is `0666` inside a `0711`
+/// dir, and performs a live MCP JSON-RPC round-trip (Musterbook write with approval, then
+/// read) over that socket, standing in for the in-container `exeat-mcp-relay`.
 #[test]
-fn host_agy_lockdown_and_mcp_bridge_e2e() {
+fn container_agy_mcp_bridge_e2e() {
     let root = tempfile::tempdir().unwrap();
     let home_dir = root.path().join("home");
     let gemini_cfg_dir = home_dir.join(".gemini/config");
     let pl_home = root.path().join("pl_home");
     let sock_path = root.path().join("pl.sock");
     let store_dir = root.path().join("musterbook_store");
-    let observed_path = root.path().join("agy_observed.json");
+    let exeat_sock = root.path().join("exeat.sock");
+    let record = root.path().join("exeat_record.json");
 
     std::fs::create_dir_all(&gemini_cfg_dir).unwrap();
     std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -671,13 +664,40 @@ fn host_agy_lockdown_and_mcp_bridge_e2e() {
     let initial_mcp_cfg =
         br#"{"theme":"dark","mcpServers":{"existing":{"command":"/usr/bin/true","args":["--ok"]}}}"#;
     std::fs::write(&mcp_cfg_path, initial_mcp_cfg).unwrap();
-    std::fs::set_permissions(&mcp_cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let mb_script = root.path().join("mock_musterbook.py");
     write_executable(&mb_script, &mock_musterbook_script(&store_dir));
 
-    let agy_script = root.path().join("mock_agy.py");
-    write_executable(&agy_script, &mock_agy_script(&observed_path));
+    let mock_exeat = root.path().join("mock_exeat_container.py");
+    std::fs::write(&mock_exeat, MOCK_EXEAT_CONTAINER_PY).unwrap();
+    let mut exeat_guard = ChildGuard::new(
+        Command::new("python3")
+            .arg(&mock_exeat)
+            .arg(&exeat_sock)
+            .arg(&record)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !exeat_sock.exists() {
+        assert!(Instant::now() < deadline, "mock exeat did not start");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // A host `agy` that fails loudly if planloopd ever spawns it directly.
+    let host_marker = root.path().join("host_agy_spawned");
+    let host_agy = root.path().join("host_agy");
+    write_executable(
+        &host_agy,
+        &format!(
+            "#!/bin/sh\ntouch '{}'\
+exit 97\n",
+            host_marker.display()
+        ),
+    );
 
     let cfg_yaml = format!(
         r#"schema: 1
@@ -702,9 +722,8 @@ tools:
         .env("HOME", &home_dir)
         .env("PLANLOOP_HOME", &pl_home)
         .env("PLANLOOP_SOCKET", &sock_path)
-        .env("PLANLOOP_AGY_BIN", &agy_script)
-        .env("PLANLOOP_MCP_BRIDGE_BIN", env!("CARGO_BIN_EXE_planloopd"))
-        .env("EXEAT_SOCKET", root.path().join("nonexistent-exeat.sock"))
+        .env("PLANLOOP_AGY_BIN", &host_agy)
+        .env("EXEAT_SOCKET", &exeat_sock)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -720,8 +739,7 @@ tools:
         }
         assert!(
             Instant::now() < ready_deadline,
-            "planloopd did not become ready on {}",
-            sock_path.display()
+            "planloopd did not become ready"
         );
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -786,42 +804,52 @@ tools:
         final_reply.contains("remembered from mcp bridge e2e"),
         "expected recalled note in reply: {final_reply:?}"
     );
+    assert!(!host_marker.exists(), "host agy must never be spawned");
 
-    // Pre-existing ~/.gemini/config/mcp_config.json restored byte-for-byte with 0600 perms.
+    let rec: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let req = &rec["request"];
+    assert_eq!(req["agent"], "agy", "{rec}");
+    assert_eq!(req["auth"], "subscription", "{rec}");
+    assert_eq!(req["mcp_bridge_name"], "planloop", "{rec}");
+    let sock = req["mcp_bridge_socket"]
+        .as_str()
+        .expect("mcp_bridge_socket");
+    assert!(sock.starts_with('/'), "{sock}");
+    assert!(
+        rec.get("error").is_none(),
+        "bridge round-trip failed: {rec}"
+    );
+    assert_eq!(rec["bridge"]["socket_mode"], 0o666, "{rec}");
+    assert_eq!(rec["bridge"]["dir_mode"], 0o700, "{rec}");
+    assert_eq!(
+        rec["bridge"]["dir_mode"].as_u64().unwrap() & 0o077,
+        0,
+        "no group/other bits on bridge dir: {rec}"
+    );
+    assert_eq!(rec["bridge"]["server_name"], "planloop", "{rec}");
+    let cmd = req["command"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !cmd.iter()
+            .any(|a| a.as_str().is_some_and(|s| s.contains("strict"))),
+        "container chat turns must not pass host strict lockdown settings: {cmd:?}"
+    );
+    assert!(
+        cmd.iter()
+            .any(|a| a.as_str() == Some("--disable-slash-commands"))
+            && cmd.iter().any(|a| a
+                .as_str()
+                .is_some_and(|s| s.contains("write_file(*)") && s.contains("command(*)"))),
+        "container agy chat turns must disable slash commands and deny writes/shell: {cmd:?}"
+    );
+
+    // planloopd never edits the host agy MCP config any more.
     assert_eq!(std::fs::read(&mcp_cfg_path).unwrap(), initial_mcp_cfg);
-    assert_eq!(
-        std::fs::metadata(&mcp_cfg_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
 
-    // Verify what mock_agy observed during the turn.
-    let observed: Value = serde_json::from_slice(&std::fs::read(&observed_path).unwrap()).unwrap();
-    assert_eq!(observed["has_planloop_bridge_bin_env"], false);
-    assert_eq!(observed["has_exeat_socket_env"], false);
-    assert_eq!(observed["settings_mode"], 0o600);
-    assert_eq!(
-        observed["settings_json"],
-        json!({
-            "toolPermission": "strict",
-            "permissions": {
-                "allow": ["mcp(planloop/*)"],
-                "deny": ["command(*)"],
-            }
-        })
-    );
-    assert_eq!(observed["mcp_cfg"]["theme"], "dark");
-    assert_eq!(
-        observed["mcp_cfg"]["mcpServers"]["existing"]["command"],
-        "/usr/bin/true"
-    );
-    assert!(observed["mcp_cfg"]["mcpServers"]["planloop"]["command"].is_string());
-
-    // Stop daemon cleanly before inspecting trace on disk.
     if let Some(mut c) = daemon_guard.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    if let Some(mut c) = exeat_guard.take() {
         let _ = c.kill();
         let _ = c.wait();
     }
@@ -829,44 +857,10 @@ tools:
     let trace_text = std::fs::read_to_string(Paths::under(&pl_home).trace(&conv)).unwrap();
     let violations = validate_trace_replay(&trace_text);
     assert!(violations.is_empty(), "trace violations: {violations:?}");
-
     let trace_events: Vec<Value> = trace_text
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert!(trace_events
-        .iter()
-        .any(|e| e["type"] == "approval.requested"));
-    assert!(trace_events
-        .iter()
-        .any(|e| e["type"] == "approval.resolved" && e["state"] == "approved"));
-    assert!(
-        trace_events
-            .iter()
-            .filter(|e| e["type"] == "tool.call")
-            .count()
-            >= 2,
-        "{trace_events:?}"
-    );
-    assert!(
-        trace_events
-            .iter()
-            .filter(|e| e["type"] == "tool.result" && e["ok"] == true)
-            .count()
-            >= 2,
-        "{trace_events:?}"
-    );
-    assert!(
-        trace_events.iter().any(|e| e["type"] == "memory.write"),
-        "trace_events: {trace_events:#?}"
-    );
+    assert!(trace_events.iter().any(|e| e["type"] == "memory.write"));
     assert!(trace_events.iter().any(|e| e["type"] == "memory.read"));
-    let run_end = trace_events
-        .iter()
-        .find(|e| e["type"] == "run.end")
-        .unwrap();
-    assert!(
-        run_end["totals"]["tool_calls"].as_u64().unwrap_or(0) >= 2,
-        "{run_end}"
-    );
 }

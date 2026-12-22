@@ -569,6 +569,19 @@ impl Daemon {
     }
 }
 
+/// The project folder the test's config.yaml configures. New conversations get an empty folder
+/// of their own (#104); a test about that project attaches its conversation to it.
+fn cfg_project(root: &Path) -> String {
+    let v: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(root.join("config.yaml")).unwrap())
+            .unwrap();
+    v["exeat"]["tools"]["project"]
+        .as_str()
+        .or_else(|| v["exeat"]["projects"][0].as_str())
+        .expect("a configured project")
+        .to_string()
+}
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(f).await.unwrap()
 }
@@ -727,7 +740,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
 
     let att_id = upload_png_attachment(daemon.socket.clone(), conv.clone(), "receipt.png").await;
 
@@ -882,7 +896,8 @@ workflows:
 
     let daemon = Daemon::start(&root).await;
     let c = daemon.client();
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
 
     let att_id = upload_png_attachment(daemon.socket.clone(), conv.clone(), "receipt.png").await;
 
@@ -920,6 +935,19 @@ workflows:
         assert!(
             std::time::Instant::now() < deadline,
             "turn 1 plan stage never started:\n{text}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The plan stage is marked started before the planner request reaches the model. On a
+    // slow runner a cancel right after `started` can land before that request is sent, so
+    // turn 1 never calls the model and every later request shifts down one slot. Wait until
+    // the planner request is in flight (it streams for ~10 s) so the cancel is mid-flight.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while model.script.requests().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "turn 1 planner request never reached the model"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -977,14 +1005,19 @@ workflows:
         .collect();
     assert_eq!(ends, vec!["cancelled", "approved"]);
 
-    // Turn 2 planner (req 1) and reviewer (last req) must preserve original goal and receipt image.
+    // Turn 2 planner and reviewer (last req) must preserve original goal and receipt image.
     let reqs = model.script.requests();
     assert!(
         reqs.len() >= 5,
         "expected turn 1 plan + turn 2 plan/code/review: {}",
         reqs.len()
     );
-    let turn2_plan = reqs[1].to_string();
+    // Pick the turn-2 planner request by content rather than by position.
+    let turn2_plan = reqs
+        .iter()
+        .map(|r| r.to_string())
+        .find(|t| t.contains("You are the planner") && t.contains("Keep the page simple"))
+        .expect("turn 2 planner request not found");
     assert!(
         turn2_plan.contains("Build an itemized bill splitter in split for this receipt"),
         "turn 2 planner lost original goal after cancel: {turn2_plan}"

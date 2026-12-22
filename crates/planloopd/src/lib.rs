@@ -6,6 +6,7 @@
 //! approvals (M4); and sandboxed work through exeat's socket API (M3).
 
 pub mod agy;
+pub mod assets;
 pub mod attachments;
 pub mod coding;
 pub mod config;
@@ -36,5 +37,6 @@ pub mod usage;
 pub mod util;
 pub mod voice;
 pub mod workflow;
+pub mod workspace;
 
 pub use server::{serve, serve_with, Reach, RemoteListener, ServeOptions};
