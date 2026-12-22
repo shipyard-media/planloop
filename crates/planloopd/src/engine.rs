@@ -219,6 +219,9 @@ struct Pending {
 }
 
 fn approval_label(tool: &str, args: &Value) -> String {
+    if let Some(label) = crate::google::approval_label(tool, args) {
+        return label;
+    }
     let hint = ["title", "path", "command", "url", "id", "name", "query"]
         .iter()
         .find_map(|k| args[*k].as_str())
@@ -6146,6 +6149,17 @@ impl Engine {
                 if let (Some(c), Some(_)) = (&cfg, &github) {
                     crate::github::add_tools(&mut toolbox, c);
                 }
+                // The person's connected Google (Gmail and Calendar), likewise.
+                let google = match &cfg {
+                    Some(_) => tokio::select! {
+                        g = crate::google::connection() => g,
+                        _ = cancel.cancelled() => None,
+                    },
+                    None => None,
+                };
+                if let (Some(c), Some(g)) = (&cfg, &google) {
+                    crate::google::add_tools(&mut toolbox, c, g);
+                }
                 if let (Some(c), Some(sets)) = (&cfg, &toolsets) {
                     if let Ok(patterns) = c.tools.toolset_patterns(sets) {
                         toolbox.keep_only(&patterns);
@@ -6155,6 +6169,10 @@ impl Engine {
                     crate::github::add_note(&mut toolbox, g);
                 }
                 toolbox.github = github;
+                if let Some(g) = &google {
+                    crate::google::add_note(&mut toolbox, g);
+                }
+                toolbox.google = google;
                 toolbox.present_as(voice);
                 if let (Voice::Kip, Some(c)) = (voice, &cfg) {
                     let models = self.model_choices(c).await;
@@ -8367,6 +8385,16 @@ impl Engine {
         }
         if tool == crate::transcript::TRANSCRIPT_READ {
             let (ok, summary, text) = crate::transcript::exec_read(&self.paths, conv, &args);
+            finish(ok, &summary, json!({}));
+            return (text, ok);
+        }
+        if tool.starts_with("google.") {
+            let (ok, summary, text) = tokio::select! {
+                r = crate::google::call(&tool, &args) => r,
+                _ = cancel.cancelled() => (false, "cancelled".to_string(), "Error: cancelled".to_string()),
+            };
+            let summary = redact_secrets(&summary);
+            let text = redact_secrets(&text);
             finish(ok, &summary, json!({}));
             return (text, ok);
         }
