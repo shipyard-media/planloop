@@ -62,9 +62,16 @@ pub enum EscalatePolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlannerCommands {
-    /// Run planner `## Verify` commands that only read or check files (`test -s page.html`,
-    /// `node --test tests/x.test.js`, a `node -e` that only reads) without asking, and ask
-    /// for everything else (installs, writes, network, shell features). #115.
+    /// Run some planner `## Verify` commands without asking, when the `exeat.exec` tool policy
+    /// is `allow` (#115). Everywhere, that is commands that only read or check files
+    /// (`test -s page.html`, `grep -q total page.html`, `node --check app.js`). In an isolated
+    /// per-conversation workspace (`PLANLOOP_HOME/workspaces/<conv>`) it also includes
+    /// sandbox-local commands that run project code, such as `node --test tests/x.test.js`,
+    /// `node -e '...'`, `cargo test`, `pytest` or `npm test`, trusting the exeat container
+    /// and egress policy as the boundary. Installs, network programs, paths outside the
+    /// workspace and shell features that hide what runs always ask; in shared, legacy and
+    /// attached projects running project code (`node --test`, `node -e`) asks too. Commands
+    /// run without asking get a fixed system `PATH`. See `verify_check`.
     #[default]
     Auto,
     /// Ask before every planner command.

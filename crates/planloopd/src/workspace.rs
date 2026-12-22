@@ -228,10 +228,16 @@ pub fn adopt_isolated_if_unused(paths: &Paths, cfg: &Config, conv: &str) -> io::
     }
     // A meta.json that exists but can't be read is left alone, never overwritten.
     let meta_file = paths.conv_dir(conv).join("meta.json");
-    if let Ok(bytes) = std::fs::read(&meta_file) {
-        if serde_json::from_slice::<Meta>(&bytes).is_err() {
-            return Ok(false);
+    match std::fs::read(&meta_file) {
+        Ok(bytes) => {
+            if serde_json::from_slice::<Meta>(&bytes).is_err() {
+                return Ok(false);
+            }
         }
+        // No meta.json yet: a legacy conversation with default metadata.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        // Permission denied, I/O error, a directory: leave it alone.
+        Err(_) => return Ok(false),
     }
     let mut meta = conversations::read_meta(paths, conv);
     if meta.workspace.is_some() || used_shared_folder(paths, conv, &meta) {
@@ -579,6 +585,13 @@ mod tests {
             std::fs::read_to_string(paths.conv_dir("conv_BADM1").join("meta.json")).unwrap(),
             "{oops"
         );
+        // A meta.json that exists but fails to read (here: a directory, so the read errors
+        // with something other than NotFound) is left alone, not treated as missing.
+        let bad_dir = paths.conv_dir("conv_BADR1").join("meta.json");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        assert!(!adopt_isolated_if_unused(&paths, &c, "conv_BADR1").unwrap());
+        assert!(bad_dir.is_dir(), "unreadable meta.json left as it was");
+        assert!(!paths.conv_workspace("conv_BADR1").exists());
 
         // `conversations.workspace: shared`: everything stays on the shared folder.
         let shared_mode = cfg(&format!(
