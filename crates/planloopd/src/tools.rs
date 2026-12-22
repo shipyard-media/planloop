@@ -943,6 +943,29 @@ impl Toolbox {
         self.instructions
             .insert("Kip app".into(), kip_notes(models, current, switch));
         self.kip_models = models.to_vec();
+        // Reading and offering settings: the card changes them, only when the person taps.
+        use crate::app_settings::{
+            kip_change_settings_spec, kip_settings_spec, KIP_CHANGE_SETTINGS, KIP_SETTINGS,
+        };
+        let mut settings = false;
+        for (dotted, spec) in [
+            (KIP_SETTINGS, kip_settings_spec()),
+            (KIP_CHANGE_SETTINGS, kip_change_settings_spec()),
+        ] {
+            if cfg.tools.policy(dotted) == Policy::Deny {
+                continue;
+            }
+            self.specs.push(spec);
+            self.names.insert(function_name(dotted), dotted.into());
+            if ro {
+                self.read_only.insert(dotted.into(), true);
+            }
+            settings |= dotted == KIP_CHANGE_SETTINGS;
+        }
+        if settings {
+            self.instructions
+                .insert("Kip settings".into(), crate::app_settings::NOTES.into());
+        }
     }
 
     /// Give a run the reminder and scheduling tools (unless config.yaml denies them): every

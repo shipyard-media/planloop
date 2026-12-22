@@ -595,7 +595,7 @@ fn valid_method(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-fn valid_id(prefix: &str, id: &str) -> bool {
+pub(crate) fn valid_id(prefix: &str, id: &str) -> bool {
     id.strip_prefix(prefix).is_some_and(|b| {
         (4..=32).contains(&b.len()) && b.chars().all(|c| c.is_ascii_alphanumeric())
     })
@@ -1799,7 +1799,7 @@ impl Engine {
 
     /// Providers exeat's egress serves right now, asked only when config.yaml has a
     /// `via: exeat` alias (one `GET /v1/health` on the exeat socket per message).
-    async fn egress_providers(&self, cfg: &config::Config) -> Vec<String> {
+    pub(crate) async fn egress_providers(&self, cfg: &config::Config) -> Vec<String> {
         if !cfg
             .models
             .aliases
@@ -2125,7 +2125,10 @@ impl Engine {
     }
 
     /// The models a Kip conversation can use right now, by the names people know them by.
-    async fn model_choices(&self, cfg: &config::Config) -> Vec<crate::tools::ModelChoice> {
+    pub(crate) async fn model_choices(
+        &self,
+        cfg: &config::Config,
+    ) -> Vec<crate::tools::ModelChoice> {
         let egress = self.egress_providers(cfg).await;
         let mut seen_pairs: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
@@ -8463,6 +8466,17 @@ impl Engine {
                 format!("Kip now shows the user a Switch button for {}. The conversation switches only if they tap it, from their next message on. Tell them that in one short sentence.", m.name),
                 true,
             );
+        }
+        if tool == crate::app_settings::KIP_SETTINGS
+            || tool == crate::app_settings::KIP_CHANGE_SETTINGS
+        {
+            // The redacted arguments: anything that looks like a key never reaches a setting.
+            let models = toolbox.kip_models.clone();
+            let (ok, summary, text) = self
+                .kip_settings_tool(conv, run, tc, &tool, &args, &models)
+                .await;
+            finish(ok, &summary, json!({}));
+            return (text, ok);
         }
         if tool.starts_with("schedule.") {
             let (ok, summary, text) = self.schedule_tool(conv, run, tc, &tool, &args);
