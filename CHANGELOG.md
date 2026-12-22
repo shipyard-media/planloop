@@ -8,6 +8,14 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Added
+
+- Gmail and Google Calendar tools (`google.*`) when Google is connected in exeat and exeat advertises
+  `google_egress`: search and read mail, write drafts, send, trash, and list, add, change or
+  delete events. Sending, trash and every calendar change are built-in approvals that config
+  can't loosen. All calls go through exeat's socket with a placeholder; planloopd holds no
+  Google token. `/v1/connections/google` routes pass through to exeat (disconnect is Mac-only).
+
 ### Changed
 
 - Longer default runs and approval waits. `tools.max_steps` defaults to 100 model calls per run
