@@ -10,6 +10,7 @@ added when it is tagged.
 
 ### Added
 
+- Remote MCP servers over the Streamable HTTP transport (#95). A `tools.mcp_servers` entry with `trust: remote` and `remote: <name>` names a server that exeat keeps, with its address and token; servers added in exeat (`GET /v1/connections/mcp`) are found for each run without a config entry. planloopd speaks to them through exeat's socket at `/v1/egress/mcp/<name>` with a placeholder, so the token never reaches planloopd, the model or the sandbox. JSON and Server-Sent Events answers, `Mcp-Session-Id`, `MCP-Protocol-Version`, a mid-stream `ping` and the closing `DELETE` are handled. A remote server's tools are `ask` unless `approvals` names them (a bare `*: allow` does not reach them), its `readOnlyHint` and `idempotentHint` are not trusted, and its `instructions` are not passed to the model. `GET /v1/connections/mcp` passes exeat's list to paired devices with each address cut to its host; adding or removing a server goes from the Mac straight to exeat, so a token never passes through planloopd. A remote server offers the model at most 64 tools with input schemas of at most 16 KiB, remote servers start side by side, a failed start ends the remote session, and a remote tool's result never triggers memory events.
 - Gmail and Google Calendar tools (`google.*`) when Google is connected in exeat and exeat advertises
   `google_egress`: search and read mail, write drafts, send, trash, and list, add, change or
   delete events. Sending, trash and every calendar change are built-in approvals that config

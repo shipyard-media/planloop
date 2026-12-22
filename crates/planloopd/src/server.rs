@@ -1018,6 +1018,36 @@ fn connections_router() -> Router {
         )
 }
 
+/// exeat's connector list with each address cut to its host.
+fn connector_list(v: &Value) -> Value {
+    let servers: Vec<Value> = v["servers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            let host = s["host"].as_str().map(str::to_string).unwrap_or_else(|| {
+                reqwest::Url::parse(s["url"].as_str().unwrap_or(""))
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_default()
+            });
+            json!({
+                "name": s["name"],
+                "host": host,
+                "has_token": s["has_token"].as_bool().unwrap_or(false),
+                "added": s["added"],
+            })
+        })
+        .collect();
+    json!({ "servers": servers })
+}
+
+/// Whether a path is the connector list, however its slashes are written: the routing and
+/// exeat both trim them, so the host-only cut must too.
+fn is_connector_list(path: &str) -> bool {
+    path.trim_matches('/') == "v1/connections/mcp"
+}
+
 /// The routes exeat serves under `/v1/connections`, and whether only the Mac may call them.
 pub(crate) fn connection_route(method: &str, path: &str) -> Option<bool> {
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -1051,6 +1081,9 @@ pub(crate) fn connection_route(method: &str, path: &str) -> Option<bool> {
         ("DELETE", ["v1", "connections", "google"]) => Some(true),
         ("DELETE", ["v1", "connections", "github"]) => Some(true),
         ("POST", ["v1", "connections", "github", "clone"]) => Some(true),
+        // Remote MCP servers (connectors): any paired device may see the list. Adding or
+        // removing one goes from the Mac straight to exeat, so a token never passes here.
+        ("GET", ["v1", "connections", "mcp"]) => Some(false),
         _ => None,
     }
 }
@@ -1085,6 +1118,11 @@ async fn connections_pass(
         .await
         .map_err(|e| ApiError(503, planloop_contract::redact_secrets(&e)))?;
     let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if r.ok() && is_connector_list(path) {
+        // A connector's address can carry a secret in its path or query: paired devices get
+        // its host and nothing more.
+        return Ok((status, Json(connector_list(&r.json()))));
+    }
     if r.ok() {
         Ok((status, Json(r.json())))
     } else {
@@ -1713,6 +1751,20 @@ mod connection_route_tests {
             None
         );
         assert_eq!(connection_route("POST", "/v1/connections/cloudflare"), None);
+        assert_eq!(connection_route("GET", "/v1/connections/mcp"), Some(false));
+        assert!(super::is_connector_list("/v1/connections/mcp/"));
+        assert!(super::is_connector_list("//v1/connections/mcp"));
+        assert!(!super::is_connector_list("/v1/connections/github"));
+        for method in ["PUT", "DELETE", "POST"] {
+            assert_eq!(connection_route(method, "/v1/connections/mcp/shop"), None);
+        }
+        let listed = super::connector_list(&serde_json::json!({"servers": [
+            {"name": "shop", "url": "https://mcp.shop.example/mcp?key=abc", "host": "mcp.shop.example", "has_token": true, "added": "2026-12-22"},
+            {"name": "old", "url": "https://old.example/k/secret"}
+        ]}));
+        assert!(!listed.to_string().contains("abc") && !listed.to_string().contains("secret"));
+        assert_eq!(listed["servers"][0]["host"], "mcp.shop.example");
+        assert_eq!(listed["servers"][1]["host"], "old.example");
         assert_eq!(
             connection_route("PUT", "/v1/connections/github/pulls/o/r/1/merge"),
             None
