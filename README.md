@@ -103,7 +103,7 @@ Continue a conversation with `planloop chat --conv conv_…`, pick a model with 
 1. planloop adds a step to the conversation's plan.
 2. It re-reads the plan just before the model call, so anything you edited counts.
 3. It streams the reply from the model alias you picked, offering the run's tools.
-4. When the model calls a tool, planloop checks the approval policy, calls it, and feeds the result back, up to `tools.max_steps` model calls (25).
+4. When the model calls a tool, planloop checks the approval policy, calls it, and feeds the result back, up to `tools.max_steps` model calls (100).
 5. It appends each step to `sessions/<conv_id>/trace.jsonl`, then ticks the plan step.
 
 Each planned step starts with a tag that says what evidence it needs: `(read)` a successful tool call, `(change)` a write that landed on the file, URL or table the step names, `(reply)` the final answer, `(think)` nothing. planloop checks the step against that, not against the model's say-so. The planner writes the tags, and you can write them in steps you add. A step with no tag is judged from its wording, as before. If a step's wording reads like a change but its tag asks for less, planloop follows the tag and adds a note to the trace so you can check that step.
@@ -130,8 +130,8 @@ tools:
   approvals:               # optional; server.tool, server.* or * → allow | ask | deny
     musterbook.memory.write: ask        # memory writes and appends are always at least ask
     exeat.run: ask                   # ask before every sandbox run (default: allow)
-  max_steps: 25            # model calls per run
-  approval_timeout_secs: 300   # an unanswered ask or question is refused
+  max_steps: 100           # model calls per run
+  approval_timeout_secs: 1800  # an unanswered ask or question is refused
   toolsets:                # optional; add sets, or replace a built-in one
     mail: ["gmail.*"]
   default_toolsets: [files, memory, ask, notify]   # what a run gets when it names none; absent: every tool

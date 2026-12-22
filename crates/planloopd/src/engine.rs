@@ -8086,9 +8086,9 @@ impl Engine {
                 );
             }
             config::Policy::Ask => {
-                let timeout = cfg
-                    .map(|c| c.tools.approval_timeout())
-                    .unwrap_or(std::time::Duration::from_secs(300));
+                let timeout = cfg.map(|c| c.tools.approval_timeout()).unwrap_or(
+                    std::time::Duration::from_secs(config::DEFAULT_APPROVAL_TIMEOUT_SECS),
+                );
                 let label = approval_label(&tool, &args);
                 let (approved, by) = self
                     .ask_person(conv, run, tc, &tool, &label, &args, timeout, cancel)
@@ -8221,9 +8221,11 @@ impl Engine {
                 finish(false, "no question", json!({}));
                 return ("Error: the question is empty.".into(), false);
             }
-            let timeout = cfg
-                .map(|c| c.tools.approval_timeout())
-                .unwrap_or(std::time::Duration::from_secs(300));
+            let timeout =
+                cfg.map(|c| c.tools.approval_timeout())
+                    .unwrap_or(std::time::Duration::from_secs(
+                        config::DEFAULT_APPROVAL_TIMEOUT_SECS,
+                    ));
             let (answered, text) = self
                 .ask_user(conv, run, tc, &question, timeout, cancel)
                 .await;
@@ -9410,9 +9412,9 @@ impl Engine {
                         continue;
                     }
                     crate::schedule::DirectiveAccess::Ask => {
-                        let timeout = cfg
-                            .map(|c| c.tools.approval_timeout())
-                            .unwrap_or(std::time::Duration::from_secs(300));
+                        let timeout = cfg.map(|c| c.tools.approval_timeout()).unwrap_or(
+                            std::time::Duration::from_secs(config::DEFAULT_APPROVAL_TIMEOUT_SECS),
+                        );
                         let label = approval_label(&dir.tool, &dir.args);
                         let (approved, by) = self
                             .ask_person(
