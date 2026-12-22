@@ -28,6 +28,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - The Camera app works too: point it at the code, tap the link that appears, then tap Pair in Kip. On the Mac, Copy Link gives a link to send to the device instead.
 - The phone reaches the Mac through Kip's own private connection, so it works away from home as well.
 - To unpair a device, open Settings on the Mac, find it under Paired Devices and choose Remove. On a phone, Disconnect in Settings makes it forget the Mac.
+- Kip on the Mac connects to that Mac by itself once its background services are running. If the Mac ever shows "Pair with Your Mac" (after Disconnect, say), choose Connect to This Mac there or in Settings. No pairing link is needed for the Mac itself, and if it can't connect, Kip says why next to the button.
 
 ## Previews and Share Link
 
