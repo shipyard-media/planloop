@@ -4,9 +4,12 @@
 //! The trace stays the log of record for what was said; these files only hold choices about
 //! the list, so the derived index never needs them.
 //!
-//! - `sessions/<conv>/meta.json`: `{"title"?: "…", "auto_title"?: "…"}`. `title` is the
-//!   person's own name and always wins; `auto_title` is the short name the model suggested
-//!   after the first reply. Without either the list shows the first message.
+//! - `sessions/<conv>/meta.json`: `{"title"?: "…", "auto_title"?: "…", "workspace"?: {…}}`.
+//!   `title` is the person's own name and always wins; `auto_title` is the short name the
+//!   model suggested after the first reply. Without either the list shows the first message.
+//!   `workspace` is where the conversation's files live (`crate::workspace`):
+//!   `{"kind": "isolated"}` or `{"kind": "project", "path": "/abs"}`. Conversations made
+//!   before it existed have none and keep using the shared project folder.
 //! - `sessions/order.json`: `{"order": ["conv_…", …]}`, the person's order, top first.
 
 use std::fs;
@@ -30,11 +33,36 @@ pub struct Meta {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceMeta>,
+    /// The folder the conversation's latest coding workflow ran in (canonical when it
+    /// exists). After the person attaches or detaches a project, coding done in another
+    /// folder doesn't make a message a follow-up there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding_folder: Option<String>,
+}
+
+/// Where a conversation's files live, as `meta.json` keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum WorkspaceMeta {
+    /// A folder of its own, `PLANLOOP_HOME/workspaces/<conv>`.
+    Isolated,
+    /// A configured project folder (`exeat.tools.project` or one of `exeat.projects`).
+    Project { path: String },
 }
 
 impl Meta {
+    /// A name the person gave or the model suggested.
+    pub fn has_name(&self) -> bool {
+        self.title.is_some() || self.auto_title.is_some()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.title.is_none() && self.auto_title.is_none()
+        self.title.is_none()
+            && self.auto_title.is_none()
+            && self.workspace.is_none()
+            && self.coding_folder.is_none()
     }
 }
 
@@ -308,6 +336,8 @@ mod tests {
         let meta = Meta {
             title: Some("Dog demo".into()),
             auto_title: None,
+            workspace: None,
+            coding_folder: None,
         };
         assert!(
             write_meta(&paths, conv, &meta).is_err(),
@@ -319,6 +349,44 @@ mod tests {
         write_meta(&paths, conv, &Meta::default()).unwrap();
         assert!(!paths.conv_dir(conv).join("meta.json").exists());
         assert_eq!(read_meta(&paths, conv), Meta::default());
+    }
+
+    #[test]
+    fn workspace_round_trips_and_old_meta_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let conv = "conv_01WSMETA";
+        fs::create_dir_all(paths.conv_dir(conv)).unwrap();
+        // A conversation from before workspaces: no `workspace` at all.
+        fs::write(
+            paths.conv_dir(conv).join("meta.json"),
+            r#"{"title": "Old one"}"#,
+        )
+        .unwrap();
+        assert_eq!(read_meta(&paths, conv).workspace, None);
+
+        for ws in [
+            WorkspaceMeta::Isolated,
+            WorkspaceMeta::Project {
+                path: "/Users/me/site".into(),
+            },
+        ] {
+            let meta = Meta {
+                workspace: Some(ws.clone()),
+                ..Default::default()
+            };
+            write_meta(&paths, conv, &meta).unwrap();
+            assert_eq!(read_meta(&paths, conv), meta);
+            assert!(!meta.is_empty(), "a workspace alone keeps the file");
+        }
+        let raw = fs::read_to_string(paths.conv_dir(conv).join("meta.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            v["workspace"],
+            serde_json::json!({"kind": "project", "path": "/Users/me/site"})
+        );
+        let isolated: Meta = serde_json::from_str(r#"{"workspace":{"kind":"isolated"}}"#).unwrap();
+        assert_eq!(isolated.workspace, Some(WorkspaceMeta::Isolated));
     }
 
     #[test]

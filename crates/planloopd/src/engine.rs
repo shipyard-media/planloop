@@ -34,6 +34,7 @@ use crate::tools::{
 };
 use crate::trace::TraceFile;
 use crate::util::{fnv_hex, new_id, now_ts, one_line, squash};
+use crate::workspace;
 
 pub const API_VERSION: u32 = 1;
 pub const CAPABILITIES: &[&str] = &[
@@ -355,6 +356,17 @@ pub(crate) enum ActiveSlot {
     Running(Arc<ActiveRunControl>),
 }
 
+/// A coding workflow setup for one message: the chosen roles and what was available when
+/// they were chosen, in the conversation's own folder (#104).
+struct QueuedCoding {
+    cfg: config::Config,
+    roles: crate::workflow::SelectedRoles,
+    bare_egress: Vec<String>,
+    avail_egress: Vec<String>,
+    avail_agents: Vec<String>,
+    proj_dir: std::path::PathBuf,
+}
+
 pub(crate) enum QueuedKind {
     Pending {
         alias: Option<String>,
@@ -453,6 +465,9 @@ struct CachedModelList {
 
 #[derive(Default)]
 struct ExeatProbeCache {
+    /// Bumped by `invalidate_exeat_cache`; a probe that started under an older generation
+    /// never writes its result back.
+    generation: u64,
     health_egress: Option<CachedHealthEgress>,
     health_refreshing: bool,
     sub_agents: Option<CachedSubAgents>,
@@ -786,7 +801,12 @@ impl Engine {
     }
 
     pub(crate) fn invalidate_exeat_cache(&self) {
-        *lock(&self.exeat_cache) = ExeatProbeCache::default();
+        let mut cache = lock(&self.exeat_cache);
+        let generation = cache.generation.wrapping_add(1);
+        *cache = ExeatProbeCache {
+            generation,
+            ..Default::default()
+        };
     }
 
     fn seed_conv_from_trace(&self, conv: &str, trace: &mut TraceFile) {
@@ -925,11 +945,15 @@ impl Engine {
     }
 
     fn assets_ctx<'a>(&'a self, conv: &'a str) -> crate::assets::Ctx<'a> {
-        let project = self
-            .load_config()
-            .ok()
-            .and_then(|c| c.exeat.project_folder())
-            .map(std::path::PathBuf::from);
+        // The conversation's own workspace (#104): its isolated folder, an attached project,
+        // or the shared folder for conversations from before workspaces.
+        let project =
+            self.load_config()
+                .ok()
+                .and_then(|c| match workspace::resolve(&self.paths, &c, conv) {
+                    Ok(ws) => ws.map(|w| w.root().to_path_buf()),
+                    Err(_) => None,
+                });
         crate::assets::Ctx {
             paths: &self.paths,
             conv,
@@ -1281,6 +1305,7 @@ impl Engine {
     }
 
     async fn refresh_health_egress_live(&self) -> Vec<String> {
+        let generation = lock(&self.exeat_cache).generation;
         let sock = exeat::socket_path();
         let Some(client) = sock
             .as_ref()
@@ -1288,19 +1313,23 @@ impl Engine {
             .and_then(|_| exeat::Client::from_env())
         else {
             let mut cache = lock(&self.exeat_cache);
-            cache.health_refreshing = false;
-            cache.health_egress = Some(CachedHealthEgress {
-                socket_path: sock,
-                reachable: false,
-                egress_providers: Vec::new(),
-                capabilities: Vec::new(),
-                fetched_at: Instant::now(),
-            });
+            if cache.generation == generation {
+                cache.health_refreshing = false;
+                // No socket: a definite answer, not a probe failure.
+                cache.health_egress = Some(CachedHealthEgress {
+                    socket_path: sock,
+                    reachable: false,
+                    egress_providers: Vec::new(),
+                    capabilities: Vec::new(),
+                    fetched_at: Instant::now(),
+                });
+            }
             return Vec::new();
         };
         let res = client
             .request_within("GET", "/v1/health", None, Duration::from_secs(2))
             .await;
+        let probe_ok = matches!(&res, Ok(r) if r.ok());
         let (reachable, providers, capabilities) = match res {
             Ok(r) if r.ok() => {
                 let h = r.json();
@@ -1326,18 +1355,24 @@ impl Engine {
             _ => (false, Vec::new(), Vec::new()),
         };
         let mut cache = lock(&self.exeat_cache);
-        cache.health_refreshing = false;
-        cache.health_egress = Some(CachedHealthEgress {
-            socket_path: sock,
-            reachable,
-            egress_providers: providers.clone(),
-            capabilities,
-            fetched_at: Instant::now(),
-        });
+        if cache.generation == generation {
+            cache.health_refreshing = false;
+            // Probe failures are never cached: the next submit probes again.
+            if probe_ok {
+                cache.health_egress = Some(CachedHealthEgress {
+                    socket_path: sock,
+                    reachable,
+                    egress_providers: providers.clone(),
+                    capabilities,
+                    fetched_at: Instant::now(),
+                });
+            }
+        }
         providers
     }
 
     async fn refresh_sub_agents_live(&self) -> Vec<exeat::SubscriptionAgentInfo> {
+        let generation = lock(&self.exeat_cache).generation;
         let sock = exeat::socket_path();
         let Some(client) = sock
             .as_ref()
@@ -1345,25 +1380,31 @@ impl Engine {
             .and_then(|_| exeat::Client::from_env())
         else {
             let mut cache = lock(&self.exeat_cache);
-            cache.sub_refreshing = false;
-            cache.sub_agents = Some(CachedSubAgents {
-                socket_path: sock,
-                agents: Vec::new(),
-                agy_disabled_by_setup: false,
-                fetched_at: Instant::now(),
-            });
+            if cache.generation == generation {
+                cache.sub_refreshing = false;
+                cache.sub_agents = Some(CachedSubAgents {
+                    socket_path: sock,
+                    agents: Vec::new(),
+                    agy_disabled_by_setup: false,
+                    fetched_at: Instant::now(),
+                });
+            }
             return Vec::new();
         };
-        let (agents, agy_disabled_by_setup) =
-            client.subscription_agents_with_agy_policy_uncached().await;
+        let (agents, agy_disabled_by_setup, probe_ok) =
+            client.subscription_agents_probe_uncached().await;
         let mut cache = lock(&self.exeat_cache);
-        cache.sub_refreshing = false;
-        cache.sub_agents = Some(CachedSubAgents {
-            socket_path: sock,
-            agents: agents.clone(),
-            agy_disabled_by_setup,
-            fetched_at: Instant::now(),
-        });
+        if cache.generation == generation {
+            cache.sub_refreshing = false;
+            if probe_ok {
+                cache.sub_agents = Some(CachedSubAgents {
+                    socket_path: sock,
+                    agents: agents.clone(),
+                    agy_disabled_by_setup,
+                    fetched_at: Instant::now(),
+                });
+            }
+        }
         agents
     }
 
@@ -1371,6 +1412,7 @@ impl Engine {
         &self,
         providers: &[String],
     ) -> Vec<(String, Result<Vec<String>, model::EgressModelsError>)> {
+        let generation = lock(&self.exeat_cache).generation;
         let sock = exeat::socket_path();
         let futs = providers.iter().map(|p| async move {
             let res = model::egress_models(p).await.map(|list| {
@@ -1386,16 +1428,22 @@ impl Engine {
         let fetched = futures_util::future::join_all(futs).await;
         let mut cache = lock(&self.exeat_cache);
         let now = Instant::now();
-        for (p, res) in &fetched {
-            cache.model_lists_refreshing.remove(p);
-            cache.model_lists.insert(
-                p.clone(),
-                CachedModelList {
-                    socket_path: sock.clone(),
-                    models: res.clone(),
-                    fetched_at: now,
-                },
-            );
+        if cache.generation == generation {
+            for (p, res) in &fetched {
+                cache.model_lists_refreshing.remove(p);
+                // Failures other than an upstream denial (a real answer) are never cached.
+                if res.is_err() && !res.as_ref().err().is_some_and(|e| e.is_denied()) {
+                    continue;
+                }
+                cache.model_lists.insert(
+                    p.clone(),
+                    CachedModelList {
+                        socket_path: sock.clone(),
+                        models: res.clone(),
+                        fetched_at: now,
+                    },
+                );
+            }
         }
         fetched
     }
@@ -2040,6 +2088,39 @@ impl Engine {
         Ok(cfg)
     }
 
+    /// `cfg` as `conv`'s runs see it: every folder in it is the conversation's own workspace
+    /// (`workspace::scoped_config`). A workspace that can't be used (an attached project no
+    /// longer configured) leaves no folder at all, never another conversation's.
+    pub(crate) fn scope_for_conv(&self, cfg: &config::Config, conv: &str) -> config::Config {
+        match workspace::resolve(&self.paths, cfg, conv) {
+            Ok(ws) => workspace::scoped_config(cfg, ws.as_ref()),
+            Err(_) => workspace::without_folders(cfg),
+        }
+    }
+
+    /// The folder `conv` works in (its own, an attached project, or the shared folder for a
+    /// conversation from before workspaces), without creating anything. Used to clean up
+    /// reserved attachment placeholders where they were reserved (#104).
+    fn conv_folder(&self, conv: &str) -> Option<std::path::PathBuf> {
+        let cfg = self.load_config().ok()?;
+        workspace::resolve(&self.paths, &cfg, conv)
+            .ok()
+            .flatten()
+            .map(|w| w.root().to_path_buf())
+    }
+
+    /// The folder `conv`'s turn works in (its CLI's cwd, `/work`), made again if it was its own
+    /// and went missing. `None`: a conversation from before workspaces with no shared folder.
+    pub(crate) fn turn_root(
+        &self,
+        cfg: Option<&config::Config>,
+        conv: &str,
+    ) -> Option<std::path::PathBuf> {
+        let ws = workspace::resolve(&self.paths, cfg?, conv).ok()??;
+        workspace::ensure(&self.paths, conv, &ws).ok()?;
+        Some(ws.root().to_path_buf())
+    }
+
     /// `PUT /v1/default-agent` `{"agent": "claude"}`: the coding agent used when a request names
     /// none, from any paired device. `{"agent": null}` goes back to `config.yaml`'s choice. The
     /// agent must be one the Mac has added; adding and signing in stay on the Mac.
@@ -2339,7 +2420,7 @@ impl Engine {
     }
 
     pub fn create_conversation(self: &Arc<Self>) -> Result<Value, ApiError> {
-        self.create_conversation_with(None, None)
+        self.create_conversation_with(None, None, None)
     }
 
     /// Fast non-blocking alias check for `POST /v1/conversations` and `POST /messages`.
@@ -2404,32 +2485,68 @@ impl Engine {
         ))
     }
 
+    /// `POST /v1/conversations`. One-shot create (#103: `title`, `alias`/`model`) combined with
+    /// per-conversation workspaces (#104): the new conversation works in an empty folder of its
+    /// own (`PLANLOOP_HOME/workspaces/<conv>`), or in `project` when that is a configured
+    /// project folder (400 otherwise). `conversations.workspace: shared` keeps the old shared
+    /// folder instead.
     pub fn create_conversation_with(
         self: &Arc<Self>,
         title: Option<&str>,
         alias: Option<&str>,
+        project: Option<&str>,
     ) -> Result<Value, ApiError> {
+        let err500 = |e: std::io::Error| ApiError::new(500, e.to_string());
         let alias_source = if let Some(a) = alias {
             let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
             Some(self.validate_alias_fast(&cfg, a)?)
         } else {
             None
         };
+        let workspace = match project {
+            Some(p) => {
+                let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
+                let real =
+                    workspace::allowed_project(&cfg, p).map_err(|e| ApiError::new(400, e))?;
+                Some(conversations::WorkspaceMeta::Project {
+                    path: real.display().to_string(),
+                })
+            }
+            None => {
+                // An unreadable config.yaml still gets the safe default: a folder of its own.
+                let shared = self
+                    .load_config()
+                    .is_ok_and(|c| c.conversations.workspace() == config::WorkspaceMode::Shared);
+                (!shared).then_some(conversations::WorkspaceMeta::Isolated)
+            }
+        };
         let id = new_id("conv_");
-        fs::create_dir_all(self.paths.conv_dir(&id))
-            .map_err(|e| ApiError::new(500, e.to_string()))?;
-        if let Some(clean) = title.and_then(conversations::clean_title) {
-            conversations::write_meta(
-                &self.paths,
-                &id,
-                &conversations::Meta {
-                    title: Some(clean),
-                    auto_title: None,
-                },
-            )
-            .map_err(|e| ApiError::new(500, e.to_string()))?;
+        fs::create_dir_all(self.paths.conv_dir(&id)).map_err(err500)?;
+        let clean_title = title.and_then(conversations::clean_title);
+        if workspace.is_some() || clean_title.is_some() {
+            let isolated = workspace == Some(conversations::WorkspaceMeta::Isolated);
+            let meta = conversations::Meta {
+                title: clean_title,
+                workspace,
+                ..Default::default()
+            };
+            let made = conversations::write_meta(&self.paths, &id, &meta).and_then(|()| {
+                if isolated {
+                    workspace::create_isolated(&self.paths, &id).map(|_| ())
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(e) = made {
+                let _ = fs::remove_dir_all(self.paths.conv_dir(&id));
+                let _ = workspace::remove_isolated(&self.paths, &id);
+                return Err(err500(e));
+            }
         }
         let mut out = json!({"id": id, "created": now_ts()});
+        if let Some(v) = self.workspace_view(&id) {
+            out["workspace"] = v;
+        }
         if let (Some(a), Some(source)) = (alias, alias_source) {
             settings::set_conv_alias_with_source(&self.paths, &id, Some(a), Some(source))
                 .map_err(|e| ApiError::new(500, e))?;
@@ -2449,6 +2566,67 @@ impl Engine {
             return Ok(());
         }
         self.remove_conversation(conv)
+    }
+    /// What `GET`/`PUT …/workspace` and new conversations report about where the files live.
+    fn workspace_view(&self, conv: &str) -> Option<Value> {
+        let cfg = self.load_config().ok()?;
+        workspace::resolve(&self.paths, &cfg, conv)
+            .ok()
+            .flatten()
+            .map(|w| w.view())
+    }
+
+    /// `PUT /v1/conversations/{id}/workspace` `{"project": "/abs" | null}`: attach a configured
+    /// project folder to the conversation, or (null) go back to its own isolated folder. 409
+    /// while it has a run going or queued, so a run never changes folders halfway.
+    pub fn set_conversation_workspace(
+        &self,
+        conv: &str,
+        project: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        self.known_conversation(conv)?;
+        let ws = match project {
+            Some(p) => {
+                let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
+                let real =
+                    workspace::allowed_project(&cfg, p).map_err(|e| ApiError::new(400, e))?;
+                conversations::WorkspaceMeta::Project {
+                    path: real.display().to_string(),
+                }
+            }
+            None => conversations::WorkspaceMeta::Isolated,
+        };
+        {
+            let active = lock(&self.active);
+            let busy = active.get(conv).is_some()
+                || lock(&self.queued)
+                    .get(conv)
+                    .is_some_and(|q| q.iter().any(|m| !m.cancel.is_cancelled()));
+            if busy {
+                return Err(ApiError::new(
+                    409,
+                    format!(
+                        "conversation {conv} has a run going; change its folder when it is done"
+                    ),
+                ));
+            }
+            let _g = lock(&self.lists);
+            let mut meta = conversations::read_meta(&self.paths, conv);
+            meta.workspace = Some(ws.clone());
+            conversations::write_meta(&self.paths, conv, &meta)
+                .map_err(|e| ApiError::new(500, e.to_string()))?;
+        }
+        if ws == conversations::WorkspaceMeta::Isolated {
+            workspace::create_isolated(&self.paths, conv)
+                .map_err(|e| ApiError::new(500, e.to_string()))?;
+        }
+        let view = self.workspace_view(conv).unwrap_or(Value::Null);
+        self.emit(
+            conv,
+            "",
+            json!({"type": "conversation", "change": "workspace", "conv": conv, "workspace": view}),
+        );
+        Ok(json!({"id": conv, "workspace": view}))
     }
 
     /// Every conversation's id, newest first.
@@ -2487,6 +2665,15 @@ impl Engine {
         if meta.title.is_some() {
             v["renamed"] = json!(true);
         }
+        // Where its files live, from meta alone (no config read per row): `isolated`,
+        // `project` with its path, or `legacy` (the shared folder, from before workspaces).
+        v["workspace"] = match &meta.workspace {
+            Some(conversations::WorkspaceMeta::Isolated) => json!({"kind": "isolated"}),
+            Some(conversations::WorkspaceMeta::Project { path }) => {
+                json!({"kind": "project", "path": path})
+            }
+            None => json!({"kind": "legacy"}),
+        };
         if let Some(a) = settings::stored_conv_alias(&self.paths, id) {
             v["alias"] = json!(a);
         }
@@ -2651,11 +2838,7 @@ impl Engine {
                 }
             };
             if !release_atts.is_empty() {
-                let proj = self
-                    .load_config()
-                    .ok()
-                    .and_then(|c| c.exeat.project_folder())
-                    .map(PathBuf::from);
+                let proj = self.conv_folder(conv);
                 attachments::release_reserved_copies(&release_atts, proj.as_deref());
             }
             for info in cancelled_queued {
@@ -2695,6 +2878,12 @@ impl Engine {
         let _g = lock(&self.lists);
         lock(&self.traces).remove(conv);
         fs::remove_dir_all(self.paths.conv_dir(conv)).map_err(err500)?;
+        // The conversation's own folder goes with it, even when it later attached a project;
+        // a project or the shared folder never does (`remove_isolated` only ever removes
+        // `workspaces/<conv>`).
+        if let Err(e) = workspace::remove_isolated(&self.paths, conv) {
+            eprintln!("planloopd: delete the folder of {conv}: {e}");
+        }
         for p in conversations::own_plan_files(&self.paths, &plans)
             .into_iter()
             .chain(pictures)
@@ -2733,7 +2922,7 @@ impl Engine {
         alias: &str,
         reply: &str,
     ) {
-        if !conversations::read_meta(&self.paths, conv).is_empty() || chain.is_empty() {
+        if conversations::read_meta(&self.paths, conv).has_name() || chain.is_empty() {
             return;
         }
         let Some(first) = read_trace(&self.paths, conv)
@@ -2767,7 +2956,7 @@ impl Engine {
             let saved = title.filter(|t| {
                 let _g = lock(&me.lists);
                 let mut meta = conversations::read_meta(&me.paths, &conv);
-                if !meta.is_empty() {
+                if meta.has_name() {
                     return false; // renamed meanwhile: the person's name wins
                 }
                 meta.auto_title = Some(t.clone());
@@ -2843,7 +3032,7 @@ impl Engine {
         };
         let trace = read_trace(&self.paths, conv);
         let previews = crate::preview::history(&trace);
-        let mut messages = transcript(&trace);
+        let mut messages = transcript(&reorder_promoted_steers(trace.clone()));
         // Hydrate attachment `path` from meta.json when background copy finished after trace write.
         for msg in &mut messages {
             if let Some(atts) = msg.get_mut("attachments").and_then(Value::as_array_mut) {
@@ -3019,12 +3208,8 @@ impl Engine {
         if let Some(conv) = persist_queue_conv {
             self.persist_queue_file(&conv);
         }
-        if let Some((_, atts)) = release_conv_atts {
-            let proj = self
-                .load_config()
-                .ok()
-                .and_then(|c| c.exeat.project_folder())
-                .map(PathBuf::from);
+        if let Some((conv, atts)) = release_conv_atts {
+            let proj = self.conv_folder(&conv);
             attachments::release_reserved_copies(&atts, proj.as_deref());
         }
         if let Some(info) = emitted {
@@ -3646,6 +3831,15 @@ impl Engine {
         }
 
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
+        // The conversation's own folder (#104): its tools, CLIs, previews and attachment copies
+        // all work there, never in another conversation's.
+        let ws = workspace::resolve(&self.paths, &cfg, conv).map_err(|e| ApiError::new(409, e))?;
+        if let Some(w) = &ws {
+            workspace::ensure(&self.paths, conv, w)
+                .map_err(|e| ApiError::new(500, format!("the conversation's folder: {e}")))?;
+        }
+        let cfg = workspace::scoped_config(&cfg, ws.as_ref());
+        // The run's tool sets: the ones the message names, else config's default (none: all).
         let toolsets = toolsets.or_else(|| {
             (!cfg.tools.default_toolsets.is_empty()).then(|| cfg.tools.default_toolsets.clone())
         });
@@ -3669,12 +3863,20 @@ impl Engine {
             }),
         };
 
-        let project_dir = cfg.exeat.project_folder().map(PathBuf::from);
-        let has_git_project = project_dir
-            .as_ref()
-            .is_some_and(|p| p.join(".git").exists());
-
-        // Static / cached-probe coding workflow checks (zero blocking IPC).
+        let project_dir = ws.as_ref().map(|w| w.root().to_path_buf());
+        // An isolated folder can always take the coding workflow: it becomes a git repository
+        // right before the workflow first runs there (`start_coding_run`).
+        let has_git_project = ws.as_ref().is_some_and(|w| w.coding_capable(&cfg));
+        // Static / cached-probe coding workflow checks (zero blocking IPC). An earlier coding
+        // run in this conversation makes a refinement a follow-up to it (#104); whether an
+        // unclear edit asks first is decided off the request thread, in `run_prepared_message`.
+        let prior_coding = crate::workflow::had_coding_run(
+            &read_trace(&self.paths, conv),
+            conversations::read_meta(&self.paths, conv)
+                .coding_folder
+                .as_deref(),
+            project_dir.as_deref(),
+        );
         let health_snap = self.cached_health_egress_nonblocking();
         let subs_snap = self.cached_sub_agents_nonblocking();
         let selected_alias = alias
@@ -3704,12 +3906,13 @@ impl Engine {
                     "coding workflow requires exeat to be running and reachable",
                 ));
             }
-            crate::workflow::decide(
+            crate::workflow::decide_in_conversation(
                 &cfg,
                 content,
                 workflow_override,
                 has_git_project,
                 toolsets_allow_coding,
+                prior_coding,
             )
             .map_err(|e| ApiError::new(409, e.to_string()))?;
 
@@ -3744,12 +3947,13 @@ impl Engine {
                 && has_git_project
                 && toolsets_allow_coding
                 && matches!(
-                    crate::workflow::decide(
+                    crate::workflow::decide_in_conversation(
                         &cfg,
                         content,
                         workflow_override,
                         has_git_project,
                         toolsets_allow_coding,
+                        prior_coding,
                     ),
                     Ok(crate::workflow::Decision::Code)
                 )
@@ -4344,39 +4548,57 @@ impl Engine {
                     if let Some(cid) = client_message_id {
                         receipt["client_message_id"] = json!(cid);
                     }
+                    let fallback_blocked;
                     {
                         let active = lock(&self.active);
                         let mut queued = lock(&self.queued);
                         let mut runs = lock(&self.runs);
-                        runs.insert(new_run.clone(), info.clone());
-                        queued
-                            .entry(conv.to_string())
-                            .or_default()
-                            .push_back(QueuedMessage {
-                                run: new_run.clone(),
-                                content: redacted.clone(),
-                                kind: QueuedKind::Pending {
-                                    alias: alias.map(str::to_string),
-                                    toolsets,
-                                    workflow: workflow_override,
-                                    plan_reserved: false,
-                                },
-                                atts: atts.clone(),
-                                voice,
-                                scheduled: scheduled.map(str::to_string),
-                                client_message_id: client_message_id.map(str::to_string),
-                                disposition: "queued".to_string(),
-                                target_run: Some(target_run.clone()),
-                                priority: false,
-                                cancel,
-                                ts: ts.clone(),
-                                plan_rel,
-                                receipt: receipt.clone(),
-                                already_recorded: false,
-                            });
-                        // If the target run already finished and drain_next released the
-                        // conversation, nothing else would ever start this follow-up.
-                        idle_after_fallback = !active.contains_key(conv);
+                        // Never queue a follow-up into a conversation being deleted, or while
+                        // the daemon shuts down.
+                        fallback_blocked = self.shutdown.is_cancelled()
+                            || matches!(active.get(conv), Some(ActiveSlot::Deleting))
+                            || !self.paths.conv_dir(conv).is_dir();
+                        if fallback_blocked {
+                            idle_after_fallback = false;
+                        } else {
+                            runs.insert(new_run.clone(), info.clone());
+                            queued
+                                .entry(conv.to_string())
+                                .or_default()
+                                .push_back(QueuedMessage {
+                                    run: new_run.clone(),
+                                    content: redacted.clone(),
+                                    kind: QueuedKind::Pending {
+                                        alias: alias.map(str::to_string),
+                                        toolsets,
+                                        workflow: workflow_override,
+                                        plan_reserved: false,
+                                    },
+                                    atts: atts.clone(),
+                                    voice,
+                                    scheduled: scheduled.map(str::to_string),
+                                    client_message_id: client_message_id.map(str::to_string),
+                                    disposition: "queued".to_string(),
+                                    target_run: Some(target_run.clone()),
+                                    priority: false,
+                                    cancel,
+                                    ts: ts.clone(),
+                                    plan_rel,
+                                    receipt: receipt.clone(),
+                                    already_recorded: false,
+                                });
+                            // If the target run already finished and drain_next released the
+                            // conversation, nothing else would ever start this follow-up.
+                            idle_after_fallback = !active.contains_key(conv);
+                        }
+                    }
+                    if fallback_blocked {
+                        let proj = self.conv_folder(conv);
+                        attachments::release_reserved_copies(&atts, proj.as_deref());
+                        return Err(ApiError::new(
+                            409,
+                            format!("conversation {conv} is being deleted or planloopd is shutting down"),
+                        ));
                     }
                     self.persist_queue_file(conv);
                     if idle_after_fallback && !self.shutdown.is_cancelled() {
@@ -4744,7 +4966,9 @@ impl Engine {
             if let Some(cid) = &item.client_message_id {
                 rej_fields["client_message_id"] = json!(cid);
             }
-            if status == "success" && !self.shutdown.is_cancelled() {
+            let conv_deleted = !self.paths.conv_dir(conv).is_dir()
+                || matches!(lock(&self.active).get(conv), Some(ActiveSlot::Deleting));
+            if status == "success" && !self.shutdown.is_cancelled() && !conv_deleted {
                 let promo_run = new_id("run_");
                 let ts = now_ts();
                 let cancel = self.shutdown.child_token();
@@ -4903,7 +5127,23 @@ impl Engine {
                 return;
             }
         };
-        let project_dir = cfg.exeat.project_folder().map(PathBuf::from);
+        // The conversation's own folder (#104), resolved again now that the run starts (it may
+        // have been queued): its tools, CLIs, previews and attachment copies work there.
+        let ws = match workspace::resolve(&self.paths, &cfg, &conv) {
+            Ok(ws) => ws,
+            Err(e) => {
+                fail_run(&self, e, None);
+                return;
+            }
+        };
+        if let Some(w) = &ws {
+            if let Err(e) = workspace::ensure(&self.paths, &conv, w) {
+                fail_run(&self, format!("the conversation's folder: {e}"), None);
+                return;
+            }
+        }
+        let cfg = workspace::scoped_config(&cfg, ws.as_ref());
+        let project_dir = ws.as_ref().map(|w| w.root().to_path_buf());
         let atts = if !msg.atts.is_empty() && project_dir.is_some() {
             let paths = self.paths.clone();
             let conv_s = conv.clone();
@@ -5029,55 +5269,107 @@ impl Engine {
                 .unwrap_or(false),
             None => true,
         };
-        let has_git_project = project_dir
-            .as_ref()
-            .is_some_and(|p| p.join(".git").exists());
+        // An isolated folder can always take the coding workflow: it becomes a git repository
+        // right before the workflow first runs there.
+        let has_git_project = ws.as_ref().is_some_and(|w| w.coding_capable(&cfg));
+        // An earlier coding run in this conversation makes a refinement ("It should include
+        // tax and tip") a follow-up to it, not a chat turn that can't write.
+        let prior_coding = crate::workflow::had_coding_run(
+            &read_trace(&self.paths, &conv),
+            conversations::read_meta(&self.paths, &conv)
+                .coding_folder
+                .as_deref(),
+            project_dir.as_deref(),
+        );
 
         // Resolve exeat / model choices asynchronously using cached probes where warm,
         // or probing live off the HTTP thread when cold.
-        let need_egress_or_coding = msg.workflow == crate::workflow::WorkflowOverride::Code
-            || (msg.workflow == crate::workflow::WorkflowOverride::Auto
-                && has_git_project
-                && toolsets_allow_coding
-                && matches!(
-                    crate::workflow::decide(
-                        &cfg,
-                        &msg.content,
-                        msg.workflow,
-                        has_git_project,
-                        toolsets_allow_coding
-                    ),
-                    Ok(crate::workflow::Decision::Code)
-                ));
-
         let selected_alias = msg
             .alias
             .clone()
             .or_else(|| settings::conv_alias(&self.paths, &cfg, &conv))
             .unwrap_or_else(|| settings::effective_default(&self.paths, &cfg));
 
-        if need_egress_or_coding {
-            if msg.workflow == crate::workflow::WorkflowOverride::Code {
-                if cfg.workflows.coding.enabled == config::WorkflowEnabled::Never {
-                    fail_run(
-                        &self,
-                        "coding workflow is disabled (workflows.coding.enabled is set to `never`)"
-                            .into(),
-                        None,
-                    );
-                    return;
-                }
-                if let Err(e) = crate::workflow::decide(
-                    &cfg,
-                    &msg.content,
-                    msg.workflow,
-                    has_git_project,
-                    toolsets_allow_coding,
-                ) {
-                    fail_run(&self, e.to_string(), None);
-                    return;
-                }
+        // Edit-intent routing (#104): a message that only sounds like an edit asks the person
+        // first; Some(true) asks, Some(false) codes right away.
+        let mut edit_gate: Option<Box<QueuedCoding>> = None;
+        let route: Option<bool> = if msg.workflow == crate::workflow::WorkflowOverride::Code {
+            if cfg.workflows.coding.enabled == config::WorkflowEnabled::Never {
+                fail_run(
+                    &self,
+                    "coding workflow is disabled (workflows.coding.enabled is set to `never`)"
+                        .into(),
+                    None,
+                );
+                return;
             }
+            if let Err(e) = crate::workflow::decide_in_conversation(
+                &cfg,
+                &msg.content,
+                msg.workflow,
+                has_git_project,
+                toolsets_allow_coding,
+                prior_coding,
+            ) {
+                fail_run(&self, e.to_string(), None);
+                return;
+            }
+            Some(false)
+        } else if msg.workflow == crate::workflow::WorkflowOverride::Auto
+            && has_git_project
+            && toolsets_allow_coding
+        {
+            // Code: clearly a coding request, or a follow-up to this conversation's coding run.
+            // Otherwise a message that only sounds like an edit ("make it blue") asks the person
+            // first (workflow.code, default ask), so nothing ever writes without one of the
+            // three.
+            match crate::workflow::decide_in_conversation(
+                &cfg,
+                &msg.content,
+                msg.workflow,
+                has_git_project,
+                toolsets_allow_coding,
+                prior_coding,
+            ) {
+                Ok(crate::workflow::Decision::Code) => Some(false),
+                // After a coding run, a follow-up that may or may not ask for a change
+                // ("show the amount per person") and names a file there asks first too.
+                _ if cfg.workflows.coding.enabled == config::WorkflowEnabled::Auto
+                    && prior_coding
+                    && crate::workflow::maybe_continues_coding(&msg.content)
+                    && crate::workflow::may_ask_to_edit(&msg.content)
+                    && project_dir
+                        .as_deref()
+                        .is_some_and(|d| workspace::names_workspace_file(d, &msg.content)) =>
+                {
+                    match crate::workflow::edit_approval_policy(&cfg) {
+                        config::Policy::Allow => Some(false),
+                        config::Policy::Ask => Some(true),
+                        config::Policy::Deny => None,
+                    }
+                }
+                _ if cfg.workflows.coding.enabled == config::WorkflowEnabled::Auto
+                    && project_dir.as_deref().is_some_and(|d| {
+                        // Only when there is something to edit: an empty folder has nothing an
+                        // "it" or "the page" could be.
+                        (crate::workflow::asks_to_edit(&msg.content) && workspace::has_files(d))
+                            || (workspace::names_workspace_file(d, &msg.content)
+                                && crate::workflow::may_ask_to_edit(&msg.content))
+                    }) =>
+                {
+                    match crate::workflow::edit_approval_policy(&cfg) {
+                        config::Policy::Allow => Some(false),
+                        config::Policy::Ask => Some(true),
+                        config::Policy::Deny => None,
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(needs_ok) = route {
             let reachable = match self.cached_health_egress_nonblocking() {
                 Some(h) if h.fetched_at.elapsed() <= HEALTH_CACHE_TTL => h.reachable,
                 _ => self.exeat_reachable().await,
@@ -5096,7 +5388,23 @@ impl Engine {
                     &avail_agents,
                 );
                 match crate::workflow::select_roles(&role_cfg, &avail_egress, &avail_agents) {
+                    Ok(roles) if needs_ok => {
+                        edit_gate = Some(Box::new(QueuedCoding {
+                            cfg: role_cfg,
+                            roles,
+                            bare_egress,
+                            avail_egress,
+                            avail_agents,
+                            proj_dir: project_dir.clone().expect("checked has_git_project"),
+                        }));
+                    }
                     Ok(roles) => {
+                        let proj_dir = project_dir.clone().expect("checked has_git_project");
+                        if let Err(e) = self.ready_for_coding(&proj_dir) {
+                            fail_run(&self, e, None);
+                            return;
+                        }
+                        crate::workflow::record_coding_folder(&self.paths, &conv, &proj_dir);
                         let mut roles_map = std::collections::BTreeMap::new();
                         roles_map.insert("planner".into(), roles.planner.clone());
                         roles_map.insert("coder".into(), roles.coder.clone());
@@ -5132,7 +5440,7 @@ impl Engine {
                             bare_egress,
                             avail_egress,
                             avail_agents,
-                            project_dir: project_dir.expect("checked has_git_project"),
+                            project_dir: proj_dir,
                             voice: msg.voice,
                             cancel: msg.cancel,
                         })
@@ -5214,6 +5522,24 @@ impl Engine {
             ActiveBackend::DirectToolLoop
         };
         self.set_active_backend(&conv, &run, backend);
+        // The person decides first; approved, this same run becomes a coding run (#104).
+        if let Some(gate) = edit_gate {
+            if self
+                .ask_to_edit(
+                    &conv,
+                    &run,
+                    &plan_rel,
+                    &step,
+                    &step_content,
+                    *gate,
+                    msg.voice,
+                    &msg.cancel,
+                )
+                .await
+            {
+                return;
+            }
+        }
         self.run_loop(
             conv,
             run,
@@ -5225,6 +5551,111 @@ impl Engine {
             msg.cancel,
         )
         .await;
+    }
+
+    /// An isolated folder becomes a git repository right before the coding workflow first
+    /// runs in it. Projects and the shared folder are never touched: they reach the workflow
+    /// only when they already are repositories.
+    fn ready_for_coding(&self, project_dir: &std::path::Path) -> Result<(), String> {
+        if project_dir.starts_with(self.paths.workspaces()) {
+            workspace::ensure_git_repo(project_dir)?;
+        }
+        Ok(())
+    }
+
+    /// A chat run whose message only sounds like an edit, in a conversation with no coding run
+    /// yet: asks the person whether to switch to the coding workflow (`workflow.code`).
+    /// Approved, this same run becomes a coding run and `true` comes back (the coding workflow
+    /// ends the run). Denied, expired or cancelled: `false`, and the run answers in chat,
+    /// read-only as always.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_to_edit(
+        self: &Arc<Self>,
+        conv: &str,
+        run: &str,
+        plan_rel: &str,
+        step: &str,
+        user_content: &str,
+        gate: QueuedCoding,
+        voice: Voice,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let tc = new_id("tc_");
+        let timeout = gate.cfg.tools.approval_timeout();
+        let (approved, _) = self
+            .ask_person(
+                conv,
+                run,
+                &tc,
+                crate::workflow::EDIT_APPROVAL_TOOL,
+                "Switch to coding mode to edit files in this conversation's workspace",
+                &json!({}),
+                timeout,
+                cancel,
+            )
+            .await;
+        if !approved || cancel.is_cancelled() {
+            return false;
+        }
+        let QueuedCoding {
+            cfg,
+            roles,
+            bare_egress,
+            avail_egress,
+            avail_agents,
+            proj_dir,
+        } = gate;
+        if let Err(e) = self.ready_for_coding(&proj_dir) {
+            let _ = self.append(
+                conv,
+                run,
+                "message",
+                json!({"role": "system", "content": format!("Workflow error: {}", redact_secrets(&e))}),
+            );
+            return false;
+        }
+        // Keep the folder this coding runs in, so a later project switch doesn't carry it over.
+        crate::workflow::record_coding_folder(&self.paths, conv, &proj_dir);
+        let mut roles_map = std::collections::BTreeMap::new();
+        roles_map.insert("planner".into(), roles.planner.clone());
+        roles_map.insert("coder".into(), roles.coder.clone());
+        roles_map.insert("reviewer".into(), roles.reviewer.clone());
+        roles_map.insert("rereviewer".into(), roles.rereviewer.clone());
+        let info = {
+            let mut runs = lock(&self.runs);
+            runs.get_mut(run).map(|r| {
+                r.alias = roles.planner.clone();
+                r.workflow = Some(WorkflowRunInfo {
+                    kind: "coding".into(),
+                    stage: "plan".into(),
+                    attempt: 1,
+                    max_revisions: cfg.workflows.coding.max_revisions(),
+                    roles: roles_map,
+                });
+                r.clone()
+            })
+        };
+        if let Some(info) = info {
+            self.emit(conv, run, json!({"type": "run", "run": info}));
+        }
+        self.clone()
+            .run_coding_workflow(crate::coding::CodingRunParams {
+                conv: conv.to_string(),
+                run: run.to_string(),
+                plan_rel: plan_rel.to_string(),
+                step: step.to_string(),
+                user_content: user_content.to_string(),
+                cfg,
+                roles,
+                bare_egress,
+                avail_egress,
+                avail_agents,
+                project_dir: proj_dir,
+                voice,
+                cancel: cancel.clone(),
+            })
+            .await;
+        true
     }
 
     pub(crate) fn drain_next(self: &Arc<Self>, conv: &str) {
@@ -5343,11 +5774,7 @@ impl Engine {
             self.persist_queue_file(conv);
         }
         if !release_atts.is_empty() {
-            let proj = self
-                .load_config()
-                .ok()
-                .and_then(|c| c.exeat.project_folder())
-                .map(PathBuf::from);
+            let proj = self.conv_folder(conv);
             attachments::release_reserved_copies(&release_atts, proj.as_deref());
         }
         for info in skipped {
@@ -5463,8 +5890,11 @@ impl Engine {
     ) {
         let t0 = Instant::now();
         // config.yaml was valid a moment ago (post_message loaded it); a failure here only
-        // means no tools for this run.
-        let cfg = self.load_config().ok();
+        // means no tools for this run. Every folder in it is this conversation's own (#104).
+        let cfg = self
+            .load_config()
+            .ok()
+            .map(|c| self.scope_for_conv(&c, &conv));
         let mut toolbox = match &cfg {
             Some(c) => tokio::select! {
                 tb = Toolbox::open(c) => tb,
@@ -5500,7 +5930,7 @@ impl Engine {
             .map(|c| c.tools.max_steps())
             .unwrap_or(config::DEFAULT_MAX_STEPS);
 
-        let trace_snapshot = read_trace(&self.paths, &conv);
+        let trace_snapshot = reorder_promoted_steers(read_trace(&self.paths, &conv));
         // Steers accepted while this run was still setting up are already in the trace, so
         // they are in history; injecting them again from the steer queue would duplicate them.
         let steers_in_history: std::collections::HashSet<String> = trace_snapshot
@@ -5645,6 +6075,7 @@ impl Engine {
                     voice,
                     true,
                     &cancel,
+                    &steers_in_history,
                 )
                 .await;
             (
@@ -5842,6 +6273,7 @@ impl Engine {
         voice: Voice,
         stream_deltas: bool,
         cancel: &CancellationToken,
+        steers_in_history: &std::collections::HashSet<String>,
     ) -> ToolLoopResult {
         let skip = history.len().saturating_sub(HISTORY);
         let mut turn: Vec<Value> = Vec::new();
@@ -5896,17 +6328,8 @@ impl Engine {
         let mut retargeted: Vec<(evidence::Target, Vec<evidence::Target>)> = Vec::new();
         let mut max_steps = max_steps;
         let mut steered_after_tools = false;
-        // Steers accepted before this loop read the trace are already in history.
-        let steers_in_history: std::collections::HashSet<String> = read_trace(&self.paths, conv)
-            .iter()
-            .filter(|e| {
-                e["type"] == "message"
-                    && e["role"] == "user"
-                    && e["run"] == run
-                    && e["disposition"] == "steered"
-            })
-            .filter_map(|e| e["steer_id"].as_str().map(str::to_string))
-            .collect();
+        // `steers_in_history`: steers accepted before the caller read the trace; they are
+        // already in `history`, so they are not injected again.
         let project_dir = cfg
             .and_then(|c| c.exeat.project_folder())
             .map(PathBuf::from);
@@ -7977,8 +8400,12 @@ impl Engine {
         };
 
         let agent_name = agent_display_name(agent);
-        let project = cfg
-            .and_then(|c| c.exeat.project_folder())
+        // The conversation's own folder (#104). Only a conversation from before workspaces with
+        // no shared folder configured still runs in its sessions folder, as it always did.
+        let ws_root = self.turn_root(cfg, conv);
+        let project = ws_root
+            .as_ref()
+            .map(|p| p.display().to_string())
             .unwrap_or_else(|| self.paths.conv_dir(conv).display().to_string());
         let tz_name = self.time_zone_for(conv);
         let tz = crate::schedule::zone(&tz_name).unwrap_or_else(jiff::tz::TimeZone::system);
@@ -8076,7 +8503,7 @@ impl Engine {
             _ = cancel.cancelled() => return Err(ModelError::Cancelled),
         };
         let before_html = if mode == SubscriptionAgentMode::Default {
-            match cfg.and_then(crate::preview::project_root) {
+            match ws_root.as_deref().and_then(canonical_dir) {
                 Some(root) => {
                     let snap = crate::preview::snapshot_html_files_async(root.clone()).await;
                     Some((root, snap))
@@ -8142,7 +8569,7 @@ impl Engine {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    let (tb, _) = server.stop().await;
+                    let (tb, _, _) = server.stop().await;
                     *toolbox = tb;
                     return Err(ModelError::Connect(e));
                 }
@@ -8491,23 +8918,17 @@ impl Engine {
         drop(cli_mcp_cfg);
         drop(claude_relay_cfg);
         drop(staged_images);
-        let bridged_calls = if let Some(b) = bridge {
-            let (tb, n) = b.stop().await;
+        let (bridged_calls, bridged_writes) = if let Some(b) = bridge {
+            let (tb, n, writes) = b.stop().await;
             *toolbox = tb;
-            n
+            (n, writes)
         } else {
-            0
+            (0, 0)
         };
         drop(_one_at_a_time);
 
         let final_output = session_res?;
-        let changed_html = match before_html {
-            Some((root, before)) => {
-                let after = crate::preview::snapshot_html_files_async(root).await;
-                crate::preview::diff_html_snapshots(&before, &after)
-            }
-            None => Vec::new(),
-        };
+        let changed_html = auto_preview_candidates(before_html, bridged_writes).await;
         let res = self
             .finish_subscription_reply(
                 conv,
@@ -8521,8 +8942,8 @@ impl Engine {
                 mode == SubscriptionAgentMode::Default,
             )
             .await;
-        if res.is_ok() && !changed_html.is_empty() {
-            self.emit_auto_html_previews(conv, run, cfg, &changed_html, cancel)
+        if let (true, Some((root, changed))) = (res.is_ok(), &changed_html) {
+            self.emit_auto_html_previews(conv, run, root, changed, cancel)
                 .await;
         }
         res.map(|(reply, used_alias)| (reply, used_alias, bridged_calls))
@@ -9490,53 +9911,64 @@ pub fn recover(paths: &Paths) -> Result<usize, String> {
         // never unexpectedly fire hours later while still keeping user messages/client_message_id.
         let q_path = paths.conv_dir(&conv).join("queue.json");
         if q_path.exists() {
-            if let Ok(bytes) = fs::read(&q_path) {
-                if let Ok(items) = serde_json::from_slice::<Vec<PersistedQueuedItem>>(&bytes) {
-                    let plan = tf.last_plan().map(str::to_string).unwrap_or_else(|| {
-                        format!(
-                            "plans/{}-recovered.md",
-                            now_ts().get(..10).unwrap_or("2026-01-01")
-                        )
-                    });
-                    for item in items {
-                        let alias = item
-                            .alias
-                            .clone()
-                            .unwrap_or_else(|| "local/default".to_string());
-                        let mut start = json!({"alias": alias, "plan": plan});
-                        if let Some(c) = &item.client {
-                            start["client"] = json!(c);
+            let parsed = fs::read(&q_path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    serde_json::from_slice::<Vec<PersistedQueuedItem>>(&bytes)
+                        .map_err(|e| e.to_string())
+                });
+            if let Err(e) = &parsed {
+                tracing::warn!(
+                    conv,
+                    error = %e,
+                    "removing corrupt queue.json"
+                );
+            }
+            if let Ok(items) = parsed {
+                let plan = tf.last_plan().map(str::to_string).unwrap_or_else(|| {
+                    format!(
+                        "plans/{}-recovered.md",
+                        now_ts().get(..10).unwrap_or("2026-01-01")
+                    )
+                });
+                for item in items {
+                    let alias = item
+                        .alias
+                        .clone()
+                        .unwrap_or_else(|| "local/default".to_string());
+                    let mut start = json!({"alias": alias, "plan": plan});
+                    if let Some(c) = &item.client {
+                        start["client"] = json!(c);
+                    }
+                    if tf.append(&item.run, "run.start", start).is_ok() {
+                        let mut msg = json!({
+                            "role": "user",
+                            "content": redact_secrets(&item.content),
+                            "disposition": item.disposition,
+                        });
+                        if let Some(cid) = &item.client_message_id {
+                            msg["client_message_id"] = json!(cid);
                         }
-                        if tf.append(&item.run, "run.start", start).is_ok() {
-                            let mut msg = json!({
-                                "role": "user",
-                                "content": redact_secrets(&item.content),
-                                "disposition": item.disposition,
-                            });
-                            if let Some(cid) = &item.client_message_id {
-                                msg["client_message_id"] = json!(cid);
-                            }
-                            if let Some(tr) = &item.target_run {
-                                msg["target_run"] = json!(tr);
-                            }
-                            if !item.atts.is_empty() {
-                                msg["attachments"] = json!(item
-                                    .atts
-                                    .iter()
-                                    .map(attachments::Meta::public)
-                                    .collect::<Vec<_>>());
-                            }
-                            if !item.already_recorded {
-                                let _ = tf.append(&item.run, "message", msg);
-                            }
-                            let _ = tf.append(
+                        if let Some(tr) = &item.target_run {
+                            msg["target_run"] = json!(tr);
+                        }
+                        if !item.atts.is_empty() {
+                            msg["attachments"] = json!(item
+                                .atts
+                                .iter()
+                                .map(attachments::Meta::public)
+                                .collect::<Vec<_>>());
+                        }
+                        if !item.already_recorded {
+                            let _ = tf.append(&item.run, "message", msg);
+                        }
+                        let _ = tf.append(
                                 &item.run,
                                 "message",
                                 json!({"role": "system", "content": "planloopd restarted before this queued message ran; marked as cancelled on recovery."}),
                             );
-                            let _ = tf.append(&item.run, "run.end", json!({"status": "cancelled"}));
-                            closed += 1;
-                        }
+                        let _ = tf.append(&item.run, "run.end", json!({"status": "cancelled"}));
+                        closed += 1;
                     }
                 }
             }
@@ -9985,6 +10417,27 @@ mod steer_race_tests {
 }
 
 /// A path compared the way exeat records it: resolved when it exists.
+fn canonical_dir(p: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::canonicalize(p).ok().filter(|r| r.is_dir())
+}
+
+/// The pages a read-only (Default-mode) turn gets preview cards for: the HTML files that
+/// changed in the conversation's folder during the turn, but only when one of the turn's
+/// own bridged tools could have written them. Default mode can't write by itself, so with no
+/// write tool any change is someone else's and is never shown as this turn's work.
+async fn auto_preview_candidates(
+    before: Option<(std::path::PathBuf, crate::preview::HtmlSnapshot)>,
+    bridged_writes: u64,
+) -> Option<(std::path::PathBuf, Vec<String>)> {
+    let (root, before) = before?;
+    if bridged_writes == 0 {
+        return None;
+    }
+    let after = crate::preview::snapshot_html_files_async(root.clone()).await;
+    let changed = crate::preview::diff_html_snapshots(&before, &after);
+    (!changed.is_empty()).then_some((root, changed))
+}
+
 fn same_path(p: &str) -> String {
     std::path::Path::new(p)
         .canonicalize()
@@ -10245,6 +10698,61 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
         }
     }
     drop_resent_requests(events, rows)
+}
+
+/// Moves each late steer that was promoted into a follow-up run (`steer.rejected` with
+/// `promoted_run`) to where that follow-up run starts, so it comes after the previous run's
+/// final assistant reply and is the newest user turn for the promoted run.
+fn reorder_promoted_steers(events: Vec<Value>) -> Vec<Value> {
+    use std::collections::HashMap;
+    let mut promoted: HashMap<String, String> = HashMap::new();
+    for e in &events {
+        if e["type"] == "steer.rejected" {
+            if let (Some(sid), Some(pr)) = (e["steer_id"].as_str(), e["promoted_run"].as_str()) {
+                promoted.insert(sid.to_string(), pr.to_string());
+            }
+        }
+    }
+    if promoted.is_empty() {
+        return events;
+    }
+    let mut moved: Vec<(String, Value)> = Vec::new();
+    let mut rest: Vec<Value> = Vec::with_capacity(events.len());
+    for e in events {
+        let sid = (e["type"] == "message" && e["role"] == "user" && e["disposition"] == "steered")
+            .then(|| e["steer_id"].as_str())
+            .flatten();
+        match sid.and_then(|s| promoted.get(s).map(|pr| (pr.clone(), s.to_string()))) {
+            Some((pr, _)) => moved.push((pr, e)),
+            None => rest.push(e),
+        }
+    }
+    if moved.is_empty() {
+        return rest;
+    }
+    let mut out: Vec<Value> = Vec::with_capacity(rest.len() + moved.len());
+    for e in rest {
+        // Insert right before the promoted run's first event (its run.start).
+        if e["type"] == "run.start" {
+            if let Some(run) = e["run"].as_str().map(str::to_string) {
+                let mut i = 0;
+                while i < moved.len() {
+                    if moved[i].0 == run {
+                        let (_, m) = moved.remove(i);
+                        out.push(m);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        out.push(e);
+    }
+    // A promoted run that has not started yet: its steer is still the newest turn.
+    for (_, m) in moved {
+        out.push(m);
+    }
+    out
 }
 
 /// A request the daily usage limit stopped before anything was done, and that the person then
@@ -11710,5 +12218,44 @@ mod subscription_agent_command_args_tests {
                 "--mode=accept-edits".to_string(),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod promoted_steer_order_tests {
+    use super::*;
+
+    #[test]
+    fn a_promoted_late_steer_moves_after_the_previous_runs_final_reply() {
+        let ev = |v: Value| v;
+        let events = vec![
+            ev(json!({"type": "run.start", "run": "run_a"})),
+            ev(json!({"type": "message", "run": "run_a", "role": "user", "content": "Hello"})),
+            ev(
+                json!({"type": "message", "run": "run_a", "role": "user", "content": "Late tweak", "disposition": "steered", "steer_id": "str_1"}),
+            ),
+            ev(json!({"type": "message", "run": "run_a", "role": "assistant", "content": "Done"})),
+            ev(
+                json!({"type": "steer.rejected", "run": "run_a", "steer_id": "str_1", "reason": "run_ended", "promoted_run": "run_b"}),
+            ),
+            ev(json!({"type": "run.end", "run": "run_a"})),
+            ev(json!({"type": "run.start", "run": "run_b"})),
+            ev(
+                json!({"type": "message", "run": "run_b", "role": "assistant", "content": "Tweaked"}),
+            ),
+        ];
+        let out = reorder_promoted_steers(events);
+        let msgs: Vec<&str> = out
+            .iter()
+            .filter(|e| e["type"] == "message")
+            .map(|e| e["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(msgs, vec!["Hello", "Done", "Late tweak", "Tweaked"]);
+        // An applied steer (no promotion) keeps its place.
+        let applied = vec![
+            json!({"type": "message", "run": "run_a", "role": "user", "content": "Tweak", "disposition": "steered", "steer_id": "str_2"}),
+            json!({"type": "message", "run": "run_a", "role": "assistant", "content": "Done"}),
+        ];
+        assert_eq!(reorder_promoted_steers(applied.clone()), applied);
     }
 }

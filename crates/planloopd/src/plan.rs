@@ -106,10 +106,20 @@ impl PlanDoc {
             };
             let p = dir.join(name);
             let rel = paths.rel(&p);
-            if !p.exists() && !reserved_rels.contains(&rel) {
-                break p;
+            if reserved_rels.contains(&rel) || p.exists() {
+                n += 1;
+                continue;
             }
-            n += 1;
+            // Claim the name on disk right now (O_EXCL), so two conversations that start close
+            // together with the same first message never reserve the same plan file. The empty
+            // placeholder is replaced by the plan itself when it is created at this path.
+            match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+                Ok(_) => break p,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    n += 1;
+                }
+                Err(e) => return Err(format!("{}: {e}", p.display())),
+            }
         };
         Ok(paths.rel(&path))
     }

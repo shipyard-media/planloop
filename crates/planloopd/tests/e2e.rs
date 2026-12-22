@@ -2186,12 +2186,12 @@ async fn the_model_names_a_conversation_after_its_first_reply_unless_you_did() {
         .find(|v| v["id"] == json!(r2.conv))
         .unwrap();
     assert_eq!(row["title"], "NONAME hello");
-    assert!(!dir
-        .path()
-        .join("sessions")
-        .join(&r2.conv)
-        .join("meta.json")
-        .exists());
+    // meta.json keeps only where its files live (#104), no name.
+    let meta: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("sessions").join(&r2.conv).join("meta.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta, json!({"workspace": {"kind": "isolated"}}));
     d.stop().await;
 }
 

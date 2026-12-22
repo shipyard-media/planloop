@@ -595,9 +595,13 @@ exeat:
     assert_eq!(r1["state"], "success", "{r1}");
     // Verify the 5 MB file was copied asynchronously into .kip/uploads/.
     assert_eq!(
-        std::fs::metadata(proj.join(".kip/uploads/big.bin"))
-            .unwrap()
-            .len(),
+        std::fs::metadata(
+            root.join("workspaces")
+                .join(&conv)
+                .join(".kip/uploads/big.bin")
+        )
+        .unwrap()
+        .len(),
         5 * 1024 * 1024
     );
 
@@ -1574,92 +1578,184 @@ conversations:
         "steer guidance never reached revise prompt"
     );
 
-    // Part 2: Race condition test — steer lands right as a fast run finishes naturally -> steer.rejected(run_ended) + promoted_run!
-    let finish_first = Arc::new(Notify::new());
-    let finish_gate = Arc::new(Notify::new());
-    model.push(MockReply::SlowChunks {
-        chunks: vec!["Done".into()],
-        delay_ms: 0,
-        first_chunk_sent: finish_first.clone(),
-        gate: Some(finish_gate.clone()),
-    });
-    // Promoted run reply:
-    model.push(MockReply::Text("Promoted run answer.".into()));
+    // Retry the race a few times until the late steer is promoted, so the ordering
+    // assertions below always run against a real promotion.
+    let mut promoted_seen = false;
+    for _attempt in 0..12 {
+        // Part 2: Race condition test — steer lands right as a fast run finishes naturally -> steer.rejected(run_ended) + promoted_run!
+        let finish_first = Arc::new(Notify::new());
+        let finish_gate = Arc::new(Notify::new());
+        model.push(MockReply::SlowChunks {
+            chunks: vec!["Done".into()],
+            delay_ms: 0,
+            first_chunk_sent: finish_first.clone(),
+            gate: Some(finish_gate.clone()),
+        });
+        // Promoted run reply:
+        model.push(MockReply::Text("Promoted run answer.".into()));
 
-    let conv2 = blocking({
-        let c = d.client();
-        move || c.create_conversation().unwrap()
-    })
-    .await;
-    let (_, b_race) = blocking({
-        let c = d.client();
-        let cv = conv2.clone();
-        move || {
-            c.request(
-                "POST",
-                &format!("/v1/conversations/{cv}/messages"),
-                Some(&json!({"content": "Quick chat", "workflow": "chat"})),
-            )
-            .unwrap()
-        }
-    })
-    .await;
-    let run_race = b_race["run"].as_str().unwrap().to_string();
-    if tokio::time::timeout(Duration::from_secs(10), finish_first.notified())
-        .await
-        .is_err()
-    {
-        let tr = std::fs::read_to_string(root.join("sessions").join(&conv2).join("trace.jsonl"))
-            .unwrap_or_default();
-        panic!("finish_first timed out; trace=\n{tr}");
-    }
-    // Wait until Checkpoint 3 has just checked and model call completed? Even simpler:
-    // use a tiny race window OR verify run_ended promotion when steer arrives during teardown:
-    // Here we send steer right as gate releases; either Checkpoint 3 applies it (`before_final`)
-    // OR teardown promotes it (`steer.rejected` `run_ended` + `promoted_run`). Both preserve the message!
-    finish_gate.notify_one();
-    let (_, b_late) = blocking({
-        let c = d.client();
-        let cv = conv2.clone();
-        move || {
-            c.request(
-                "POST",
-                &format!("/v1/conversations/{cv}/messages"),
-                Some(&json!({"content": "One more detail", "mode": "steer"})),
-            )
-            .unwrap()
-        }
-    })
-    .await;
-    assert!(b_late["run"].as_str().is_some());
-    let _ = wait_run(&d, &run_race).await;
-    // Wait for any promoted/queued follow-up to complete too.
-    for _ in 0..100 {
-        let hist = blocking({
+        let conv2 = blocking({
+            let c = d.client();
+            move || c.create_conversation().unwrap()
+        })
+        .await;
+        let (_, b_race) = blocking({
             let c = d.client();
             let cv = conv2.clone();
             move || {
-                c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
-                    .unwrap()
+                c.request(
+                    "POST",
+                    &format!("/v1/conversations/{cv}/messages"),
+                    Some(&json!({"content": "Quick chat", "workflow": "chat"})),
+                )
+                .unwrap()
             }
         })
         .await;
-        if hist.get("active_run").is_none() && hist.get("queued").is_none() {
-            let msgs = hist["messages"].as_array().unwrap();
-            if msgs.iter().any(|m| m["content"] == "One more detail")
-                && msgs.iter().filter(|m| m["role"] == "assistant").count() >= 1
-            {
-                break;
-            }
+        let run_race = b_race["run"].as_str().unwrap().to_string();
+        if tokio::time::timeout(Duration::from_secs(10), finish_first.notified())
+            .await
+            .is_err()
+        {
+            let tr =
+                std::fs::read_to_string(root.join("sessions").join(&conv2).join("trace.jsonl"))
+                    .unwrap_or_default();
+            panic!("finish_first timed out; trace=\n{tr}");
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Wait until Checkpoint 3 has just checked and model call completed? Even simpler:
+        // use a tiny race window OR verify run_ended promotion when steer arrives during teardown:
+        // Here we send steer right as gate releases; either Checkpoint 3 applies it (`before_final`)
+        // OR teardown promotes it (`steer.rejected` `run_ended` + `promoted_run`). Both preserve the message!
+        finish_gate.notify_one();
+        let (_, b_late) = blocking({
+            let c = d.client();
+            let cv = conv2.clone();
+            move || {
+                c.request(
+                    "POST",
+                    &format!("/v1/conversations/{cv}/messages"),
+                    Some(&json!({"content": "One more detail", "mode": "steer"})),
+                )
+                .unwrap()
+            }
+        })
+        .await;
+        assert!(b_late["run"].as_str().is_some());
+        let _ = wait_run(&d, &run_race).await;
+        // Wait for any promoted/queued follow-up to complete too.
+        'wait: for _ in 0..100 {
+            let hist = blocking({
+                let c = d.client();
+                let cv = conv2.clone();
+                move || {
+                    c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+                        .unwrap()
+                }
+            })
+            .await;
+            if hist.get("active_run").is_none() && hist.get("queued").is_none() {
+                let msgs = hist["messages"].as_array().unwrap();
+                if msgs.iter().any(|m| m["content"] == "One more detail")
+                    && msgs.iter().filter(|m| m["role"] == "assistant").count() >= 1
+                {
+                    break 'wait;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let evs2 = validate_trace(&root, &conv2);
+        assert!(
+            evs2.iter()
+                .any(|e| e["type"] == "message" && e["content"] == "One more detail"),
+            "late steer message must never be lost: {evs2:?}"
+        );
+        // When the late steer was promoted into a follow-up run, that run must see it as the
+        // newest user turn: after the previous run's final reply, in history and as the goal.
+        let promoted = evs2
+            .iter()
+            .find(|e| e["type"] == "steer.rejected" && e["promoted_run"].is_string())
+            .and_then(|e| e["promoted_run"].as_str())
+            .map(str::to_string);
+        if let Some(promoted) = promoted {
+            let hist = blocking({
+                let c = d.client();
+                let cv = conv2.clone();
+                move || {
+                    c.call("GET", &format!("/v1/conversations/{cv}/messages"), None)
+                        .unwrap()
+                }
+            })
+            .await;
+            let msgs = hist["messages"].as_array().unwrap();
+            let steer_at = msgs
+                .iter()
+                .position(|m| m["content"] == "One more detail")
+                .unwrap();
+            let done_at = msgs
+                .iter()
+                .position(|m| m["role"] == "assistant" && m["content"] == "Done")
+                .unwrap();
+            assert!(
+                steer_at > done_at,
+                "promoted steer must follow the reply: {msgs:?}"
+            );
+            assert_eq!(
+                msgs.iter()
+                    .filter(|m| m["content"] == "One more detail")
+                    .count(),
+                1,
+                "{msgs:?}"
+            );
+            let is_done =
+                |m: &Value| m["role"] == "assistant" && m["content"].as_str() == Some("Done");
+            let req = model
+                .requests()
+                .into_iter()
+                .find(|r| {
+                    r["messages"].as_array().is_some_and(|ms| {
+                        ms.iter().any(is_done)
+                            && ms.iter().any(|m| {
+                                m["role"] == "user"
+                                    && m["content"]
+                                        .as_str()
+                                        .is_some_and(|c| c.contains("One more detail"))
+                            })
+                    })
+                })
+                .unwrap_or_else(|| panic!("no model request for promoted run {promoted}"));
+            let rm = req["messages"].as_array().unwrap();
+            let last_user = rm
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user")
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            assert!(
+                last_user.contains("One more detail"),
+                "promoted run's newest user turn must be the steer: {req}"
+            );
+            let done_idx = rm.iter().position(is_done).unwrap();
+            let steer_idx = rm
+                .iter()
+                .rposition(|m| {
+                    m["role"] == "user"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("One more detail"))
+                })
+                .unwrap();
+            assert!(steer_idx > done_idx, "{req}");
+        }
+        let evs_try = validate_trace(&root, &conv2);
+        if evs_try
+            .iter()
+            .any(|e| e["type"] == "steer.rejected" && e["promoted_run"].is_string())
+        {
+            promoted_seen = true;
+            break;
+        }
     }
-    let evs2 = validate_trace(&root, &conv2);
-    assert!(
-        evs2.iter()
-            .any(|e| e["type"] == "message" && e["content"] == "One more detail"),
-        "late steer message must never be lost: {evs2:?}"
-    );
+    assert!(promoted_seen, "no late steer was promoted in 12 attempts");
     d.stop().await;
 }
 
@@ -1932,5 +2028,124 @@ conversations:
     assert_eq!(syn["alias"], "local/m2");
     let _ = wait_run(&d, syn["run"].as_str().unwrap()).await;
 
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_conversations_with_the_same_first_message_get_distinct_plan_files() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    std::fs::create_dir_all(&root).unwrap();
+    let model = MockModel::start().await;
+    for _ in 0..4 {
+        model.push(MockReply::Text("ok".into()));
+    }
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen3" }}
+conversations:
+  auto_title: false
+"#,
+        model.base_url
+    );
+    std::fs::write(root.join("config.yaml"), yaml).unwrap();
+    let d = Daemon::start(&root).await;
+
+    let mut convs = Vec::new();
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let conv = blocking({
+            let c = d.client();
+            move || c.create_conversation().unwrap()
+        })
+        .await;
+        let (_, b) = blocking({
+            let c = d.client();
+            let cv = conv.clone();
+            move || {
+                c.request(
+                    "POST",
+                    &format!("/v1/conversations/{cv}/messages"),
+                    Some(&json!({"content": "Same first message", "workflow": "chat"})),
+                )
+                .unwrap()
+            }
+        })
+        .await;
+        convs.push(conv);
+        runs.push(b);
+    }
+    let p0 = runs[0]["plan"].as_str().unwrap().to_string();
+    let p1 = runs[1]["plan"].as_str().unwrap().to_string();
+    assert_ne!(
+        p0, p1,
+        "two conversations must not share a plan file: {runs:?}"
+    );
+    for r in &runs {
+        let _ = wait_run(&d, r["run"].as_str().unwrap()).await;
+    }
+    for (conv, plan) in convs.iter().zip([&p0, &p1]) {
+        let text = std::fs::read_to_string(root.join(plan)).unwrap();
+        assert!(
+            text.contains(&format!("conv: {conv}")),
+            "{plan} was overwritten by another conversation:\n{text}"
+        );
+    }
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_shot_create_rejects_message_attachments() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    std::fs::create_dir_all(&root).unwrap();
+    let model = MockModel::start().await;
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen3" }}
+conversations:
+  auto_title: false
+"#,
+        model.base_url
+    );
+    std::fs::write(root.join("config.yaml"), yaml).unwrap();
+    let d = Daemon::start(&root).await;
+    let (st, b) = blocking({
+        let c = d.client();
+        move || {
+            c.request(
+                "POST",
+                "/v1/conversations",
+                Some(&json!({"message": {"content": "look", "attachments": ["att_nope"]}})),
+            )
+            .unwrap()
+        }
+    })
+    .await;
+    assert_eq!(st, 400, "{b}");
+    assert!(
+        b["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("uploaded to an existing conversation"),
+        "{b}"
+    );
+    let list = blocking({
+        let c = d.client();
+        move || c.call("GET", "/v1/conversations", None).unwrap()
+    })
+    .await;
+    assert!(
+        list["conversations"].as_array().unwrap().is_empty(),
+        "{list}"
+    );
     d.stop().await;
 }

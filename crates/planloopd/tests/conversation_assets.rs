@@ -297,7 +297,10 @@ async fn the_inspector_lists_files_and_links_newest_first_and_announces_new_ones
     let s = setup().await;
     let sock = s.socket.clone();
     let c = Client::new(&sock);
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    // These turns work in the configured project folder (the mock MCP server writes there),
+    // attached on purpose; new conversations otherwise get a folder of their own (#104).
+    let project = s.project.display().to_string();
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let (sock2, conv2) = (sock.clone(), conv.clone());
     let live = blocking(move || watch(sock2, conv2)).await;
 
@@ -677,7 +680,10 @@ async fn unknown_and_deleted_conversations_are_not_found() {
     assert_eq!(status, 404);
 
     let c = Client::new(&sock);
-    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    // These turns work in the configured project folder (the mock MCP server writes there),
+    // attached on purpose; new conversations otherwise get a folder of their own (#104).
+    let project = s.project.display().to_string();
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let (c, conv2) = (Client::new(&sock), conv.clone());
     let messages = blocking(move || {
         c.request("GET", &format!("/v1/conversations/{conv2}/messages"), None)

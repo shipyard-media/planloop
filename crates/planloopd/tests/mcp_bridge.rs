@@ -486,7 +486,7 @@ tools:
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let (recovered_tb, tool_calls) = bridge.stop().await;
+    let (recovered_tb, tool_calls, _) = bridge.stop().await;
     assert_eq!(tool_calls, 5);
     recovered_tb.stop().await;
 

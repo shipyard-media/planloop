@@ -562,8 +562,12 @@ fn file_response(
 struct StoredShare {
     id: String,
     token_sha256: String,
-    /// The shared folder, from the project folder ("" for the project folder itself).
+    /// The shared folder, from `root` ("" for `root` itself).
     scope: String,
+    /// The canonical folder the link was made in: the conversation's workspace. Links made
+    /// before workspaces have none and open from the shared project folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
     /// The file the link opens, from `scope`.
     entry: String,
     created: String,
@@ -618,8 +622,12 @@ pub struct NewShare {
 #[derive(Debug, Clone, Serialize)]
 struct RenderJob {
     id: String,
-    /// The page, from the project folder; Kip loads it through `/v1/files/`.
+    /// The page, from its workspace; older Kip builds load it through `/v1/files/`.
     path: String,
+    /// Where to load the page: `/v1/conversations/{conv}/files/{path}`, the conversation's
+    /// own workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
     width: u32,
     height: u32,
 }
@@ -742,6 +750,7 @@ impl Previews {
             id: id.clone(),
             token_sha256: sha256_hex(&token),
             scope,
+            root: Some(root.display().to_string()),
             entry: entry.clone(),
             created: now_ts(),
             expires,
@@ -783,8 +792,8 @@ impl Previews {
         Ok(removed)
     }
 
-    /// The folder a live token opens.
-    fn scope_for(&self, token: &str) -> Option<String> {
+    /// The folder a live token opens, and the root it is in (`None`: the shared folder).
+    fn scope_for(&self, token: &str) -> Option<(String, Option<String>)> {
         if !valid_token(token) {
             return None;
         }
@@ -793,7 +802,7 @@ impl Previews {
         self.load_shares()
             .into_iter()
             .find(|s| constant_eq(s.token_sha256.as_bytes(), want.as_bytes()))
-            .map(|s| s.scope)
+            .map(|s| (s.scope, s.root))
     }
 
     // ----- renders -----
@@ -884,6 +893,7 @@ impl Previews {
         &self,
         id: &str,
         rel: &str,
+        url: Option<&str>,
         cancel: &CancellationToken,
     ) -> Option<RenderResult> {
         if !self.renderer_ready() {
@@ -894,6 +904,7 @@ impl Previews {
         lock(&self.queue).push_back(RenderJob {
             id: id.to_string(),
             path: rel.to_string(),
+            url: url.map(str::to_string),
             width: 1280,
             height: 800,
         });
@@ -952,11 +963,53 @@ async fn get_file_root(State(e): State<Arc<Engine>>, h: HeaderMap) -> Response {
 }
 
 fn serve_file(e: &Engine, path: &str, h: &HeaderMap) -> Response {
-    let opened = root_of(e).and_then(|root| split(path).and_then(|parts| open(&root, &parts)));
+    serve_from(root_of(e), path, h)
+}
+
+fn serve_from(root: Result<PathBuf, Refusal>, path: &str, h: &HeaderMap) -> Response {
+    let opened = root.and_then(|root| split(path).and_then(|parts| open(&root, &parts)));
     match opened {
         Ok(o) => file_response(o, range_of(h).as_deref(), &[]),
         Err(r) => r.response(),
     }
+}
+
+/// The canonical folder a conversation's files are served from: its workspace. Unknown
+/// conversations, and ones whose workspace can't be used, have none.
+fn conv_root_of(e: &Engine, conv: &str) -> Result<PathBuf, Refusal> {
+    if !crate::workspace::valid_conv(conv) || !e.paths.conv_dir(conv).is_dir() {
+        return Err(Refusal::NotFound);
+    }
+    let cfg = crate::config::load(&e.paths.config()).map_err(|_| Refusal::NoProject)?;
+    conv_root(&e.paths, &cfg, conv).ok_or(Refusal::NoProject)
+}
+
+/// The canonical, existing root of `conv`'s workspace.
+pub fn conv_root(paths: &crate::paths::Paths, cfg: &Config, conv: &str) -> Option<PathBuf> {
+    let ws = crate::workspace::resolve(paths, cfg, conv).ok()??;
+    let real = std::fs::canonicalize(ws.root()).ok()?;
+    real.is_dir().then_some(real)
+}
+
+/// Where paired devices load `rel` from `conv`'s workspace.
+pub fn conv_file_url(conv: &str, rel: &str) -> String {
+    format!("/v1/conversations/{conv}/files/{}", percent_path(rel))
+}
+
+async fn get_conv_file(
+    State(e): State<Arc<Engine>>,
+    AxPath((conv, path)): AxPath<(String, String)>,
+    h: HeaderMap,
+) -> Response {
+    serve_from(conv_root_of(&e, &conv), &path, &h)
+}
+
+async fn get_conv_file_root(
+    State(e): State<Arc<Engine>>,
+    AxPath(conv): AxPath<String>,
+    h: HeaderMap,
+) -> Response {
+    serve_from(conv_root_of(&e, &conv), "", &h)
 }
 
 /// What a page opened from a share link may do: run its scripts and forms, but from an origin
@@ -990,11 +1043,18 @@ fn not_shared() -> Response {
 }
 
 fn serve_shared(e: &Engine, token: &str, path: &str, h: &HeaderMap) -> Response {
-    let Some(scope) = e.previews.scope_for(token) else {
+    let Some((scope, stored_root)) = e.previews.scope_for(token) else {
         return not_shared();
     };
-    let Ok(root) = root_of(e) else {
-        return not_shared();
+    let root = match stored_root {
+        Some(r) => match std::fs::canonicalize(&r) {
+            Ok(real) if real.is_dir() => real,
+            _ => return not_shared(),
+        },
+        None => match root_of(e) {
+            Ok(r) => r,
+            Err(_) => return not_shared(),
+        },
     };
     let Ok(mut parts) = split(&scope) else {
         return not_shared();
@@ -1034,6 +1094,9 @@ fn serve_shared(e: &Engine, token: &str, path: &str, h: &HeaderMap) -> Response 
 #[derive(Deserialize)]
 struct ShareBody {
     path: String,
+    /// The conversation whose workspace `path` is in. Without it, the shared project folder.
+    #[serde(default)]
+    conv: Option<String>,
 }
 
 async fn post_share(State(e): State<Arc<Engine>>, body: Bytes) -> Response {
@@ -1044,7 +1107,11 @@ async fn post_share(State(e): State<Arc<Engine>>, body: Bytes) -> Response {
         )
             .into_response();
     };
-    let root = match root_of(&e) {
+    let root = match b.conv.as_deref() {
+        Some(conv) => conv_root_of(&e, conv),
+        None => root_of(&e),
+    };
+    let root = match root {
         Ok(r) => r,
         Err(r) => return r.response(),
     };
@@ -1172,6 +1239,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
     Router::new()
         .route("/v1/files/", get(get_file_root))
         .route("/v1/files/{*path}", get(get_file))
+        .route("/v1/conversations/{id}/files/", get(get_conv_file_root))
+        .route("/v1/conversations/{id}/files/{*path}", get(get_conv_file))
         .route("/v1/shares", get(list_shares).post(post_share))
         .route("/v1/shares/{id}", axum::routing::delete(delete_share))
         .route("/v1/renders/next", get(next_render))
@@ -1268,7 +1337,7 @@ impl Engine {
         cfg: Option<&Config>,
         cancel: &CancellationToken,
     ) -> (bool, String, String) {
-        let Some(root) = cfg.and_then(project_root) else {
+        let Some(root) = cfg.and_then(|c| conv_root(&self.paths, c, conv)) else {
             let m = Refusal::NoProject.message();
             return (false, m.into(), format!("Error: {m}."));
         };
@@ -1288,8 +1357,9 @@ impl Engine {
         };
         let kind = kind(&rel);
         let id = new_id("pv_");
+        let url = conv_file_url(conv, &rel);
         let checked = if kind == "page" {
-            self.previews.render(&id, &rel, cancel).await
+            self.previews.render(&id, &rel, Some(&url), cancel).await
         } else {
             None
         };
@@ -1323,7 +1393,7 @@ impl Engine {
             })
             .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(&rel).to_string());
         let mut preview = json!({
-            "id": id, "path": rel, "title": title, "kind": kind,
+            "id": id, "path": rel, "title": title, "kind": kind, "url": url,
         });
         if let Some(r) = &checked {
             preview["checked"] = json!(true);
@@ -1366,16 +1436,13 @@ impl Engine {
         &self,
         conv: &str,
         run: &str,
-        cfg: Option<&Config>,
+        root: &Path,
         candidates: &[String],
         cancel: &CancellationToken,
     ) -> usize {
         if candidates.is_empty() {
             return 0;
         }
-        let Some(root) = cfg.and_then(project_root) else {
-            return 0;
-        };
 
         // Deduplicate against any preview already emitted in this run (e.g. via user.show).
         let trace = crate::engine::read_trace(&self.paths, conv);
@@ -1389,7 +1456,7 @@ impl Engine {
             let Ok(parts) = split(cand) else {
                 continue;
             };
-            let Ok(mut opened) = open(&root, &parts) else {
+            let Ok(mut opened) = open(root, &parts) else {
                 continue;
             };
             if kind(&opened.rel) != "page" {
@@ -1405,9 +1472,10 @@ impl Engine {
 
             let id = new_id("pv_");
             let tc = new_id("tc_");
+            let url = conv_file_url(conv, &rel);
             // Only render-check the primary page so multiple HTML files never stall turn finish.
             let checked = if emitted == 0 {
-                self.previews.render(&id, &rel, cancel).await
+                self.previews.render(&id, &rel, Some(&url), cancel).await
             } else {
                 None
             };
@@ -1426,6 +1494,7 @@ impl Engine {
                 "path": rel,
                 "title": title,
                 "kind": "page",
+                "url": url,
             });
             if let Some(r) = &checked {
                 preview["checked"] = json!(true);
@@ -1460,7 +1529,28 @@ pub struct HtmlFileSig {
     pub ino: u64,
 }
 
-pub type HtmlSnapshot = BTreeMap<String, HtmlFileSig>;
+/// The HTML files under a folder, and whether the scan stopped early.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HtmlSnapshot {
+    pub files: BTreeMap<String, HtmlFileSig>,
+    /// The scan reached `MAX_SCAN_ENTRIES` before it saw everything, so a file missing from
+    /// `files` may still be there.
+    pub truncated: bool,
+}
+
+impl HtmlSnapshot {
+    pub fn contains_key(&self, rel: &str) -> bool {
+        self.files.contains_key(rel)
+    }
+
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
 
 fn is_html_name(name: &str) -> bool {
     matches!(
@@ -1472,24 +1562,23 @@ fn is_html_name(name: &str) -> bool {
 }
 
 /// Symlink-safe, bounded snapshot of .html/.htm regular files under root.
-/// Uses DirEntry::file_type() (lstat) so symlinks are never followed.
+/// Uses DirEntry::file_type() (lstat) so symlinks are never followed. Only entries the scan
+/// could report count toward `MAX_SCAN_ENTRIES`: hidden and secret names and symlinks are
+/// skipped without counting, so a CLI writing dot-files (`.claude/`, `.kip/uploads/…`)
+/// during a turn can't move where the cap falls between the before and after scans.
 pub fn snapshot_html_files(root: &Path) -> HtmlSnapshot {
-    let mut out = HtmlSnapshot::new();
+    let mut out = HtmlSnapshot::default();
     let mut visited = 0usize;
     let mut queue: VecDeque<(PathBuf, String, usize)> =
         VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
-    while let Some((dir, prefix, depth)) = queue.pop_front() {
-        if depth > MAX_SCAN_DEPTH || visited >= MAX_SCAN_ENTRIES {
+    'scan: while let Some((dir, prefix, depth)) = queue.pop_front() {
+        if depth > MAX_SCAN_DEPTH {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            visited += 1;
-            if visited > MAX_SCAN_ENTRIES {
-                break;
-            }
             let name_os = entry.file_name();
             let Some(name) = name_os.to_str() else {
                 continue;
@@ -1502,6 +1591,11 @@ pub fn snapshot_html_files(root: &Path) -> HtmlSnapshot {
             };
             if ft.is_symlink() {
                 continue;
+            }
+            visited += 1;
+            if visited > MAX_SCAN_ENTRIES {
+                out.truncated = true;
+                break 'scan;
             }
             let rel = if prefix.is_empty() {
                 name.to_string()
@@ -1524,7 +1618,7 @@ pub fn snapshot_html_files(root: &Path) -> HtmlSnapshot {
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map(|d| d.as_nanos())
                         .unwrap_or(0);
-                    out.insert(
+                    out.files.insert(
                         rel,
                         HtmlFileSig {
                             len: meta.len(),
@@ -1546,13 +1640,21 @@ pub async fn snapshot_html_files_async(root: PathBuf) -> HtmlSnapshot {
 }
 
 /// Returns relative paths of newly created or modified HTML files, preferring shallower paths and
-/// index.html, capped at MAX_AUTO_PREVIEWS.
+/// index.html, capped at MAX_AUTO_PREVIEWS. A file whose signature changed since `before` always
+/// counts. A file `before` lacks counts as new only when the `before` scan was complete: if
+/// `before` was truncated, "missing before" may just mean "not reached", and a file that was
+/// there all along must never be shown as something this turn made. A truncated `after` scan
+/// doesn't hide a new page it did reach.
 pub fn diff_html_snapshots(before: &HtmlSnapshot, after: &HtmlSnapshot) -> Vec<String> {
+    let complete = !before.truncated;
     let mut changed: Vec<String> = after
+        .files
         .iter()
-        .filter_map(|(path, sig)| match before.get(path) {
+        .filter_map(|(path, sig)| match before.files.get(path) {
             Some(prev) if prev == sig => None,
-            _ => Some(path.clone()),
+            Some(_) => Some(path.clone()),
+            None if complete => Some(path.clone()),
+            None => None,
         })
         .collect();
     changed.sort_by(|a, b| {
@@ -1656,9 +1758,15 @@ pub fn history(trace: &[Value]) -> Vec<Value> {
         .iter()
         .filter(|e| e["type"] == "preview")
         .map(|e| {
+            // Cards from before workspaces have no `url`: their file is in the shared folder.
+            let url = match (e["url"].as_str(), e["path"].as_str()) {
+                (Some(u), _) => json!(u),
+                (None, Some(p)) => json!(format!("/v1/files/{}", percent_path(p))),
+                (None, None) => Value::Null,
+            };
             let mut p = json!({
                 "id": e["preview"], "run": e["run"], "seq": e["seq"], "ts": e["ts"],
-                "path": e["path"], "title": e["title"], "kind": e["kind"],
+                "path": e["path"], "title": e["title"], "kind": e["kind"], "url": url,
             });
             for k in ["checked", "loaded", "errors", "image"] {
                 if let Some(v) = e.get(k) {
@@ -1810,7 +1918,11 @@ mod tests {
             .next()
             .unwrap();
         assert!(s.path.ends_with("/index.html"));
-        assert_eq!(pv.scope_for(token).as_deref(), Some("demo"));
+        assert_eq!(
+            pv.scope_for(token),
+            Some(("demo".to_string(), Some(root.display().to_string()))),
+            "a new link keeps the folder it was made in"
+        );
         let text = std::fs::read_to_string(state.path().join("previews/shares.json")).unwrap();
         assert!(!text.contains(token), "the token is kept only as a hash");
         let mode = std::fs::metadata(state.path().join("previews/shares.json"))
@@ -1833,7 +1945,7 @@ mod tests {
         let pv = Arc::new(Previews::new(state.path().join("previews")));
         let cancel = CancellationToken::new();
         assert!(pv
-            .render("pv_AAAA1", "demo/index.html", &cancel)
+            .render("pv_AAAA1", "demo/index.html", None, &cancel)
             .await
             .is_none());
 
@@ -1843,6 +1955,10 @@ mod tests {
             tokio::spawn(async move {
                 let job = pv.next_job().await.expect("a job");
                 assert_eq!(job.path, "demo/index.html");
+                assert_eq!(
+                    job.url.as_deref(),
+                    Some("/v1/conversations/conv_AAAA1/files/demo/index.html")
+                );
                 let png = b"\x89PNG\r\n\x1a\nrest";
                 pv.save_image(&job.id, png).unwrap();
                 assert!(pv.deliver(
@@ -1863,7 +1979,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let r = pv
-            .render("pv_BBBB2", "demo/index.html", &cancel)
+            .render(
+                "pv_BBBB2",
+                "demo/index.html",
+                Some("/v1/conversations/conv_AAAA1/files/demo/index.html"),
+                &cancel,
+            )
             .await
             .unwrap();
         mac.await.unwrap();
@@ -1953,6 +2074,93 @@ mod tests {
         let after2 = snapshot_html_files(root);
         let diff2 = diff_html_snapshots(&before, &after2);
         assert_eq!(diff2.len(), MAX_AUTO_PREVIEWS);
+    }
+
+    #[test]
+    fn hidden_entries_never_move_the_scan_cap_or_make_old_pages_new() {
+        // A folder exactly at the cap: MAX_SCAN_ENTRIES visible entries, with an old page the
+        // breadth-first scan reaches last.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("z")).unwrap();
+        for i in 0..MAX_SCAN_ENTRIES - 3 {
+            std::fs::write(root.join(format!("a/f{i:05}.txt")), "x").unwrap();
+        }
+        std::fs::write(root.join("z/old.html"), "<title>Old</title>").unwrap();
+        // While the turn starts, a CLI has lots of dot-files and a key lying around
+        // (`.claude/`, `.kip/uploads/…`). Counting them used to hit the cap before the old
+        // page, so it was missing from `before`…
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        for i in 0..50 {
+            std::fs::write(root.join(format!(".hidden{i}")), "x").unwrap();
+            std::fs::write(root.join(format!(".claude/s{i}.json")), "x").unwrap();
+        }
+        std::fs::write(root.join("id_rsa"), "x").unwrap();
+        let before = snapshot_html_files(root);
+        assert!(!before.truncated);
+        assert!(before.contains_key("z/old.html"));
+
+        // …and once they were gone, present in `after`: a card for a page nobody made.
+        std::fs::remove_dir_all(root.join(".claude")).unwrap();
+        for i in 0..50 {
+            std::fs::remove_file(root.join(format!(".hidden{i}"))).unwrap();
+        }
+        let after = snapshot_html_files(root);
+        assert!(!after.truncated);
+        assert_eq!(after, before);
+        assert!(diff_html_snapshots(&before, &after).is_empty());
+
+        // When a scan does hit the cap, a page it didn't see before is never "new": it may
+        // have been there all along.
+        let mut partial = before.clone();
+        partial.files.remove("z/old.html");
+        partial.truncated = true;
+        assert!(diff_html_snapshots(&partial, &after).is_empty());
+        // A truncated `after` scan still reports a page it reached that a complete `before`
+        // didn't have: that page is new.
+        let mut cut_after = after.clone();
+        cut_after.truncated = true;
+        let mut empty_before = HtmlSnapshot::default();
+        assert_eq!(
+            diff_html_snapshots(&empty_before, &cut_after),
+            vec!["z/old.html"]
+        );
+        // …unless `before` was truncated too.
+        empty_before.truncated = true;
+        assert!(diff_html_snapshots(&empty_before, &cut_after).is_empty());
+        // …but a page whose contents changed since `before` still counts.
+        let mut changed = cut_after.clone();
+        changed.files.get_mut("z/old.html").unwrap().len += 1;
+        assert_eq!(diff_html_snapshots(&before, &changed), vec!["z/old.html"]);
+        // And a complete pair of scans reports a new page as before.
+        empty_before.truncated = false;
+        assert_eq!(
+            diff_html_snapshots(&empty_before, &after),
+            vec!["z/old.html"]
+        );
+
+        // Past the cap the scan says so.
+        for i in 0..10 {
+            std::fs::write(root.join(format!("a/g{i}.txt")), "x").unwrap();
+        }
+        assert!(snapshot_html_files(root).truncated);
+    }
+
+    #[test]
+    fn history_gives_old_cards_a_shared_folder_url() {
+        let trace = vec![
+            json!({"type": "preview", "preview": "pv_AAAA1", "path": "a b.html", "kind": "page"}),
+            json!({"type": "preview", "preview": "pv_BBBB2", "path": "x.html", "kind": "page",
+                   "url": "/v1/conversations/conv_AAAA1/files/x.html"}),
+        ];
+        let h = history(&trace);
+        assert_eq!(h[0]["url"], "/v1/files/a%20b.html");
+        assert_eq!(h[1]["url"], "/v1/conversations/conv_AAAA1/files/x.html");
+        assert_eq!(
+            conv_file_url("conv_AAAA1", "demo/index.html"),
+            "/v1/conversations/conv_AAAA1/files/demo/index.html"
+        );
     }
 
     #[test]

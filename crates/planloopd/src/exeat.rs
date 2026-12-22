@@ -528,6 +528,38 @@ impl Client {
         self.subscription_agents_with_agy_policy_inner(false).await
     }
 
+    /// As above, plus whether exeat answered at least one of the two requests (a probe that
+    /// got no answer is a failure and is not cached).
+    pub async fn subscription_agents_probe_uncached(
+        &self,
+    ) -> (Vec<SubscriptionAgentInfo>, bool, bool) {
+        let (setup_res, addons_res) = tokio::join!(
+            self.request_within("GET", "/v1/setup", None, Duration::from_secs(2)),
+            self.request_within("GET", "/v1/addons", None, Duration::from_secs(2)),
+        );
+        let answered = setup_res.is_ok() || addons_res.is_ok();
+        let setup_ok = setup_res.as_ref().ok().filter(|r| r.ok()).map(|r| r.json());
+        let addons_ok = addons_res
+            .as_ref()
+            .ok()
+            .filter(|r| r.ok())
+            .map(|r| r.json());
+        let agents = parse_subscription_agents(setup_ok.as_ref(), addons_ok.as_ref());
+        let socket_exists = self.socket.exists();
+        let agy_disabled_by_setup = match &setup_res {
+            Ok(r) if r.ok() => match setup_ok.as_ref().and_then(|s| s["agents"].as_array()) {
+                None => true,
+                Some(arr) => arr
+                    .iter()
+                    .find(|r| r["name"].as_str() == Some("agy"))
+                    .is_some_and(agy_row_explicitly_denied),
+            },
+            Ok(_) => true,
+            Err(_) => socket_exists || addons_res.is_ok(),
+        };
+        (agents, agy_disabled_by_setup, answered)
+    }
+
     async fn subscription_agents_with_agy_policy_inner(
         &self,
         cache_setup_for_probe: bool,

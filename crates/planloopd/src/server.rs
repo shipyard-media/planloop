@@ -302,6 +302,19 @@ fn parse_message_input<'a>(v: &'a Value) -> Result<ParsedMessageInput<'a>, ApiEr
     })
 }
 
+/// `{"project"?: "/abs"}`: a configured project folder to work in. Without it the
+/// conversation gets an empty folder of its own (`conversations.workspace`).
+fn project_field(v: &Value) -> Result<Option<&str>, ApiError> {
+    match &v["project"] {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.as_str())),
+        _ => Err(ApiError(
+            400,
+            "`project` must be an absolute folder path or null".into(),
+        )),
+    }
+}
+
 async fn create_conversation(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
     let v = parse_body(&body)?;
     let title = match &v["title"] {
@@ -323,7 +336,16 @@ async fn create_conversation(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
         Value::Object(_) => Some(parse_message_input(&v["message"])?),
         _ => return Err(ApiError(400, "`message` must be an object".into())),
     };
-    let created = e.create_conversation_with(title, alias)?;
+    // Uploads belong to an existing conversation, so a conversation that does not exist yet
+    // cannot carry any: upload them after creating it, then send.
+    if msg.as_ref().is_some_and(|m| !m.attachments.is_empty()) {
+        return Err(ApiError(
+            400,
+            "`message.attachments` is not supported on `POST /v1/conversations`: attachments must be uploaded to an existing conversation before sending (create the conversation, upload with `POST /v1/conversations/{id}/attachments`, then send)".into(),
+        ));
+    }
+    let project = project_field(&v)?;
+    let created = e.create_conversation_with(title, alias, project)?;
     let conv_id = created["id"].as_str().unwrap_or_default().to_string();
     let Some(m) = msg else {
         return Ok((StatusCode::CREATED, Json(created)));
@@ -361,6 +383,16 @@ async fn create_conversation(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
     out["disposition"] = receipt["disposition"].clone();
     out["receipt"] = receipt;
     Ok((StatusCode::CREATED, Json(out)))
+}
+
+async fn set_conversation_workspace(
+    State(e): State<Arc<Engine>>,
+    Path(conv): Path<String>,
+    body: Bytes,
+) -> Api {
+    let v = parse_body(&body)?;
+    let project = project_field(&v)?;
+    ok(e.set_conversation_workspace(&conv, project)?)
 }
 
 async fn list_conversations(State(e): State<Arc<Engine>>) -> Api {
@@ -866,6 +898,10 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route(
             "/v1/conversations/{id}/model",
             axum::routing::put(set_conversation_model),
+        )
+        .route(
+            "/v1/conversations/{id}/workspace",
+            axum::routing::put(set_conversation_workspace),
         )
         .route("/v1/tools", get(tools))
         .route(
