@@ -394,9 +394,9 @@ async fn tools_run_in_the_loop_with_approvals_and_memory_events() {
     // the model got results back as tool messages, and the server's instructions
     let reqs = model.requests();
     assert_eq!(reqs.len(), 4);
-    // the server's four, plus user.ask, user.notify, the plain loop's plan.update, and the
-    // three reminder tools and web search
-    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 11);
+    // the server's four, plus user.ask, user.notify, the plain loop's plan.update, the
+    // three reminder tools, web search, and transcript.search / transcript.read
+    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 13);
     assert!(reqs[0]["messages"][0]["content"]
         .as_str()
         .unwrap()
@@ -6363,6 +6363,8 @@ async fn exeat_tools_run_exeat_mcp_as_the_exeat_server() {
             "schedule__add",
             "schedule__cancel",
             "schedule__list",
+            "transcript__read",
+            "transcript__search",
             "user__ask",
             "user__notify",
             "user__send_file",

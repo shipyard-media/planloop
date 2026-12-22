@@ -1,0 +1,22 @@
+{
+  "v": 1,
+  "ts": "2026-12-21T17:30:00.000-08:00",
+  "conv": "conv_01JF8Q",
+  "run": "run_8fa2",
+  "seq": 12,
+  "type": "context.compacted",
+  "compacted_turns": 10,
+  "newly_compacted_turns": 6,
+  "kept_recent_turns": 4,
+  "watermark_seq": 19,
+  "watermark_message_id": "msg_19",
+  "watermark_turn_index": 9,
+  "compaction_count": 2,
+  "summary_chars": 842,
+  "estimated_summary_tokens": 211,
+  "active_chars_before": 1480,
+  "active_chars_after": 390,
+  "estimated_tokens_before": 370,
+  "estimated_tokens_after": 309,
+  "method": "magic"
+}

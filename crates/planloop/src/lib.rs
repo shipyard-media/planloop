@@ -373,6 +373,7 @@ impl Client {
                 Some("tool")
                 | Some("approval")
                 | Some("notify")
+                | Some("context.compacted")
                 | Some("workflow.start")
                 | Some("workflow.stage")
                 | Some("workflow.verify")

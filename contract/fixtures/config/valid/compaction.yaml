@@ -1,0 +1,13 @@
+schema: 1
+models:
+  default: local/chat
+  aliases:
+    local/chat:  { base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b" }
+    local/small: { base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5:3b" }
+conversations:
+  compaction:
+    enabled: true
+    max_active_chars: 24000
+    keep_recent_turns: 8
+    summary_max_chars: 3000
+    model: local/small
