@@ -267,6 +267,7 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ("notify", &["user.notify", "user.send_file"][..]),
         ("plan", &["plan.update"][..]),
         ("schedule", &["schedule.*"][..]),
+        ("github", &["github.*"][..]),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
