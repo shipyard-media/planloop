@@ -574,6 +574,11 @@ pub struct Engine {
     compaction_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
+/// A pasted browser code: not blank, one line, and no longer than exeat takes.
+fn valid_sign_in_code(code: &str) -> bool {
+    !code.trim().is_empty() && code.len() <= 4096 && !code.chars().any(char::is_control)
+}
+
 /// A sign-in method's id, such as `xai` or `grok-account`.
 fn valid_method(id: &str) -> bool {
     (1..=64).contains(&id.len())
@@ -1301,7 +1306,8 @@ impl Engine {
     }
 
     /// `POST /v1/coding-agents/{id}/sign-in`: `{"method", "value"}` saves a key or token;
-    /// `{"method"}` alone starts an account sign-in. Only the Mac's own door and the socket
+    /// `{"method"}` alone starts an account sign-in; `{"method", "code"}` hands a code pasted
+    /// from the browser to a subscription sign-in that is waiting. Only the Mac's own door and the socket
     /// serve it (`remote`), so a key never crosses the network. The value is passed on and
     /// dropped; it is never logged or sent back.
     pub async fn sign_in_coding_agent(&self, id: &str, body: &Value) -> Result<Value, ApiError> {
@@ -1319,17 +1325,38 @@ impl Engine {
             Value::String(_) => return Err(ApiError::new(400, "that's too long to be a key")),
             _ => return Err(ApiError::new(400, "`value` is the key or token, as text")),
         }
+        // A code pasted from the browser for a subscription sign-in that is waiting.
+        match &body["code"] {
+            Value::Null => {}
+            Value::String(_) if !forward["value"].is_null() => {
+                return Err(ApiError::new(400, "send a key or a code, not both"));
+            }
+            Value::String(c) if valid_sign_in_code(c) => forward["code"] = json!(c),
+            _ => {
+                return Err(ApiError::new(
+                    400,
+                    "`code` is the code from your browser, as text",
+                ))
+            }
+        }
         self.exeat_sign_in("POST", &format!("/v1/sign-in/{id}"), Some(&forward))
             .await
     }
 
     /// `DELETE /v1/coding-agents/{id}/sign-in/{method}`: forget a saved key or token, or sign
-    /// out of the account.
-    pub async fn sign_out_coding_agent(&self, id: &str, method: &str) -> Result<Value, ApiError> {
+    /// out of the account. `cancel_only` stops a sign-in that is waiting and keeps the one
+    /// already saved.
+    pub async fn sign_out_coding_agent(
+        &self,
+        id: &str,
+        method: &str,
+        cancel_only: bool,
+    ) -> Result<Value, ApiError> {
         if !crate::tools::valid_agent_name(id) || !valid_method(method) {
             return Err(ApiError::new(404, "no such sign-in"));
         }
-        self.exeat_sign_in("DELETE", &format!("/v1/sign-in/{id}/{method}"), None)
+        let query = if cancel_only { "?cancel_only=true" } else { "" };
+        self.exeat_sign_in("DELETE", &format!("/v1/sign-in/{id}/{method}{query}"), None)
             .await
     }
 
