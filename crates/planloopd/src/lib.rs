@@ -36,6 +36,7 @@ pub mod trace;
 pub mod usage;
 pub mod util;
 pub mod voice;
+mod web_search;
 pub mod workflow;
 pub mod workspace;
 
