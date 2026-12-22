@@ -316,6 +316,21 @@ impl Client {
         self.cached_get(&RECENT_HEALTH, "/v1/health", limit).await
     }
 
+    /// `/v1/health` read earlier in this turn and still kept for the probe, without taking it;
+    /// otherwise a fresh request that is kept the same way.
+    async fn peek_health_within(&self, limit: Duration) -> Result<Response, String> {
+        {
+            let cache = recent_lock(&RECENT_HEALTH);
+            if let Some((_, _, res)) = cache
+                .iter()
+                .find(|(sock, at, _)| *sock == self.socket && at.elapsed() < PROBE_REUSE_WINDOW)
+            {
+                return res.clone();
+            }
+        }
+        self.health_within(limit).await
+    }
+
     /// `/v1/health` for the capability probe: the response already read for this turn, if
     /// recent, otherwise a fresh request.
     async fn take_health_for_probe(&self, limit: Duration) -> Result<Response, String> {
@@ -801,6 +816,18 @@ impl Client {
         r.json()["capabilities"]
             .as_array()
             .is_some_and(|c| c.iter().any(|x| x == "github_egress"))
+    }
+
+    /// Whether exeat's `GET /v1/health` advertises `google_egress` (Gmail and Calendar). Reuses
+    /// the health answer the GitHub check just read, so a turn still asks exeat once.
+    pub async fn has_google_egress(&self) -> bool {
+        let Ok(r) = self.peek_health_within(HEALTH_TIMEOUT).await else {
+            return false;
+        };
+        r.ok()
+            && r.json()["capabilities"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|x| x == "google_egress"))
     }
 
     /// Bounded request to exeat's GitHub egress (`/v1/egress/github/<rest-path>` or

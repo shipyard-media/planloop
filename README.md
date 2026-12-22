@@ -215,7 +215,17 @@ When GitHub is connected in exeat (`GET /v1/connections/github` says `connected`
 
 planloopd never holds a GitHub token and makes zero direct `https://api.github.com` calls: all REST reads (`GET /v1/egress/github/<rest-path>`) and read-only GraphQL queries (`POST /v1/egress/github/graphql`) route over exeat's Unix socket with `Authorization: Bearer exeat-egress-github-placeholder` and `x-exeat-client: planloopd`. Tool outputs are redacted with `redact_secrets` before reaching the model or trace. If `github_egress` is absent from exeat's `/v1/health`, `github.*` tools are not advertised and turns continue normally. The `github` tool set names them; `approvals: { "github.*": deny }` turns them off.
 
-Tool sets pick which tools a run is offered, the way Hermes toolsets and OpenClaw tool groups do. The built-in sets are `files` (read, write, edit, glob, grep), `web` (web.search, web_fetch, web_screenshot), `exec`, `delegate` (`exeat.run`), `memory` (`musterbook.*`), `ask` and `notify` (user.notify, user.send_file), `schedule` and `github`. `tools.toolsets` adds sets or replaces one. A message names its sets with `planloop chat --toolsets files,web …` (or `"toolsets"` in the API body). Without that, a run gets `default_toolsets`, and with neither it gets every tool. Fewer tools help small models pick the right one. A denied tool stays off whatever set names it.
+When Google is connected in exeat (`GET /v1/connections/google` says `connected` and `GET /v1/health` advertises `"google_egress"`), chat turns get tools for whichever of Gmail and Google Calendar the person shared, and a note that names the account:
+
+- `google.mail_search {query?, max?}` and `google.mail_read {id}`: Gmail search syntax, then one email's text.
+- `google.mail_draft {to, cc?, subject, body, reply_to?}`: a draft in the person's mailbox. Nothing is sent.
+- `google.mail_send {...}` and `google.mail_trash {id}`: always an Allow card first.
+- `google.calendar_events {calendar?, from?, to?, query?, max?}`: the next 7 days by default.
+- `google.calendar_create`, `google.calendar_update`, `google.calendar_delete`: always an Allow card first; Google emails the attendees.
+
+Sending, trashing and calendar changes are built-in approvals like memory writes: `approvals` can make them `deny` but never `allow`. Calls go over exeat's socket to `/v1/egress/google/gmail/...` and `/v1/egress/google/calendar/...` with `Authorization: Bearer exeat-egress-google-placeholder`; planloopd never holds a Google token. Email and event text reaches the model marked as other people's words. The `google` tool set names these tools.
+
+Tool sets pick which tools a run is offered, the way Hermes toolsets and OpenClaw tool groups do. The built-in sets are `files` (read, write, edit, glob, grep), `web` (web.search, web_fetch, web_screenshot), `exec`, `delegate` (`exeat.run`), `memory` (`musterbook.*`), `ask` and `notify` (user.notify, user.send_file), `schedule`, `github` and `google`. `tools.toolsets` adds sets or replaces one. A message names its sets with `planloop chat --toolsets files,web …` (or `"toolsets"` in the API body). Without that, a run gets `default_toolsets`, and with neither it gets every tool. Fewer tools help small models pick the right one. A denied tool stays off whatever set names it.
 
 ### Sandboxed work through exeat
 

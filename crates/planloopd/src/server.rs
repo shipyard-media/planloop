@@ -603,8 +603,23 @@ async fn sign_in_coding_agent(
 async fn sign_out_coding_agent(
     State(e): State<Arc<Engine>>,
     Path((id, method)): Path<(String, String)>,
+    RawQuery(raw): RawQuery,
 ) -> Api {
-    ok(e.sign_out_coding_agent(&id, &method).await?)
+    // `?cancel_only=true` stops a sign-in that is waiting without signing the agent out. Any
+    // other `cancel_only` value is refused rather than read as a full sign-out.
+    let mut cancel_only = false;
+    for pair in raw.as_deref().unwrap_or("").split('&') {
+        if let Some(value) = pair.strip_prefix("cancel_only=") {
+            match value {
+                "true" | "1" => cancel_only = true,
+                "false" | "0" => {}
+                _ => return Err(ApiError(400, "`cancel_only` is true or false".into())),
+            }
+        } else if pair == "cancel_only" {
+            return Err(ApiError(400, "`cancel_only` is true or false".into()));
+        }
+    }
+    ok(e.sign_out_coding_agent(&id, &method, cancel_only).await?)
 }
 
 /// The sign-in routes alone: what the Mac's loopback door serves.
@@ -944,7 +959,9 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .merge(sign_in_routes(engine))
 }
 
-/// `/v1/connections…`: the GitHub connection exeat keeps on the Mac, passed through to exeat.
+/// `/v1/connections…`: the GitHub and Google connections exeat keeps on the Mac, passed through
+/// to exeat. Google's sign-in finishes on the Mac too: a device hands over the address Google
+/// sent it back to, and exeat trades the code with the verifier only it holds.
 /// The token never comes through here: a sign-in is a code the person types on GitHub, and the
 /// token stays in exeat. Forgetting the sign-in and cloning into a folder on the Mac are for the
 /// Mac (the socket or an admin device); status, sign-in, the repository list, a pull request's
@@ -986,6 +1003,10 @@ pub(crate) fn connection_route(method: &str, path: &str) -> Option<bool> {
         {
             Some(false)
         }
+        ("GET", ["v1", "connections", "google"]) => Some(false),
+        ("POST" | "DELETE", ["v1", "connections", "google", "sign-in"]) => Some(false),
+        ("POST", ["v1", "connections", "google", "sign-in", "finish"]) => Some(false),
+        ("DELETE", ["v1", "connections", "google"]) => Some(true),
         ("DELETE", ["v1", "connections", "github"]) => Some(true),
         ("POST", ["v1", "connections", "github", "clone"]) => Some(true),
         _ => None,
@@ -1602,6 +1623,26 @@ mod connection_route_tests {
     #[test]
     fn only_known_connection_routes_pass_and_some_are_for_the_mac() {
         assert_eq!(connection_route("GET", "/v1/connections"), Some(false));
+        assert_eq!(
+            connection_route("GET", "/v1/connections/google"),
+            Some(false)
+        );
+        assert_eq!(
+            connection_route("POST", "/v1/connections/google/sign-in"),
+            Some(false)
+        );
+        assert_eq!(
+            connection_route("POST", "/v1/connections/google/sign-in/finish"),
+            Some(false)
+        );
+        assert_eq!(
+            connection_route("DELETE", "/v1/connections/google"),
+            Some(true)
+        );
+        assert_eq!(
+            connection_route("POST", "/v1/connections/google/egress"),
+            None
+        );
         assert_eq!(
             connection_route("POST", "/v1/connections/github/sign-in"),
             Some(false)
