@@ -8,6 +8,10 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Added
+
+- A chat turn knows when GitHub is connected (fixes #105). planloopd checks exeat's `GET /v1/health` (`github_egress` capability) and `GET /v1/connections/github` once per turn and, when connected, offers the read-only `github.overview`, `github.list_repos`, `github.list_projects` and `github.read_project` tools and a short connected-account note, on direct model turns and on subscription CLI turns over the MCP bridge. All GitHub REST (`GET /v1/egress/github/<rest-path>`) and read-only GraphQL (`POST /v1/egress/github/graphql`) calls route through exeat's Unix socket with `Authorization: Bearer exeat-egress-github-placeholder` and `x-exeat-client: planloopd`; planloopd makes zero direct `https://api.github.com` calls, holds no GitHub token, bounds egress responses to 8 MiB, and runs `redact_secrets` on `github.*` outputs.
+
 ### Fixed
 
 - Each conversation works in a folder of its own (fixes #104). A new conversation used to share

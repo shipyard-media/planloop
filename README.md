@@ -206,7 +206,16 @@ A run that has any tools also gets two of planloop's own:
 
 Both count as reads, so they never prove a `(change)` step. Turn either off with `approvals: { user.ask: deny }`.
 
-Tool sets pick which tools a run is offered, the way Hermes toolsets and OpenClaw tool groups do. The built-in sets are `files` (read, write, edit, glob, grep), `web` (web.search, web_fetch, web_screenshot), `exec`, `delegate` (`exeat.run`), `memory` (`musterbook.*`), `ask` and `notify` (user.notify, user.send_file). `tools.toolsets` adds sets or replaces one. A message names its sets with `planloop chat --toolsets files,web …` (or `"toolsets"` in the API body). Without that, a run gets `default_toolsets`, and with neither it gets every tool. Fewer tools help small models pick the right one. A denied tool stays off whatever set names it.
+When GitHub is connected in exeat (`GET /v1/connections/github` says `connected` and `GET /v1/health` advertises `"github_egress"`, matching `"github_egress": true` in `GET /v1/setup`), every chat turn also gets four read-only GitHub tools and a short note naming the account, its owners and repositories, so the model never asks for repository links or a `gh` sign-in:
+
+- `github.overview`: the account, the owners (organizations) it works in, and the connected repositories.
+- `github.list_repos {owner?}`: connected repositories, and with an owner its public repositories.
+- `github.list_projects {owner, include_closed?}`: an organization's or user's GitHub Projects (often the roadmap).
+- `github.read_project {owner, number, max_items?}`: a project's fields and options, its items with their field values (Status and the like), and item counts by Status.
+
+planloopd never holds a GitHub token and makes zero direct `https://api.github.com` calls: all REST reads (`GET /v1/egress/github/<rest-path>`) and read-only GraphQL queries (`POST /v1/egress/github/graphql`) route over exeat's Unix socket with `Authorization: Bearer exeat-egress-github-placeholder` and `x-exeat-client: planloopd`. Tool outputs are redacted with `redact_secrets` before reaching the model or trace. If `github_egress` is absent from exeat's `/v1/health`, `github.*` tools are not advertised and turns continue normally. The `github` tool set names them; `approvals: { "github.*": deny }` turns them off.
+
+Tool sets pick which tools a run is offered, the way Hermes toolsets and OpenClaw tool groups do. The built-in sets are `files` (read, write, edit, glob, grep), `web` (web.search, web_fetch, web_screenshot), `exec`, `delegate` (`exeat.run`), `memory` (`musterbook.*`), `ask` and `notify` (user.notify, user.send_file), `schedule` and `github`. `tools.toolsets` adds sets or replaces one. A message names its sets with `planloop chat --toolsets files,web …` (or `"toolsets"` in the API body). Without that, a run gets `default_toolsets`, and with neither it gets every tool. Fewer tools help small models pick the right one. A denied tool stays off whatever set names it.
 
 ### Sandboxed work through exeat
 
