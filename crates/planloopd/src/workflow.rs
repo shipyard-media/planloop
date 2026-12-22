@@ -269,6 +269,15 @@ pub fn may_ask_to_edit(content: &str) -> bool {
         .any(|w| matches!(*w, "don't" | "dont" | "not" | "never" | "without" | "leave"))
 }
 
+/// Whether a message is a question or asks for an explanation ("how do I write an html
+/// file?", "what is an SVG?", "explain …") rather than giving an instruction. Used by the
+/// single-turn artifact fast path (`crate::artifact`).
+pub fn is_question_message(content: &str) -> bool {
+    let lower = normalize_intent(content);
+    let body = strip_greeting(&lower);
+    !body.is_empty() && is_question(body)
+}
+
 /// After a coding run, a follow-up that opens with a verb which may or may not change
 /// something ("show the totals on the page") and names a file in the workspace: not clearly
 /// coding, so the person is asked first.

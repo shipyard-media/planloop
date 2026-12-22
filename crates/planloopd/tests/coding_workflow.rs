@@ -5854,6 +5854,9 @@ exeat:
 workflows:
   coding:
     enabled: auto
+    # These tests are about follow-ups to a coding run; a one-file page request would
+    # otherwise take the single-turn artifact fast path (tests/artifact_fast_path.rs).
+    single_turn_artifacts: false
     cross_family: off
     verify:
       commands: ["true"]
@@ -6035,6 +6038,9 @@ exeat:
 workflows:
   coding:
     enabled: auto
+    # These tests are about follow-ups to a coding run; a one-file page request would
+    # otherwise take the single-turn artifact fast path (tests/artifact_fast_path.rs).
+    single_turn_artifacts: false
     cross_family: off
     verify:
       commands: ["true"]

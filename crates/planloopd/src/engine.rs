@@ -4077,10 +4077,18 @@ impl Engine {
             }
             tentative_workflow_coding = true;
         } else {
-            // Fast alias validation for non-coding or auto mode (zero blocking IPC).
+            // Fast alias validation for non-coding or auto mode (zero blocking IPC). A single
+            // standalone file request is one ordinary turn, not a coding run (`crate::artifact`).
             if workflow_override == crate::workflow::WorkflowOverride::Auto
                 && has_git_project
                 && toolsets_allow_coding
+                && !crate::artifact::takes_fast_path(
+                    &cfg,
+                    workflow_override,
+                    has_git_project,
+                    toolsets_allow_coding,
+                    content,
+                )
                 && matches!(
                     crate::workflow::decide_in_conversation(
                         &cfg,
@@ -5426,6 +5434,17 @@ impl Engine {
             .or_else(|| settings::conv_alias(&self.paths, &cfg, &conv))
             .unwrap_or_else(|| settings::effective_default(&self.paths, &cfg));
 
+        // A clearly standalone one-off file ("Make me a quick html file …") is one ordinary
+        // turn that may write in the workspace, never the four-stage coding workflow. An
+        // explicit `workflow: code` still runs the full workflow (`crate::artifact`).
+        let artifact_turn = crate::artifact::takes_fast_path(
+            &cfg,
+            msg.workflow,
+            has_git_project,
+            toolsets_allow_coding,
+            &msg.content,
+        );
+
         // Edit-intent routing (#104): a message that only sounds like an edit asks the person
         // first; Some(true) asks, Some(false) codes right away.
         let mut edit_gate: Option<Box<QueuedCoding>> = None;
@@ -5454,6 +5473,7 @@ impl Engine {
         } else if msg.workflow == crate::workflow::WorkflowOverride::Auto
             && has_git_project
             && toolsets_allow_coding
+            && !artifact_turn
         {
             // Code: clearly a coding request, or a follow-up to this conversation's coding run.
             // Otherwise a message that only sounds like an edit ("make it blue") asks the person
@@ -5658,6 +5678,14 @@ impl Engine {
             ActiveBackend::DirectToolLoop
         };
         self.set_active_backend(&conv, &run, backend);
+        if artifact_turn {
+            if let Some(proj_dir) = &project_dir {
+                if let Err(e) = self.ready_for_coding(proj_dir) {
+                    fail_run(&self, e, None);
+                    return;
+                }
+            }
+        }
         // The person decides first; approved, this same run becomes a coding run (#104).
         if let Some(gate) = edit_gate {
             if self
@@ -5685,6 +5713,7 @@ impl Engine {
             msg.toolsets,
             msg.voice,
             msg.cancel,
+            artifact_turn,
         )
         .await;
     }
@@ -6023,6 +6052,7 @@ impl Engine {
         toolsets: Option<Vec<String>>,
         voice: Voice,
         cancel: CancellationToken,
+        artifact: bool,
     ) {
         let t0 = Instant::now();
         // config.yaml was valid a moment ago (post_message loaded it); a failure here only
@@ -6038,6 +6068,10 @@ impl Engine {
             },
             None => Toolbox::empty(),
         };
+
+        // A single-artifact turn's workspace snapshot, taken inside the prepared block below.
+        let mut artifact_before: Option<(std::path::PathBuf, crate::artifact::WorkspaceSnapshot)> =
+            None;
 
         let (outcome, totals, run_steps, proven, coverage_gap) = match self
             .prepare_conversation_context(&conv, &run, cfg.as_ref(), &chain, &cancel)
@@ -6140,6 +6174,29 @@ impl Engine {
                     .filter_map(|e| e["steer_id"].as_str().map(str::to_string))
                     .collect();
 
+                // A single-artifact turn (`crate::artifact`): a snapshot of the workspace so the
+                // files it creates get `file.change` and `preview` events, then the focused
+                // instruction. Without a snapshot (no valid workspace folder) the turn stays an
+                // ordinary read-only chat turn: never fail open to write mode.
+                if artifact {
+                    artifact_before = match self
+                        .turn_root(cfg.as_ref(), &conv)
+                        .as_deref()
+                        .and_then(canonical_dir)
+                    {
+                        Some(root) => {
+                            let snap =
+                                crate::artifact::snapshot_workspace_async(root.clone()).await;
+                            Some((root, snap))
+                        }
+                        None => None,
+                    };
+                }
+                let sub_mode = artifact_subscription_mode(artifact, artifact_before.is_some());
+                if sub_mode == SubscriptionAgentMode::ArtifactWrite {
+                    crate::artifact::add_instruction(&mut history);
+                }
+
                 if let Some(agent) = chain[0].subscription_agent.clone() {
                     let schedule_caps = subscription_schedule_caps(cfg.as_ref());
                     // The conversation's own folder, where its attachment placeholders were reserved
@@ -6163,7 +6220,7 @@ impl Engine {
                                 &mut toolbox,
                                 plan_view,
                                 schedule_caps,
-                                SubscriptionAgentMode::Default,
+                                sub_mode,
                                 &cancel,
                             )
                             .await
@@ -6287,6 +6344,21 @@ impl Engine {
                     )
                 }
             }
+        };
+        let outcome = match artifact_before {
+            Some((root, before)) => {
+                self.finish_artifact_turn(
+                    &conv,
+                    &run,
+                    &root,
+                    &before,
+                    outcome,
+                    chain[0].subscription_agent.as_deref(),
+                    &cancel,
+                )
+                .await
+            }
+            None => outcome,
         };
         // A plan that cannot be read cannot show that its steps were done: fail closed.
         let plan_unreadable =
@@ -10621,6 +10693,11 @@ pub enum SubscriptionAgentMode {
     /// Coding workflow implementation/revision stage (`code` / `revise`; enables
     /// `--mode accept-edits` for `agy`, bare `agent/agy` uses `gemini-4-hydrogen-high`).
     CodingWrite,
+    /// Single-artifact chat turn (`crate::artifact`): may create and edit files but may not run
+    /// shell commands. claude gets `acceptEdits` with file tools only (no `Bash`, no
+    /// `NotebookEdit`); `agy` accepts edits and uses the code model like [`Self::CodingWrite`].
+    /// Only used when the workspace snapshot exists (see [`artifact_subscription_mode`]).
+    ArtifactWrite,
 }
 
 impl SubscriptionAgentMode {
@@ -10628,10 +10705,31 @@ impl SubscriptionAgentMode {
         match self {
             SubscriptionAgentMode::Default => crate::agy::DEFAULT_CHAT_MODEL,
             SubscriptionAgentMode::PlanOrReview => crate::agy::DEFAULT_PLAN_REVIEW_MODEL,
-            SubscriptionAgentMode::CodingWrite => crate::agy::DEFAULT_CODE_MODEL,
+            SubscriptionAgentMode::CodingWrite | SubscriptionAgentMode::ArtifactWrite => {
+                crate::agy::DEFAULT_CODE_MODEL
+            }
         }
     }
 }
+
+/// The subscription-agent mode for a chat turn. A single-artifact turn writes only when its
+/// workspace snapshot exists (`snapshot_ok`); otherwise it fails closed to read-only chat.
+pub(crate) fn artifact_subscription_mode(
+    artifact: bool,
+    snapshot_ok: bool,
+) -> SubscriptionAgentMode {
+    if artifact && snapshot_ok {
+        SubscriptionAgentMode::ArtifactWrite
+    } else {
+        SubscriptionAgentMode::Default
+    }
+}
+
+/// Tools a single-artifact claude turn may use without prompting: file tools only, no shell.
+pub(crate) const CLAUDE_ARTIFACT_ALLOWED_TOOLS: &str = "Edit,Write,Read,Glob,Grep,MultiEdit";
+
+/// Tools a single-artifact claude turn may never use (deny rules win over the permission mode).
+pub(crate) const CLAUDE_ARTIFACT_DISALLOWED_TOOLS: &str = "Bash,NotebookEdit";
 
 /// Session settings for read-only agy turns (chat, plan, review): deny shell commands and
 /// file writes. Passed inline with `--settings`, so no host file is needed in the container.
@@ -10671,11 +10769,25 @@ pub(crate) fn subscription_agent_command_args(
     mode: SubscriptionAgentMode,
 ) -> Vec<String> {
     match (agent, mode) {
+        // `--permission-mode acceptEdits` is passed here too, so claude can write even when
+        // the host's exeat claude policy (`~/.exeat/policies/claude.yaml`) is stale and does
+        // not add it; a repeated flag with the same value is harmless.
         ("claude", SubscriptionAgentMode::CodingWrite) => vec![
             "--permission-mode".to_string(),
             CLAUDE_CODING_PERMISSION_MODE.to_string(),
             "--allowedTools".to_string(),
             "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit".to_string(),
+        ],
+        // A single-artifact turn writes files but never runs shell commands: file tools are
+        // auto-approved, and `Bash` / `NotebookEdit` are denied outright (deny rules win over
+        // `acceptEdits`, so a permissive host policy cannot re-enable them).
+        ("claude", SubscriptionAgentMode::ArtifactWrite) => vec![
+            "--permission-mode".to_string(),
+            "acceptEdits".to_string(),
+            "--allowedTools".to_string(),
+            CLAUDE_ARTIFACT_ALLOWED_TOOLS.to_string(),
+            "--disallowedTools".to_string(),
+            CLAUDE_ARTIFACT_DISALLOWED_TOOLS.to_string(),
         ],
         // Containerized `agy`: headless text I/O. exeat starts agy as
         // `agy --dangerously-skip-permissions`, so chat and plan/review turns must be made
@@ -10686,14 +10798,14 @@ pub(crate) fn subscription_agent_command_args(
         // session permission deny rules for shell commands and file writes. Deny rules hold
         // even after `--dangerously-skip-permissions` (verified live: `/goal`, edit, write and
         // shell requests were all refused, while file reads still worked). Only code/revise
-        // stages accept edits.
-        ("agy", SubscriptionAgentMode::CodingWrite) => vec![
+        // stages and single-artifact turns accept edits.
+        ("agy", SubscriptionAgentMode::CodingWrite | SubscriptionAgentMode::ArtifactWrite) => vec![
             "--input-format=text".to_string(),
             "--output-format=text".to_string(),
             "--disable-slash-commands".to_string(),
             "--mode=accept-edits".to_string(),
         ],
-        ("agy", _) => vec![
+        ("agy", SubscriptionAgentMode::Default | SubscriptionAgentMode::PlanOrReview) => vec![
             "--input-format=text".to_string(),
             "--output-format=text".to_string(),
             "--disable-slash-commands".to_string(),
@@ -10704,7 +10816,7 @@ pub(crate) fn subscription_agent_command_args(
         // args, and a later `--permission-mode plan` would be needed to win. Deny rules win
         // over the permission mode (verified live with claude 2.1.337), so chat and
         // plan/review turns disallow every writing tool.
-        ("claude", _) => vec![
+        ("claude", SubscriptionAgentMode::Default | SubscriptionAgentMode::PlanOrReview) => vec![
             "--disallowedTools".to_string(),
             crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
         ],
@@ -12846,6 +12958,91 @@ mod subscription_agent_command_args_tests {
                 "--disable-slash-commands".to_string(),
                 "--mode=accept-edits".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn artifact_write_lets_claude_edit_files_but_never_run_shell() {
+        let args = subscription_agent_command_args("claude", SubscriptionAgentMode::ArtifactWrite);
+        assert_eq!(
+            args,
+            vec![
+                "--permission-mode",
+                "acceptEdits",
+                "--allowedTools",
+                "Edit,Write,Read,Glob,Grep,MultiEdit",
+                "--disallowedTools",
+                "Bash,NotebookEdit",
+            ]
+        );
+        let allowed = &args[args.iter().position(|a| a == "--allowedTools").unwrap() + 1];
+        for tool in allowed.split(',') {
+            assert!(
+                tool != "Bash" && tool != "NotebookEdit",
+                "{tool} must not be auto-approved: {args:?}"
+            );
+        }
+        for tool in ["Edit", "Write", "Read", "Glob", "Grep", "MultiEdit"] {
+            assert!(allowed.split(',').any(|t| t == tool), "{tool}: {args:?}");
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("bypassPermissions") || a.contains("dangerously-skip")),
+            "{args:?}"
+        );
+        // Chat stays read-only.
+        assert_eq!(
+            subscription_agent_command_args("claude", SubscriptionAgentMode::Default),
+            vec![
+                "--disallowedTools".to_string(),
+                crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn artifact_write_matches_coding_write_for_agy_and_others() {
+        assert_eq!(
+            subscription_agent_command_args("agy", SubscriptionAgentMode::ArtifactWrite),
+            subscription_agent_command_args("agy", SubscriptionAgentMode::CodingWrite),
+        );
+        assert!(
+            !subscription_agent_command_args("agy", SubscriptionAgentMode::ArtifactWrite)
+                .iter()
+                .any(|a| a == crate::engine::AGY_READ_ONLY_SETTINGS)
+        );
+        assert_eq!(
+            SubscriptionAgentMode::ArtifactWrite.default_agy_model(),
+            SubscriptionAgentMode::CodingWrite.default_agy_model(),
+        );
+        for agent in ["codex", "grok", "opencode"] {
+            assert!(
+                subscription_agent_command_args(agent, SubscriptionAgentMode::ArtifactWrite)
+                    .is_empty(),
+                "{agent}"
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_mode_fails_closed_without_a_workspace_snapshot() {
+        use super::artifact_subscription_mode;
+        assert_eq!(
+            artifact_subscription_mode(true, true),
+            SubscriptionAgentMode::ArtifactWrite
+        );
+        assert_eq!(
+            artifact_subscription_mode(true, false),
+            SubscriptionAgentMode::Default
+        );
+        assert_eq!(
+            artifact_subscription_mode(false, true),
+            SubscriptionAgentMode::Default
+        );
+        assert_eq!(
+            artifact_subscription_mode(false, false),
+            SubscriptionAgentMode::Default
         );
     }
 }

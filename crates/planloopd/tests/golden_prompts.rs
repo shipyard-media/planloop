@@ -727,6 +727,9 @@ exeat:
 workflows:
   coding:
     enabled: auto
+    # The coding workflow's golden path; on the default config this request takes the
+    # single-turn artifact fast path (tests/artifact_fast_path.rs).
+    single_turn_artifacts: false
     cross_family: off
     verify:
       commands: ["true"]

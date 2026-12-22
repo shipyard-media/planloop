@@ -131,9 +131,20 @@ pub struct CodingWorkflow {
     pub escalate: EscalatePolicy,
     #[serde(default)]
     pub verify: VerifyConfig,
+    /// Clearly standalone one-off file requests ("Make me a quick html file to split this
+    /// check", "Build a single-page HTML calculator") run as one ordinary turn that may write
+    /// in the conversation's workspace, instead of the full coding workflow
+    /// (`crate::artifact`). Default true.
+    #[serde(default)]
+    pub single_turn_artifacts: Option<bool>,
 }
 
 impl CodingWorkflow {
+    /// `single_turn_artifacts` (default true).
+    pub fn single_turn_artifacts(&self) -> bool {
+        self.single_turn_artifacts.unwrap_or(true)
+    }
+
     /// Maximum review-driven revision rounds (default 2, clamped 1..=5).
     pub fn max_revisions(&self) -> u32 {
         self.max_revisions

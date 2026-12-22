@@ -1163,6 +1163,22 @@ mod tests {
                 coding_guard.path().to_string_lossy().into_owned(),
             ]
         );
+
+        // A single-artifact turn is a writing turn: non-strict, like CodingWrite.
+        let artifact_guard = ClaudeMcpConfigGuard::new(
+            bin,
+            sock,
+            SubscriptionAgentMode::ArtifactWrite,
+            bridged_tool_timeout(Duration::from_secs(1800)),
+        )
+        .unwrap();
+        assert_eq!(
+            artifact_guard.args(),
+            vec![
+                "--mcp-config".to_string(),
+                artifact_guard.path().to_string_lossy().into_owned(),
+            ]
+        );
     }
 
     #[test]

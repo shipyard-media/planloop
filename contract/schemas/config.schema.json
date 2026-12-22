@@ -138,6 +138,7 @@
         "cross_family": { "enum": ["prefer", "require", "off"] },
         "max_revisions": { "type": "integer", "minimum": 1, "maximum": 5 },
         "max_verify_fixes": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "single_turn_artifacts": { "type": "boolean", "description": "Clearly standalone one-off file requests (a quick HTML page, a single-page calculator, a standalone SVG or Markdown file) run as one ordinary turn that writes in the conversation's workspace instead of the full coding workflow (default true). workflow: code always runs the full workflow." },
         "escalate": { "enum": ["model_then_ask", "ask", "stop"] },
         "verify": {
           "type": "object",
