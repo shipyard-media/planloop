@@ -688,6 +688,22 @@ async fn set_conversation_model(
     ok(e.set_conversation_model(&conv, alias.as_deref()).await?)
 }
 
+async fn apple_connections(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.apple_connections().await?)
+}
+
+/// `{"enabled": true}` or `{"enabled": false}`.
+async fn set_apple_connection(
+    State(e): State<Arc<Engine>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Api {
+    let Some(enabled) = parse_body(&body)?["enabled"].as_bool() else {
+        return Err(ApiError(400, "`enabled` must be true or false".into()));
+    };
+    ok(e.set_apple_connection(&id, enabled).await?)
+}
+
 async fn approvals(State(e): State<Arc<Engine>>) -> Api {
     ok(e.list_approvals().await)
 }
@@ -943,6 +959,11 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/usage", get(usage))
         .route("/v1/usage/limit", put(set_usage_limit))
         .route("/v1/usage/raise", post(raise_usage_limit))
+        .route("/v1/connections/apple", get(apple_connections))
+        .route(
+            "/v1/connections/apple/{id}",
+            axum::routing::put(set_apple_connection),
+        )
         .route("/v1/sites", get(sites))
         .route("/v1/sites/{site}", axum::routing::delete(remove_site))
         .route("/v1/installs", get(installs))

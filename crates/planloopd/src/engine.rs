@@ -2492,6 +2492,22 @@ impl Engine {
         ))
     }
 
+    /// `GET /v1/connections/apple`: Apple Contacts, Notes and Reminders on this Mac: whether
+    /// Kip's helper is here, and each one's on/off and what macOS allows (`apple::view`).
+    pub async fn apple_connections(&self) -> Result<Value, ApiError> {
+        Ok(crate::apple::status(&self.paths).await)
+    }
+
+    /// `PUT /v1/connections/apple/{id}` `{"enabled": bool}`: turns one on or off for the next
+    /// run. Any paired device may; macOS access itself is given on the Mac.
+    pub async fn set_apple_connection(&self, id: &str, enabled: bool) -> Result<Value, ApiError> {
+        if !crate::apple::is_connection(id) {
+            return Err(ApiError::new(404, format!("there is no connection `{id}`")));
+        }
+        crate::apple::set_enabled(&self.paths, id, enabled).map_err(|e| ApiError::new(500, e))?;
+        self.apple_connections().await
+    }
+
     /// `GET /v1/sites`: the sites the person chose "Always Allow" for, from exeat
     /// (`{"sites": ["linkedin.com"]}`). Empty when exeat is not running.
     pub async fn list_sites(&self) -> Result<Value, ApiError> {

@@ -58,6 +58,27 @@ fn write_field(path: &Path, key: &str, value: Option<&str>) -> Result<(), String
     atomic_write(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// A field of `settings.json` as it is stored, or `null`.
+pub(crate) fn read_value(paths: &Paths, key: &str) -> Value {
+    read_json(&settings_path(paths))[key].clone()
+}
+
+/// Sets `key` in `settings.json` to any JSON value (`None` removes it), keeping every other field.
+pub(crate) fn write_value(paths: &Paths, key: &str, value: Option<Value>) -> Result<(), String> {
+    let path = settings_path(paths);
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v = read_json(&path);
+    match value {
+        Some(x) => v[key] = x,
+        None => {
+            v.as_object_mut().map(|o| o.remove(key));
+        }
+    }
+    let mut bytes = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    atomic_write(&path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 fn write_selection(
     path: &Path,
     alias_key: &str,
@@ -284,14 +305,19 @@ pub fn apply_coding_workflow(cfg: &mut Config, overrides: &CodingWorkflowOverrid
     }
 }
 
-/// `config.yaml` with the choices made in the apps applied: the default coding agent and
-/// coding workflow overrides.
+/// `config.yaml` with the choices made in the apps applied: the default coding agent, the
+/// coding workflow overrides, and the Apple connections that are on (`apple::apply`).
 pub fn apply(paths: &Paths, mut cfg: Config) -> Config {
     if let Some(agent) = stored_default_agent(paths) {
         cfg.exeat.default_agent = Some(agent);
     }
     let wf_overrides = stored_coding_workflow(paths);
     apply_coding_workflow(&mut cfg, &wf_overrides);
+    crate::apple::apply(
+        &mut cfg,
+        &crate::apple::stored(paths),
+        crate::apple::helper_path().as_deref(),
+    );
     cfg
 }
 
