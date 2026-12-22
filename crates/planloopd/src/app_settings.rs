@@ -630,13 +630,11 @@ pub fn dismiss_offer(path: &std::path::Path, key: String, tc: &str) -> Result<bo
     match offer_state(&read_offers(path), tc) {
         OfferState::Missing => Err(ApiError::new(404, "unknown settings card")),
         OfferState::Dismissed => Ok(false),
-        OfferState::Busy => Err(ApiError::new(
-            409,
-            "These settings are being changed right now.",
-        )),
         OfferState::Applied => Err(ApiError::new(409, "These settings were changed already.")),
-        OfferState::Open { .. } => {
-            let moved = move_offer(path, tc, &["open"], "dismissed", json!({}))
+        // Holding the guard, a busy offer is one a tap left behind (the daemon stopped, or
+        // what landed couldn't be recorded): it can be put away, never applied again.
+        OfferState::Open { .. } | OfferState::Busy => {
+            let moved = move_offer(path, tc, &["open", "applying"], "dismissed", json!({}))
                 .map_err(|e| ApiError::new(500, redact_secrets(&e)))?;
             if moved {
                 Ok(true)
@@ -874,10 +872,11 @@ impl Engine {
                 done,
                 resets_at,
             } => (changes, ts, done, resets_at),
+            // Under the guard, so no tap is running: an earlier one stopped part way.
             OfferState::Busy => {
                 return Err(ApiError::new(
                     409,
-                    "These settings are being changed right now.",
+                    "This card stopped part way. Ask Kip again.",
                 ))
             }
             OfferState::Applied => {
@@ -905,7 +904,8 @@ impl Engine {
                 .as_ref()
                 .ok()
                 .and_then(|u| u["resets_at"].as_str());
-            if resets_at.is_some() && now != resets_at.as_deref() {
+            // When usage can't be read, `check` below says why.
+            if resets_at.is_some() && now.is_some() && now != resets_at.as_deref() {
                 return Err(ApiError::new(
                     410,
                     "This card was for a day that's over. Ask Kip again.",
@@ -1276,6 +1276,14 @@ mod tests {
         assert!(!move_offer(&path, "tc_later", &["open"], "applying", json!({})).unwrap());
         assert_eq!(
             offer_state(&read_offers(&path), "tc_later"),
+            OfferState::Dismissed
+        );
+        // A card a tap left busy (nothing is applying it now) can still be put away.
+        open("tc_orphan");
+        assert!(move_offer(&path, "tc_orphan", &["open"], "applying", json!({})).unwrap());
+        assert!(dismiss_offer(&path, "conv_race/tc_orphan".into(), "tc_orphan").unwrap());
+        assert_eq!(
+            offer_state(&read_offers(&path), "tc_orphan"),
             OfferState::Dismissed
         );
     }
