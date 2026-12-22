@@ -1053,31 +1053,28 @@ workflows:
         .filter(|(_, a)| a.as_str() == "--permission-mode")
         .map(|(i, _)| i)
         .collect();
-    // exeat adds --permission-mode acceptEdits from the Claude policy's prompt_args, but only
-    // since exeat e071409 (after the 65d84eb pin). Check it when the policy supplies it, and
-    // always check planloop did not add a duplicate.
+    // #114: planloop sends --permission-mode acceptEdits itself, so file writes never depend
+    // on the host policy. exeat also adds it from the Claude policy's prompt_args since exeat
+    // e071409 (after the 65d84eb pin); then the flag appears twice with the same value, and
+    // Claude Code keeps the last one.
+    assert!(
+        !modes.is_empty(),
+        "planloop must send --permission-mode\n{context}"
+    );
+    assert!(
+        modes
+            .iter()
+            .all(|m| argv.get(m + 1).map(String::as_str) == Some("acceptEdits")),
+        "every --permission-mode must be acceptEdits\n{context}"
+    );
     let policy_text = std::fs::read_to_string(&policy_src).unwrap();
-    if policy_text.contains("--permission-mode") && policy_text.contains("acceptEdits") {
-        assert_eq!(
-            modes.len(),
-            1,
-            "--permission-mode acceptEdits must come from exeat exactly once\n{context}"
-        );
-        assert_eq!(
-            argv.get(modes[0] + 1).map(String::as_str),
-            Some("acceptEdits"),
-            "{context}"
-        );
-    } else {
-        assert!(
-            modes.is_empty(),
-            "planloop must not send --permission-mode itself\n{context}"
-        );
-        eprintln!(
-            "note: {} does not add --permission-mode acceptEdits; checked that planloop sends none",
-            policy_src.display()
-        );
-    }
+    let policy_adds =
+        policy_text.contains("--permission-mode") && policy_text.contains("acceptEdits");
+    assert_eq!(
+        modes.len(),
+        if policy_adds { 2 } else { 1 },
+        "--permission-mode: once from planloop, plus once from the exeat policy when it adds it\n{context}"
+    );
     let p = argv.iter().position(|a| a == "-p").expect("-p");
     assert!(
         tools < p && modes.iter().all(|m| *m < p),

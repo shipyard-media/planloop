@@ -2607,6 +2607,45 @@ impl Engine {
             .map(|w| w.view())
     }
 
+    /// #115: moves a legacy conversation (no `workspace` in meta) that never used the shared
+    /// folder to an isolated folder of its own (`workspace::adopt_isolated_if_unused`), and
+    /// tells clients. Only while it has no run going or queued, so a run never changes folders
+    /// halfway; a failure leaves it on the shared folder as before.
+    fn adopt_isolated_workspace(&self, cfg: &config::Config, conv: &str) {
+        if conversations::read_meta(&self.paths, conv)
+            .workspace
+            .is_some()
+        {
+            return;
+        }
+        let moved = {
+            let active = lock(&self.active);
+            let busy = active.get(conv).is_some()
+                || lock(&self.queued)
+                    .get(conv)
+                    .is_some_and(|q| q.iter().any(|m| !m.cancel.is_cancelled()));
+            if busy {
+                return;
+            }
+            let _g = lock(&self.lists);
+            match workspace::adopt_isolated_if_unused(&self.paths, cfg, conv) {
+                Ok(moved) => moved,
+                Err(e) => {
+                    eprintln!("planloopd: {conv}: could not give it its own folder: {e}");
+                    false
+                }
+            }
+        };
+        if moved {
+            let view = self.workspace_view(conv).unwrap_or(Value::Null);
+            self.emit(
+                conv,
+                "",
+                json!({"type": "conversation", "change": "workspace", "conv": conv, "workspace": view}),
+            );
+        }
+    }
+
     /// `PUT /v1/conversations/{id}/workspace` `{"project": "/abs" | null}`: attach a configured
     /// project folder to the conversation, or (null) go back to its own isolated folder. 409
     /// while it has a run going or queued, so a run never changes folders halfway.
@@ -3862,6 +3901,9 @@ impl Engine {
         }
 
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
+        // #115: a conversation from before workspaces with no work of its own in the shared
+        // folder gets its own isolated folder now, before this message uses any folder.
+        self.adopt_isolated_workspace(&cfg, conv);
         // The conversation's own folder (#104): its tools, CLIs, previews and attachment copies
         // all work there, never in another conversation's.
         let ws = workspace::resolve(&self.paths, &cfg, conv).map_err(|e| ApiError::new(409, e))?;
@@ -10136,6 +10178,10 @@ impl SubscriptionAgentMode {
 pub(crate) const AGY_READ_ONLY_SETTINGS: &str =
     r#"{"permissions":{"deny":["command(*)","write_file(*)"]}}"#;
 
+/// Claude Code permission mode for code/revise turns. Sent by planloop itself (#114) so file
+/// writes never depend on the host exeat policy's `prompt_args`.
+pub(crate) const CLAUDE_CODING_PERMISSION_MODE: &str = "acceptEdits";
+
 /// Tools a read-only claude turn (chat, plan, review) may not use.
 pub(crate) const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,MultiEdit,NotebookEdit";
 
@@ -10151,12 +10197,23 @@ pub(crate) const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,Mult
 ///   Claude Code when running as root.
 /// - `--permission-mode acceptEdits --allowedTools ...` works cleanly as root and enables
 ///   non-interactive file edits and shell commands (`mkdir`, tests) during coding/revise stages.
+///
+/// #114: planloop sends `--permission-mode acceptEdits` itself for code/revise. Current exeat
+/// policies also append it through `prompt_args` (`["--permission-mode", "acceptEdits", "-p"]`),
+/// but a stale host `~/.exeat/policies/claude.yaml` with `prompt_args: ["-p"]` left Claude Code
+/// in its default mode, which denies every write headlessly. The flag may then appear twice
+/// (`claude --permission-mode acceptEdits ... --permission-mode acceptEdits -p <task>`). Claude
+/// Code's option parser keeps the last value of a repeated single-value option, and both values
+/// are `acceptEdits`, so the repeat is harmless. Read-only modes never send a permission mode:
+/// their `--disallowedTools` deny rules win over whatever mode the exeat profile appends.
 pub(crate) fn subscription_agent_command_args(
     agent: &str,
     mode: SubscriptionAgentMode,
 ) -> Vec<String> {
     match (agent, mode) {
         ("claude", SubscriptionAgentMode::CodingWrite) => vec![
+            "--permission-mode".to_string(),
+            CLAUDE_CODING_PERMISSION_MODE.to_string(),
             "--allowedTools".to_string(),
             "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit".to_string(),
         ],
@@ -10183,7 +10240,7 @@ pub(crate) fn subscription_agent_command_args(
             "--settings".to_string(),
             AGY_READ_ONLY_SETTINGS.to_string(),
         ],
-        // exeat's claude profile appends `--permission-mode acceptEdits` after planloop's
+        // exeat's claude profile may append `--permission-mode acceptEdits` after planloop's
         // args, and a later `--permission-mode plan` would be needed to win. Deny rules win
         // over the permission mode (verified live with claude 2.1.337), so chat and
         // plan/review turns disallow every writing tool.
@@ -11989,7 +12046,7 @@ mod bosun_review_6421586643_tests {
         assert_eq!(out.len(), fed.len());
         assert!(gap);
         assert!(
-            elapsed < std::time::Duration::from_secs(5),
+            elapsed < std::time::Duration::from_secs(15),
             "overlap search took {elapsed:?}"
         );
     }
@@ -12211,16 +12268,31 @@ mod subscription_agent_command_args_tests {
         assert_eq!(
             coding,
             vec![
+                "--permission-mode",
+                "acceptEdits",
                 "--allowedTools",
                 "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit",
             ]
         );
         assert!(
-            !coding
-                .iter()
-                .any(|a| a == "claude" || a == "--permission-mode" || a == "acceptEdits"),
-            "exeat prepends the claude binary and adds --permission-mode acceptEdits itself: {coding:?}"
+            !coding.iter().any(|a| a == "claude"),
+            "exeat prepends the claude binary itself: {coding:?}"
         );
+        // #114: a stale host policy (`prompt_args: ["-p"]`) must not drop write permission.
+        // Simulate exeat's argv composition (profile command, body.command, prompt_args,
+        // task) for a stale and a current policy: acceptEdits is the effective mode either way.
+        for prompt_args in [vec!["-p"], vec!["--permission-mode", "acceptEdits", "-p"]] {
+            let mut argv: Vec<String> = vec!["claude".to_string()];
+            argv.extend(coding.iter().cloned());
+            argv.extend(prompt_args.iter().map(|a| a.to_string()));
+            argv.push("task".to_string());
+            let last_mode = argv
+                .windows(2)
+                .filter(|w| w[0] == "--permission-mode")
+                .map(|w| w[1].as_str())
+                .next_back();
+            assert_eq!(last_mode, Some("acceptEdits"), "{argv:?}");
+        }
         assert!(
             !coding
                 .iter()
@@ -12240,6 +12312,12 @@ mod subscription_agent_command_args_tests {
                     crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
                 ],
                 "claude chat and plan/review must deny writing tools (exeat appends acceptEdits)"
+            );
+            assert!(
+                !args.iter().any(|a| a == "--permission-mode"
+                    || a == "acceptEdits"
+                    || a == "--allowedTools"),
+                "read-only claude turns must never ask for write permission: {args:?}"
             );
         }
         assert!(

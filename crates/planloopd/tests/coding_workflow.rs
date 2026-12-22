@@ -3110,6 +3110,114 @@ async fn coding_workflow_scoped_required_tests_match_scope_relative_diff() {
     daemon.stop().await;
 }
 
+/// #114: agent/claude replied that its writes were blocked (the exact code-stage reply from the
+/// trace). With the default coder chain and OpenRouter available, the run must stop with
+/// `coder_write_permission_denied` and never start a paid OpenRouter coder stage.
+#[tokio::test]
+async fn coding_workflow_write_refusal_never_falls_back_to_paid_openrouter_coder() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, exeat) =
+        start_mock_exeat_with_agents(tmp.path(), vec!["openrouter", "openai"], vec!["claude"])
+            .await;
+    *exeat.sub_run_reply.lock().unwrap() =
+        "I didn't create any files because all three writes were blocked: the permission prompts for `split-check.js`, `split-check.html` and `tests/split-check.test.js` weren't approved.".to_string();
+    // Planner (openai). Anything after it would be a paid coder or the reviewer.
+    exeat.models.push(MockReply::text(
+        "## Goal\nReturn 42.\n\n## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+
+    // No roles.coder: the default chain (agent/claude, then OpenRouter coders before #114).
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: frontier/gpt
+  aliases:
+    frontier/gpt: {{ via: exeat, provider: openai, model: "gpt-5" }}
+    or/deepseek:  {{ via: exeat, provider: openrouter, model: "deepseek/deepseek-v4-pro-0813" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    roles:
+      planner: [frontier/gpt]
+      reviewer: [frontier/gpt]
+      rereviewer: [frontier/gpt]
+    verify:
+      commands: ["grep -q 42 src/lib.rs"]
+      planner_commands: never
+"#,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "error", "{run}");
+    let err = run["error"].as_str().unwrap_or_default();
+    assert!(err.contains("coder_write_permission_denied"), "{run}");
+    assert!(err.contains("acceptEdits"), "{run}");
+
+    let trace = validate_and_read_trace(&root, &conv);
+    let coder_aliases: Vec<&str> = trace
+        .iter()
+        .filter(|e| {
+            e["type"] == "workflow.stage"
+                && (e["stage"] == "code" || e["stage"] == "revise")
+                && e["state"] == "started"
+        })
+        .filter_map(|e| e["alias"].as_str())
+        .collect();
+    assert_eq!(coder_aliases, vec!["agent/claude"], "{trace:?}");
+    let start = trace
+        .iter()
+        .find(|e| e["type"] == "workflow.start")
+        .expect("workflow.start");
+    assert!(
+        !start.to_string().contains("deepseek"),
+        "default coder chain must not list paid OpenRouter fallbacks after agent/claude: {start}"
+    );
+    let egress = exeat.egress_requests.lock().unwrap().clone();
+    assert!(
+        egress
+            .iter()
+            .all(|(provider, _, _)| provider != "openrouter"),
+        "no paid OpenRouter call after a write refusal: {egress:?}"
+    );
+    assert!(
+        !trace.iter().any(|e| e["type"] == "workflow.verify"),
+        "a refused code stage must stop before verify"
+    );
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn coding_workflow_falls_back_when_subscription_coder_refuses_write_permission() {
     let _guard = ENV_LOCK.lock().await;
@@ -3219,6 +3327,8 @@ workflows:
     assert_eq!(
         sub_reqs[0]["command"],
         json!([
+            "--permission-mode",
+            "acceptEdits",
             "--allowedTools",
             "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit"
         ]),
@@ -3813,6 +3923,8 @@ workflows:
         "expected plan, code, and revise runs via exeat: {sub_reqs:?}"
     );
     let expected_flags = json!([
+        "--permission-mode",
+        "acceptEdits",
         "--allowedTools",
         "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit"
     ]);

@@ -1003,6 +1003,46 @@ fn strip_scope_prefix(path: &str, scope: &str) -> String {
     }
 }
 
+/// Error code for a coding run stopped because the coder was refused write permission (#114).
+pub(crate) const CODER_WRITE_PERMISSION_DENIED: &str = "coder_write_permission_denied";
+
+/// What to check after a coder reported missing write permissions.
+fn write_permission_hint(coder_alias: &str) -> &'static str {
+    match config::parse_subscription_model_alias(coder_alias) {
+        Some(("claude", _)) => "Claude Code needs `--permission-mode acceptEdits` to write in the sandbox. Update planloopd and exeat, and make sure the exeat claude policy's prompt_args are [\"--permission-mode\", \"acceptEdits\", \"-p\"].",
+        Some(_) => "Check that the agent's sandbox can write to the project folder (the exeat policy and the agent's edit mode).",
+        None => "Check that the coder's file-writing tools are allowed (tools.approvals) and that the project folder is writable.",
+    }
+}
+
+/// The fallback coder to use after `refused` reported a write-permission refusal, removed
+/// from `fallbacks`. Skipped (and dropped, so a later quota fallback does not reach them
+/// either): the same subscription CLI with another model, which runs in the same sandbox with
+/// the same flags and would be refused the same way, and paid coders the person did not list
+/// in `workflows.coding.roles.coder`. `None` when no such coder remains.
+fn take_write_refusal_fallback(
+    cfg: &Config,
+    refused: &str,
+    fallbacks: &mut Vec<String>,
+) -> Option<String> {
+    let cli = |alias: &str| {
+        (!cfg.models.aliases.contains_key(alias))
+            .then(|| config::parse_subscription_model_alias(alias).map(|(c, _)| c.to_string()))
+            .flatten()
+    };
+    let refused_cli = cli(refused);
+    while !fallbacks.is_empty() {
+        let next = fallbacks.remove(0);
+        if refused_cli.is_some() && cli(&next) == refused_cli {
+            continue;
+        }
+        if workflow::is_unmetered_coder(cfg, &next) || workflow::is_configured_coder(cfg, &next) {
+            return Some(next);
+        }
+    }
+    None
+}
+
 /// Detect when a coder exited with zero file changes because it refused to write due to
 /// missing sandbox write permissions instead of making edits or prompting the user.
 fn detect_write_permission_refusal(reply: &str) -> Option<&'static str> {
@@ -1021,9 +1061,43 @@ fn detect_write_permission_refusal(reply: &str) -> Option<&'static str> {
         "unable to write to",
         "permission denied",
         "every write was blocked",
+        // #114: Claude Code's code-stage wording when its permission prompts went unanswered.
+        "writes were blocked",
+        "write was blocked",
+        "writes were denied",
+        "write was denied",
     ];
     if let Some(p) = PATTERNS.iter().copied().find(|p| lower.contains(p)) {
         return Some(p);
+    }
+    // "the permission prompts for `a.js` and `b.html` weren't approved": an unanswered or
+    // refused permission prompt. File names hold dots, so split sentences only at a `.`, `!`
+    // or `?` followed by whitespace (or the end), never inside `split-check.js`.
+    const PROMPT_MARKERS: &[&str] = &["permission prompt", "permission request"];
+    const NOT_APPROVED: &[&str] = &[
+        "weren't approved",
+        "were not approved",
+        "wasn't approved",
+        "was not approved",
+        "not been approved",
+        "weren't granted",
+        "were not granted",
+        "wasn't granted",
+        "was not granted",
+        "were denied",
+        "was denied",
+        "were rejected",
+        "was rejected",
+        "went unanswered",
+        "were blocked",
+        "was blocked",
+    ];
+    for sentence in prose_sentences(&lower) {
+        if PROMPT_MARKERS.iter().any(|m| sentence.contains(m)) {
+            if let Some(n) = NOT_APPROVED.iter().copied().find(|n| sentence.contains(n)) {
+                return Some(n);
+            }
+        }
     }
     // Bare "need(s) your approval" / "hasn't been given" also show up in ordinary
     // zero-change questions ("I need your approval on the API shape before making
@@ -1065,6 +1139,28 @@ fn detect_write_permission_refusal(reply: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Split prose into sentences at `.`, `!`, `?` or `;` followed by whitespace or the end, and at
+/// line breaks, so dotted file names (`split-check.js`) stay inside their sentence.
+fn prose_sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let end_here = match c {
+            '\n' => true,
+            '.' | '!' | '?' | ';' => chars.peek().is_none_or(|(_, n)| n.is_whitespace()),
+            _ => false,
+        };
+        if end_here {
+            out.push(&text[start..i]);
+            start = i + c.len_utf8();
+        }
+    }
+    out.push(&text[start..]);
+    out.retain(|s| !s.trim().is_empty());
+    out
 }
 
 /// Strip a redundant `cd <scope>` prefix (or drop a bare standalone `cd <scope>` line)
@@ -1266,9 +1362,84 @@ fn mentions_framework_or_backend(lower: &str) -> bool {
     })
 }
 
+/// Phrases that ask for one new HTML file by name ("a quick html file", "a single html page",
+/// "a self-contained page").
+fn asks_for_standalone_html_file(lower: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "html file",
+        "html page",
+        "html document",
+        "single html",
+        "single-file",
+        "single file",
+        "standalone",
+        "stand-alone",
+        "self-contained",
+        "self contained",
+    ];
+    PHRASES.iter().any(|p| lower.contains(p))
+}
+
+/// Words that tie a request to the code already in the folder.
+fn refers_to_existing_code(lower: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "existing",
+        "codebase",
+        "this repo",
+        "the repo",
+        "our repo",
+        "my repo",
+        "our app",
+        "my app",
+        "the app",
+        "this app",
+        "this project",
+        "the project",
+        "our project",
+        "my project",
+    ];
+    WORDS.iter().any(|w| lower.contains(w))
+}
+
+/// Whether the request names a non-HTML file that already exists in `scope_dir`
+/// (`src/app.js`, `package.json`): then the task touches the project's own code. HTML pages
+/// (a follow-up to "fix split-check.html") and hidden paths such as `.kip/uploads/...`
+/// attachments do not count.
+fn names_existing_file(texts: &[&str], scope_dir: &Path) -> bool {
+    texts.iter().any(|t| {
+        t.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | ','))
+            .map(|w| w.trim_end_matches(['.', ':', ';', '!', '?']))
+            .map(|w| w.trim_start_matches("./"))
+            .filter(|w| {
+                let lw = w.to_ascii_lowercase();
+                !w.is_empty()
+                    && (w.contains('.') || w.contains('/'))
+                    && !w.starts_with('/')
+                    && !w.split('/').any(|seg| seg.starts_with('.'))
+                    && !lw.ends_with(".html")
+                    && !lw.ends_with(".htm")
+            })
+            .any(|w| scope_dir.join(w).exists())
+    })
+}
+
 /// True when the user asks for a standalone web page or browser interactive tool and the
 /// project is not already a Node/web-framework project.
+///
+/// #115: a project marker (`package.json`, ...) in the folder normally means the request edits
+/// that project. A request that plainly asks for a new HTML file ("Make me a quick html file
+/// to split this check") keeps the single-file default anyway, so a stray `package.json` in a
+/// shared or legacy folder does not turn a quick page into a Node project, unless the request
+/// names a file that already exists there or refers to the existing code.
 fn is_standalone_web_request(texts: &[&str], scope_dir: &Path) -> bool {
+    let lower = texts
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let explicit_new_file = asks_for_standalone_html_file(&lower)
+        && !refers_to_existing_code(&lower)
+        && !names_existing_file(texts, scope_dir);
     for marker in [
         "package.json",
         "vite.config.js",
@@ -1283,15 +1454,10 @@ fn is_standalone_web_request(texts: &[&str], scope_dir: &Path) -> bool {
         "go.mod",
         "Package.swift",
     ] {
-        if scope_dir.join(marker).exists() {
+        if !explicit_new_file && scope_dir.join(marker).exists() {
             return false;
         }
     }
-    let lower = texts
-        .iter()
-        .map(|t| t.to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join("\n");
     if lower.trim().is_empty() || mentions_framework_or_backend(&lower) {
         return false;
     }
@@ -3497,6 +3663,10 @@ impl Engine {
 
         let base_verify_commands = if !ctx.cfg.workflows.coding.verify.commands.is_empty() {
             ctx.cfg.workflows.coding.verify.commands.clone()
+        } else if ctx.standalone_web() {
+            // #115: a standalone page is checked statically (and by the plan's own checks).
+            // An unrelated project's `npm test` in the same folder says nothing about it.
+            Vec::new()
         } else {
             workflow::detect_verify_commands(&git_scope_dir(ctx))
         };
@@ -4093,35 +4263,45 @@ Do not modify any files in the repository during planning; output only the markd
         if after_snap.sha256 == before_hash {
             if let Some(phrase) = detect_write_permission_refusal(&coder_reply) {
                 ctx.finish_stage(self, false, Some(stage_usage));
-                let has_fallback = !ctx.roles.coder_fallbacks.is_empty();
-                let note = if has_fallback {
-                    format!(
-                        "Coder {coder_alias} made no file changes because it reported missing write permissions ({phrase}); falling back to {}.",
-                        ctx.roles.coder_fallbacks[0]
-                    )
-                } else {
-                    format!(
-                        "Coder {coder_alias} made no file changes because it reported missing write permissions ({phrase}) and no approval prompt was emitted."
-                    )
-                };
-                ctx.emit_trace_and_sse(self, "message", json!({"role": "system", "content": note}));
-                if has_fallback {
-                    ctx.next_stage_reason = Some("fallback");
-                    return Ok(Transition::FallbackCoder {
-                        stage: ctx.state.stage,
-                        state: ctx.state.clone(),
-                    });
+                // #114: a write-permission refusal is a sandbox problem, not a model problem.
+                // Never switch to a paid coder for it unless the person listed that coder in
+                // `workflows.coding.roles.coder`; free fallbacks (another subscription agent, a
+                // local model) are still tried, with a note naming the cause.
+                match take_write_refusal_fallback(
+                    &ctx.cfg,
+                    &coder_alias,
+                    &mut ctx.roles.coder_fallbacks,
+                ) {
+                    Some(next) => {
+                        let note = format!(
+                            "Coder {coder_alias} made no file changes because it reported missing write permissions ({phrase}); falling back to {next}. {}",
+                            write_permission_hint(&coder_alias)
+                        );
+                        ctx.emit_trace_and_sse(
+                            self,
+                            "message",
+                            json!({"role": "system", "content": note}),
+                        );
+                        // The transition handler takes the first fallback.
+                        ctx.roles.coder_fallbacks.insert(0, next);
+                        ctx.next_stage_reason = Some("fallback");
+                        return Ok(Transition::FallbackCoder {
+                            stage: ctx.state.stage,
+                            state: ctx.state.clone(),
+                        });
+                    }
+                    None => {
+                        let note = format!(
+                            "{CODER_WRITE_PERMISSION_DENIED}: coder {coder_alias} made no file changes because it reported missing write permissions ({phrase}). Stopped instead of switching to another coder: this is a sandbox permission problem, not a model problem. {}",
+                            write_permission_hint(&coder_alias)
+                        );
+                        return Ok(Transition::End {
+                            status: WorkflowStatus::Failed,
+                            reason: Some(note),
+                            state: ctx.state.clone(),
+                        });
+                    }
                 }
-                ctx.final_error = Some(note);
-                let action = match ctx.state.escalate {
-                    EscalatePolicy::Stop => EscalationAction::Stop,
-                    EscalatePolicy::ModelThenAsk | EscalatePolicy::Ask => EscalationAction::AskUser,
-                };
-                return Ok(Transition::Escalate {
-                    reason: EscalationReason::VerifyNoProgress,
-                    action,
-                    state: ctx.state.clone(),
-                });
             }
         }
 
@@ -4227,7 +4407,13 @@ Do not modify any files in the repository during planning; output only the markd
 
         // Build command list: config/detected commands + user-approved planner commands.
         let mut commands: Vec<String> = base_commands.to_vec();
-        if ctx.cfg.workflows.coding.verify.planner_commands == PlannerCommands::Ask {
+        let planner_mode = ctx.cfg.workflows.coding.verify.planner_commands;
+        if planner_mode != PlannerCommands::Never {
+            // #115: with `auto`, a planner check that provably only reads files inside the
+            // sandbox runs without a prompt, as long as sandbox commands (`exeat.exec`) are
+            // themselves allowed without asking. Anything else still asks.
+            let auto_read_only = planner_mode == PlannerCommands::Auto
+                && ctx.cfg.tools.policy("exeat.exec") == config::Policy::Allow;
             let proposed = ctx.parsed_plan.verify_commands.clone();
             for cmd in proposed {
                 if commands.iter().any(|c| c == &cmd) {
@@ -4235,6 +4421,9 @@ Do not modify any files in the repository during planning; output only the markd
                 }
                 let approved = if let Some(&decided) = ctx.approved_planner_cmds.get(&cmd) {
                     decided
+                } else if auto_read_only && crate::verify_check::is_read_only_check(&cmd) {
+                    ctx.approved_planner_cmds.insert(cmd.clone(), true);
+                    true
                 } else {
                     let tc = new_id("tc_");
                     let (ok, _) = self
@@ -5819,6 +6008,110 @@ mod project_git_scope_tests {
     }
 
     #[test]
+    fn write_permission_refusal_detector_matches_claude_code_stage_and_revise_replies_114() {
+        // Exact replies from the #114 trace (exeat sandbox logs).
+        let code = "I didn't create any files because all three writes were blocked: the permission prompts for `split-check.js`, `split-check.html` and `tests/split-check.test.js` weren't approved.";
+        let revise = "Both writes, to `split-check.js` and `split-check.html`, were blocked because permission to write in `/work` hasn't been granted.";
+        assert_eq!(
+            detect_write_permission_refusal(code),
+            Some("writes were blocked")
+        );
+        assert!(detect_write_permission_refusal(revise).is_some());
+        // The permission-prompt wording alone, with dotted file names in the sentence.
+        for reply in [
+            "The permission prompts for `split-check.js` and `split-check.html` weren't approved.",
+            "Nothing changed: the permission prompt for index.html was not approved.",
+            "My permission request to edit src/app.ts was denied, so I stopped.",
+        ] {
+            assert!(
+                detect_write_permission_refusal(reply).is_some(),
+                "write refusal not detected: {reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_permission_refusal_detector_ignores_normal_replies_114() {
+        for reply in [
+            "Done. Created split-check.html with a checkbox per item and a running total.",
+            "The tests were blocked on a missing fixture earlier; I added tests/fixtures/receipt.json and they pass now.",
+            "No changes needed: the existing split-check.html already handles tips.",
+            "The design wasn't approved by the reviewer last round, so I reworked the layout.",
+            "I added a permission prompt to the UI before the camera opens.",
+        ] {
+            assert!(
+                detect_write_permission_refusal(reply).is_none(),
+                "normal reply misclassified as a write refusal: {reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn prose_sentences_keep_dotted_file_names_together() {
+        assert_eq!(
+            prose_sentences("edit a.js and b.html. then stop!\nnext; last"),
+            vec!["edit a.js and b.html", " then stop", "next", " last"]
+        );
+        assert_eq!(prose_sentences("v1.2 works."), vec!["v1.2 works"]);
+    }
+
+    #[test]
+    fn write_refusal_fallback_skips_paid_coders_unless_configured_114() {
+        let mut cfg: Config = serde_yaml_ng::from_str(
+            "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: { base_url: \"http://127.0.0.1:11434/v1\", model: qwen }\n    paid/or: { via: exeat, provider: openrouter, model: \"deepseek/deepseek-v4-pro-0813\" }\n",
+        )
+        .unwrap();
+        // Default chain: paid entries are skipped (and dropped); a free agent is taken.
+        let mut fb = vec![
+            "openrouter/deepseek/deepseek-v4-pro-0813".to_string(),
+            "paid/or".to_string(),
+            "agent/agy".to_string(),
+            "openrouter/minimax/minimax-m4".to_string(),
+        ];
+        assert_eq!(
+            take_write_refusal_fallback(&cfg, "agent/claude", &mut fb).as_deref(),
+            Some("agent/agy")
+        );
+        assert_eq!(fb, vec!["openrouter/minimax/minimax-m4".to_string()]);
+        // Only paid fallbacks left: none, so the run stops with coder_write_permission_denied.
+        assert_eq!(
+            take_write_refusal_fallback(&cfg, "agent/claude", &mut fb),
+            None
+        );
+        assert!(fb.is_empty());
+        // Local models are free.
+        let mut fb = vec!["local/m".to_string()];
+        assert_eq!(
+            take_write_refusal_fallback(&cfg, "agent/claude", &mut fb).as_deref(),
+            Some("local/m")
+        );
+        // The same CLI with another model would be refused the same way.
+        let mut fb = vec![
+            "agent/claude/claude-opus-5-5".to_string(),
+            "agent/codex".to_string(),
+        ];
+        assert_eq!(
+            take_write_refusal_fallback(&cfg, "agent/claude", &mut fb).as_deref(),
+            Some("agent/codex")
+        );
+        // A paid coder the person listed in roles.coder is an explicit opt-in.
+        cfg.workflows.coding.roles.coder = vec!["agent/claude".into(), "paid/or".into()];
+        let mut fb = vec!["paid/or".to_string()];
+        assert_eq!(
+            take_write_refusal_fallback(&cfg, "agent/claude", &mut fb).as_deref(),
+            Some("paid/or")
+        );
+    }
+
+    #[test]
+    fn write_permission_hint_names_accept_edits_for_claude() {
+        assert!(write_permission_hint("agent/claude").contains("acceptEdits"));
+        assert!(write_permission_hint("agent/claude/claude-opus-5-5").contains("acceptEdits"));
+        assert!(!write_permission_hint("agent/agy").contains("acceptEdits"));
+        assert!(write_permission_hint("local/m").contains("tools.approvals"));
+    }
+
+    #[test]
     fn normalize_verify_command_strips_redundant_cd_scope() {
         assert_eq!(
             normalize_verify_command_for_scope("cd split", Some("split")),
@@ -6658,6 +6951,75 @@ mod verify_runtime_and_static_html_tests {
         ));
         std::fs::write(d.join("package.json"), "{}").unwrap();
         assert!(!is_standalone_web_request(&["Make a web page"], d));
+    }
+
+    #[test]
+    fn standalone_web_explicit_html_file_request_ignores_stray_project_markers_115() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        // A leftover project in a shared/legacy folder.
+        std::fs::write(
+            d.join("package.json"),
+            r#"{"scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/app.js"), "").unwrap();
+        std::fs::write(d.join("index.html"), "").unwrap();
+        let issue =
+            "Make me a quick html file to split this check. Let me check the items that are mine.";
+        assert!(is_standalone_web_request(&[issue], d), "{issue}");
+        for yes in [
+            "Create a single html page with a countdown timer",
+            "Build a self-contained tip calculator page",
+            "I need a standalone html page for my bills",
+        ] {
+            assert!(is_standalone_web_request(&[yes], d), "{yes}");
+        }
+        // Real repo edits keep the project marker in charge.
+        for no in [
+            "Make a web page that splits this bill",
+            "Add a timeout timer to src/app.js",
+            "Update src/app.js so the html page shows the total",
+            "Make an html file that loads package.json",
+            "Add an html page to the existing app",
+            "Add an html page to this project",
+            "Make an html page with React",
+            "Write a node script and an html file",
+        ] {
+            assert!(!is_standalone_web_request(&[no], d), "{no}");
+        }
+        // Rust repo: same rule.
+        let t2 = tempfile::tempdir().unwrap();
+        std::fs::write(t2.path().join("Cargo.toml"), "[package]\n").unwrap();
+        assert!(is_standalone_web_request(
+            &["Make me a quick html file for a tip calculator"],
+            t2.path()
+        ));
+        assert!(!is_standalone_web_request(
+            &["Add a timeout timer"],
+            t2.path()
+        ));
+    }
+
+    #[test]
+    fn names_existing_file_only_matches_relative_paths_inside_scope() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/app.js"), "").unwrap();
+        assert!(names_existing_file(&["Fix `src/app.js`."], d));
+        assert!(names_existing_file(&["fix ./src/app.js, please"], d));
+        assert!(!names_existing_file(&["Make split-check.html"], d));
+        assert!(!names_existing_file(&["read /etc/passwd"], d));
+        assert!(!names_existing_file(&["../src/app.js"], d));
+        assert!(!names_existing_file(&["Split this check."], d));
+        // HTML pages and hidden upload paths do not tie the request to the project's code.
+        std::fs::write(d.join("index.html"), "").unwrap();
+        std::fs::create_dir_all(d.join(".kip/uploads")).unwrap();
+        std::fs::write(d.join(".kip/uploads/Photo.jpeg"), "").unwrap();
+        assert!(!names_existing_file(&["Make index.html show tax"], d));
+        assert!(!names_existing_file(&["See .kip/uploads/Photo.jpeg"], d));
     }
 
     #[test]
