@@ -231,3 +231,26 @@ fn workflow_replay_invariants() {
         "{errs:?}"
     );
 }
+
+#[test]
+fn steer_message_fields_and_secret_rejection() {
+    let valid_steer_msg: Value = serde_json::from_str(
+        r#"{"v":1,"ts":"2026-12-21T10:00:00Z","conv":"conv_01STR0","run":"run_str0","seq":1,"type":"message","role":"user","content":"Also add tests","client_message_id":"cid-1","disposition":"steered","steered":true,"target_run":"run_str0","steer_id":"str_01ABCD"}"#,
+    )
+    .unwrap();
+    assert!(validate_trace_event(&valid_steer_msg).is_empty());
+
+    let valid_applied: Value = serde_json::from_str(
+        r#"{"v":1,"ts":"2026-12-21T10:00:01Z","conv":"conv_01STR0","run":"run_str0","seq":2,"type":"steer.applied","target_run":"run_str0","steer_id":"str_01ABCD","at":"stage_boundary","stage":"code"}"#,
+    )
+    .unwrap();
+    assert!(validate_trace_event(&valid_applied).is_empty());
+
+    let secret_steer: Value = serde_json::from_str(
+        r#"{"v":1,"ts":"2026-12-21T10:00:01Z","conv":"conv_01STR0","run":"run_str0","seq":2,"type":"steer.accepted","target_run":"run_str0","steer_id":"str_01ABCD","content":"use key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ"}"#,
+    )
+    .unwrap();
+    let errs = validate_trace_event(&secret_steer);
+    assert!(!errs.is_empty());
+    assert!(errs.iter().all(|e| !e.contains("ABCDEFGH")), "{errs:?}");
+}

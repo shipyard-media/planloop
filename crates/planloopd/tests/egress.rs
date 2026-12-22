@@ -373,6 +373,19 @@ async fn frontier_aliases_through_exeat_egress() {
         "anthropic".into(),
         "gemini".into(),
     ];
+    // Refresh planloopd's cached exeat health snapshot after mutating the mock server in-place.
+    let c_refresh = d.client();
+    tokio::task::spawn_blocking(move || {
+        c_refresh
+            .call(
+                "PUT",
+                "/v1/models/default",
+                Some(&json!({"alias": "frontier/gpt"})),
+            )
+            .unwrap()
+    })
+    .await
+    .unwrap();
 
     // 2. openai, xai and gemini through chat/completions with their exact placeholders
     for (alias, provider) in [

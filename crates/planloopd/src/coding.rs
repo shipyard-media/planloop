@@ -1787,6 +1787,12 @@ fn extract_conversation_context(
                 let content = ev["content"].as_str().unwrap_or("");
                 match role {
                     "user" => {
+                        // A steer accepted before the context was read is applied from the steer
+                        // queue at the first stage boundary (user_guidance); counting it here too
+                        // would duplicate it and could replace the request's own attachments.
+                        if is_current && ev["disposition"] == "steered" {
+                            continue;
+                        }
                         let atts: Vec<Value> = if prior_coding || is_current {
                             ev["attachments"].as_array().cloned().unwrap_or_default()
                         } else {
@@ -3152,6 +3158,8 @@ impl Engine {
 
         settings::save_coding_workflow(&self.paths, &overrides)
             .map_err(|e| ApiError::new(500, e))?;
+        self.invalidate_config_cache();
+        self.invalidate_exeat_cache();
 
         let mut merged = raw_cfg.clone();
         settings::apply_coding_workflow(&mut merged, &overrides);
@@ -3331,19 +3339,20 @@ impl Engine {
                     }
                     let _ = self.append(&ctx.conv, &ctx.run, "message", note);
                 }
+                let st = if ctx.limit_hit.is_some() {
+                    "error"
+                } else {
+                    "success"
+                };
+                self.handle_unapplied_steers_on_exit(&ctx.conv, &ctx.run, st);
                 let mut end = json!({
-                    "status": if ctx.limit_hit.is_some() { "error" } else { "success" },
+                    "status": st,
                     "totals": ctx.totals.json(ms),
                 });
                 if let Some(lim) = &ctx.limit_hit {
                     end["limit"] = lim.clone();
                 }
                 let _ = self.append(&ctx.conv, &ctx.run, "run.end", end);
-                let st = if ctx.limit_hit.is_some() {
-                    "error"
-                } else {
-                    "success"
-                };
                 self.write_summary(
                     &ctx.conv,
                     &ctx.run,
@@ -3356,6 +3365,7 @@ impl Engine {
                 (st, ctx.final_error.clone(), Some(summary))
             }
             WorkflowStatus::Cancelled => {
+                self.handle_unapplied_steers_on_exit(&ctx.conv, &ctx.run, "cancelled");
                 let why = if self.shutdown.is_cancelled() {
                     "planloopd is shutting down"
                 } else {
@@ -3376,6 +3386,7 @@ impl Engine {
                 ("cancelled", None, None)
             }
             WorkflowStatus::Failed => {
+                self.handle_unapplied_steers_on_exit(&ctx.conv, &ctx.run, "error");
                 let err = ctx
                     .final_error
                     .clone()
@@ -3506,6 +3517,42 @@ impl Engine {
                 return Ok(WorkflowStatus::Cancelled);
             }
 
+            // Drain mid-run steers at every stage boundary.
+            let boundary_steers = self.drain_active_steers(&ctx.conv, &ctx.run);
+            if !boundary_steers.is_empty() {
+                if matches!(ctx.state.stage, Stage::Review | Stage::ReReview) {
+                    ctx.state.stage = Stage::Revise;
+                    ctx.state.max_revisions = ctx.state.max_revisions.saturating_add(1);
+                }
+                let stage_name = ctx.state.stage.as_str();
+                for item in boundary_steers {
+                    let copied = self
+                        .copy_steer_attachments(
+                            &ctx.conv,
+                            item.atts.clone(),
+                            Some(ctx.project_dir.clone()),
+                        )
+                        .await;
+                    for a in copied {
+                        ctx.conversation_context.all_attachments.push(a.public());
+                    }
+                    match &mut ctx.user_guidance {
+                        Some(existing) => {
+                            existing.push('\n');
+                            existing.push_str(&item.content);
+                        }
+                        None => ctx.user_guidance = Some(item.content.clone()),
+                    }
+                    self.emit_steer_applied(
+                        &ctx.conv,
+                        &ctx.run,
+                        &item,
+                        "stage_boundary",
+                        Some(stage_name),
+                    );
+                }
+            }
+
             let transition = match ctx.state.stage {
                 Stage::Plan => self.stage_plan(ctx, toolbox).await?,
                 Stage::Code => self.stage_code_or_revise(ctx, toolbox, false).await?,
@@ -3586,6 +3633,40 @@ impl Engine {
                     reason,
                     state,
                 } => {
+                    if status == WorkflowStatus::Approved && !ctx.cancel.is_cancelled() {
+                        let late_steers = self.drain_active_steers(&ctx.conv, &ctx.run);
+                        if !late_steers.is_empty() {
+                            for item in late_steers {
+                                let copied = self
+                                    .copy_steer_attachments(
+                                        &ctx.conv,
+                                        item.atts.clone(),
+                                        Some(ctx.project_dir.clone()),
+                                    )
+                                    .await;
+                                for a in copied {
+                                    ctx.conversation_context.all_attachments.push(a.public());
+                                }
+                                match &mut ctx.user_guidance {
+                                    Some(existing) => {
+                                        existing.push('\n');
+                                        existing.push_str(&item.content);
+                                    }
+                                    None => ctx.user_guidance = Some(item.content.clone()),
+                                }
+                                self.emit_steer_applied(
+                                    &ctx.conv,
+                                    &ctx.run,
+                                    &item,
+                                    "stage_boundary",
+                                    Some(Stage::Revise.as_str()),
+                                );
+                            }
+                            ctx.state.max_revisions = ctx.state.max_revisions.saturating_add(1);
+                            ctx.state.stage = Stage::Revise;
+                            continue;
+                        }
+                    }
                     ctx.state = state;
                     if let Some(r) = reason {
                         ctx.final_error = Some(r);
@@ -3643,6 +3724,11 @@ impl Engine {
             ),
         };
         let mut msgs = vec![json!({"role": "system", "content": planner_system})];
+        let guidance_note = ctx
+            .user_guidance
+            .take()
+            .map(|g| format!("\n\n## Additional user guidance\n{g}"))
+            .unwrap_or_default();
         if ctx.conversation_context.is_follow_up {
             msgs.extend(ctx.conversation_context.prior_turns.iter().cloned());
             if let Some(prior_plan) = ctx.conversation_context.prior_plan_summary.as_deref() {
@@ -3654,14 +3740,14 @@ impl Engine {
             msgs.push(attachments::model_message(
                 &self.paths,
                 &ctx.conv,
-                &ctx.user_content,
+                &format!("{}{guidance_note}", ctx.user_content),
                 &ctx.conversation_context.current_user_atts,
             ));
         } else {
             msgs.push(attachments::model_message(
                 &self.paths,
                 &ctx.conv,
-                &ctx.user_content,
+                &format!("{}{guidance_note}", ctx.user_content),
                 &ctx.conversation_context.all_attachments,
             ));
         }
@@ -3854,11 +3940,17 @@ Do not modify any files in the repository during planning; output only the markd
             revise.push_str(web_note);
             revise
         } else {
+            let guidance_section = ctx
+                .user_guidance
+                .as_deref()
+                .map(|g| format!("\n\n## Additional user guidance\n{g}"))
+                .unwrap_or_default();
             format!(
-                "Implement the following plan in the project repository and write all required tests. Make the edits directly and do not stop early.{}{}\n\n## Request\n{}{}\n\n## Plan\n{}",
+                "Implement the following plan in the project repository and write all required tests. Make the edits directly and do not stop early.{}{}\n\n## Request\n{}{}{}\n\n## Plan\n{}",
                 coder_scope_note(ctx.git_scope.as_deref()),
                 web_note,
                 request_block,
+                guidance_section,
                 att_note,
                 ctx.plan_body.trim()
             )
@@ -4528,6 +4620,9 @@ Do not modify any files in the repository during planning; output only the markd
         let req_text = redact_secrets(&ctx.conversation_context.all_user_text);
         if !req_text.trim().is_empty() {
             payload = format!("## Original user request\n{req_text}\n\n{payload}");
+        }
+        if let Some(guidance) = ctx.user_guidance.as_deref() {
+            payload = format!("## Additional user guidance\n{guidance}\n\n{payload}");
         }
         if is_rereview && !ctx.last_blockers.is_empty() {
             let prior_json =

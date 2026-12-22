@@ -606,6 +606,123 @@ fn remove_stale(paths: &Paths, conv: &str) {
     }
 }
 
+/// Claim attachments synchronously without copying bytes: checks each id is an unsent
+/// upload of this conversation, marks them `sent = true`, and reserves unique paths under
+/// `<project>/.kip/uploads/` (creating 0-byte `O_EXCL` placeholders) when `project` is `Some`.
+pub fn claim(
+    paths: &Paths,
+    conv: &str,
+    ids: &[String],
+    project: Option<&Path>,
+) -> Result<Vec<Meta>, (u16, String)> {
+    if ids.len() > MAX_PER_MESSAGE {
+        return Err((
+            400,
+            format!("a message can carry up to {MAX_PER_MESSAGE} attachments"),
+        ));
+    }
+    let mut out: Vec<Meta> = Vec::new();
+    for id in ids {
+        if out.iter().any(|m| &m.id == id) {
+            continue;
+        }
+        match load(paths, conv, id) {
+            Some(m) if !m.sent => out.push(m),
+            Some(_) => return Err((409, format!("attachment {id} was already sent"))),
+            None => return Err((404, format!("unknown attachment {id}"))),
+        }
+    }
+    for m in &mut out {
+        if let Some(proj) = project {
+            match reserve_place(proj, &m.name) {
+                Ok(name) => m.path = Some(format!("{UPLOAD_DIR}/{name}")),
+                Err(e) => eprintln!(
+                    "planloopd: could not reserve {} in {}: {e}",
+                    m.id,
+                    proj.display()
+                ),
+            }
+        }
+        m.sent = true;
+        let _ = write_meta(&dir(paths, conv).join(&m.id), m);
+    }
+    Ok(out)
+}
+
+/// Copies claimed attachments' bytes into their reserved paths under `<project>/.kip/uploads/`,
+/// redacting secrets from text files. Intended to run off the HTTP request thread via
+/// `spawn_blocking`.
+pub fn copy_to_project(
+    paths: &Paths,
+    conv: &str,
+    metas: Vec<Meta>,
+    project: Option<&Path>,
+) -> Vec<Meta> {
+    let mut out = Vec::with_capacity(metas.len());
+    for mut m in metas {
+        if let (Some(project), Some((_, bytes))) = (project, data(paths, conv, &m.id)) {
+            let bytes = match as_text(&m.mime, &m.name, &bytes) {
+                Some(text) => planloop_contract::redact_secrets(text).into_bytes(),
+                None => bytes,
+            };
+            let res = match m
+                .path
+                .as_deref()
+                .and_then(|p| p.strip_prefix(&format!("{UPLOAD_DIR}/")))
+            {
+                Some(reserved_name) => write_reserved_place(project, reserved_name, &bytes)
+                    .map(|()| reserved_name.to_string()),
+                None => place(project, &m.name, &bytes),
+            };
+            match res {
+                Ok(name) => {
+                    let rel = format!("{UPLOAD_DIR}/{name}");
+                    if m.path.as_deref() != Some(rel.as_str()) {
+                        m.path = Some(rel);
+                        let _ = write_meta(&dir(paths, conv).join(&m.id), &m);
+                    }
+                }
+                Err(e) => eprintln!(
+                    "planloopd: could not copy {} into {}: {e}",
+                    m.id,
+                    project.display()
+                ),
+            }
+        }
+        out.push(m);
+    }
+    out
+}
+
+/// Removes reserved `.kip/uploads/` placeholders for a queued message cancelled before running.
+pub fn release_reserved_copies(metas: &[Meta], project: Option<&Path>) {
+    let Some(project) = project else {
+        return;
+    };
+    for m in metas {
+        let Some(name) = m
+            .path
+            .as_deref()
+            .and_then(|p| p.strip_prefix(&format!("{UPLOAD_DIR}/")))
+        else {
+            continue;
+        };
+        if let Ok(root) = std::fs::File::open(project) {
+            if let Ok(kip) = open_subdir(&OwnedFd::from(root), ".kip") {
+                if let Ok(uploads) = open_subdir(&kip, "uploads") {
+                    if let Ok(c) = cstr(name) {
+                        use std::os::fd::AsRawFd;
+                        // SAFETY: unlinkat on a verified O_DIRECTORY|O_NOFOLLOW fd.
+                        unsafe {
+                            libc::unlinkat(uploads.as_raw_fd(), c.as_ptr(), 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The attachments a message names: each must be an unsent upload of this conversation.
 pub fn take(paths: &Paths, conv: &str, ids: &[String]) -> Result<Vec<Meta>, (u16, String)> {
     if ids.len() > MAX_PER_MESSAGE {
@@ -705,9 +822,9 @@ fn create_new(dir: &OwnedFd, name: &str) -> std::io::Result<std::fs::File> {
     }
 }
 
-/// Writes `bytes` as `<project>/.kip/uploads/<name>`, or `name 2`, `name 3`… when taken.
-/// Returns the name used.
-pub fn place(project: &Path, name: &str, bytes: &[u8]) -> std::io::Result<String> {
+/// Reserves `<project>/.kip/uploads/<name>` (or `name 2`, `name 3`… when taken) as a
+/// 0-byte file without reading or copying attachment bytes, returning the reserved filename.
+pub fn reserve_place(project: &Path, name: &str) -> std::io::Result<String> {
     let root = std::fs::File::open(project)?;
     if !root.metadata()?.is_dir() {
         return Err(std::io::Error::other("the project is not a folder"));
@@ -726,15 +843,53 @@ pub fn place(project: &Path, name: &str, bytes: &[u8]) -> std::io::Result<String
             format!("{stem} {n}{ext}")
         };
         match create_new(&uploads, &candidate) {
-            Ok(mut f) => {
-                f.write_all(bytes)?;
-                return Ok(candidate);
-            }
+            Ok(_) => return Ok(candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
     Err(std::io::Error::other("too many files with that name"))
+}
+
+/// Writes `bytes` into an already-reserved `<project>/.kip/uploads/<name>` safely with
+/// `O_NOFOLLOW`, falling back to `place` if the placeholder was removed meanwhile.
+fn write_reserved_place(project: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let root = std::fs::File::open(project)?;
+    if !root.metadata()?.is_dir() {
+        return Err(std::io::Error::other("the project is not a folder"));
+    }
+    let root = OwnedFd::from(root);
+    let kip = open_subdir(&root, ".kip")?;
+    let uploads = open_subdir(&kip, "uploads")?;
+    let c = cstr(name)?;
+    // SAFETY: openat on verified O_DIRECTORY|O_NOFOLLOW fd with O_NOFOLLOW.
+    let fd = unsafe {
+        libc::openat(
+            uploads.as_raw_fd(),
+            c.as_ptr(),
+            libc::O_WRONLY | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        // SAFETY: fd is a freshly opened regular file descriptor owned by this function.
+        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+        return f.write_all(bytes);
+    }
+    let err = last_error();
+    if err.kind() == std::io::ErrorKind::NotFound {
+        let mut f = create_new(&uploads, name)?;
+        return f.write_all(bytes);
+    }
+    Err(err)
+}
+
+/// Writes `bytes` as `<project>/.kip/uploads/<name>`, or `name 2`, `name 3`… when taken.
+/// Returns the name used.
+pub fn place(project: &Path, name: &str, bytes: &[u8]) -> std::io::Result<String> {
+    let candidate = reserve_place(project, name)?;
+    write_reserved_place(project, &candidate, bytes)?;
+    Ok(candidate)
 }
 
 fn size_words(n: u64) -> String {

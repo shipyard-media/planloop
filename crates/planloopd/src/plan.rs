@@ -87,13 +87,12 @@ impl PlanDoc {
         })
     }
 
-    /// Create a new plan for a conversation. The file name is unique under `plans/`.
-    pub fn create(
+    /// Reserve a unique plan relative path (`plans/<date>-<slug>.md`) without writing to disk.
+    pub fn reserve_path(
         paths: &Paths,
-        conv: &str,
-        run: &str,
         first_message: &str,
-    ) -> Result<Self, String> {
+        reserved_rels: &std::collections::HashSet<String>,
+    ) -> Result<String, String> {
         let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
         let slug = slugify(first_message);
         let dir = paths.plans();
@@ -106,11 +105,27 @@ impl PlanDoc {
                 format!("{date}-{slug}-{n}.md")
             };
             let p = dir.join(name);
-            if !p.exists() {
+            let rel = paths.rel(&p);
+            if !p.exists() && !reserved_rels.contains(&rel) {
                 break p;
             }
             n += 1;
         };
+        Ok(paths.rel(&path))
+    }
+
+    /// Create a new plan at an already-reserved relative path (`plans/...`).
+    pub fn create_at(
+        paths: &Paths,
+        rel: &str,
+        conv: &str,
+        run: &str,
+        first_message: &str,
+    ) -> Result<Self, String> {
+        let path = paths.home.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         let title = one_line(first_message, 72);
         let now = now_ts();
         let mut front = Mapping::new();
@@ -136,13 +151,24 @@ impl PlanDoc {
             }
         );
         let doc = Self {
-            rel: paths.rel(&path),
+            rel: rel.to_string(),
             path,
             front,
             body,
         };
         doc.save()?;
         Ok(doc)
+    }
+
+    /// Create a new plan for a conversation. The file name is unique under `plans/`.
+    pub fn create(
+        paths: &Paths,
+        conv: &str,
+        run: &str,
+        first_message: &str,
+    ) -> Result<Self, String> {
+        let rel = Self::reserve_path(paths, first_message, &std::collections::HashSet::new())?;
+        Self::create_at(paths, &rel, conv, run, first_message)
     }
 
     pub fn render(&self) -> Result<String, String> {

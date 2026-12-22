@@ -736,7 +736,10 @@ async fn wait_for_run_end(client: Client, run_id: String) -> Value {
             let v = client
                 .call("GET", &format!("/v1/runs/{run_id}"), None)
                 .unwrap();
-            if v["state"] != "running" {
+            if !matches!(
+                v["state"].as_str(),
+                Some("running" | "queued" | "cancelling")
+            ) {
                 return v;
             }
             std::thread::sleep(Duration::from_millis(25));

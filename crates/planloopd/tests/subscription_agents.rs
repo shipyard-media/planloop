@@ -801,7 +801,12 @@ models:
             .unwrap();
         let final_msg_pos = evs
             .iter()
-            .position(|e| e["run"] == run_id && e["type"] == "message" && e["content"].is_string())
+            .position(|e| {
+                e["run"] == run_id
+                    && e["type"] == "message"
+                    && e["role"] == "assistant"
+                    && e["content"].is_string()
+            })
             .unwrap();
         assert!(
             first_delta_pos < final_msg_pos,
@@ -871,7 +876,7 @@ models:
                 .await
                 .unwrap();
         let st = r["state"].as_str().unwrap_or("");
-        if st != "running" && st != "queued" {
+        if st != "running" && st != "queued" && st != "cancelling" {
             final_run3 = r;
             break;
         }

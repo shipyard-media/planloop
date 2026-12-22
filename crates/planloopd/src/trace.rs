@@ -1,28 +1,54 @@
 //! Append-only Wake trace writer for `sessions/<conv_id>/trace.jsonl`.
 //! Every line is checked against the contract schema before it is written.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use planloop_contract::{parse_rfc3339_nanos, validate_trace_event};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::util::now_ts;
+
+const MAX_RECENT_CLIENT_IDS: usize = 512;
+
+/// Reconstructed idempotency entry from `trace.jsonl` (so `client_message_id` retries
+/// survive `Engine` reopen/restart).
+#[derive(Debug, Clone)]
+pub struct TraceIdemRecord {
+    pub content: String,
+    pub attachment_ids: Vec<String>,
+    pub receipt: Value,
+}
 
 pub struct TraceFile {
     path: PathBuf,
     conv: String,
     next_seq: u64,
     last_ts: Option<(i128, String)>,
+    last_plan: Option<String>,
+    recent_client_ids: HashMap<String, TraceIdemRecord>,
+    asset_events: Vec<Value>,
 }
 
 impl TraceFile {
     /// Open (or prepare to create) a trace. A torn last line from a crash is moved aside first.
+    /// In the same single pass, seeds `last_plan`, recent `client_message_id` receipts, and
+    /// asset-bearing events so submit and `note_assets` never re-scan `trace.jsonl`.
     pub fn open(path: &Path, conv: &str) -> io::Result<Self> {
         repair_tail(path)?;
         let mut next_seq = 1;
         let mut last_ts = None;
+        let mut last_plan: Option<String> = None;
+        let mut run_starts: HashMap<String, (String, String)> = HashMap::new();
+        let mut run_workflows: HashSetInfo = HashSetInfo::default();
+        let mut client_msgs: Vec<(String, TraceIdemRecord)> = Vec::new();
+        let mut asset_events = Vec::new();
+
+        #[derive(Default)]
+        struct HashSetInfo(std::collections::HashSet<String>);
+
         if let Ok(text) = fs::read_to_string(path) {
             for line in text.lines() {
                 if let Ok(v) = serde_json::from_str::<Value>(line) {
@@ -34,19 +60,125 @@ impl TraceFile {
                             last_ts = Some((n, ts.to_string()));
                         }
                     }
+                    if crate::assets::may_hold_assets(&v) {
+                        asset_events.push(v.clone());
+                    }
+                    let run_id = v["run"].as_str().unwrap_or_default();
+                    match v["type"].as_str() {
+                        Some("run.start") => {
+                            if let Some(plan) = v["plan"].as_str() {
+                                last_plan = Some(plan.to_string());
+                            }
+                            if !run_id.is_empty() {
+                                run_starts.insert(
+                                    run_id.to_string(),
+                                    (
+                                        v["alias"].as_str().unwrap_or_default().to_string(),
+                                        v["plan"].as_str().unwrap_or_default().to_string(),
+                                    ),
+                                );
+                            }
+                        }
+                        Some("workflow.start") if !run_id.is_empty() => {
+                            run_workflows.0.insert(run_id.to_string());
+                        }
+                        Some("message") if v["role"] == "user" => {
+                            if let Some(cid) = v["client_message_id"].as_str() {
+                                let disp = v["disposition"].as_str().unwrap_or("started");
+                                let content = v["content"].as_str().unwrap_or_default().to_string();
+                                let att_ids: Vec<String> = v["attachments"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|a| a["id"].as_str().map(str::to_string))
+                                    .collect();
+                                let (alias, plan) =
+                                    run_starts.get(run_id).cloned().unwrap_or_default();
+                                let trace_rel = format!("sessions/{conv}/trace.jsonl");
+                                let mut receipt = json!({
+                                    "run": run_id,
+                                    "conv": conv,
+                                    "disposition": disp,
+                                    "client_message_id": cid,
+                                    "alias": alias,
+                                    "trace": trace_rel,
+                                    "queued": false,
+                                });
+                                if !plan.is_empty() && matches!(disp, "started" | "steered") {
+                                    receipt["plan"] = json!(plan);
+                                }
+                                if let Some(tr) = v["target_run"].as_str() {
+                                    receipt["target_run"] = json!(tr);
+                                }
+                                if let Some(sid) = v["steer_id"].as_str() {
+                                    receipt["steer_id"] = json!(sid);
+                                }
+                                client_msgs.push((
+                                    cid.to_string(),
+                                    TraceIdemRecord {
+                                        content,
+                                        attachment_ids: att_ids,
+                                        receipt,
+                                    },
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
+        }
+        let mut recent_client_ids = HashMap::new();
+        let mut client_id_order = VecDeque::new();
+        for (cid, mut rec) in client_msgs {
+            if let Some(run_id) = rec.receipt["run"].as_str().map(str::to_string) {
+                if rec.receipt["disposition"] == "started" {
+                    if run_workflows.0.contains(&run_id) {
+                        rec.receipt["workflow"] = json!("coding");
+                    } else {
+                        rec.receipt["workflow"] = Value::Null;
+                    }
+                }
+            }
+            if !recent_client_ids.contains_key(&cid) {
+                if client_id_order.len() >= MAX_RECENT_CLIENT_IDS {
+                    if let Some(old) = client_id_order.pop_front() {
+                        recent_client_ids.remove(&old);
+                    }
+                }
+                client_id_order.push_back(cid.clone());
+            }
+            recent_client_ids.insert(cid, rec);
         }
         Ok(Self {
             path: path.to_path_buf(),
             conv: conv.to_string(),
             next_seq,
             last_ts,
+            last_plan,
+            recent_client_ids,
+            asset_events,
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn last_plan(&self) -> Option<&str> {
+        self.last_plan.as_deref()
+    }
+
+    pub fn set_last_plan(&mut self, plan: String) {
+        self.last_plan = Some(plan);
+    }
+
+    pub fn recent_client_ids(&self) -> &HashMap<String, TraceIdemRecord> {
+        &self.recent_client_ids
+    }
+
+    pub fn take_asset_events(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.asset_events)
     }
 
     /// Append one event. `fields` are the type-specific fields. Returns the written event.
@@ -90,6 +222,11 @@ impl TraceFile {
         f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
         if ty == "run.end" {
             let _ = f.sync_data();
+        }
+        if ty == "run.start" {
+            if let Some(plan) = ev["plan"].as_str() {
+                self.last_plan = Some(plan.to_string());
+            }
         }
         self.next_seq += 1;
         if let Some(n) = parse_rfc3339_nanos(&ts) {

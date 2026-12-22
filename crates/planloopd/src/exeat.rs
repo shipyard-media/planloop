@@ -517,9 +517,32 @@ impl Client {
     ///   An explicit denial flag on the `agy` row (`denied`/`disabled`/`blocked`: true),
     ///   should a future exeat add one, also blocks the fallback.
     pub async fn subscription_agents_with_agy_policy(&self) -> (Vec<SubscriptionAgentInfo>, bool) {
+        self.subscription_agents_with_agy_policy_inner(true).await
+    }
+
+    /// Same as [`Self::subscription_agents_with_agy_policy`], without populating `RECENT_SETUP`
+    /// so background cache warmup never consumes a subsequent turn's capability probe.
+    pub async fn subscription_agents_with_agy_policy_uncached(
+        &self,
+    ) -> (Vec<SubscriptionAgentInfo>, bool) {
+        self.subscription_agents_with_agy_policy_inner(false).await
+    }
+
+    async fn subscription_agents_with_agy_policy_inner(
+        &self,
+        cache_setup_for_probe: bool,
+    ) -> (Vec<SubscriptionAgentInfo>, bool) {
         let socket_exists = self.socket.exists();
+        let setup_fut = async {
+            if cache_setup_for_probe {
+                self.setup_within(Duration::from_secs(2)).await
+            } else {
+                self.request_within("GET", "/v1/setup", None, Duration::from_secs(2))
+                    .await
+            }
+        };
         let (setup_res, addons_res) = tokio::join!(
-            self.setup_within(Duration::from_secs(2)),
+            setup_fut,
             self.request_within("GET", "/v1/addons", None, Duration::from_secs(2)),
         );
         let setup_ok = setup_res.as_ref().ok().filter(|r| r.ok()).map(|r| r.json());

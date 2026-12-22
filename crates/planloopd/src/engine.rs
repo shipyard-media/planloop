@@ -1,15 +1,17 @@
 //! The loop and its state: conversations, runs, plans, traces, events.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use planloop_contract::{redact_secrets, validate_front_matter, FrontMatterKind};
 
 use crate::settings;
+use crate::steer::{self, ActiveBackend, Disposition, Mode};
 use crate::voice::Voice;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -52,10 +54,19 @@ pub const CAPABILITIES: &[&str] = &[
     "previews",
     "work",
     "schedule",
+    "fast_submit",
+    "mid_run_steer",
+    "create_and_send",
 ];
+pub const CLIENT_MESSAGE_ID_CONFLICT_MSG: &str =
+    "client_message_id was already used with different content";
 const MAX_MESSAGE: usize = 64 * 1024;
-/// What `active` holds for a conversation while it is being deleted, so no run starts in it.
-const DELETING: &str = "deleting";
+const HEALTH_CACHE_TTL: Duration = Duration::from_secs(15);
+const HEALTH_CACHE_STALE_MAX: Duration = Duration::from_secs(60);
+const SUB_AGENTS_CACHE_TTL: Duration = Duration::from_secs(30);
+const SUB_AGENTS_CACHE_STALE_MAX: Duration = Duration::from_secs(60);
+const MODEL_LIST_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_CONV_IDEM_ENTRIES: usize = 512;
 /// How long deleting a conversation waits for its running work to stop.
 const DELETE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long the small call that names a conversation may take.
@@ -272,33 +283,212 @@ pub struct RunInfo {
     pub(crate) voice: Voice,
 }
 
-struct QueuedCoding {
-    cfg: config::Config,
-    roles: crate::workflow::SelectedRoles,
-    bare_egress: Vec<String>,
-    avail_egress: Vec<String>,
-    avail_agents: Vec<String>,
-    proj_dir: std::path::PathBuf,
+struct PreparedMessage {
+    conv: String,
+    run: String,
+    content: String,
+    atts: Vec<attachments::Meta>,
+    alias: Option<String>,
+    toolsets: Option<Vec<String>>,
+    workflow: crate::workflow::WorkflowOverride,
+    voice: Voice,
+    cancel: CancellationToken,
+    plan_rel: String,
+    plan_reserved: bool,
 }
 
-enum QueuedKind {
-    Chat {
-        chain: Vec<Resolved>,
+#[derive(Debug, Clone)]
+pub(crate) struct SteerItem {
+    pub(crate) steer_id: String,
+    pub(crate) client_message_id: Option<String>,
+    pub(crate) content: String,
+    pub(crate) atts: Vec<attachments::Meta>,
+    #[allow(dead_code)]
+    pub(crate) ts: String,
+}
+
+pub(crate) struct ActiveRunControlInner {
+    pub(crate) backend: ActiveBackend,
+    pub(crate) accepting_steers: bool,
+    /// False until this run's run.start and first user message are in the trace, so a
+    /// concurrent submit never writes into the run before run.start.
+    pub(crate) trace_ready: bool,
+    pub(crate) steers: VecDeque<SteerItem>,
+    pub(crate) interrupt_next: VecDeque<QueuedMessage>,
+    /// "stopped" user messages that arrived before run.start was written; flushed right
+    /// after the run's first user message so they land after run.start.
+    pub(crate) pending_stop_msgs: Vec<Value>,
+}
+
+pub(crate) struct ActiveRunControl {
+    pub(crate) run_id: String,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) inner: Mutex<ActiveRunControlInner>,
+    pub(crate) steer_notify: Arc<tokio::sync::Notify>,
+}
+
+impl ActiveRunControl {
+    pub(crate) fn new(run_id: String, cancel: CancellationToken, backend: ActiveBackend) -> Self {
+        Self {
+            run_id,
+            cancel,
+            inner: Mutex::new(ActiveRunControlInner {
+                backend,
+                accepting_steers: true,
+                trace_ready: false,
+                steers: VecDeque::new(),
+                pending_stop_msgs: Vec::new(),
+                interrupt_next: VecDeque::new(),
+            }),
+            steer_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub(crate) fn set_backend(&self, backend: ActiveBackend) {
+        lock(&self.inner).backend = backend;
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum ActiveSlot {
+    Deleting,
+    Running(Arc<ActiveRunControl>),
+}
+
+pub(crate) enum QueuedKind {
+    Pending {
+        alias: Option<String>,
         toolsets: Option<Vec<String>>,
+        workflow: crate::workflow::WorkflowOverride,
+        plan_reserved: bool,
     },
-    Coding(Box<QueuedCoding>),
 }
 
 /// A validated user message waiting for a conversation's active run to finish.
-struct QueuedMessage {
+pub(crate) struct QueuedMessage {
+    pub(crate) run: String,
+    pub(crate) content: String,
+    pub(crate) kind: QueuedKind,
+    pub(crate) atts: Vec<attachments::Meta>,
+    pub(crate) voice: Voice,
+    pub(crate) scheduled: Option<String>,
+    pub(crate) client_message_id: Option<String>,
+    pub(crate) disposition: String,
+    pub(crate) target_run: Option<String>,
+    pub(crate) priority: bool,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) ts: String,
+    pub(crate) plan_rel: String,
+    pub(crate) receipt: Value,
+    /// True for a promoted steer: its user message is already in the trace under the run it
+    /// steered, so starting this run must not write it again.
+    pub(crate) already_recorded: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedQueuedItem {
     run: String,
     content: String,
-    kind: QueuedKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_message_id: Option<String>,
+    disposition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workflow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    toolsets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     atts: Vec<attachments::Meta>,
-    voice: Voice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     scheduled: Option<String>,
-    cancel: CancellationToken,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client: Option<String>,
+    #[serde(default)]
+    priority: bool,
     ts: String,
+    #[serde(default)]
+    plan_rel: String,
+    #[serde(default)]
+    receipt: Value,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    already_recorded: bool,
+}
+
+type FileStamp = (Option<SystemTime>, Option<u64>);
+
+struct ConfigCacheEntry {
+    cfg_stamp: FileStamp,
+    settings_stamp: FileStamp,
+    cfg: config::Config,
+}
+
+#[derive(Debug, Clone)]
+struct CachedHealthEgress {
+    socket_path: Option<PathBuf>,
+    reachable: bool,
+    egress_providers: Vec<String>,
+    #[allow(dead_code)]
+    capabilities: Vec<String>,
+    fetched_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSubAgents {
+    socket_path: Option<PathBuf>,
+    agents: Vec<exeat::SubscriptionAgentInfo>,
+    #[allow(dead_code)]
+    agy_disabled_by_setup: bool,
+    fetched_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct CachedModelList {
+    socket_path: Option<PathBuf>,
+    models: Result<Vec<String>, model::EgressModelsError>,
+    fetched_at: Instant,
+}
+
+#[derive(Default)]
+struct ExeatProbeCache {
+    health_egress: Option<CachedHealthEgress>,
+    health_refreshing: bool,
+    sub_agents: Option<CachedSubAgents>,
+    sub_refreshing: bool,
+    model_lists: HashMap<String, CachedModelList>,
+    model_lists_refreshing: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct IdemEntry {
+    content: String,
+    attachment_ids: BTreeSet<String>,
+    receipt: Value,
+}
+
+#[derive(Default)]
+struct ConvState {
+    last_plan: Option<String>,
+    reserved_plans: HashSet<String>,
+    idempotency: HashMap<String, IdemEntry>,
+    idem_order: VecDeque<String>,
+    seeded: bool,
+}
+
+impl ConvState {
+    fn insert_idem(&mut self, cid: String, entry: IdemEntry) {
+        if !self.idempotency.contains_key(&cid) {
+            if self.idem_order.len() >= MAX_CONV_IDEM_ENTRIES {
+                if let Some(old) = self.idem_order.pop_front() {
+                    self.idempotency.remove(&old);
+                }
+            }
+            self.idem_order.push_back(cid.clone());
+        }
+        self.idempotency.insert(cid, entry);
+    }
 }
 
 /// Extra facts about a model call, filled by `Engine::call_model_noted`.
@@ -318,11 +508,17 @@ pub struct Engine {
     pub(crate) index: Mutex<Index>,
     bus: broadcast::Sender<BusEvent>,
     pub(crate) runs: Mutex<HashMap<String, RunInfo>>,
-    pub(crate) active: Mutex<HashMap<String, String>>,
+    pub(crate) active: Mutex<HashMap<String, ActiveSlot>>,
     /// FIFO queue of messages waiting for a conversation's active run to finish.
     /// Lock order across run-lifecycle maps: `active` -> `queued` -> `runs`.
     queued: Mutex<HashMap<String, VecDeque<QueuedMessage>>>,
     traces: Mutex<HashMap<String, Arc<Mutex<TraceFile>>>>,
+    conv_states: Mutex<HashMap<String, ConvState>>,
+    config_cache: Mutex<Option<ConfigCacheEntry>>,
+    exeat_cache: Mutex<ExeatProbeCache>,
+    /// Serializes post_message_for so concurrent retries with the same
+    /// client_message_id see the first request's idempotency record.
+    submit_lock: Mutex<()>,
     http: reqwest::Client,
     approvals: Mutex<HashMap<String, Pending>>,
     /// exeat approvals whose tool call or run ended before anyone answered. exeat keeps them
@@ -548,7 +744,7 @@ impl Engine {
         let (bus, _) = broadcast::channel(1024);
         let previews = crate::preview::Previews::new(paths.home.join("previews"));
         let schedule = crate::schedule::Schedule::open(paths.home.join("schedule.json"));
-        Ok(Arc::new(Self {
+        let engine = Arc::new(Self {
             devices: Arc::new(crate::devices::Devices::new(&paths)),
             profile_updates: Mutex::new(()),
             previews,
@@ -563,6 +759,10 @@ impl Engine {
             active: Mutex::new(HashMap::new()),
             queued: Mutex::new(HashMap::new()),
             traces: Mutex::new(HashMap::new()),
+            conv_states: Mutex::new(HashMap::new()),
+            config_cache: Mutex::new(None),
+            exeat_cache: Mutex::new(ExeatProbeCache::default()),
+            submit_lock: Mutex::new(()),
             http: model::http_client(),
             approvals: Mutex::new(HashMap::new()),
             ended_approvals: Mutex::new(std::collections::VecDeque::new()),
@@ -571,7 +771,59 @@ impl Engine {
             lists: Mutex::new(()),
             titling: Mutex::new(HashSet::new()),
             shutdown: CancellationToken::new(),
-        }))
+        });
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let me = engine.clone();
+            tokio::spawn(async move {
+                me.warm_exeat_cache().await;
+            });
+        }
+        Ok(engine)
+    }
+
+    pub(crate) fn invalidate_config_cache(&self) {
+        *lock(&self.config_cache) = None;
+    }
+
+    pub(crate) fn invalidate_exeat_cache(&self) {
+        *lock(&self.exeat_cache) = ExeatProbeCache::default();
+    }
+
+    fn seed_conv_from_trace(&self, conv: &str, trace: &mut TraceFile) {
+        let asset_events = trace.take_asset_events();
+        {
+            let mut all_assets = lock(&self.assets);
+            all_assets.entry(conv.to_string()).or_insert_with(|| {
+                let ctx = self.assets_ctx(conv);
+                crate::assets::collect(&asset_events, &ctx).seen()
+            });
+        }
+        let mut states = lock(&self.conv_states);
+        let st = states.entry(conv.to_string()).or_default();
+        if !st.seeded {
+            if st.last_plan.is_none() {
+                st.last_plan = trace.last_plan().map(str::to_string);
+            }
+            for (cid, rec) in trace.recent_client_ids() {
+                st.insert_idem(
+                    cid.clone(),
+                    IdemEntry {
+                        content: rec.content.clone(),
+                        attachment_ids: rec.attachment_ids.iter().cloned().collect(),
+                        receipt: rec.receipt.clone(),
+                    },
+                );
+            }
+            st.seeded = true;
+        }
+    }
+
+    fn ensure_conv_state(&self, conv: &str) -> Result<(), String> {
+        let seeded = lock(&self.conv_states).get(conv).is_some_and(|s| s.seeded);
+        if !seeded {
+            let _ = self.trace(conv)?;
+        }
+        Ok(())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BusEvent> {
@@ -587,13 +839,20 @@ impl Engine {
     }
 
     fn trace(&self, conv: &str) -> Result<Arc<Mutex<TraceFile>>, String> {
+        {
+            let map = lock(&self.traces);
+            if let Some(t) = map.get(conv) {
+                return Ok(t.clone());
+            }
+        }
+        let mut opened =
+            TraceFile::open(&self.paths.trace(conv), conv).map_err(|e| e.to_string())?;
+        self.seed_conv_from_trace(conv, &mut opened);
         let mut map = lock(&self.traces);
         if let Some(t) = map.get(conv) {
             return Ok(t.clone());
         }
-        let t = Arc::new(Mutex::new(
-            TraceFile::open(&self.paths.trace(conv), conv).map_err(|e| e.to_string())?,
-        ));
+        let t = Arc::new(Mutex::new(opened));
         map.insert(conv.to_string(), t.clone());
         Ok(t)
     }
@@ -969,6 +1228,9 @@ impl Engine {
             .request(method, path, body)
             .await
             .map_err(|_| ApiError::new(503, AGENTS_DOWN))?;
+        if method != "GET" {
+            self.invalidate_exeat_cache();
+        }
         if !r.ok() {
             return Err(ApiError::new(r.status, redact_secrets(&r.error())));
         }
@@ -986,6 +1248,9 @@ impl Engine {
             .request(method, path, body)
             .await
             .map_err(|_| ApiError::new(503, AGENTS_DOWN))?;
+        if method != "GET" {
+            self.invalidate_exeat_cache();
+        }
         if !r.ok() {
             let status = if r.status == 404 && method == "GET" {
                 503
@@ -1001,24 +1266,319 @@ impl Engine {
         }))
     }
 
+    /// Warm exeat probe caches off the request thread without blocking daemon startup.
+    pub(crate) async fn warm_exeat_cache(self: Arc<Self>) {
+        if !exeat::socket_path().is_some_and(|p| p.exists()) {
+            return;
+        }
+        let (providers, _) = tokio::join!(
+            self.refresh_health_egress_live(),
+            self.refresh_sub_agents_live(),
+        );
+        if !providers.is_empty() {
+            let _ = self.refresh_model_lists_live(&providers).await;
+        }
+    }
+
+    async fn refresh_health_egress_live(&self) -> Vec<String> {
+        let sock = exeat::socket_path();
+        let Some(client) = sock
+            .as_ref()
+            .filter(|p| p.exists())
+            .and_then(|_| exeat::Client::from_env())
+        else {
+            let mut cache = lock(&self.exeat_cache);
+            cache.health_refreshing = false;
+            cache.health_egress = Some(CachedHealthEgress {
+                socket_path: sock,
+                reachable: false,
+                egress_providers: Vec::new(),
+                capabilities: Vec::new(),
+                fetched_at: Instant::now(),
+            });
+            return Vec::new();
+        };
+        let res = client
+            .request_within("GET", "/v1/health", None, Duration::from_secs(2))
+            .await;
+        let (reachable, providers, capabilities) = match res {
+            Ok(r) if r.ok() => {
+                let h = r.json();
+                let caps: Vec<String> = h["capabilities"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect();
+                let has_egress = caps.iter().any(|c| c == "egress.v1");
+                let providers = if has_egress {
+                    h["egress"]["providers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p.as_str().map(str::to_string))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (true, providers, caps)
+            }
+            _ => (false, Vec::new(), Vec::new()),
+        };
+        let mut cache = lock(&self.exeat_cache);
+        cache.health_refreshing = false;
+        cache.health_egress = Some(CachedHealthEgress {
+            socket_path: sock,
+            reachable,
+            egress_providers: providers.clone(),
+            capabilities,
+            fetched_at: Instant::now(),
+        });
+        providers
+    }
+
+    async fn refresh_sub_agents_live(&self) -> Vec<exeat::SubscriptionAgentInfo> {
+        let sock = exeat::socket_path();
+        let Some(client) = sock
+            .as_ref()
+            .filter(|p| p.exists())
+            .and_then(|_| exeat::Client::from_env())
+        else {
+            let mut cache = lock(&self.exeat_cache);
+            cache.sub_refreshing = false;
+            cache.sub_agents = Some(CachedSubAgents {
+                socket_path: sock,
+                agents: Vec::new(),
+                agy_disabled_by_setup: false,
+                fetched_at: Instant::now(),
+            });
+            return Vec::new();
+        };
+        let (agents, agy_disabled_by_setup) =
+            client.subscription_agents_with_agy_policy_uncached().await;
+        let mut cache = lock(&self.exeat_cache);
+        cache.sub_refreshing = false;
+        cache.sub_agents = Some(CachedSubAgents {
+            socket_path: sock,
+            agents: agents.clone(),
+            agy_disabled_by_setup,
+            fetched_at: Instant::now(),
+        });
+        agents
+    }
+
+    async fn refresh_model_lists_live(
+        &self,
+        providers: &[String],
+    ) -> Vec<(String, Result<Vec<String>, model::EgressModelsError>)> {
+        let sock = exeat::socket_path();
+        let futs = providers.iter().map(|p| async move {
+            let res = model::egress_models(p).await.map(|list| {
+                list["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect::<Vec<_>>()
+            });
+            (p.clone(), res)
+        });
+        let fetched = futures_util::future::join_all(futs).await;
+        let mut cache = lock(&self.exeat_cache);
+        let now = Instant::now();
+        for (p, res) in &fetched {
+            cache.model_lists_refreshing.remove(p);
+            cache.model_lists.insert(
+                p.clone(),
+                CachedModelList {
+                    socket_path: sock.clone(),
+                    models: res.clone(),
+                    fetched_at: now,
+                },
+            );
+        }
+        fetched
+    }
+
+    fn cached_health_egress_nonblocking(self: &Arc<Self>) -> Option<CachedHealthEgress> {
+        let sock = exeat::socket_path();
+        if sock.as_ref().is_none_or(|p| !p.exists()) {
+            return Some(CachedHealthEgress {
+                socket_path: sock,
+                reachable: false,
+                egress_providers: Vec::new(),
+                capabilities: Vec::new(),
+                fetched_at: Instant::now(),
+            });
+        }
+        let mut should_refresh = false;
+        let result = {
+            let mut cache = lock(&self.exeat_cache);
+            let entry = cache
+                .health_egress
+                .as_ref()
+                .filter(|e| e.socket_path == sock)
+                .cloned();
+            match entry {
+                Some(e) => {
+                    let age = e.fetched_at.elapsed();
+                    if age <= HEALTH_CACHE_TTL {
+                        Some(e)
+                    } else if age <= HEALTH_CACHE_STALE_MAX {
+                        if !cache.health_refreshing {
+                            cache.health_refreshing = true;
+                            should_refresh = true;
+                        }
+                        Some(e)
+                    } else {
+                        if !cache.health_refreshing {
+                            cache.health_refreshing = true;
+                            should_refresh = true;
+                        }
+                        None
+                    }
+                }
+                None => {
+                    if !cache.health_refreshing {
+                        cache.health_refreshing = true;
+                        should_refresh = true;
+                    }
+                    None
+                }
+            }
+        };
+        if should_refresh && tokio::runtime::Handle::try_current().is_ok() {
+            let me = self.clone();
+            tokio::spawn(async move {
+                me.refresh_health_egress_live().await;
+            });
+        }
+        result
+    }
+
+    fn cached_sub_agents_nonblocking(self: &Arc<Self>) -> Option<CachedSubAgents> {
+        let sock = exeat::socket_path();
+        if sock.as_ref().is_none_or(|p| !p.exists()) {
+            return Some(CachedSubAgents {
+                socket_path: sock,
+                agents: Vec::new(),
+                agy_disabled_by_setup: false,
+                fetched_at: Instant::now(),
+            });
+        }
+        let mut should_refresh = false;
+        let result = {
+            let mut cache = lock(&self.exeat_cache);
+            let entry = cache
+                .sub_agents
+                .as_ref()
+                .filter(|e| e.socket_path == sock)
+                .cloned();
+            match entry {
+                Some(e) => {
+                    let age = e.fetched_at.elapsed();
+                    if age <= SUB_AGENTS_CACHE_TTL {
+                        Some(e)
+                    } else if age <= SUB_AGENTS_CACHE_STALE_MAX {
+                        if !cache.sub_refreshing {
+                            cache.sub_refreshing = true;
+                            should_refresh = true;
+                        }
+                        Some(e)
+                    } else {
+                        if !cache.sub_refreshing {
+                            cache.sub_refreshing = true;
+                            should_refresh = true;
+                        }
+                        None
+                    }
+                }
+                None => {
+                    if !cache.sub_refreshing {
+                        cache.sub_refreshing = true;
+                        should_refresh = true;
+                    }
+                    None
+                }
+            }
+        };
+        if should_refresh && tokio::runtime::Handle::try_current().is_ok() {
+            let me = self.clone();
+            tokio::spawn(async move {
+                me.refresh_sub_agents_live().await;
+            });
+        }
+        result
+    }
+
+    fn cached_workflow_egress_nonblocking(self: &Arc<Self>, providers: &[String]) -> Vec<String> {
+        if providers.is_empty() {
+            return Vec::new();
+        }
+        let sock = exeat::socket_path();
+        let mut to_refresh = Vec::new();
+        let mut combined = Vec::new();
+        {
+            let mut cache = lock(&self.exeat_cache);
+            for p in providers {
+                let entry = cache
+                    .model_lists
+                    .get(p)
+                    .filter(|e| {
+                        e.socket_path == sock && e.fetched_at.elapsed() <= MODEL_LIST_CACHE_TTL
+                    })
+                    .cloned();
+                let upstream_ids = match entry {
+                    Some(CachedModelList {
+                        models: Ok(ids), ..
+                    }) => Some(ids),
+                    Some(CachedModelList { models: Err(e), .. }) if e.is_denied() => continue,
+                    Some(_) => None,
+                    None => {
+                        if cache.model_lists_refreshing.insert(p.clone()) {
+                            to_refresh.push(p.clone());
+                        }
+                        None
+                    }
+                };
+                combined.push(p.clone());
+                for model_id in model::curated_provider_models(p, upstream_ids.as_deref()) {
+                    combined.push(format!("{p}/{model_id}"));
+                }
+            }
+        }
+        if !to_refresh.is_empty() && tokio::runtime::Handle::try_current().is_ok() {
+            let me = self.clone();
+            tokio::spawn(async move {
+                me.refresh_model_lists_live(&to_refresh).await;
+            });
+        }
+        combined
+    }
+
     /// Whether exeat's Unix socket answers `/v1/health` right now.
     pub(crate) async fn exeat_reachable(&self) -> bool {
+        let sock = exeat::socket_path();
+        if sock.as_ref().is_none_or(|p| !p.exists()) {
+            return false;
+        }
         let Some(c) = exeat::Client::from_env() else {
             return false;
         };
-        c.request_within("GET", "/v1/health", None, std::time::Duration::from_secs(2))
+        let ok = c
+            .request_within("GET", "/v1/health", None, Duration::from_secs(2))
             .await
             .ok()
-            .is_some_and(|r| r.ok())
+            .is_some_and(|r| r.ok());
+        if !ok {
+            self.invalidate_exeat_cache();
+        }
+        ok
     }
 
-    /// Active egress provider slugs directly from exeat, regardless of whether `config.yaml`
-    /// defines any `via: exeat` alias.
+    /// Active egress provider slugs directly from exeat, updating the cache.
     pub(crate) async fn live_egress_providers(&self) -> Vec<String> {
-        match exeat::Client::from_env() {
-            Some(c) => c.egress_providers().await,
-            None => vec![],
-        }
+        self.refresh_health_egress_live().await
     }
 
     /// Active egress providers plus curated discovered `{provider}/{model}` aliases, for
@@ -1062,10 +1622,7 @@ impl Engine {
     /// usable through exeat. Subscription agents always run inside exeat containers, so a
     /// host `agy` binary on `PATH` is never consulted (#101).
     pub(crate) async fn subscription_agents(&self) -> Vec<exeat::SubscriptionAgentInfo> {
-        match exeat::Client::from_env() {
-            Some(c) => c.subscription_agents().await,
-            None => vec![],
-        }
+        self.refresh_sub_agents_live().await
     }
 
     /// Fetch raw upstream model IDs for every active egress provider in parallel.
@@ -1073,18 +1630,7 @@ impl Engine {
         &self,
         egress: &[String],
     ) -> Vec<(String, Result<Vec<String>, model::EgressModelsError>)> {
-        let futs = egress.iter().map(|p| async move {
-            let res = model::egress_models(p).await.map(|list| {
-                list["data"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-                    .collect::<Vec<_>>()
-            });
-            (p.clone(), res)
-        });
-        futures_util::future::join_all(futs).await
+        self.refresh_model_lists_live(egress).await
     }
 
     /// `GET /v1/models`: every configured alias plus curated usable models auto-discovered from
@@ -1463,8 +2009,35 @@ impl Engine {
     /// settings.json (config.yaml is left alone). `{"alias": null}` goes back to config.yaml's
     /// `models.default`. Every app hears `models.default` on the event stream.
     /// `config.yaml`, with the choices made in the apps (`settings.json`) applied.
+    /// Cached by `(mtime, len)` of `config.yaml` and `settings.json` for sub-ms reads.
     pub(crate) fn load_config(&self) -> Result<config::Config, String> {
-        config::load(&self.paths.config()).map(|c| settings::apply(&self.paths, c))
+        let cfg_path = self.paths.config();
+        let settings_path = settings::settings_path(&self.paths);
+        let stamp_of = |p: &Path| -> FileStamp {
+            fs::metadata(p)
+                .ok()
+                .map(|m| (m.modified().ok(), Some(m.len())))
+                .unwrap_or((None, None))
+        };
+        let cfg_stamp = stamp_of(&cfg_path);
+        let settings_stamp = stamp_of(&settings_path);
+        if cfg_stamp.0.is_some() {
+            let cache = lock(&self.config_cache);
+            if let Some(c) = &*cache {
+                if c.cfg_stamp == cfg_stamp && c.settings_stamp == settings_stamp {
+                    return Ok(c.cfg.clone());
+                }
+            }
+        }
+        let cfg = config::load(&cfg_path).map(|c| settings::apply(&self.paths, c))?;
+        if cfg_stamp.0.is_some() {
+            *lock(&self.config_cache) = Some(ConfigCacheEntry {
+                cfg_stamp,
+                settings_stamp,
+                cfg: cfg.clone(),
+            });
+        }
+        Ok(cfg)
     }
 
     /// `PUT /v1/default-agent` `{"agent": "claude"}`: the coding agent used when a request names
@@ -1488,6 +2061,7 @@ impl Engine {
             }
         }
         settings::set_default_agent(&self.paths, agent).map_err(|e| ApiError::new(500, e))?;
+        self.invalidate_config_cache();
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let default = cfg.exeat.default_agent().to_string();
         self.emit(
@@ -1505,6 +2079,8 @@ impl Engine {
         };
         settings::set_default_with_source(&self.paths, alias, source)
             .map_err(|e| ApiError::new(500, e))?;
+        self.invalidate_config_cache();
+        self.invalidate_exeat_cache();
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let egress = self.egress_providers(&cfg).await;
         let default = settings::effective_default_for_egress(&self.paths, &cfg, &egress);
@@ -1533,6 +2109,7 @@ impl Engine {
         };
         settings::set_conv_alias_with_source(&self.paths, conv, alias, source)
             .map_err(|e| ApiError::new(500, e))?;
+        self.invalidate_config_cache();
         self.emit(
             conv,
             "",
@@ -1761,11 +2338,117 @@ impl Engine {
         ))
     }
 
-    pub fn create_conversation(&self) -> Result<Value, ApiError> {
+    pub fn create_conversation(self: &Arc<Self>) -> Result<Value, ApiError> {
+        self.create_conversation_with(None, None)
+    }
+
+    /// Fast non-blocking alias check for `POST /v1/conversations` and `POST /messages`.
+    fn validate_alias_fast(
+        self: &Arc<Self>,
+        cfg: &config::Config,
+        alias: &str,
+    ) -> Result<&'static str, ApiError> {
+        let health = self.cached_health_egress_nonblocking();
+        if let Some(a) = cfg.models.aliases.get(alias) {
+            match a.egress_provider() {
+                Some(p) => {
+                    if let Some(h) = &health {
+                        if !h.egress_providers.iter().any(|e| e == p) {
+                            return Err(ApiError::new(409, config::frontier_error(alias, a)));
+                        }
+                    }
+                }
+                None => {
+                    if !a.is_local() {
+                        return Err(ApiError::new(409, config::frontier_error(alias, a)));
+                    }
+                }
+            }
+            return Ok("config");
+        }
+        if let Some((agent, _)) = config::parse_subscription_model_alias(alias) {
+            if let Some(subs) = self.cached_sub_agents_nonblocking() {
+                if !subs.agents.iter().any(|a| a.id == agent) {
+                    return Err(ApiError::new(409, config::subscription_agent_error(agent)));
+                }
+            }
+            return Ok("subscription");
+        }
+        if let Some((provider, model_id)) = config::parse_discovered_alias(alias) {
+            let active = health
+                .as_ref()
+                .is_some_and(|h| h.egress_providers.iter().any(|e| e == provider));
+            if active || config::is_known_egress_provider(provider) {
+                if !model::is_usable_chat_model(provider, model_id) {
+                    return Err(ApiError::new(
+                        400,
+                        format!("model `{alias}` is not a usable chat model"),
+                    ));
+                }
+                if let Some(h) = &health {
+                    if !h.egress_providers.iter().any(|e| e == provider) {
+                        let synth = config::Alias::discovered(provider, model_id);
+                        return Err(ApiError::new(409, config::frontier_error(alias, &synth)));
+                    }
+                }
+                return Ok("discovered");
+            }
+        }
+        let known: Vec<_> = cfg.models.aliases.keys().cloned().collect();
+        Err(ApiError::new(
+            400,
+            format!(
+                "unknown model alias `{alias}`; config.yaml has: {} (or use `<provider>/<model>` from an active exeat egress provider)",
+                known.join(", ")
+            ),
+        ))
+    }
+
+    pub fn create_conversation_with(
+        self: &Arc<Self>,
+        title: Option<&str>,
+        alias: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let alias_source = if let Some(a) = alias {
+            let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
+            Some(self.validate_alias_fast(&cfg, a)?)
+        } else {
+            None
+        };
         let id = new_id("conv_");
         fs::create_dir_all(self.paths.conv_dir(&id))
             .map_err(|e| ApiError::new(500, e.to_string()))?;
-        Ok(json!({"id": id, "created": now_ts()}))
+        if let Some(clean) = title.and_then(conversations::clean_title) {
+            conversations::write_meta(
+                &self.paths,
+                &id,
+                &conversations::Meta {
+                    title: Some(clean),
+                    auto_title: None,
+                },
+            )
+            .map_err(|e| ApiError::new(500, e.to_string()))?;
+        }
+        let mut out = json!({"id": id, "created": now_ts()});
+        if let (Some(a), Some(source)) = (alias, alias_source) {
+            settings::set_conv_alias_with_source(&self.paths, &id, Some(a), Some(source))
+                .map_err(|e| ApiError::new(500, e))?;
+            self.invalidate_config_cache();
+            self.emit(
+                &id,
+                "",
+                json!({"type": "conversation.model", "conv": id, "alias": a}),
+            );
+            out["alias"] = json!(a);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_conversation_sync_cleanup(&self, conv: &str) -> Result<(), ApiError> {
+        if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
+            return Ok(());
+        }
+        self.remove_conversation(conv)
     }
 
     /// Every conversation's id, newest first.
@@ -1810,29 +2493,41 @@ impl Engine {
         if let Some(active) = self.running_active(id) {
             v["active_run"] = json!(active);
         }
-        let queued_count = lock(&self.queued)
-            .get(id)
-            .map(|q| q.iter().filter(|m| !m.cancel.is_cancelled()).count())
-            .unwrap_or(0);
+        let queued_count = {
+            let active = lock(&self.active);
+            let queued = lock(&self.queued);
+            let mut count = queued
+                .get(id)
+                .map(|q| q.iter().filter(|m| !m.cancel.is_cancelled()).count())
+                .unwrap_or(0);
+            if let Some(ActiveSlot::Running(ctrl)) = active.get(id) {
+                count += lock(&ctrl.inner)
+                    .interrupt_next
+                    .iter()
+                    .filter(|m| !m.cancel.is_cancelled())
+                    .count();
+            }
+            count
+        };
         if queued_count > 0 {
             v["queued_count"] = json!(queued_count);
         }
         v
     }
 
-    /// The run `active_run` reports for `conv`: the one `active` holds, but only while it is
-    /// still running. A run is marked finished before `drain_next` releases `active` (or
-    /// hands it to the next queued run), and its terminal `run` event goes out in between,
-    /// so a client that fetches right after seeing the run end must not be told the
-    /// finished run is still active.
+    /// The run `active_run` reports for `conv`: the one `active` holds, while running or
+    /// cancelling. A run is marked finished before `drain_next` releases `active` (or hands
+    /// it to the next queued run), and its terminal `run` event goes out in between, so a
+    /// client that fetches right after seeing the run end must not be told the finished run is
+    /// still active.
     fn running_active(&self, conv: &str) -> Option<String> {
-        // `active` is taken before the plan is written and the run is registered, so a
-        // conversation is busy from that moment. Only report the run once it is
-        // registered: from then on its plan file exists and cancel/get find it.
-        let active = lock(&self.active).get(conv).cloned()?;
+        let active = match lock(&self.active).get(conv) {
+            Some(ActiveSlot::Running(ctrl)) => ctrl.run_id.clone(),
+            _ => return None,
+        };
         let runs = lock(&self.runs);
         let info = runs.get(&active)?;
-        (info.state == "running").then_some(active)
+        (info.state == "running" || info.state == "cancelling").then_some(active)
     }
 
     /// `GET /v1/conversations`: in the person's order (`PUT /v1/conversations/order`), with
@@ -1896,12 +2591,13 @@ impl Engine {
         let deadline = Instant::now() + DELETE_WAIT;
         loop {
             let mut cancelled_queued = Vec::new();
+            let mut release_atts = Vec::new();
             let running = {
                 let mut active = lock(&self.active);
                 let mut queued = lock(&self.queued);
                 let mut runs = lock(&self.runs);
                 match active.get(conv).cloned() {
-                    Some(r) if r == DELETING => {
+                    Some(ActiveSlot::Deleting) => {
                         return Err(ApiError::new(
                             409,
                             format!("conversation {conv} is already being deleted"),
@@ -1911,6 +2607,21 @@ impl Engine {
                         if let Some(q) = queued.remove(conv) {
                             for msg in q {
                                 msg.cancel.cancel();
+                                release_atts.extend(msg.atts);
+                                if let Some(r) = runs.get_mut(&msg.run) {
+                                    if r.state == "queued" {
+                                        r.state = "cancelled".into();
+                                        r.ended = Some(now_ts());
+                                        cancelled_queued.push(r.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ActiveSlot::Running(ctrl)) = &other {
+                            let mut inner = lock(&ctrl.inner);
+                            for msg in inner.interrupt_next.drain(..) {
+                                msg.cancel.cancel();
+                                release_atts.extend(msg.atts);
                                 if let Some(r) = runs.get_mut(&msg.run) {
                                     if r.state == "queued" {
                                         r.state = "cancelled".into();
@@ -1922,21 +2633,31 @@ impl Engine {
                         }
                         match other {
                             None => {
-                                active.insert(conv.to_string(), DELETING.to_string());
+                                active.insert(conv.to_string(), ActiveSlot::Deleting);
                                 None
                             }
-                            Some(run) => {
-                                if let Some(r) = runs.get(&run) {
-                                    if r.state == "running" || r.state == "queued" {
-                                        r.cancel.cancel();
+                            Some(ActiveSlot::Deleting) => unreachable!(),
+                            Some(ActiveSlot::Running(ctrl)) => {
+                                ctrl.cancel.cancel();
+                                if let Some(r) = runs.get_mut(&ctrl.run_id) {
+                                    if r.state == "running" {
+                                        r.state = "cancelling".into();
                                     }
                                 }
-                                Some(run)
+                                Some(ctrl.run_id.clone())
                             }
                         }
                     }
                 }
             };
+            if !release_atts.is_empty() {
+                let proj = self
+                    .load_config()
+                    .ok()
+                    .and_then(|c| c.exeat.project_folder())
+                    .map(PathBuf::from);
+                attachments::release_reserved_copies(&release_atts, proj.as_deref());
+            }
             for info in cancelled_queued {
                 self.emit(conv, &info.id, json!({"type": "run", "run": info}));
             }
@@ -1986,6 +2707,7 @@ impl Engine {
             eprintln!("planloopd: index {conv}: {e}");
         }
         lock(&self.queued).remove(conv);
+        lock(&self.conv_states).remove(conv);
         lock(&self.runs).retain(|_, r| r.conv != conv);
         lock(&self.zones).remove(conv);
         lock(&self.assets).remove(conv);
@@ -2069,42 +2791,89 @@ impl Engine {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
         }
-        // Snapshot queued messages before reading the trace, then drop any that already
-        // landed in the trace so a transition from queued to running never misses or duplicates.
-        let mut queued_rows: Vec<Value> = lock(&self.queued)
-            .get(conv)
-            .map(|q| {
-                q.iter()
-                    .filter(|m| !m.cancel.is_cancelled())
-                    .map(|m| {
-                        let mut row = json!({
-                            "run": m.run,
-                            "role": "user",
-                            "content": m.content,
-                            "ts": m.ts,
-                        });
-                        if !m.atts.is_empty() {
-                            row["attachments"] = json!(m
-                                .atts
-                                .iter()
-                                .map(attachments::Meta::public)
-                                .collect::<Vec<_>>());
-                        }
-                        if let Some(id) = &m.scheduled {
-                            row["scheduled"] = json!(id);
-                        }
-                        row
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Snapshot queued messages (including interrupt_next ahead of FIFO) before reading
+        // the trace, then drop any that already landed in the trace so a transition from
+        // queued to running never misses or duplicates.
+        let mut queued_rows: Vec<Value> = {
+            let active = lock(&self.active);
+            let queued = lock(&self.queued);
+            let mut rows = Vec::new();
+            let push_msg = |rows: &mut Vec<Value>, m: &QueuedMessage| {
+                if m.cancel.is_cancelled() {
+                    return;
+                }
+                let mut row = json!({
+                    "run": m.run,
+                    "role": "user",
+                    "content": m.content,
+                    "ts": m.ts,
+                });
+                if let Some(cid) = &m.client_message_id {
+                    row["client_message_id"] = json!(cid);
+                }
+                if !m.disposition.is_empty() {
+                    row["disposition"] = json!(m.disposition);
+                }
+                if let Some(tr) = &m.target_run {
+                    row["target_run"] = json!(tr);
+                }
+                if !m.atts.is_empty() {
+                    row["attachments"] = json!(m
+                        .atts
+                        .iter()
+                        .map(attachments::Meta::public)
+                        .collect::<Vec<_>>());
+                }
+                if let Some(id) = &m.scheduled {
+                    row["scheduled"] = json!(id);
+                }
+                rows.push(row);
+            };
+            if let Some(ActiveSlot::Running(ctrl)) = active.get(conv) {
+                for m in &lock(&ctrl.inner).interrupt_next {
+                    push_msg(&mut rows, m);
+                }
+            }
+            if let Some(q) = queued.get(conv) {
+                for m in q {
+                    push_msg(&mut rows, m);
+                }
+            }
+            rows
+        };
         let trace = read_trace(&self.paths, conv);
         let previews = crate::preview::history(&trace);
-        let messages = transcript(&trace);
+        let mut messages = transcript(&trace);
+        // Hydrate attachment `path` from meta.json when background copy finished after trace write.
+        for msg in &mut messages {
+            if let Some(atts) = msg.get_mut("attachments").and_then(Value::as_array_mut) {
+                for a in atts {
+                    if a.get("path").is_none() {
+                        if let Some(meta) = a["id"]
+                            .as_str()
+                            .and_then(|id| attachments::load(&self.paths, conv, id))
+                        {
+                            if let Some(p) = meta.path {
+                                a["path"] = json!(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if !queued_rows.is_empty() {
             let started_runs: HashSet<&str> =
                 messages.iter().filter_map(|m| m["run"].as_str()).collect();
-            queued_rows.retain(|q| q["run"].as_str().is_none_or(|r| !started_runs.contains(r)));
+            let seen_client_ids: HashSet<&str> = messages
+                .iter()
+                .filter_map(|m| m["client_message_id"].as_str())
+                .collect();
+            queued_rows.retain(|q| {
+                q["run"].as_str().is_none_or(|r| !started_runs.contains(r))
+                    && q["client_message_id"]
+                        .as_str()
+                        .is_none_or(|cid| !seen_client_ids.contains(cid))
+            });
         }
         let mut out = json!({"id": conv, "messages": messages});
         if !queued_rows.is_empty() {
@@ -2177,28 +2946,66 @@ impl Engine {
 
     pub fn cancel_run(&self, id: &str) -> Result<Value, ApiError> {
         let mut emitted: Option<RunInfo> = None;
+        let mut release_conv_atts: Option<(String, Vec<attachments::Meta>)> = None;
+        let mut persist_queue_conv: Option<String> = None;
         let outcome = {
+            let active = lock(&self.active);
             let mut queued = lock(&self.queued);
             let mut runs = lock(&self.runs);
             match runs.get_mut(id) {
                 Some(r) if r.state == "running" => {
                     r.cancel.cancel();
+                    r.state = "cancelling".into();
+                    emitted = Some(r.clone());
+                    Some(Ok(serde_json::to_value(&*r).unwrap()))
+                }
+                Some(r) if r.state == "cancelling" => {
+                    r.cancel.cancel();
                     Some(Ok(serde_json::to_value(&*r).unwrap()))
                 }
                 Some(r) if r.state == "queued" => {
                     r.cancel.cancel();
-                    let removed = queued.get_mut(&r.conv).is_some_and(|q| {
-                        let before = q.len();
-                        q.retain(|m| m.run != id);
-                        q.len() < before
-                    });
-                    if queued.get(&r.conv).is_some_and(VecDeque::is_empty) {
-                        queued.remove(&r.conv);
+                    let conv_id = r.conv.clone();
+                    let mut removed_atts = Vec::new();
+                    let mut removed = false;
+                    if let Some(q) = queued.get_mut(&conv_id) {
+                        let mut kept = VecDeque::with_capacity(q.len());
+                        for m in q.drain(..) {
+                            if m.run == id {
+                                removed = true;
+                                removed_atts.extend(m.atts);
+                            } else {
+                                kept.push_back(m);
+                            }
+                        }
+                        *q = kept;
+                        if q.is_empty() {
+                            queued.remove(&conv_id);
+                        }
+                    }
+                    if !removed {
+                        if let Some(ActiveSlot::Running(ctrl)) = active.get(&conv_id) {
+                            let mut inner = lock(&ctrl.inner);
+                            let mut kept = VecDeque::with_capacity(inner.interrupt_next.len());
+                            for m in inner.interrupt_next.drain(..) {
+                                if m.run == id {
+                                    removed = true;
+                                    removed_atts.extend(m.atts);
+                                } else {
+                                    kept.push_back(m);
+                                }
+                            }
+                            inner.interrupt_next = kept;
+                        }
                     }
                     if removed {
                         r.state = "cancelled".into();
                         r.ended = Some(now_ts());
                         emitted = Some(r.clone());
+                        persist_queue_conv = Some(conv_id.clone());
+                        if !removed_atts.is_empty() {
+                            release_conv_atts = Some((conv_id, removed_atts));
+                        }
                     }
                     Some(Ok(serde_json::to_value(&*r).unwrap()))
                 }
@@ -2209,6 +3016,17 @@ impl Engine {
                 None => None,
             }
         };
+        if let Some(conv) = persist_queue_conv {
+            self.persist_queue_file(&conv);
+        }
+        if let Some((_, atts)) = release_conv_atts {
+            let proj = self
+                .load_config()
+                .ok()
+                .and_then(|c| c.exeat.project_folder())
+                .map(PathBuf::from);
+            attachments::release_reserved_copies(&atts, proj.as_deref());
+        }
         if let Some(info) = emitted {
             self.emit(&info.conv, &info.id, json!({"type": "run", "run": info}));
         }
@@ -2428,6 +3246,8 @@ impl Engine {
                             voice,
                             Some(&item.id),
                             None,
+                            None,
+                            Some("queue"),
                         )
                         .await;
                     match posted {
@@ -2564,12 +3384,194 @@ impl Engine {
             voice,
             None,
             workflow,
+            None,
+            None,
         )
         .await
     }
 
-    /// `post_message`, for a scheduled task too: `scheduled` is its id, kept on the message
-    /// so the apps can show the request came from the schedule and not from the person just now.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_message_with_options(
+        self: &Arc<Self>,
+        conv: &str,
+        content: &str,
+        alias: Option<&str>,
+        toolsets: Option<Vec<String>>,
+        attachments: Vec<String>,
+        voice: Voice,
+        workflow: Option<&str>,
+        client_message_id: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        self.post_message_for(
+            conv,
+            content,
+            alias,
+            toolsets,
+            attachments,
+            voice,
+            None,
+            workflow,
+            client_message_id,
+            mode,
+        )
+        .await
+    }
+
+    fn queue_file_path(&self, conv: &str) -> PathBuf {
+        self.paths.conv_dir(conv).join("queue.json")
+    }
+
+    pub(crate) fn persist_queue_file(&self, conv: &str) {
+        let items: Vec<PersistedQueuedItem> = {
+            let active = lock(&self.active);
+            let queued = lock(&self.queued);
+            let mut out = Vec::new();
+            let to_persisted = |m: &QueuedMessage| -> PersistedQueuedItem {
+                let (alias, toolsets, wf_str) = match &m.kind {
+                    QueuedKind::Pending {
+                        alias,
+                        toolsets,
+                        workflow,
+                        ..
+                    } => {
+                        let wf = match workflow {
+                            crate::workflow::WorkflowOverride::Auto => None,
+                            crate::workflow::WorkflowOverride::Code => Some("code".to_string()),
+                            crate::workflow::WorkflowOverride::Chat => Some("chat".to_string()),
+                        };
+                        (alias.clone(), toolsets.clone(), wf)
+                    }
+                };
+                PersistedQueuedItem {
+                    run: m.run.clone(),
+                    content: m.content.clone(),
+                    client_message_id: m.client_message_id.clone(),
+                    disposition: m.disposition.clone(),
+                    target_run: m.target_run.clone(),
+                    alias,
+                    workflow: wf_str,
+                    toolsets,
+                    atts: m.atts.clone(),
+                    scheduled: m.scheduled.clone(),
+                    client: m.voice.client().map(str::to_string),
+                    priority: m.priority,
+                    ts: m.ts.clone(),
+                    plan_rel: m.plan_rel.clone(),
+                    receipt: m.receipt.clone(),
+                    already_recorded: m.already_recorded,
+                }
+            };
+            if let Some(ActiveSlot::Running(ctrl)) = active.get(conv) {
+                for m in &lock(&ctrl.inner).interrupt_next {
+                    if !m.cancel.is_cancelled() {
+                        out.push(to_persisted(m));
+                    }
+                }
+            }
+            if let Some(q) = queued.get(conv) {
+                for m in q {
+                    if !m.cancel.is_cancelled() {
+                        out.push(to_persisted(m));
+                    }
+                }
+            }
+            out
+        };
+        let path = self.queue_file_path(conv);
+        if items.is_empty() {
+            let _ = fs::remove_file(path);
+        } else if let Ok(bytes) = serde_json::to_vec_pretty(&items) {
+            let _ = crate::util::atomic_write(&path, &bytes);
+        }
+    }
+
+    fn reserve_or_reuse_plan(
+        &self,
+        conv: &str,
+        step_hint: &str,
+    ) -> Result<(String, bool), ApiError> {
+        let mut states = lock(&self.conv_states);
+        let st = states.entry(conv.to_string()).or_default();
+        if let Some(existing) = st.last_plan.clone() {
+            return Ok((existing, false));
+        }
+        let rel = PlanDoc::reserve_path(&self.paths, step_hint, &st.reserved_plans)
+            .map_err(|e| ApiError::new(500, e))?;
+        st.reserved_plans.insert(rel.clone());
+        st.last_plan = Some(rel.clone());
+        Ok((rel, true))
+    }
+
+    fn record_idempotency(
+        &self,
+        conv: &str,
+        client_message_id: Option<&str>,
+        redacted_content: &str,
+        att_ids: &BTreeSet<String>,
+        receipt: &Value,
+    ) {
+        let Some(cid) = client_message_id else {
+            return;
+        };
+        let mut states = lock(&self.conv_states);
+        let st = states.entry(conv.to_string()).or_default();
+        st.insert_idem(
+            cid.to_string(),
+            IdemEntry {
+                content: redacted_content.to_string(),
+                attachment_ids: att_ids.clone(),
+                receipt: receipt.clone(),
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_user_message_sse(
+        &self,
+        conv: &str,
+        run: &str,
+        content: &str,
+        client_message_id: Option<&str>,
+        disposition: &str,
+        target_run_and_steer: Option<(&str, Option<&str>)>,
+        atts: &[attachments::Meta],
+        ts: &str,
+    ) {
+        let mut ev = json!({
+            "type": "message",
+            "conv": conv,
+            "run": run,
+            "role": "user",
+            "content": content,
+            "disposition": disposition,
+            "ts": ts,
+        });
+        if let Some(cid) = client_message_id {
+            ev["client_message_id"] = json!(cid);
+        }
+        if disposition == "steered" {
+            ev["steered"] = json!(true);
+        }
+        if let Some((tr, steer_id)) = target_run_and_steer {
+            ev["target_run"] = json!(tr);
+            if let Some(sid) = steer_id {
+                ev["steer_id"] = json!(sid);
+            }
+        }
+        if !atts.is_empty() {
+            ev["attachments"] = json!(atts
+                .iter()
+                .map(attachments::Meta::public)
+                .collect::<Vec<_>>());
+        }
+        self.emit(conv, run, ev);
+    }
+
+    /// Sub-50ms fast-submit handler: validates locally, checks idempotency, claims attachment
+    /// metadata without copying bytes, runs `<0.1ms` mid-run steering triage, persists intent,
+    /// and spawns async setup/execution off the request thread. Zero exeat IPC, zero network
+    /// calls, zero full-trace scans, and zero `fsync`s before returning `202 Accepted`.
     #[allow(clippy::too_many_arguments)]
     async fn post_message_for(
         self: &Arc<Self>,
@@ -2581,6 +3583,8 @@ impl Engine {
         voice: Voice,
         scheduled: Option<&str>,
         workflow: Option<&str>,
+        client_message_id: Option<&str>,
+        mode: Option<&str>,
     ) -> Result<Value, ApiError> {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
@@ -2602,14 +3606,46 @@ impl Engine {
             Some("code") => crate::workflow::WorkflowOverride::Code,
             Some("chat") => crate::workflow::WorkflowOverride::Chat,
             Some(other) => {
-                let msg = format!(
-                    "invalid `workflow` value `{other}`; expected \"auto\", \"code\", or \"chat\""
-                );
-                return Err(ApiError::new(400, msg));
+                return Err(ApiError::new(
+                    400,
+                    format!(
+                        "invalid `workflow` value `{other}`; expected \"auto\", \"code\", or \"chat\""
+                    ),
+                ));
             }
         };
+        let parsed_mode = Mode::parse(mode).map_err(|e| ApiError::new(400, e))?;
+        let _submit_guard = lock(&self.submit_lock);
+        if let Some(cid) = client_message_id {
+            let valid = (1..=128).contains(&cid.len()) && cid.bytes().all(|b| b.is_ascii_graphic());
+            if !valid {
+                return Err(ApiError::new(
+                    400,
+                    "`client_message_id` must be 1..=128 printable non-whitespace ASCII characters",
+                ));
+            }
+        }
+
+        let redacted = redact_secrets(content);
+        let att_id_set: BTreeSet<String> = attachments.iter().cloned().collect();
+
+        // Seed ConvState once from TraceFile::open (single pass, no duplicate read_trace) and
+        // check idempotency BEFORE claiming attachments so exact retries never 409 on sent atts.
+        self.ensure_conv_state(conv)
+            .map_err(|e| ApiError::new(500, e))?;
+        if let Some(cid) = client_message_id {
+            let found = lock(&self.conv_states)
+                .get(conv)
+                .and_then(|s| s.idempotency.get(cid).cloned());
+            if let Some(entry) = found {
+                if entry.content == redacted && entry.attachment_ids == att_id_set {
+                    return Ok(entry.receipt);
+                }
+                return Err(ApiError::new(409, CLIENT_MESSAGE_ID_CONFLICT_MSG));
+            }
+        }
+
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
-        // The run's tool sets: the ones the message names, else config's default (none: all).
         let toolsets = toolsets.or_else(|| {
             (!cfg.tools.default_toolsets.is_empty()).then(|| cfg.tools.default_toolsets.clone())
         });
@@ -2633,31 +3669,27 @@ impl Engine {
             }),
         };
 
-        let project_dir = cfg.exeat.project_folder().map(std::path::PathBuf::from);
+        let project_dir = cfg.exeat.project_folder().map(PathBuf::from);
         let has_git_project = project_dir
             .as_ref()
             .is_some_and(|p| p.join(".git").exists());
 
-        // Check whether we should enter the built-in coding workflow.
-        // Standalone rule: only enter coding workflow when exeat is reachable AND a git project
-        // folder is configured. In auto mode, missing prerequisites quietly fall back to chat;
-        // explicit workflow: "code" returns 409 Conflict with a clear message.
-        struct CodingSetup {
-            roles: crate::workflow::SelectedRoles,
-            bare_egress: Vec<String>,
-            avail_egress: Vec<String>,
-            avail_agents: Vec<String>,
-            proj_dir: std::path::PathBuf,
-            cfg: config::Config,
-        }
-        let mut coding_setup: Option<CodingSetup> = None;
-        // The model this conversation uses: the message's own alias, else its `model.json`,
-        // else the app-wide default. A conversation that selected `agent/agy` runs the coding
-        // workflow's unconfigured roles on agy (#85).
+        // Static / cached-probe coding workflow checks (zero blocking IPC).
+        let health_snap = self.cached_health_egress_nonblocking();
+        let subs_snap = self.cached_sub_agents_nonblocking();
         let selected_alias = alias
             .map(str::to_string)
             .or_else(|| settings::conv_alias(&self.paths, &cfg, conv))
-            .unwrap_or_else(|| settings::effective_default(&self.paths, &cfg));
+            .unwrap_or_else(|| {
+                let egress = health_snap
+                    .as_ref()
+                    .map(|h| h.egress_providers.clone())
+                    .unwrap_or_default();
+                settings::effective_default_for_egress(&self.paths, &cfg, &egress)
+            });
+
+        let mut tentative_workflow_coding = false;
+        let mut tentative_alias = selected_alias.clone();
 
         if workflow_override == crate::workflow::WorkflowOverride::Code {
             if cfg.workflows.coding.enabled == config::WorkflowEnabled::Never {
@@ -2666,7 +3698,7 @@ impl Engine {
                     "coding workflow is disabled (workflows.coding.enabled is set to `never`)",
                 ));
             }
-            if !self.exeat_reachable().await {
+            if exeat::socket_path().is_none_or(|p| !p.exists()) {
                 return Err(ApiError::new(
                     409,
                     "coding workflow requires exeat to be running and reachable",
@@ -2681,681 +3713,1590 @@ impl Engine {
             )
             .map_err(|e| ApiError::new(409, e.to_string()))?;
 
-            let (bare_egress, avail_egress) = self.available_workflow_egress().await;
-            let avail_agents: Vec<String> = self
-                .subscription_agents()
-                .await
-                .into_iter()
-                .map(|a| a.id)
-                .collect();
-            let role_cfg =
-                crate::workflow::config_for_selected_model(&cfg, &selected_alias, &avail_agents);
-            let roles = crate::workflow::select_roles(&role_cfg, &avail_egress, &avail_agents)
-                .map_err(|e| ApiError::new(409, e.to_string()))?;
-            coding_setup = Some(CodingSetup {
-                roles,
-                bare_egress,
-                avail_egress,
-                avail_agents,
-                proj_dir: project_dir.clone().expect("checked has_git_project"),
-                cfg: role_cfg,
-            });
-        } else if workflow_override == crate::workflow::WorkflowOverride::Auto
-            && has_git_project
-            && toolsets_allow_coding
-            && matches!(
-                crate::workflow::decide(
-                    &cfg,
-                    content,
-                    workflow_override,
-                    has_git_project,
-                    toolsets_allow_coding,
-                ),
-                Ok(crate::workflow::Decision::Code)
-            )
-            && self.exeat_reachable().await
-        {
-            let (bare_egress, avail_egress) = self.available_workflow_egress().await;
-            let avail_agents: Vec<String> = self
-                .subscription_agents()
-                .await
-                .into_iter()
-                .map(|a| a.id)
-                .collect();
-            let role_cfg =
-                crate::workflow::config_for_selected_model(&cfg, &selected_alias, &avail_agents);
-            if let Ok(roles) =
-                crate::workflow::select_roles(&role_cfg, &avail_egress, &avail_agents)
-            {
-                coding_setup = Some(CodingSetup {
-                    roles,
-                    bare_egress,
-                    avail_egress,
-                    avail_agents,
-                    proj_dir: project_dir.clone().expect("checked has_git_project"),
-                    cfg: role_cfg,
-                });
-            }
-        }
-
-        if let Some(CodingSetup {
-            roles,
-            bare_egress,
-            avail_egress,
-            avail_agents,
-            proj_dir,
-            cfg: role_cfg,
-        }) = coding_setup
-        {
-            let cfg = role_cfg;
-            let atts = attachments::take(&self.paths, conv, &attachments)
-                .map_err(|(status, e)| ApiError::new(status, e))?;
-            if lock(&self.active).get(conv).is_some_and(|r| r == DELETING) {
-                return Err(ApiError::new(
-                    409,
-                    format!("conversation {conv} is being deleted"),
-                ));
-            }
-            let atts = attachments::send(&self.paths, conv, atts, Some(proj_dir.as_path()));
-            let run = new_id("run_");
-            let resolved_alias = roles.planner.clone();
-            let trace_rel = self.paths.rel(&self.paths.trace(conv));
-            let cancel = self.shutdown.child_token();
-            let ts = now_ts();
-            let redacted = redact_secrets(content);
-            let existing_plan = read_trace(&self.paths, conv)
-                .iter()
-                .rev()
-                .find(|e| e["type"] == "run.start")
-                .and_then(|e| e["plan"].as_str().map(str::to_string))
-                .unwrap_or_default();
-            let mut roles_map = std::collections::BTreeMap::new();
-            roles_map.insert("planner".into(), roles.planner.clone());
-            roles_map.insert("coder".into(), roles.coder.clone());
-            roles_map.insert("reviewer".into(), roles.reviewer.clone());
-            roles_map.insert("rereviewer".into(), roles.rereviewer.clone());
-            let max_revisions = cfg.workflows.coding.max_revisions();
-
-            enum CodingPostAction {
-                Start {
-                    coding: Box<QueuedCoding>,
-                    atts: Vec<attachments::Meta>,
-                    content: String,
-                    cancel: CancellationToken,
-                },
-                Queued {
-                    info: Box<RunInfo>,
-                    pos: usize,
-                },
-            }
-
-            let action = {
-                let mut active = lock(&self.active);
-                if self.shutdown.is_cancelled() {
-                    return Err(ApiError::new(503, "planloopd is shutting down"));
+            if let Some(h) = &health_snap {
+                if !h.reachable {
+                    return Err(ApiError::new(
+                        409,
+                        "coding workflow requires exeat to be running and reachable",
+                    ));
                 }
-                match active.get(conv) {
-                    Some(other) if other == DELETING => {
-                        return Err(ApiError::new(
-                            409,
-                            format!("conversation {conv} is being deleted"),
-                        ));
-                    }
-                    Some(_) => {
-                        let mut queued = lock(&self.queued);
-                        let mut runs = lock(&self.runs);
-                        let q = queued.entry(conv.to_string()).or_default();
-                        q.push_back(QueuedMessage {
-                            run: run.clone(),
-                            content: redacted,
-                            kind: QueuedKind::Coding(Box::new(QueuedCoding {
-                                cfg,
-                                roles,
-                                bare_egress,
-                                avail_egress,
-                                avail_agents,
-                                proj_dir,
-                            })),
-                            atts,
-                            voice,
-                            scheduled: scheduled.map(str::to_string),
-                            cancel: cancel.clone(),
-                            ts: ts.clone(),
-                        });
-                        let pos = q.iter().filter(|m| !m.cancel.is_cancelled()).count();
-                        let info = RunInfo {
-                            id: run.clone(),
-                            conv: conv.to_string(),
-                            state: "queued".into(),
-                            alias: resolved_alias.clone(),
-                            plan: existing_plan,
-                            trace: trace_rel.clone(),
-                            started: ts,
-                            ended: None,
-                            error: None,
-                            limit: None,
-                            workflow: Some(WorkflowRunInfo {
-                                kind: "coding".into(),
-                                stage: "plan".into(),
-                                attempt: 1,
-                                max_revisions,
-                                roles: roles_map,
-                            }),
-                            cancel,
-                            voice,
-                        };
-                        runs.insert(run.clone(), info.clone());
-                        CodingPostAction::Queued {
-                            info: Box::new(info),
-                            pos,
-                        }
-                    }
-                    None => {
-                        active.insert(conv.to_string(), run.clone());
-                        CodingPostAction::Start {
-                            coding: Box::new(QueuedCoding {
-                                cfg,
-                                roles,
-                                bare_egress,
-                                avail_egress,
-                                avail_agents,
-                                proj_dir,
-                            }),
-                            atts,
-                            content: redacted,
-                            cancel,
-                        }
-                    }
-                }
-            };
-
-            return match action {
-                CodingPostAction::Queued { info, pos } => {
-                    self.emit(conv, &run, json!({"type": "run", "run": info}));
-                    Ok(json!({
-                        "run": run,
-                        "conv": conv,
-                        "alias": resolved_alias,
-                        "trace": trace_rel,
-                        "workflow": "coding",
-                        "queued": true,
-                        "position": pos,
-                    }))
-                }
-                CodingPostAction::Start {
-                    coding,
-                    atts,
-                    content,
-                    cancel,
-                } => {
-                    let QueuedCoding {
-                        cfg,
-                        roles,
-                        bare_egress,
-                        avail_egress,
-                        avail_agents,
-                        proj_dir,
-                    } = *coding;
-                    let started = self.start_coding_run(
-                        conv,
-                        &run,
-                        &content,
-                        cfg,
-                        roles,
-                        bare_egress,
-                        avail_egress,
-                        avail_agents,
-                        proj_dir,
-                        &atts,
-                        voice,
-                        scheduled,
-                        cancel,
+                let avail_egress = self.cached_workflow_egress_nonblocking(&h.egress_providers);
+                let avail_agents: Vec<String> = subs_snap
+                    .as_ref()
+                    .map(|s| s.agents.iter().map(|a| a.id.clone()).collect())
+                    .unwrap_or_default();
+                if subs_snap.is_some() {
+                    let role_cfg = crate::workflow::config_for_selected_model(
+                        &cfg,
+                        &selected_alias,
+                        &avail_agents,
                     );
-                    if started.is_err() {
-                        self.drain_next(conv);
-                    }
-                    started
+                    let roles =
+                        crate::workflow::select_roles(&role_cfg, &avail_egress, &avail_agents)
+                            .map_err(|e| ApiError::new(409, e.to_string()))?;
+                    tentative_alias = roles.planner;
                 }
-            };
+            }
+            tentative_workflow_coding = true;
+        } else {
+            // Fast alias validation for non-coding or auto mode (zero blocking IPC).
+            if workflow_override == crate::workflow::WorkflowOverride::Auto
+                && has_git_project
+                && toolsets_allow_coding
+                && matches!(
+                    crate::workflow::decide(
+                        &cfg,
+                        content,
+                        workflow_override,
+                        has_git_project,
+                        toolsets_allow_coding,
+                    ),
+                    Ok(crate::workflow::Decision::Code)
+                )
+            {
+                if let Some(h) = &health_snap {
+                    if h.reachable {
+                        let avail_egress =
+                            self.cached_workflow_egress_nonblocking(&h.egress_providers);
+                        let avail_agents: Vec<String> = subs_snap
+                            .as_ref()
+                            .map(|s| s.agents.iter().map(|a| a.id.clone()).collect())
+                            .unwrap_or_default();
+                        let role_cfg = crate::workflow::config_for_selected_model(
+                            &cfg,
+                            &selected_alias,
+                            &avail_agents,
+                        );
+                        if let Ok(roles) =
+                            crate::workflow::select_roles(&role_cfg, &avail_egress, &avail_agents)
+                        {
+                            tentative_workflow_coding = true;
+                            tentative_alias = roles.planner;
+                        }
+                    }
+                } else {
+                    // Cache is cold while exeat socket exists: check if configured local/static
+                    // roles already select cleanly without needing exeat egress/agents.
+                    let role_cfg =
+                        crate::workflow::config_for_selected_model(&cfg, &selected_alias, &[]);
+                    if let Ok(roles) = crate::workflow::select_roles(&role_cfg, &[], &[]) {
+                        tentative_workflow_coding = true;
+                        tentative_alias = roles.planner;
+                    }
+                }
+            }
+
+            if !tentative_workflow_coding {
+                let explicit_or_selected = alias.unwrap_or(selected_alias.as_str());
+                if !cfg.models.aliases.contains_key(explicit_or_selected)
+                    && config::parse_subscription_model_alias(explicit_or_selected).is_some()
+                {
+                    if let Some(subs) = &subs_snap {
+                        let avail: Vec<String> = subs.agents.iter().map(|a| a.id.clone()).collect();
+                        cfg.resolve_with_agents(Some(explicit_or_selected), &[], &avail)
+                            .map_err(|e| ApiError::new(409, e))?;
+                    }
+                } else if let Some(h) = &health_snap {
+                    let resolved_alias = settings::alias_for_egress(
+                        &self.paths,
+                        &cfg,
+                        conv,
+                        alias,
+                        &h.egress_providers,
+                    );
+                    let chain = cfg
+                        .resolve(Some(&resolved_alias), &h.egress_providers)
+                        .map_err(|e| ApiError::new(400, e))?;
+                    tentative_alias = chain[0].alias.clone();
+                } else if let Some(a) = cfg.models.aliases.get(explicit_or_selected) {
+                    if a.egress_provider().is_none() {
+                        let chain = cfg
+                            .resolve(Some(explicit_or_selected), &[])
+                            .map_err(|e| ApiError::new(400, e))?;
+                        tentative_alias = chain[0].alias.clone();
+                    }
+                } else if config::parse_discovered_alias(explicit_or_selected).is_some_and(
+                    |(p, m)| {
+                        config::is_known_egress_provider(p) && !model::is_usable_chat_model(p, m)
+                    },
+                ) {
+                    return Err(ApiError::new(
+                        400,
+                        format!("model `{explicit_or_selected}` is not a usable chat model"),
+                    ));
+                } else if config::parse_discovered_alias(explicit_or_selected)
+                    .is_none_or(|(p, _)| !config::is_known_egress_provider(p))
+                {
+                    cfg.resolve(Some(explicit_or_selected), &[])
+                        .map_err(|e| ApiError::new(400, e))?;
+                }
+            }
         }
 
-        let egress = self.egress_providers(&cfg).await;
-        // The message's own alias, else the conversation's model, else the app-wide default.
-        let alias = settings::alias_for_egress(&self.paths, &cfg, conv, alias, &egress);
-        let chain = if !cfg.models.aliases.contains_key(&alias)
-            && config::parse_subscription_model_alias(&alias).is_some()
-        {
-            let subs: Vec<String> = self
-                .subscription_agents()
-                .await
-                .into_iter()
-                .map(|a| a.id)
-                .collect();
-            cfg.resolve_with_agents(Some(&alias), &egress, &subs)
-                .map_err(|e| ApiError::new(409, e))?
-        } else {
-            cfg.resolve(Some(&alias), &egress)
-                .map_err(|e| ApiError::new(400, e))?
-        };
-        let atts = attachments::take(&self.paths, conv, &attachments)
-            .map_err(|(status, e)| ApiError::new(status, e))?;
-        if lock(&self.active).get(conv).is_some_and(|r| r == DELETING) {
+        // Check deleting BEFORE claiming attachments so deleting never mutates meta.json.
+        if matches!(lock(&self.active).get(conv), Some(ActiveSlot::Deleting)) {
             return Err(ApiError::new(
                 409,
                 format!("conversation {conv} is being deleted"),
             ));
         }
-        // The project folder the agent's tools work in gets a copy of each attachment.
-        let atts = attachments::send(&self.paths, conv, atts, project_dir.as_deref());
-        let run = new_id("run_");
-        let resolved_alias = chain[0].alias.clone();
-        let trace_rel = self.paths.rel(&self.paths.trace(conv));
-        let cancel = self.shutdown.child_token();
-        let ts = now_ts();
-        let redacted = redact_secrets(content);
-        let existing_plan = read_trace(&self.paths, conv)
-            .iter()
-            .rev()
-            .find(|e| e["type"] == "run.start")
-            .and_then(|e| e["plan"].as_str().map(str::to_string))
-            .unwrap_or_default();
 
-        enum PostAction {
+        // Claim attachments synchronously without reading/copying attachment bytes.
+        let atts = attachments::claim(&self.paths, conv, &attachments, project_dir.as_deref())
+            .map_err(|(status, e)| ApiError::new(status, e))?;
+
+        let trace_rel = self.paths.rel(&self.paths.trace(conv));
+        let ts = now_ts();
+        let step_hint = if redacted.trim().is_empty() {
+            attachments_step(&atts)
+        } else {
+            redacted.clone()
+        };
+
+        enum SyncAction {
             Start {
-                chain: Vec<Resolved>,
-                toolsets: Option<Vec<String>>,
-                atts: Vec<attachments::Meta>,
-                content: String,
+                run: String,
                 cancel: CancellationToken,
+                plan_rel: String,
+                plan_reserved: bool,
             },
-            Queued {
-                info: Box<RunInfo>,
+            Steer {
+                target_run: String,
+                steer_id: String,
+                plan_rel: String,
+                alias: String,
+                ctrl: Arc<ActiveRunControl>,
+            },
+            Stop {
+                target_run: String,
+                alias: String,
+                cancelling_info: Option<RunInfo>,
+                ctrl: Arc<ActiveRunControl>,
+            },
+            Interrupt {
+                new_run: String,
+                target_run: String,
+                cancelling_info: Option<RunInfo>,
+                queued_info: Box<RunInfo>,
+            },
+            Queue {
+                new_run: String,
+                target_run: String,
                 pos: usize,
+                queued_info: Box<RunInfo>,
             },
         }
 
         let action = {
             let mut active = lock(&self.active);
+            let mut queued = lock(&self.queued);
+            let mut runs = lock(&self.runs);
             if self.shutdown.is_cancelled() {
+                attachments::release_reserved_copies(&atts, project_dir.as_deref());
                 return Err(ApiError::new(503, "planloopd is shutting down"));
             }
-            match active.get(conv) {
-                Some(other) if other == DELETING => {
+            match active.get(conv).cloned() {
+                Some(ActiveSlot::Deleting) => {
+                    attachments::release_reserved_copies(&atts, project_dir.as_deref());
                     return Err(ApiError::new(
                         409,
                         format!("conversation {conv} is being deleted"),
                     ));
                 }
-                Some(_) => {
-                    let mut queued = lock(&self.queued);
-                    let mut runs = lock(&self.runs);
-                    let q = queued.entry(conv.to_string()).or_default();
-                    q.push_back(QueuedMessage {
-                        run: run.clone(),
-                        content: redacted,
-                        kind: QueuedKind::Chat { chain, toolsets },
-                        atts,
-                        voice,
-                        scheduled: scheduled.map(str::to_string),
-                        cancel: cancel.clone(),
-                        ts: ts.clone(),
+                Some(ActiveSlot::Running(ctrl)) => {
+                    let target_run = ctrl.run_id.clone();
+                    let (run_state, target_alias, target_plan) = runs
+                        .get(&target_run)
+                        .map(|r| (r.state.clone(), r.alias.clone(), r.plan.clone()))
+                        .unwrap_or_else(|| {
+                            (
+                                "running".to_string(),
+                                tentative_alias.clone(),
+                                String::new(),
+                            )
+                        });
+                    let (backend, accepting_steers) = {
+                        let inner = lock(&ctrl.inner);
+                        (inner.backend, inner.accepting_steers && inner.trace_ready)
+                    };
+                    let mut disp = steer::classify(
+                        &redacted,
+                        !atts.is_empty(),
+                        Some((run_state.as_str(), backend)),
+                        parsed_mode,
+                    );
+                    if workflow_override == crate::workflow::WorkflowOverride::Code
+                        && backend == ActiveBackend::CodingWorkflow
+                        && parsed_mode == Mode::Auto
+                        && disp == Disposition::Steered
+                    {
+                        disp = Disposition::Queued;
+                    }
+                    if disp == Disposition::Steered && !accepting_steers {
+                        disp = Disposition::Queued;
+                    }
+                    match disp {
+                        Disposition::Steered => SyncAction::Steer {
+                            target_run,
+                            steer_id: new_id("str_"),
+                            plan_rel: target_plan,
+                            alias: target_alias,
+                            ctrl,
+                        },
+                        Disposition::Stopped => {
+                            let cancelling_info = runs.get_mut(&target_run).and_then(|r| {
+                                if r.state == "running" {
+                                    r.state = "cancelling".into();
+                                    Some(r.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                            SyncAction::Stop {
+                                target_run,
+                                alias: target_alias,
+                                cancelling_info,
+                                ctrl,
+                            }
+                        }
+                        Disposition::Interrupted => {
+                            ctrl.cancel.cancel();
+                            let cancelling_info = runs.get_mut(&target_run).and_then(|r| {
+                                if r.state == "running" {
+                                    r.state = "cancelling".into();
+                                    Some(r.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                            let new_run = new_id("run_");
+                            let cancel = self.shutdown.child_token();
+                            let wf_info = tentative_workflow_coding.then(|| WorkflowRunInfo {
+                                kind: "coding".into(),
+                                stage: "plan".into(),
+                                attempt: 1,
+                                max_revisions: cfg.workflows.coding.max_revisions(),
+                                roles: Default::default(),
+                            });
+                            let info = RunInfo {
+                                id: new_run.clone(),
+                                conv: conv.to_string(),
+                                state: "queued".into(),
+                                alias: tentative_alias.clone(),
+                                plan: target_plan.clone(),
+                                trace: trace_rel.clone(),
+                                started: ts.clone(),
+                                ended: None,
+                                error: None,
+                                limit: None,
+                                workflow: wf_info,
+                                cancel: cancel.clone(),
+                                voice,
+                            };
+                            runs.insert(new_run.clone(), info.clone());
+                            let mut receipt = json!({
+                                "run": new_run,
+                                "conv": conv,
+                                "disposition": "interrupted",
+                                "target_run": target_run,
+                                "alias": tentative_alias,
+                                "trace": trace_rel,
+                                "queued": false,
+                            });
+                            if let Some(cid) = client_message_id {
+                                receipt["client_message_id"] = json!(cid);
+                            }
+                            if tentative_workflow_coding {
+                                receipt["workflow"] = json!("coding");
+                            }
+                            lock(&ctrl.inner).interrupt_next.push_back(QueuedMessage {
+                                run: new_run.clone(),
+                                content: redacted.clone(),
+                                kind: QueuedKind::Pending {
+                                    alias: alias.map(str::to_string),
+                                    toolsets: toolsets.clone(),
+                                    workflow: workflow_override,
+                                    plan_reserved: false,
+                                },
+                                atts: atts.clone(),
+                                voice,
+                                scheduled: scheduled.map(str::to_string),
+                                client_message_id: client_message_id.map(str::to_string),
+                                disposition: "interrupted".to_string(),
+                                target_run: Some(target_run.clone()),
+                                priority: true,
+                                cancel,
+                                ts: ts.clone(),
+                                plan_rel: target_plan,
+                                receipt,
+                                already_recorded: false,
+                            });
+                            SyncAction::Interrupt {
+                                new_run,
+                                target_run,
+                                cancelling_info,
+                                queued_info: Box::new(info),
+                            }
+                        }
+                        Disposition::Queued | Disposition::Started => {
+                            let new_run = new_id("run_");
+                            let cancel = self.shutdown.child_token();
+                            let wf_info = tentative_workflow_coding.then(|| WorkflowRunInfo {
+                                kind: "coding".into(),
+                                stage: "plan".into(),
+                                attempt: 1,
+                                max_revisions: cfg.workflows.coding.max_revisions(),
+                                roles: Default::default(),
+                            });
+                            let info = RunInfo {
+                                id: new_run.clone(),
+                                conv: conv.to_string(),
+                                state: "queued".into(),
+                                alias: tentative_alias.clone(),
+                                plan: target_plan.clone(),
+                                trace: trace_rel.clone(),
+                                started: ts.clone(),
+                                ended: None,
+                                error: None,
+                                limit: None,
+                                workflow: wf_info,
+                                cancel: cancel.clone(),
+                                voice,
+                            };
+                            runs.insert(new_run.clone(), info.clone());
+                            let q = queued.entry(conv.to_string()).or_default();
+                            let pos = q.iter().filter(|m| !m.cancel.is_cancelled()).count() + 1;
+                            let mut receipt = json!({
+                                "run": new_run,
+                                "conv": conv,
+                                "disposition": "queued",
+                                "target_run": target_run,
+                                "alias": tentative_alias,
+                                "trace": trace_rel,
+                                "queued": true,
+                                "position": pos,
+                            });
+                            if let Some(cid) = client_message_id {
+                                receipt["client_message_id"] = json!(cid);
+                            }
+                            if tentative_workflow_coding {
+                                receipt["workflow"] = json!("coding");
+                            }
+                            q.push_back(QueuedMessage {
+                                run: new_run.clone(),
+                                content: redacted.clone(),
+                                kind: QueuedKind::Pending {
+                                    alias: alias.map(str::to_string),
+                                    toolsets: toolsets.clone(),
+                                    workflow: workflow_override,
+                                    plan_reserved: false,
+                                },
+                                atts: atts.clone(),
+                                voice,
+                                scheduled: scheduled.map(str::to_string),
+                                client_message_id: client_message_id.map(str::to_string),
+                                disposition: "queued".to_string(),
+                                target_run: Some(target_run.clone()),
+                                priority: false,
+                                cancel,
+                                ts: ts.clone(),
+                                plan_rel: target_plan,
+                                receipt,
+                                already_recorded: false,
+                            });
+                            SyncAction::Queue {
+                                new_run,
+                                target_run,
+                                pos,
+                                queued_info: Box::new(info),
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let run = new_id("run_");
+                    let cancel = self.shutdown.child_token();
+                    let (plan_rel, plan_reserved) =
+                        match self.reserve_or_reuse_plan(conv, &step_hint) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                attachments::release_reserved_copies(&atts, project_dir.as_deref());
+                                return Err(e);
+                            }
+                        };
+                    let ctrl = Arc::new(ActiveRunControl::new(
+                        run.clone(),
+                        cancel.clone(),
+                        ActiveBackend::Starting,
+                    ));
+                    active.insert(conv.to_string(), ActiveSlot::Running(ctrl.clone()));
+                    let wf_info = tentative_workflow_coding.then(|| WorkflowRunInfo {
+                        kind: "coding".into(),
+                        stage: "plan".into(),
+                        attempt: 1,
+                        max_revisions: cfg.workflows.coding.max_revisions(),
+                        roles: Default::default(),
                     });
-                    let pos = q.iter().filter(|m| !m.cancel.is_cancelled()).count();
                     let info = RunInfo {
                         id: run.clone(),
                         conv: conv.to_string(),
-                        state: "queued".into(),
-                        alias: resolved_alias.clone(),
-                        plan: existing_plan,
+                        state: "running".into(),
+                        alias: tentative_alias.clone(),
+                        plan: plan_rel.clone(),
                         trace: trace_rel.clone(),
-                        started: ts,
+                        started: ts.clone(),
+                        ended: None,
+                        error: None,
+                        limit: None,
+                        workflow: wf_info,
+                        cancel: cancel.clone(),
+                        voice,
+                    };
+                    runs.insert(run.clone(), info);
+                    SyncAction::Start {
+                        run,
+                        cancel,
+                        plan_rel,
+                        plan_reserved,
+                    }
+                }
+            }
+        };
+
+        let err500 = |e: String| ApiError::new(500, e);
+
+        match action {
+            SyncAction::Start {
+                run,
+                cancel,
+                plan_rel,
+                plan_reserved,
+            } => {
+                let mut start = json!({"alias": tentative_alias, "plan": plan_rel});
+                if let Some(c) = voice.client() {
+                    start["client"] = json!(c);
+                }
+                if let Err(e) = self.append(conv, &run, "run.start", start) {
+                    self.abort_failed_start(conv, &run, &e);
+                    return Err(err500(e));
+                }
+                let mut msg_ev = json!({
+                    "role": "user",
+                    "content": redacted,
+                    "disposition": "started",
+                });
+                if let Some(cid) = client_message_id {
+                    msg_ev["client_message_id"] = json!(cid);
+                }
+                if let Some(id) = scheduled {
+                    msg_ev["scheduled"] = json!(id);
+                }
+                if !atts.is_empty() {
+                    msg_ev["attachments"] = json!(atts
+                        .iter()
+                        .map(attachments::Meta::public)
+                        .collect::<Vec<_>>());
+                }
+                if let Err(e) = self.append(conv, &run, "message", msg_ev) {
+                    self.abort_failed_start(conv, &run, &e);
+                    return Err(err500(e));
+                }
+                self.mark_trace_ready(conv, &run);
+
+                let info = lock(&self.runs).get(&run).cloned();
+                if let Some(info) = info {
+                    self.emit(conv, &run, json!({"type": "run", "run": info}));
+                }
+                self.emit_user_message_sse(
+                    conv,
+                    &run,
+                    &redacted,
+                    client_message_id,
+                    "started",
+                    None,
+                    &atts,
+                    &ts,
+                );
+
+                let mut receipt = json!({
+                    "run": run,
+                    "conv": conv,
+                    "disposition": "started",
+                    "alias": tentative_alias,
+                    "plan": plan_rel,
+                    "trace": trace_rel,
+                    "workflow": if tentative_workflow_coding { json!("coding") } else { Value::Null },
+                    "queued": false,
+                });
+                if let Some(cid) = client_message_id {
+                    receipt["client_message_id"] = json!(cid);
+                }
+                self.record_idempotency(conv, client_message_id, &redacted, &att_id_set, &receipt);
+
+                let me = self.clone();
+                let conv_s = conv.to_string();
+                let run_s = run.clone();
+                let alias_s = alias.map(str::to_string);
+                tokio::spawn(async move {
+                    me.run_prepared_message(PreparedMessage {
+                        conv: conv_s,
+                        run: run_s,
+                        content: redacted,
+                        atts,
+                        alias: alias_s,
+                        toolsets,
+                        workflow: workflow_override,
+                        voice,
+                        cancel,
+                        plan_rel,
+                        plan_reserved,
+                    })
+                    .await;
+                });
+
+                Ok(receipt)
+            }
+            SyncAction::Steer {
+                target_run,
+                steer_id,
+                plan_rel,
+                alias: target_alias,
+                ctrl,
+            } => {
+                // Append under `active` guard / `accepting_steers` check so `steer.accepted`
+                // cannot race past `run.end`.
+                let accepted_now = {
+                    let _active_guard = lock(&self.active);
+                    let mut inner = lock(&ctrl.inner);
+                    if !inner.accepting_steers {
+                        false
+                    } else {
+                        let mut msg_ev = json!({
+                            "role": "user",
+                            "content": redacted,
+                            "disposition": "steered",
+                            "steered": true,
+                            "target_run": target_run,
+                            "steer_id": steer_id,
+                        });
+                        if let Some(cid) = client_message_id {
+                            msg_ev["client_message_id"] = json!(cid);
+                        }
+                        if !atts.is_empty() {
+                            msg_ev["attachments"] = json!(atts
+                                .iter()
+                                .map(attachments::Meta::public)
+                                .collect::<Vec<_>>());
+                        }
+                        self.append(conv, &target_run, "message", msg_ev)
+                            .map_err(err500)?;
+                        let mut acc_ev = json!({
+                            "target_run": target_run,
+                            "steer_id": steer_id,
+                            "content": redacted,
+                        });
+                        if let Some(cid) = client_message_id {
+                            acc_ev["client_message_id"] = json!(cid);
+                        }
+                        self.append(conv, &target_run, "steer.accepted", acc_ev)
+                            .map_err(err500)?;
+                        inner.steers.push_back(SteerItem {
+                            steer_id: steer_id.clone(),
+                            client_message_id: client_message_id.map(str::to_string),
+                            content: redacted.clone(),
+                            atts: atts.clone(),
+                            ts: ts.clone(),
+                        });
+                        ctrl.steer_notify.notify_waiters();
+                        true
+                    }
+                };
+                let idle_after_fallback;
+                if !accepted_now {
+                    // Run just entered teardown milliseconds ago: enqueue as fresh follow-up.
+                    let new_run = new_id("run_");
+                    let cancel = self.shutdown.child_token();
+                    let info = RunInfo {
+                        id: new_run.clone(),
+                        conv: conv.to_string(),
+                        state: "queued".into(),
+                        alias: tentative_alias.clone(),
+                        plan: plan_rel.clone(),
+                        trace: trace_rel.clone(),
+                        started: ts.clone(),
                         ended: None,
                         error: None,
                         limit: None,
                         workflow: None,
-                        cancel,
+                        cancel: cancel.clone(),
                         voice,
                     };
-                    runs.insert(run.clone(), info.clone());
-                    PostAction::Queued {
-                        info: Box::new(info),
-                        pos,
+                    let mut receipt = json!({
+                        "run": new_run,
+                        "conv": conv,
+                        "disposition": "queued",
+                        "target_run": target_run,
+                        "alias": tentative_alias,
+                        "trace": trace_rel,
+                        "queued": true,
+                        "position": 1,
+                    });
+                    if let Some(cid) = client_message_id {
+                        receipt["client_message_id"] = json!(cid);
                     }
-                }
-                None => {
-                    active.insert(conv.to_string(), run.clone());
-                    PostAction::Start {
-                        chain,
-                        toolsets,
-                        atts,
-                        content: redacted,
-                        cancel,
+                    {
+                        let active = lock(&self.active);
+                        let mut queued = lock(&self.queued);
+                        let mut runs = lock(&self.runs);
+                        runs.insert(new_run.clone(), info.clone());
+                        queued
+                            .entry(conv.to_string())
+                            .or_default()
+                            .push_back(QueuedMessage {
+                                run: new_run.clone(),
+                                content: redacted.clone(),
+                                kind: QueuedKind::Pending {
+                                    alias: alias.map(str::to_string),
+                                    toolsets,
+                                    workflow: workflow_override,
+                                    plan_reserved: false,
+                                },
+                                atts: atts.clone(),
+                                voice,
+                                scheduled: scheduled.map(str::to_string),
+                                client_message_id: client_message_id.map(str::to_string),
+                                disposition: "queued".to_string(),
+                                target_run: Some(target_run.clone()),
+                                priority: false,
+                                cancel,
+                                ts: ts.clone(),
+                                plan_rel,
+                                receipt: receipt.clone(),
+                                already_recorded: false,
+                            });
+                        // If the target run already finished and drain_next released the
+                        // conversation, nothing else would ever start this follow-up.
+                        idle_after_fallback = !active.contains_key(conv);
                     }
+                    self.persist_queue_file(conv);
+                    if idle_after_fallback && !self.shutdown.is_cancelled() {
+                        self.drain_next(conv);
+                    }
+                    self.record_idempotency(
+                        conv,
+                        client_message_id,
+                        &redacted,
+                        &att_id_set,
+                        &receipt,
+                    );
+                    self.emit(conv, &new_run, json!({"type": "run", "run": info}));
+                    self.emit_user_message_sse(
+                        conv,
+                        &new_run,
+                        &redacted,
+                        client_message_id,
+                        "queued",
+                        Some((&target_run, None)),
+                        &atts,
+                        &ts,
+                    );
+                    return Ok(receipt);
                 }
-            }
-        };
 
-        match action {
-            PostAction::Queued { info, pos } => {
-                self.emit(conv, &run, json!({"type": "run", "run": info}));
-                Ok(json!({
-                    "run": run,
+                self.emit_user_message_sse(
+                    conv,
+                    &target_run,
+                    &redacted,
+                    client_message_id,
+                    "steered",
+                    Some((&target_run, Some(&steer_id))),
+                    &atts,
+                    &ts,
+                );
+                let mut sse_acc = json!({
+                    "type": "steer.accepted",
                     "conv": conv,
-                    "alias": resolved_alias,
+                    "run": target_run,
+                    "target_run": target_run,
+                    "steer_id": steer_id,
+                    "content": redacted,
+                    "ts": ts,
+                });
+                if let Some(cid) = client_message_id {
+                    sse_acc["client_message_id"] = json!(cid);
+                }
+                self.emit(conv, &target_run, sse_acc);
+
+                let mut receipt = json!({
+                    "run": target_run,
+                    "conv": conv,
+                    "disposition": "steered",
+                    "target_run": target_run,
+                    "steer_id": steer_id,
+                    "alias": target_alias,
+                    "plan": plan_rel,
+                    "trace": trace_rel,
+                    "queued": false,
+                });
+                if let Some(cid) = client_message_id {
+                    receipt["client_message_id"] = json!(cid);
+                }
+                self.record_idempotency(conv, client_message_id, &redacted, &att_id_set, &receipt);
+                Ok(receipt)
+            }
+            SyncAction::Stop {
+                target_run,
+                alias: target_alias,
+                cancelling_info,
+                ctrl,
+            } => {
+                if let Some(info) = cancelling_info {
+                    self.emit(conv, &target_run, json!({"type": "run", "run": info}));
+                }
+                {
+                    let active_guard = lock(&self.active);
+                    let mut inner = lock(&ctrl.inner);
+                    let mut msg_ev = json!({
+                        "role": "user",
+                        "content": redacted,
+                        "disposition": "stopped",
+                        "target_run": target_run,
+                    });
+                    if let Some(cid) = client_message_id {
+                        msg_ev["client_message_id"] = json!(cid);
+                    }
+                    let still_active = matches!(
+                        active_guard.get(conv),
+                        Some(ActiveSlot::Running(c)) if c.run_id == target_run
+                    );
+                    if !inner.trace_ready && still_active {
+                        inner.pending_stop_msgs.push(msg_ev);
+                    } else if still_active {
+                        // Append even during teardown (accepting_steers == false): the run is
+                        // still open until run.end, which is written after close_active_steers.
+                        let _ = self.append(conv, &target_run, "message", msg_ev);
+                    }
+                }
+                ctrl.cancel.cancel();
+                self.emit_user_message_sse(
+                    conv,
+                    &target_run,
+                    &redacted,
+                    client_message_id,
+                    "stopped",
+                    Some((&target_run, None)),
+                    &atts,
+                    &ts,
+                );
+                let mut receipt = json!({
+                    "run": target_run,
+                    "conv": conv,
+                    "disposition": "stopped",
+                    "target_run": target_run,
+                    "alias": target_alias,
+                    "trace": trace_rel,
+                    "queued": false,
+                });
+                if let Some(cid) = client_message_id {
+                    receipt["client_message_id"] = json!(cid);
+                }
+                self.record_idempotency(conv, client_message_id, &redacted, &att_id_set, &receipt);
+                Ok(receipt)
+            }
+            SyncAction::Interrupt {
+                new_run,
+                target_run,
+                cancelling_info,
+                queued_info,
+            } => {
+                self.persist_queue_file(conv);
+                if let Some(info) = cancelling_info {
+                    self.emit(conv, &target_run, json!({"type": "run", "run": info}));
+                }
+                self.emit(conv, &new_run, json!({"type": "run", "run": queued_info}));
+                self.emit_user_message_sse(
+                    conv,
+                    &new_run,
+                    &redacted,
+                    client_message_id,
+                    "interrupted",
+                    Some((&target_run, None)),
+                    &atts,
+                    &ts,
+                );
+                let mut receipt = json!({
+                    "run": new_run,
+                    "conv": conv,
+                    "disposition": "interrupted",
+                    "target_run": target_run,
+                    "alias": tentative_alias,
+                    "trace": trace_rel,
+                    "queued": false,
+                });
+                if let Some(cid) = client_message_id {
+                    receipt["client_message_id"] = json!(cid);
+                }
+                if tentative_workflow_coding {
+                    receipt["workflow"] = json!("coding");
+                }
+                self.record_idempotency(conv, client_message_id, &redacted, &att_id_set, &receipt);
+                Ok(receipt)
+            }
+            SyncAction::Queue {
+                new_run,
+                target_run,
+                pos,
+                queued_info,
+            } => {
+                self.persist_queue_file(conv);
+                self.emit(conv, &new_run, json!({"type": "run", "run": queued_info}));
+                self.emit_user_message_sse(
+                    conv,
+                    &new_run,
+                    &redacted,
+                    client_message_id,
+                    "queued",
+                    Some((&target_run, None)),
+                    &atts,
+                    &ts,
+                );
+                let mut receipt = json!({
+                    "run": new_run,
+                    "conv": conv,
+                    "disposition": "queued",
+                    "target_run": target_run,
+                    "alias": tentative_alias,
                     "trace": trace_rel,
                     "queued": true,
                     "position": pos,
-                }))
-            }
-            PostAction::Start {
-                chain,
-                toolsets,
-                atts,
-                content,
-                cancel,
-            } => {
-                let started = self.start_run(
-                    conv, &run, &content, chain, toolsets, &atts, voice, scheduled, cancel,
-                );
-                if started.is_err() {
-                    self.drain_next(conv);
+                });
+                if let Some(cid) = client_message_id {
+                    receipt["client_message_id"] = json!(cid);
                 }
-                started
+                if tentative_workflow_coding {
+                    receipt["workflow"] = json!("coding");
+                }
+                self.record_idempotency(conv, client_message_id, &redacted, &att_id_set, &receipt);
+                Ok(receipt)
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn start_coding_run(
+    fn abort_failed_start(self: &Arc<Self>, conv: &str, run: &str, err: &str) {
+        {
+            let mut runs = lock(&self.runs);
+            if let Some(r) = runs.get_mut(run) {
+                r.state = "error".into();
+                r.ended = Some(now_ts());
+                r.error = Some(err.to_string());
+            }
+        }
+        self.drain_next(conv);
+    }
+
+    /// Marks the run's trace as started (run.start + first user message written) and flushes
+    /// any "stopped" messages that arrived in between.
+    pub(crate) fn mark_trace_ready(&self, conv: &str, run: &str) {
+        let active = lock(&self.active);
+        let Some(ActiveSlot::Running(ctrl)) = active.get(conv) else {
+            return;
+        };
+        if ctrl.run_id != run {
+            return;
+        }
+        let mut inner = lock(&ctrl.inner);
+        inner.trace_ready = true;
+        for msg_ev in std::mem::take(&mut inner.pending_stop_msgs) {
+            let _ = self.append(conv, run, "message", msg_ev);
+        }
+    }
+
+    pub(crate) fn set_active_backend(&self, conv: &str, run: &str, backend: ActiveBackend) {
+        let active = lock(&self.active);
+        if let Some(ActiveSlot::Running(ctrl)) = active.get(conv) {
+            if ctrl.run_id == run {
+                ctrl.set_backend(backend);
+            }
+        }
+    }
+
+    pub(crate) fn has_pending_steers(&self, conv: &str, run: &str) -> bool {
+        let active = lock(&self.active);
+        let Some(ActiveSlot::Running(ctrl)) = active.get(conv) else {
+            return false;
+        };
+        if ctrl.run_id != run {
+            return false;
+        }
+        let has = !lock(&ctrl.inner).steers.is_empty();
+        has
+    }
+
+    pub(crate) fn drain_active_steers(&self, conv: &str, run: &str) -> Vec<SteerItem> {
+        let active = lock(&self.active);
+        let Some(ActiveSlot::Running(ctrl)) = active.get(conv) else {
+            return Vec::new();
+        };
+        if ctrl.run_id != run {
+            return Vec::new();
+        }
+        let drained = lock(&ctrl.inner).steers.drain(..).collect();
+        drained
+    }
+
+    pub(crate) fn emit_steer_applied(
+        &self,
+        conv: &str,
+        run: &str,
+        item: &SteerItem,
+        at: &str,
+        stage: Option<&str>,
+    ) {
+        let mut fields = json!({
+            "target_run": run,
+            "steer_id": item.steer_id,
+            "at": at,
+        });
+        if let Some(cid) = &item.client_message_id {
+            fields["client_message_id"] = json!(cid);
+        }
+        if let Some(st) = stage {
+            fields["stage"] = json!(st);
+        }
+        let _ = self.append(conv, run, "steer.applied", fields.clone());
+        let mut sse = fields;
+        sse["type"] = json!("steer.applied");
+        sse["conv"] = json!(conv);
+        sse["run"] = json!(run);
+        sse["ts"] = json!(now_ts());
+        self.emit(conv, run, sse);
+    }
+
+    pub(crate) async fn copy_steer_attachments(
+        &self,
+        conv: &str,
+        atts: Vec<attachments::Meta>,
+        project_dir: Option<PathBuf>,
+    ) -> Vec<attachments::Meta> {
+        if atts.is_empty() || project_dir.is_none() {
+            return atts;
+        }
+        let paths = self.paths.clone();
+        let conv_s = conv.to_string();
+        tokio::task::spawn_blocking(move || {
+            attachments::copy_to_project(&paths, &conv_s, atts, project_dir.as_deref())
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    pub(crate) fn close_active_steers(&self, conv: &str, run: &str) -> Vec<SteerItem> {
+        let active = lock(&self.active);
+        let Some(ActiveSlot::Running(ctrl)) = active.get(conv) else {
+            return Vec::new();
+        };
+        if ctrl.run_id != run {
+            return Vec::new();
+        }
+        let mut inner = lock(&ctrl.inner);
+        inner.accepting_steers = false;
+        let drained = inner.steers.drain(..).collect();
+        drained
+    }
+
+    /// Reject any unapplied steers before writing `run.end`, auto-promoting them into fresh
+    /// follow-up runs when the active run ended naturally (`status == "success"`).
+    pub(crate) fn handle_unapplied_steers_on_exit(
         self: &Arc<Self>,
         conv: &str,
         run: &str,
-        content: &str,
-        cfg: config::Config,
-        roles: crate::workflow::SelectedRoles,
-        bare_egress: Vec<String>,
-        avail_egress: Vec<String>,
-        avail_agents: Vec<String>,
-        project_dir: std::path::PathBuf,
-        atts: &[attachments::Meta],
-        voice: Voice,
-        scheduled: Option<&str>,
-        cancel: CancellationToken,
-    ) -> Result<Value, ApiError> {
-        let typed = redact_secrets(content);
-        let step_content = if typed.trim().is_empty() {
-            attachments_step(atts)
-        } else {
-            typed.clone()
+        status: &str,
+    ) {
+        let unapplied = self.close_active_steers(conv, run);
+        if unapplied.is_empty() {
+            return;
+        }
+        let reason = match status {
+            "success" => "run_ended",
+            "cancelled" => "run_cancelled",
+            _ => "run_errored",
         };
-        let alias = roles.planner.clone();
-        let err500 = |e: String| ApiError::new(500, e);
+        let trace_rel = self.paths.rel(&self.paths.trace(conv));
+        let cfg = self.load_config().ok();
+        let (voice, alias, plan_rel) = lock(&self.runs)
+            .get(run)
+            .map(|r| (r.voice, r.alias.clone(), r.plan.clone()))
+            .unwrap_or_else(|| {
+                let a = cfg
+                    .as_ref()
+                    .map(|c| settings::effective_default(&self.paths, c))
+                    .unwrap_or_else(|| "local/default".to_string());
+                (Voice::Planloop, a, String::new())
+            });
 
-        let last_plan = read_trace(&self.paths, conv)
-            .iter()
-            .rev()
-            .find(|e| e["type"] == "run.start")
-            .and_then(|e| e["plan"].as_str().map(str::to_string));
-        let step_id = std::sync::Mutex::new(String::new());
-        let add = |p: &mut PlanDoc| {
-            let id = p.next_step_id();
-            p.add_step(&step_content, &id);
-            p.set("status", "active");
-            p.set("run", run);
-            *lock(&step_id) = id;
-        };
-        let doc = match last_plan
-            .as_deref()
-            .map(|rel| plan::update(&self.paths, rel, add))
-        {
-            Some(Ok(doc)) => doc,
-            other => {
-                if let Some(Err(e)) = other {
-                    eprintln!("planloopd: starting a new plan for {conv}: {e}");
+        let mut promoted_runs: Vec<(RunInfo, QueuedMessage)> = Vec::new();
+        for item in unapplied {
+            let mut rej_fields = json!({
+                "target_run": run,
+                "steer_id": item.steer_id,
+                "reason": reason,
+            });
+            if let Some(cid) = &item.client_message_id {
+                rej_fields["client_message_id"] = json!(cid);
+            }
+            if status == "success" && !self.shutdown.is_cancelled() {
+                let promo_run = new_id("run_");
+                let ts = now_ts();
+                let cancel = self.shutdown.child_token();
+                rej_fields["promoted_run"] = json!(promo_run);
+                let info = RunInfo {
+                    id: promo_run.clone(),
+                    conv: conv.to_string(),
+                    state: "queued".into(),
+                    alias: alias.clone(),
+                    plan: plan_rel.clone(),
+                    trace: trace_rel.clone(),
+                    started: ts.clone(),
+                    ended: None,
+                    error: None,
+                    limit: None,
+                    workflow: None,
+                    cancel: cancel.clone(),
+                    voice,
+                };
+                let mut receipt = json!({
+                    "run": promo_run,
+                    "conv": conv,
+                    "disposition": "queued",
+                    "target_run": run,
+                    "alias": alias,
+                    "trace": trace_rel,
+                    "queued": true,
+                    "position": 1,
+                });
+                if let Some(cid) = &item.client_message_id {
+                    receipt["client_message_id"] = json!(cid);
                 }
-                let created =
-                    PlanDoc::create(&self.paths, conv, run, &step_content).map_err(err500)?;
-                plan::update(&self.paths, &created.rel, add).map_err(err500)?
+                let qm = QueuedMessage {
+                    run: promo_run.clone(),
+                    content: item.content.clone(),
+                    kind: QueuedKind::Pending {
+                        alias: None,
+                        toolsets: None,
+                        workflow: crate::workflow::WorkflowOverride::Auto,
+                        plan_reserved: false,
+                    },
+                    atts: item.atts.clone(),
+                    voice,
+                    scheduled: None,
+                    client_message_id: item.client_message_id.clone(),
+                    disposition: "queued".to_string(),
+                    target_run: Some(run.to_string()),
+                    priority: true,
+                    cancel,
+                    ts,
+                    plan_rel: plan_rel.clone(),
+                    receipt,
+                    already_recorded: true,
+                };
+                promoted_runs.push((info, qm));
+            }
+            let _ = self.append(conv, run, "steer.rejected", rej_fields.clone());
+            let mut sse = rej_fields;
+            sse["type"] = json!("steer.rejected");
+            sse["conv"] = json!(conv);
+            sse["run"] = json!(run);
+            sse["ts"] = json!(now_ts());
+            self.emit(conv, run, sse);
+        }
+
+        if !promoted_runs.is_empty() {
+            let mut infos = Vec::with_capacity(promoted_runs.len());
+            {
+                let mut queued = lock(&self.queued);
+                let mut runs = lock(&self.runs);
+                let q = queued.entry(conv.to_string()).or_default();
+                for (info, qm) in promoted_runs.into_iter().rev() {
+                    runs.insert(info.id.clone(), info.clone());
+                    q.push_front(qm);
+                    infos.push(info);
+                }
+            }
+            self.persist_queue_file(conv);
+            for info in infos.into_iter().rev() {
+                self.emit(conv, &info.id, json!({"type": "run", "run": info}));
+            }
+        }
+    }
+
+    async fn run_prepared_message(self: Arc<Self>, msg: PreparedMessage) {
+        let t0 = Instant::now();
+        let conv = msg.conv.clone();
+        let run = msg.run.clone();
+
+        let fail_run = |me: &Arc<Self>, err_msg: String, reason: Option<&'static str>| {
+            me.handle_unapplied_steers_on_exit(&conv, &run, "error");
+            let redacted_err = redact_secrets(&err_msg);
+            let mut note = json!({"role": "system", "content": redacted_err});
+            let ms = t0.elapsed().as_millis() as u64;
+            let mut end = json!({"status": "error", "totals": Totals::default().json(ms)});
+            if let Some(r) = reason {
+                note["reason"] = json!(r);
+                end["reason"] = json!(r);
+            }
+            let _ = me.append(&conv, &run, "message", note);
+            let _ = me.append(&conv, &run, "run.end", end);
+            let info = {
+                let mut runs = lock(&me.runs);
+                runs.get_mut(&run).map(|r| {
+                    r.state = "error".into();
+                    r.ended = Some(now_ts());
+                    r.error = Some(r.voice.words(&redacted_err));
+                    r.clone()
+                })
+            };
+            if let Some(info) = info {
+                me.emit(&conv, &run, json!({"type": "run", "run": info}));
+            }
+            me.drain_next(&conv);
+        };
+
+        if msg.cancel.is_cancelled() {
+            self.handle_unapplied_steers_on_exit(&conv, &run, "cancelled");
+            let why = if self.shutdown.is_cancelled() {
+                "planloopd is shutting down"
+            } else {
+                "cancelled by you"
+            };
+            let _ = self.append(
+                &conv,
+                &run,
+                "message",
+                json!({"role": "system", "content": format!("Run cancelled: {why}.")}),
+            );
+            let ms = t0.elapsed().as_millis() as u64;
+            let _ = self.append(
+                &conv,
+                &run,
+                "run.end",
+                json!({"status": "cancelled", "totals": Totals::default().json(ms)}),
+            );
+            let info = {
+                let mut runs = lock(&self.runs);
+                runs.get_mut(&run).map(|r| {
+                    r.state = "cancelled".into();
+                    r.ended = Some(now_ts());
+                    r.clone()
+                })
+            };
+            if let Some(info) = info {
+                self.emit(&conv, &run, json!({"type": "run", "run": info}));
+            }
+            self.drain_next(&conv);
+            return;
+        }
+
+        let cfg = match self.load_config() {
+            Ok(c) => c,
+            Err(e) => {
+                fail_run(&self, e, None);
+                return;
             }
         };
-        let step = lock(&step_id).clone();
-        let plan_hash = fnv_hex(doc.render().unwrap_or_default().as_bytes());
-
-        let mut start = json!({"alias": alias, "plan": doc.rel});
-        if let Some(c) = voice.client() {
-            start["client"] = json!(c);
-        }
-        self.append(conv, run, "run.start", start).map_err(err500)?;
-        let mut message = json!({"role": "user", "content": typed});
-        if let Some(id) = scheduled {
-            message["scheduled"] = json!(id);
-        }
-        if !atts.is_empty() {
-            message["attachments"] = json!(atts
-                .iter()
-                .map(attachments::Meta::public)
-                .collect::<Vec<_>>());
-        }
-        self.append(conv, run, "message", message).map_err(err500)?;
-        self.append(
-            conv,
-            run,
-            "file.change",
-            json!({"path": doc.rel, "hash": plan_hash}),
-        )
-        .map_err(err500)?;
-
-        let mut roles_map = std::collections::BTreeMap::new();
-        roles_map.insert("planner".into(), roles.planner.clone());
-        roles_map.insert("coder".into(), roles.coder.clone());
-        roles_map.insert("reviewer".into(), roles.reviewer.clone());
-        roles_map.insert("rereviewer".into(), roles.rereviewer.clone());
-
-        let info = RunInfo {
-            id: run.to_string(),
-            conv: conv.to_string(),
-            state: "running".into(),
-            alias: alias.clone(),
-            plan: doc.rel.clone(),
-            trace: self.paths.rel(&self.paths.trace(conv)),
-            started: now_ts(),
-            ended: None,
-            error: None,
-            limit: None,
-            workflow: Some(WorkflowRunInfo {
-                kind: "coding".into(),
-                stage: "plan".into(),
-                attempt: 1,
-                max_revisions: cfg.workflows.coding.max_revisions(),
-                roles: roles_map,
-            }),
-            cancel: cancel.clone(),
-            voice,
-        };
-        lock(&self.runs).insert(run.to_string(), info.clone());
-        self.emit(conv, run, json!({"type": "run", "run": info}));
-
-        let me = self.clone();
-        let (conv_s, run_s, plan_rel, user_text) = (
-            conv.to_string(),
-            run.to_string(),
-            doc.rel.clone(),
-            step_content,
-        );
-        tokio::spawn(async move {
-            me.run_coding_workflow(crate::coding::CodingRunParams {
-                conv: conv_s,
-                run: run_s,
-                plan_rel,
-                step,
-                user_content: user_text,
-                cfg,
-                roles,
-                bare_egress,
-                avail_egress,
-                avail_agents,
-                project_dir,
-                voice,
-                cancel,
+        let project_dir = cfg.exeat.project_folder().map(PathBuf::from);
+        let atts = if !msg.atts.is_empty() && project_dir.is_some() {
+            let paths = self.paths.clone();
+            let conv_s = conv.clone();
+            let atts_in = msg.atts.clone();
+            let proj = project_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                attachments::copy_to_project(&paths, &conv_s, atts_in, proj.as_deref())
             })
-            .await;
-        });
-        Ok(json!({
-            "run": run,
-            "conv": conv,
-            "plan": doc.rel,
-            "alias": alias,
-            "trace": info.trace,
-            "workflow": "coding",
-            "queued": false,
-        }))
-    }
+            .await
+            .unwrap_or(msg.atts.clone())
+        } else {
+            msg.atts.clone()
+        };
 
-    #[allow(clippy::too_many_arguments)]
-    fn start_run(
-        self: &Arc<Self>,
-        conv: &str,
-        run: &str,
-        content: &str,
-        chain: Vec<Resolved>,
-        toolsets: Option<Vec<String>>,
-        atts: &[attachments::Meta],
-        voice: Voice,
-        scheduled: Option<&str>,
-        cancel: CancellationToken,
-    ) -> Result<Value, ApiError> {
-        let typed = redact_secrets(content);
-        // A message that is only attachments still names a step: what was sent.
-        let content = if typed.trim().is_empty() {
-            attachments_step(atts)
+        if msg.cancel.is_cancelled() {
+            self.handle_unapplied_steers_on_exit(&conv, &run, "cancelled");
+            let _ = self.append(
+                &conv,
+                &run,
+                "message",
+                json!({"role": "system", "content": "Run cancelled: cancelled by you."}),
+            );
+            let ms = t0.elapsed().as_millis() as u64;
+            let _ = self.append(
+                &conv,
+                &run,
+                "run.end",
+                json!({"status": "cancelled", "totals": Totals::default().json(ms)}),
+            );
+            let info = {
+                let mut runs = lock(&self.runs);
+                runs.get_mut(&run).map(|r| {
+                    r.state = "cancelled".into();
+                    r.ended = Some(now_ts());
+                    r.clone()
+                })
+            };
+            if let Some(info) = info {
+                self.emit(&conv, &run, json!({"type": "run", "run": info}));
+            }
+            self.drain_next(&conv);
+            return;
+        }
+
+        let typed = redact_secrets(&msg.content);
+        let step_content = if typed.trim().is_empty() {
+            attachments_step(&atts)
         } else {
             typed.clone()
         };
-        let alias = chain[0].alias.clone();
-        let err500 = |e: String| ApiError::new(500, e);
 
-        // The plan: reuse the conversation's plan if it is still there and valid, else a new one.
-        let last_plan = read_trace(&self.paths, conv)
-            .iter()
-            .rev()
-            .find(|e| e["type"] == "run.start")
-            .and_then(|e| e["plan"].as_str().map(str::to_string));
-        let step_id = std::sync::Mutex::new(String::new());
-        let add = |p: &mut PlanDoc| {
-            let id = p.next_step_id();
-            p.add_step(&content, &id);
-            p.set("status", "active");
-            p.set("run", run);
-            *lock(&step_id) = id;
-        };
-        let doc = match last_plan
-            .as_deref()
-            .map(|rel| plan::update(&self.paths, rel, add))
-        {
-            Some(Ok(doc)) => doc,
-            other => {
-                if let Some(Err(e)) = other {
-                    eprintln!("planloopd: starting a new plan for {conv}: {e}");
+        let paths_c = self.paths.clone();
+        let conv_c = conv.clone();
+        let run_c = run.clone();
+        let plan_rel_c = msg.plan_rel.clone();
+        let step_content_c = step_content.clone();
+        let plan_reserved = msg.plan_reserved;
+        let plan_res = tokio::task::spawn_blocking(move || {
+            let step_id = std::sync::Mutex::new(String::new());
+            let add = |p: &mut PlanDoc| {
+                let id = p.next_step_id();
+                p.add_step(&step_content_c, &id);
+                p.set("status", "active");
+                p.set("run", run_c.as_str());
+                *lock(&step_id) = id;
+            };
+            let doc = if plan_reserved {
+                let created =
+                    PlanDoc::create_at(&paths_c, &plan_rel_c, &conv_c, &run_c, &step_content_c)?;
+                plan::update(&paths_c, &created.rel, add)?
+            } else {
+                match plan::update(&paths_c, &plan_rel_c, add) {
+                    Ok(doc) => doc,
+                    Err(e) => {
+                        eprintln!("planloopd: recreating plan {plan_rel_c} for {conv_c}: {e}");
+                        let created = PlanDoc::create_at(
+                            &paths_c,
+                            &plan_rel_c,
+                            &conv_c,
+                            &run_c,
+                            &step_content_c,
+                        )?;
+                        plan::update(&paths_c, &created.rel, add)?
+                    }
                 }
-                let created = PlanDoc::create(&self.paths, conv, run, &content).map_err(err500)?;
-                plan::update(&self.paths, &created.rel, add).map_err(err500)?
+            };
+            let step = lock(&step_id).clone();
+            let hash = fnv_hex(doc.render().unwrap_or_default().as_bytes());
+            Ok::<_, String>((doc.rel, step, hash))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+
+        let (plan_rel, step, plan_hash) = match plan_res {
+            Ok(p) => p,
+            Err(e) => {
+                fail_run(&self, e, None);
+                return;
             }
         };
-        let step = lock(&step_id).clone();
-        let plan_hash = fnv_hex(doc.render().unwrap_or_default().as_bytes());
+        let _ = self.append(
+            &conv,
+            &run,
+            "file.change",
+            json!({"path": plan_rel, "hash": plan_hash}),
+        );
 
-        let mut start = json!({"alias": alias, "plan": doc.rel});
-        if let Some(c) = voice.client() {
-            start["client"] = json!(c);
+        let toolsets_allow_coding = match &msg.toolsets {
+            Some(sets) => cfg
+                .tools
+                .toolset_patterns(sets)
+                .map(|pats| {
+                    pats.iter().any(|p| {
+                        p == "*"
+                            || p == "exeat.*"
+                            || p == "exeat.write"
+                            || p == "exeat.edit"
+                            || p == "exeat.exec"
+                            || p == "exeat.run"
+                    })
+                })
+                .unwrap_or(false),
+            None => true,
+        };
+        let has_git_project = project_dir
+            .as_ref()
+            .is_some_and(|p| p.join(".git").exists());
+
+        // Resolve exeat / model choices asynchronously using cached probes where warm,
+        // or probing live off the HTTP thread when cold.
+        let need_egress_or_coding = msg.workflow == crate::workflow::WorkflowOverride::Code
+            || (msg.workflow == crate::workflow::WorkflowOverride::Auto
+                && has_git_project
+                && toolsets_allow_coding
+                && matches!(
+                    crate::workflow::decide(
+                        &cfg,
+                        &msg.content,
+                        msg.workflow,
+                        has_git_project,
+                        toolsets_allow_coding
+                    ),
+                    Ok(crate::workflow::Decision::Code)
+                ));
+
+        let selected_alias = msg
+            .alias
+            .clone()
+            .or_else(|| settings::conv_alias(&self.paths, &cfg, &conv))
+            .unwrap_or_else(|| settings::effective_default(&self.paths, &cfg));
+
+        if need_egress_or_coding {
+            if msg.workflow == crate::workflow::WorkflowOverride::Code {
+                if cfg.workflows.coding.enabled == config::WorkflowEnabled::Never {
+                    fail_run(
+                        &self,
+                        "coding workflow is disabled (workflows.coding.enabled is set to `never`)"
+                            .into(),
+                        None,
+                    );
+                    return;
+                }
+                if let Err(e) = crate::workflow::decide(
+                    &cfg,
+                    &msg.content,
+                    msg.workflow,
+                    has_git_project,
+                    toolsets_allow_coding,
+                ) {
+                    fail_run(&self, e.to_string(), None);
+                    return;
+                }
+            }
+            let reachable = match self.cached_health_egress_nonblocking() {
+                Some(h) if h.fetched_at.elapsed() <= HEALTH_CACHE_TTL => h.reachable,
+                _ => self.exeat_reachable().await,
+            };
+            if reachable {
+                let (bare_egress, avail_egress) = self.available_workflow_egress().await;
+                let avail_agents: Vec<String> = self
+                    .subscription_agents()
+                    .await
+                    .into_iter()
+                    .map(|a| a.id)
+                    .collect();
+                let role_cfg = crate::workflow::config_for_selected_model(
+                    &cfg,
+                    &selected_alias,
+                    &avail_agents,
+                );
+                match crate::workflow::select_roles(&role_cfg, &avail_egress, &avail_agents) {
+                    Ok(roles) => {
+                        let mut roles_map = std::collections::BTreeMap::new();
+                        roles_map.insert("planner".into(), roles.planner.clone());
+                        roles_map.insert("coder".into(), roles.coder.clone());
+                        roles_map.insert("reviewer".into(), roles.reviewer.clone());
+                        roles_map.insert("rereviewer".into(), roles.rereviewer.clone());
+                        let updated_info = {
+                            let mut runs = lock(&self.runs);
+                            runs.get_mut(&run).and_then(|r| {
+                                let changed = r.alias != roles.planner || r.workflow.is_none();
+                                r.alias = roles.planner.clone();
+                                r.workflow = Some(WorkflowRunInfo {
+                                    kind: "coding".into(),
+                                    stage: "plan".into(),
+                                    attempt: 1,
+                                    max_revisions: role_cfg.workflows.coding.max_revisions(),
+                                    roles: roles_map,
+                                });
+                                changed.then(|| r.clone())
+                            })
+                        };
+                        if let Some(info) = updated_info {
+                            self.emit(&conv, &run, json!({"type": "run", "run": info}));
+                        }
+                        self.set_active_backend(&conv, &run, ActiveBackend::CodingWorkflow);
+                        self.run_coding_workflow(crate::coding::CodingRunParams {
+                            conv,
+                            run,
+                            plan_rel,
+                            step,
+                            user_content: step_content,
+                            cfg: role_cfg,
+                            roles,
+                            bare_egress,
+                            avail_egress,
+                            avail_agents,
+                            project_dir: project_dir.expect("checked has_git_project"),
+                            voice: msg.voice,
+                            cancel: msg.cancel,
+                        })
+                        .await;
+                        return;
+                    }
+                    Err(e) if msg.workflow == crate::workflow::WorkflowOverride::Code => {
+                        fail_run(&self, e.to_string(), None);
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            } else if msg.workflow == crate::workflow::WorkflowOverride::Code {
+                fail_run(
+                    &self,
+                    "coding workflow requires exeat to be running and reachable".into(),
+                    None,
+                );
+                return;
+            }
         }
-        self.append(conv, run, "run.start", start).map_err(err500)?;
-        let mut message = json!({"role": "user", "content": typed});
-        if let Some(id) = scheduled {
-            message["scheduled"] = json!(id);
+
+        // Plain chat / subscription agent resolution.
+        let need_egress = cfg
+            .models
+            .aliases
+            .values()
+            .any(|a| a.egress_provider().is_some())
+            || config::parse_discovered_alias(&selected_alias).is_some();
+        let egress = if need_egress {
+            match self.cached_health_egress_nonblocking() {
+                Some(h) if h.fetched_at.elapsed() <= HEALTH_CACHE_TTL => h.egress_providers,
+                _ => self.live_egress_providers().await,
+            }
+        } else {
+            Vec::new()
+        };
+        let alias =
+            settings::alias_for_egress(&self.paths, &cfg, &conv, msg.alias.as_deref(), &egress);
+        let chain_res = if !cfg.models.aliases.contains_key(&alias)
+            && config::parse_subscription_model_alias(&alias).is_some()
+        {
+            let subs: Vec<String> = match self.cached_sub_agents_nonblocking() {
+                Some(s) if s.fetched_at.elapsed() <= SUB_AGENTS_CACHE_TTL => s.agents,
+                _ => self.subscription_agents().await,
+            }
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+            cfg.resolve_with_agents(Some(&alias), &egress, &subs)
+        } else {
+            cfg.resolve(Some(&alias), &egress)
+        };
+        let chain = match chain_res {
+            Ok(c) => c,
+            Err(e) => {
+                fail_run(&self, e, None);
+                return;
+            }
+        };
+
+        let resolved_alias = chain[0].alias.clone();
+        let updated_info = {
+            let mut runs = lock(&self.runs);
+            runs.get_mut(&run).and_then(|r| {
+                let changed = r.alias != resolved_alias || r.workflow.is_some();
+                r.alias = resolved_alias;
+                r.workflow = None;
+                changed.then(|| r.clone())
+            })
+        };
+        if let Some(info) = updated_info {
+            self.emit(&conv, &run, json!({"type": "run", "run": info}));
         }
-        if !atts.is_empty() {
-            message["attachments"] = json!(atts
-                .iter()
-                .map(attachments::Meta::public)
-                .collect::<Vec<_>>());
-        }
-        self.append(conv, run, "message", message).map_err(err500)?;
-        self.append(
+
+        let backend = if chain[0].subscription_agent.is_some() {
+            ActiveBackend::SubscriptionCli
+        } else {
+            ActiveBackend::DirectToolLoop
+        };
+        self.set_active_backend(&conv, &run, backend);
+        self.run_loop(
             conv,
             run,
-            "file.change",
-            json!({"path": doc.rel, "hash": plan_hash}),
+            plan_rel,
+            step,
+            chain,
+            msg.toolsets,
+            msg.voice,
+            msg.cancel,
         )
-        .map_err(err500)?;
-
-        let info = RunInfo {
-            id: run.to_string(),
-            conv: conv.to_string(),
-            state: "running".into(),
-            alias: alias.clone(),
-            plan: doc.rel.clone(),
-            trace: self.paths.rel(&self.paths.trace(conv)),
-            started: now_ts(),
-            ended: None,
-            error: None,
-            limit: None,
-            workflow: None,
-            cancel: cancel.clone(),
-            voice,
-        };
-        lock(&self.runs).insert(run.to_string(), info.clone());
-        self.emit(conv, run, json!({"type": "run", "run": info}));
-
-        let me = self.clone();
-        let (conv_s, run_s, plan_rel) = (conv.to_string(), run.to_string(), doc.rel.clone());
-        tokio::spawn(async move {
-            me.run_loop(
-                conv_s, run_s, plan_rel, step, chain, toolsets, voice, cancel,
-            )
-            .await;
-        });
-        Ok(json!({
-            "run": run,
-            "conv": conv,
-            "plan": doc.rel,
-            "alias": alias,
-            "trace": info.trace,
-            "workflow": Value::Null,
-            "queued": false,
-        }))
+        .await;
     }
 
     pub(crate) fn drain_next(self: &Arc<Self>, conv: &str) {
-        loop {
-            let (next, skipped) = {
-                let mut active = lock(&self.active);
-                let mut queued = lock(&self.queued);
-                let mut runs = lock(&self.runs);
-                if active.get(conv).is_some_and(|r| r == DELETING) {
-                    return;
+        let mut persist_needed = false;
+        let mut picked: Option<QueuedMessage> = None;
+        let mut skipped: Vec<RunInfo> = Vec::new();
+        let mut release_atts: Vec<attachments::Meta> = Vec::new();
+
+        {
+            let mut active = lock(&self.active);
+            let mut queued = lock(&self.queued);
+            let mut runs = lock(&self.runs);
+            if matches!(active.get(conv), Some(ActiveSlot::Deleting)) {
+                return;
+            }
+            if self.shutdown.is_cancelled() {
+                if let Some(ActiveSlot::Running(ctrl)) = active.get(conv) {
+                    for msg in lock(&ctrl.inner).interrupt_next.drain(..) {
+                        msg.cancel.cancel();
+                        release_atts.extend(msg.atts);
+                        if let Some(r) = runs.get_mut(&msg.run) {
+                            if r.state == "queued" {
+                                r.state = "cancelled".into();
+                                r.ended = Some(now_ts());
+                                skipped.push(r.clone());
+                            }
+                        }
+                    }
                 }
-                if self.shutdown.is_cancelled() {
-                    let mut cancelled = Vec::new();
-                    if let Some(q) = queued.remove(conv) {
-                        for msg in q {
-                            msg.cancel.cancel();
+                if let Some(q) = queued.remove(conv) {
+                    for msg in q {
+                        msg.cancel.cancel();
+                        release_atts.extend(msg.atts);
+                        if let Some(r) = runs.get_mut(&msg.run) {
+                            if r.state == "queued" {
+                                r.state = "cancelled".into();
+                                r.ended = Some(now_ts());
+                                skipped.push(r.clone());
+                            }
+                        }
+                    }
+                }
+                active.remove(conv);
+                persist_needed = true;
+            } else {
+                // Pop priority `interrupt_next` ahead of FIFO `queued`.
+                let mut chosen = None;
+                if let Some(ActiveSlot::Running(ctrl)) = active.get(conv) {
+                    let mut inner = lock(&ctrl.inner);
+                    while let Some(msg) = inner.interrupt_next.pop_front() {
+                        persist_needed = true;
+                        if msg.cancel.is_cancelled() {
+                            release_atts.extend(msg.atts);
                             if let Some(r) = runs.get_mut(&msg.run) {
                                 if r.state == "queued" {
                                     r.state = "cancelled".into();
                                     r.ended = Some(now_ts());
-                                    cancelled.push(r.clone());
+                                    skipped.push(r.clone());
                                 }
                             }
+                            continue;
                         }
+                        chosen = Some(msg);
+                        break;
                     }
-                    active.remove(conv);
-                    (None, cancelled)
-                } else {
-                    let mut skipped = Vec::new();
-                    let mut chosen = None;
+                }
+                if chosen.is_none() {
                     if let Some(q) = queued.get_mut(conv) {
                         while let Some(msg) = q.pop_front() {
+                            persist_needed = true;
                             if msg.cancel.is_cancelled() {
+                                release_atts.extend(msg.atts);
                                 if let Some(r) = runs.get_mut(&msg.run) {
                                     if r.state == "queued" {
                                         r.state = "cancelled".into();
@@ -3372,98 +5313,140 @@ impl Engine {
                             queued.remove(conv);
                         }
                     }
-                    match &chosen {
-                        Some(msg) => {
-                            active.insert(conv.to_string(), msg.run.clone());
+                }
+                match &chosen {
+                    Some(msg) => {
+                        let ctrl = Arc::new(ActiveRunControl::new(
+                            msg.run.clone(),
+                            msg.cancel.clone(),
+                            ActiveBackend::Starting,
+                        ));
+                        // Later interrupts queued behind this one live on the old control;
+                        // carry them over instead of dropping them with it.
+                        if let Some(ActiveSlot::Running(old)) = active.get(conv) {
+                            let mut rest = std::mem::take(&mut lock(&old.inner).interrupt_next);
+                            if !rest.is_empty() {
+                                lock(&ctrl.inner).interrupt_next.append(&mut rest);
+                            }
                         }
-                        None => {
-                            active.remove(conv);
-                        }
+                        active.insert(conv.to_string(), ActiveSlot::Running(ctrl));
+                        picked = chosen;
                     }
-                    (chosen, skipped)
-                }
-            };
-            for info in skipped {
-                self.emit(conv, &info.id, json!({"type": "run", "run": info}));
-            }
-            let Some(msg) = next else {
-                return;
-            };
-            // If cancelled between pop and start_run, finish it cleanly without touching the trace.
-            if msg.cancel.is_cancelled() {
-                let info = {
-                    let mut runs = lock(&self.runs);
-                    runs.get_mut(&msg.run).and_then(|r| {
-                        if r.state == "queued" {
-                            r.state = "cancelled".into();
-                            r.ended = Some(now_ts());
-                            Some(r.clone())
-                        } else {
-                            None
-                        }
-                    })
-                };
-                if let Some(info) = info {
-                    self.emit(conv, &info.id, json!({"type": "run", "run": info}));
-                }
-                continue;
-            }
-            let started = match msg.kind {
-                QueuedKind::Chat { chain, toolsets } => self.start_run(
-                    conv,
-                    &msg.run,
-                    &msg.content,
-                    chain,
-                    toolsets,
-                    &msg.atts,
-                    msg.voice,
-                    msg.scheduled.as_deref(),
-                    msg.cancel,
-                ),
-                QueuedKind::Coding(coding) => {
-                    let QueuedCoding {
-                        cfg,
-                        roles,
-                        bare_egress,
-                        avail_egress,
-                        avail_agents,
-                        proj_dir,
-                    } = *coding;
-                    self.start_coding_run(
-                        conv,
-                        &msg.run,
-                        &msg.content,
-                        cfg,
-                        roles,
-                        bare_egress,
-                        avail_egress,
-                        avail_agents,
-                        proj_dir,
-                        &msg.atts,
-                        msg.voice,
-                        msg.scheduled.as_deref(),
-                        msg.cancel,
-                    )
-                }
-            };
-            match started {
-                Ok(_) => return,
-                Err(e) => {
-                    let info = {
-                        let mut runs = lock(&self.runs);
-                        runs.get_mut(&msg.run).map(|r| {
-                            r.state = "error".into();
-                            r.ended = Some(now_ts());
-                            r.error = Some(r.voice.words(&e.1));
-                            r.clone()
-                        })
-                    };
-                    if let Some(info) = info {
-                        self.emit(conv, &info.id, json!({"type": "run", "run": info}));
+                    None => {
+                        active.remove(conv);
                     }
                 }
             }
         }
+
+        if persist_needed {
+            self.persist_queue_file(conv);
+        }
+        if !release_atts.is_empty() {
+            let proj = self
+                .load_config()
+                .ok()
+                .and_then(|c| c.exeat.project_folder())
+                .map(PathBuf::from);
+            attachments::release_reserved_copies(&release_atts, proj.as_deref());
+        }
+        for info in skipped {
+            self.emit(conv, &info.id, json!({"type": "run", "run": info}));
+        }
+        let Some(msg) = picked else {
+            return;
+        };
+
+        let (alias_opt, toolsets, workflow, _) = match &msg.kind {
+            QueuedKind::Pending {
+                alias,
+                toolsets,
+                workflow,
+                plan_reserved,
+            } => (alias.clone(), toolsets.clone(), *workflow, *plan_reserved),
+        };
+        let step_hint = if msg.content.trim().is_empty() {
+            attachments_step(&msg.atts)
+        } else {
+            msg.content.clone()
+        };
+        let (plan_rel, plan_reserved) = match self.reserve_or_reuse_plan(conv, &step_hint) {
+            Ok(p) => p,
+            Err(e) => {
+                self.abort_failed_start(conv, &msg.run, &e.1);
+                return;
+            }
+        };
+        let start_alias = lock(&self.runs)
+            .get(&msg.run)
+            .map(|r| r.alias.clone())
+            .unwrap_or_else(|| "local/default".to_string());
+        let mut start = json!({"alias": start_alias, "plan": plan_rel});
+        if let Some(c) = msg.voice.client() {
+            start["client"] = json!(c);
+        }
+        if let Err(e) = self.append(conv, &msg.run, "run.start", start) {
+            self.abort_failed_start(conv, &msg.run, &e);
+            return;
+        }
+        let mut message = json!({
+            "role": "user",
+            "content": msg.content,
+            "disposition": msg.disposition,
+        });
+        if let Some(cid) = &msg.client_message_id {
+            message["client_message_id"] = json!(cid);
+        }
+        if let Some(tr) = &msg.target_run {
+            message["target_run"] = json!(tr);
+        }
+        if let Some(id) = &msg.scheduled {
+            message["scheduled"] = json!(id);
+        }
+        if !msg.atts.is_empty() {
+            message["attachments"] = json!(msg
+                .atts
+                .iter()
+                .map(attachments::Meta::public)
+                .collect::<Vec<_>>());
+        }
+        if !msg.already_recorded {
+            if let Err(e) = self.append(conv, &msg.run, "message", message) {
+                self.abort_failed_start(conv, &msg.run, &e);
+                return;
+            }
+        }
+        self.mark_trace_ready(conv, &msg.run);
+        let info = {
+            let mut runs = lock(&self.runs);
+            runs.get_mut(&msg.run).map(|r| {
+                r.state = "running".into();
+                r.plan = plan_rel.clone();
+                r.clone()
+            })
+        };
+        if let Some(info) = info {
+            self.emit(conv, &msg.run, json!({"type": "run", "run": info}));
+        }
+
+        let me = self.clone();
+        let conv_s = conv.to_string();
+        tokio::spawn(async move {
+            me.run_prepared_message(PreparedMessage {
+                conv: conv_s,
+                run: msg.run,
+                content: msg.content,
+                atts: msg.atts,
+                alias: alias_opt,
+                toolsets,
+                workflow,
+                voice: msg.voice,
+                cancel: msg.cancel,
+                plan_rel,
+                plan_reserved,
+            })
+            .await;
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3517,7 +5500,20 @@ impl Engine {
             .map(|c| c.tools.max_steps())
             .unwrap_or(config::DEFAULT_MAX_STEPS);
 
-        let history: Vec<Value> = read_trace(&self.paths, &conv)
+        let trace_snapshot = read_trace(&self.paths, &conv);
+        // Steers accepted while this run was still setting up are already in the trace, so
+        // they are in history; injecting them again from the steer queue would duplicate them.
+        let steers_in_history: std::collections::HashSet<String> = trace_snapshot
+            .iter()
+            .filter(|e| {
+                e["type"] == "message"
+                    && e["role"] == "user"
+                    && e["run"] == run.as_str()
+                    && e["disposition"] == "steered"
+            })
+            .filter_map(|e| e["steer_id"].as_str().map(str::to_string))
+            .collect();
+        let mut history: Vec<Value> = trace_snapshot
             .into_iter()
             .filter(|e| e["type"] == "message" && (e["role"] == "user" || e["role"] == "assistant"))
             .map(|e| match e["attachments"].as_array() {
@@ -3533,12 +5529,18 @@ impl Engine {
             })
             .collect();
 
-        let (outcome, totals, run_steps, proven, coverage_gap) =
-            if let Some(agent) = chain[0].subscription_agent.clone() {
-                // Schedule directives follow config.yaml's tools.approvals (see
-                // subscription_schedule_caps): ask needs the person's approval, and an
-                // unreadable config.yaml fails closed.
-                let schedule_caps = subscription_schedule_caps(cfg.as_ref());
+        let (outcome, totals, run_steps, proven, coverage_gap) = if let Some(agent) =
+            chain[0].subscription_agent.clone()
+        {
+            let schedule_caps = subscription_schedule_caps(cfg.as_ref());
+            let project_dir = cfg
+                .as_ref()
+                .and_then(|c| c.exeat.project_folder())
+                .map(PathBuf::from);
+            let mut total_tool_calls = 0u64;
+            let mut cli_round = 0usize;
+            let cli_outcome = loop {
+                cli_round += 1;
                 let plan_view = Some(PlanView::new(&plan_rel, &step));
                 match self
                     .run_subscription_agent_turn(
@@ -3558,51 +5560,101 @@ impl Engine {
                     .await
                 {
                     Ok((reply, used_alias, tool_calls)) => {
-                        let totals = Totals {
-                            tool_calls,
-                            ..Default::default()
+                        total_tool_calls += tool_calls;
+                        let steers = if !cancel.is_cancelled() && cli_round < 5 {
+                            self.drain_active_steers(&conv, &run)
+                        } else {
+                            Vec::new()
                         };
-                        (
-                            Ok((reply, used_alias)),
-                            totals,
-                            Vec::new(),
-                            HashSet::new(),
-                            None,
-                        )
+                        if steers.is_empty() {
+                            break Ok((reply, used_alias));
+                        }
+                        if steers
+                            .iter()
+                            .all(|item| steers_in_history.contains(&item.steer_id))
+                        {
+                            // Every drained steer was already in this turn's prompt.
+                            for item in &steers {
+                                self.emit_steer_applied(&conv, &run, item, "after_cli_turn", None);
+                            }
+                            break Ok((reply, used_alias));
+                        }
+                        if !reply.trim().is_empty() {
+                            let _ = self.append(
+                                &conv,
+                                &run,
+                                "message",
+                                json!({"role": "assistant", "content": reply}),
+                            );
+                            history.push(json!({"role": "assistant", "content": reply}));
+                        }
+                        for item in steers {
+                            if steers_in_history.contains(&item.steer_id) {
+                                self.emit_steer_applied(&conv, &run, &item, "after_cli_turn", None);
+                                continue;
+                            }
+                            let copied_atts = self
+                                .copy_steer_attachments(
+                                    &conv,
+                                    item.atts.clone(),
+                                    project_dir.clone(),
+                                )
+                                .await;
+                            let msg_val = if copied_atts.is_empty() {
+                                json!({"role": "user", "content": item.content})
+                            } else {
+                                let pub_atts: Vec<Value> =
+                                    copied_atts.iter().map(attachments::Meta::public).collect();
+                                attachments::model_message(
+                                    &self.paths,
+                                    &conv,
+                                    &item.content,
+                                    &pub_atts,
+                                )
+                            };
+                            history.push(msg_val);
+                            self.emit_steer_applied(&conv, &run, &item, "after_cli_turn", None);
+                        }
                     }
-                    Err(e) => (Err(e), Totals::default(), Vec::new(), HashSet::new(), None),
+                    Err(e) => break Err(e),
                 }
-            } else {
-                // The enforced plan loop runs only when config turns it on (tools.plan_steps,
-                // default off) and there are tools to step through. Otherwise plain tool loop.
-                let use_steps = !toolbox.specs.is_empty()
-                    && cfg.as_ref().map(|c| c.tools.plan_steps()).unwrap_or(false);
-                let res = self
-                    .run_tool_steps(
-                        &conv,
-                        &run,
-                        &plan_rel,
-                        &step,
-                        &chain,
-                        &mut toolbox,
-                        cfg.as_ref(),
-                        &history,
-                        use_steps,
-                        None,
-                        max_steps,
-                        voice,
-                        true,
-                        &cancel,
-                    )
-                    .await;
-                (
-                    res.outcome,
-                    res.totals,
-                    res.run_steps,
-                    res.proven,
-                    res.coverage_gap,
-                )
             };
+            let totals = Totals {
+                tool_calls: total_tool_calls,
+                ..Default::default()
+            };
+            (cli_outcome, totals, Vec::new(), HashSet::new(), None)
+        } else {
+            // The enforced plan loop runs only when config turns it on (tools.plan_steps,
+            // default off) and there are tools to step through. Otherwise plain tool loop.
+            let use_steps = !toolbox.specs.is_empty()
+                && cfg.as_ref().map(|c| c.tools.plan_steps()).unwrap_or(false);
+            let res = self
+                .run_tool_steps(
+                    &conv,
+                    &run,
+                    &plan_rel,
+                    &step,
+                    &chain,
+                    &mut toolbox,
+                    cfg.as_ref(),
+                    &history,
+                    use_steps,
+                    None,
+                    max_steps,
+                    voice,
+                    true,
+                    &cancel,
+                )
+                .await;
+            (
+                res.outcome,
+                res.totals,
+                res.run_steps,
+                res.proven,
+                res.coverage_gap,
+            )
+        };
         // A plan that cannot be read cannot show that its steps were done: fail closed.
         let plan_unreadable =
             !run_steps.is_empty() && PlanDoc::load(&self.paths, &plan_rel).is_err();
@@ -3676,6 +5728,7 @@ impl Engine {
                 } else {
                     "success"
                 };
+                self.handle_unapplied_steers_on_exit(&conv, &run, end_status);
                 let mut end = json!({"status": end_status, "totals": totals.json(ms)});
                 if let Some(reason) = end_reason {
                     end["reason"] = json!(reason);
@@ -3688,6 +5741,7 @@ impl Engine {
                 (end_status, unproven)
             }
             Err(ModelError::Cancelled) => {
+                self.handle_unapplied_steers_on_exit(&conv, &run, "cancelled");
                 let why = if self.shutdown.is_cancelled() {
                     "planloopd is shutting down"
                 } else {
@@ -3709,6 +5763,7 @@ impl Engine {
                 ("cancelled", None)
             }
             Err(e) => {
+                self.handle_unapplied_steers_on_exit(&conv, &run, "error");
                 let msg = redact_secrets(&e.to_string());
                 let label = if matches!(e, ModelError::StepStuck(_)) {
                     "Run stopped"
@@ -3839,6 +5894,22 @@ impl Engine {
         };
         let mut plan_empty = false;
         let mut retargeted: Vec<(evidence::Target, Vec<evidence::Target>)> = Vec::new();
+        let mut max_steps = max_steps;
+        let mut steered_after_tools = false;
+        // Steers accepted before this loop read the trace are already in history.
+        let steers_in_history: std::collections::HashSet<String> = read_trace(&self.paths, conv)
+            .iter()
+            .filter(|e| {
+                e["type"] == "message"
+                    && e["role"] == "user"
+                    && e["run"] == run
+                    && e["disposition"] == "steered"
+            })
+            .filter_map(|e| e["steer_id"].as_str().map(str::to_string))
+            .collect();
+        let project_dir = cfg
+            .and_then(|c| c.exeat.project_folder())
+            .map(PathBuf::from);
 
         if !skip_planning_call && use_steps && steps < max_steps {
             // 1. The planning call: no tools, only the request; its steps go into the plan file.
@@ -3995,6 +6066,45 @@ impl Engine {
                 }
             }
 
+            // Checkpoint 1: inject any pending mid-run steers before calling the model.
+            let pending_steers = if !cancel.is_cancelled() {
+                self.drain_active_steers(conv, run)
+            } else {
+                Vec::new()
+            };
+            if !pending_steers.is_empty() {
+                let at = if steered_after_tools {
+                    "after_tools"
+                } else {
+                    "before_model"
+                };
+                for item in pending_steers {
+                    if steers_in_history.contains(&item.steer_id) {
+                        self.emit_steer_applied(conv, run, &item, at, None);
+                        continue;
+                    }
+                    let copied_atts = self
+                        .copy_steer_attachments(conv, item.atts.clone(), project_dir.clone())
+                        .await;
+                    let msg_val = if copied_atts.is_empty() {
+                        json!({"role": "user", "content": item.content})
+                    } else {
+                        let pub_atts: Vec<Value> =
+                            copied_atts.iter().map(attachments::Meta::public).collect();
+                        attachments::model_message(&self.paths, conv, &item.content, &pub_atts)
+                    };
+                    if messages.last().is_some_and(|m| m["role"] == "user") {
+                        let sep = separator(voice);
+                        turn.push(sep.clone());
+                        messages.push(sep);
+                    }
+                    turn.push(msg_val.clone());
+                    messages.push(msg_val);
+                    self.emit_steer_applied(conv, run, &item, at, None);
+                }
+            }
+            steered_after_tools = false;
+
             let out = match self
                 .call_model(conv, run, chain, &messages, &tools, cancel, stream_deltas)
                 .await
@@ -4127,6 +6237,65 @@ impl Engine {
                         continue;
                     }
                     None => {
+                        // Checkpoint 3: before returning the final answer, check for late steers.
+                        let mut late_steers = if !cancel.is_cancelled() {
+                            self.drain_active_steers(conv, run)
+                        } else {
+                            Vec::new()
+                        };
+                        // Steers already in history were seen by this model call.
+                        let (seen, unseen): (Vec<_>, Vec<_>) = late_steers
+                            .into_iter()
+                            .partition(|item| steers_in_history.contains(&item.steer_id));
+                        for item in &seen {
+                            self.emit_steer_applied(conv, run, item, "before_final", None);
+                        }
+                        late_steers = unseen;
+                        if !late_steers.is_empty() {
+                            if !content.trim().is_empty() {
+                                let _ = self.append(
+                                    conv,
+                                    run,
+                                    "message",
+                                    json!({"role": "assistant", "content": content}),
+                                );
+                            }
+                            turn.push(json!({"role": "assistant", "content": content}));
+                            for item in late_steers {
+                                if steers_in_history.contains(&item.steer_id) {
+                                    self.emit_steer_applied(conv, run, &item, "before_final", None);
+                                    continue;
+                                }
+                                let copied_atts = self
+                                    .copy_steer_attachments(
+                                        conv,
+                                        item.atts.clone(),
+                                        project_dir.clone(),
+                                    )
+                                    .await;
+                                let msg_val = if copied_atts.is_empty() {
+                                    json!({"role": "user", "content": item.content})
+                                } else {
+                                    let pub_atts: Vec<Value> =
+                                        copied_atts.iter().map(attachments::Meta::public).collect();
+                                    attachments::model_message(
+                                        &self.paths,
+                                        conv,
+                                        &item.content,
+                                        &pub_atts,
+                                    )
+                                };
+                                if turn.last().is_some_and(|m| m["role"] == "user") {
+                                    turn.push(separator(voice));
+                                }
+                                turn.push(msg_val);
+                                self.emit_steer_applied(conv, run, &item, "before_final", None);
+                            }
+                            if steps >= max_steps {
+                                max_steps += 1;
+                            }
+                            continue;
+                        }
                         outcome = Ok((content, target.alias.clone()));
                         break;
                     }
@@ -4153,6 +6322,10 @@ impl Engine {
             for (call, tc) in out.tool_calls.iter().zip(&ids) {
                 let text = if cancel.is_cancelled() {
                     "Not run: the run was cancelled.".to_string()
+                } else if self.has_pending_steers(conv, run) {
+                    // Checkpoint 2: skip remaining unstarted tools in the batch when steered.
+                    steered_after_tools = true;
+                    "Skipped: the user sent new instructions mid-turn.".to_string()
                 } else if stepping && (call.name == steps::DONE_FN || call.name == steps::ADD_FN) {
                     totals.tool_calls += 1;
                     let cur = cur_id.as_ref().and_then(|id| {
@@ -4363,9 +6536,13 @@ impl Engine {
                 break;
             }
             if steps == max_steps {
-                outcome = Err(ModelError::Stream(format!(
-                    "stopped after {max_steps} model calls (tools.max_steps in config.yaml) without a final answer"
-                )));
+                if self.has_pending_steers(conv, run) && !cancel.is_cancelled() {
+                    max_steps += 1;
+                } else {
+                    outcome = Err(ModelError::Stream(format!(
+                        "stopped after {max_steps} model calls (tools.max_steps in config.yaml) without a final answer"
+                    )));
+                }
             }
         }
 
@@ -6945,11 +9122,14 @@ impl Engine {
     /// Cancel every running and queued run and wait (briefly) for their run.end lines.
     pub async fn shutdown_runs(&self) {
         self.shutdown.cancel();
-        let cancelled = {
+        let (cancelled, convs) = {
+            let active = lock(&self.active);
             let mut queued = lock(&self.queued);
             let mut runs = lock(&self.runs);
             let mut out = Vec::new();
-            for (_, q) in queued.drain() {
+            let mut convs = Vec::new();
+            for (conv, q) in queued.drain() {
+                convs.push(conv);
                 for msg in q {
                     msg.cancel.cancel();
                     if let Some(r) = runs.get_mut(&msg.run) {
@@ -6961,8 +9141,30 @@ impl Engine {
                     }
                 }
             }
-            out
+            for (conv, slot) in active.iter() {
+                if let ActiveSlot::Running(ctrl) = slot {
+                    ctrl.cancel.cancel();
+                    let mut inner = lock(&ctrl.inner);
+                    if !inner.interrupt_next.is_empty() {
+                        convs.push(conv.clone());
+                        for msg in inner.interrupt_next.drain(..) {
+                            msg.cancel.cancel();
+                            if let Some(r) = runs.get_mut(&msg.run) {
+                                if r.state == "queued" {
+                                    r.state = "cancelled".into();
+                                    r.ended = Some(now_ts());
+                                    out.push(r.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (out, convs)
         };
+        for conv in convs {
+            let _ = fs::remove_file(self.queue_file_path(&conv));
+        }
         for info in cancelled {
             self.emit(&info.conv, &info.id, json!({"type": "run", "run": info}));
         }
@@ -7243,6 +9445,7 @@ pub fn recover(paths: &Paths) -> Result<usize, String> {
         let mut open: Vec<String> = Vec::new();
         let mut open_tc: Vec<(String, String)> = Vec::new();
         let mut open_ap: Vec<(String, String)> = Vec::new();
+        let mut open_steers: Vec<(String, String, Option<String>)> = Vec::new();
         for ev in read_trace(paths, &conv) {
             let run = ev["run"].as_str().unwrap_or_default().to_string();
             let field = |k: &str| ev[k].as_str().unwrap_or_default().to_string();
@@ -7253,6 +9456,15 @@ pub fn recover(paths: &Paths) -> Result<usize, String> {
                 Some("tool.result") => open_tc.retain(|(_, t)| *t != field("tc")),
                 Some("approval.requested") => open_ap.push((run, field("approval"))),
                 Some("approval.resolved") => open_ap.retain(|(_, a)| *a != field("approval")),
+                Some("steer.accepted") => open_steers.push((
+                    run,
+                    field("steer_id"),
+                    ev["client_message_id"].as_str().map(str::to_string),
+                )),
+                Some("steer.applied") | Some("steer.rejected") => {
+                    let sid = field("steer_id");
+                    open_steers.retain(|(_, s, _)| *s != sid);
+                }
                 _ => {}
             }
         }
@@ -7263,9 +9475,72 @@ pub fn recover(paths: &Paths) -> Result<usize, String> {
             for (_, tc) in open_tc.iter().filter(|(r, _)| *r == run) {
                 tf.append(&run, "tool.result", json!({"tc": tc, "ok": false, "ms": 0, "summary": "planloopd stopped during this call"}))?;
             }
+            for (_, sid, cid) in open_steers.iter().filter(|(r, _, _)| *r == run) {
+                let mut rej = json!({"target_run": run, "steer_id": sid, "reason": "run_errored"});
+                if let Some(c) = cid {
+                    rej["client_message_id"] = json!(c);
+                }
+                tf.append(&run, "steer.rejected", rej)?;
+            }
             tf.append(&run, "message", json!({"role": "system", "content": "planloopd stopped before this run finished; marked as error on restart."}))?;
             tf.append(&run, "run.end", json!({"status": "error"}))?;
             closed += 1;
+        }
+        // Recover any leftover queue.json items cleanly as cancelled so stale pre-crash prompts
+        // never unexpectedly fire hours later while still keeping user messages/client_message_id.
+        let q_path = paths.conv_dir(&conv).join("queue.json");
+        if q_path.exists() {
+            if let Ok(bytes) = fs::read(&q_path) {
+                if let Ok(items) = serde_json::from_slice::<Vec<PersistedQueuedItem>>(&bytes) {
+                    let plan = tf.last_plan().map(str::to_string).unwrap_or_else(|| {
+                        format!(
+                            "plans/{}-recovered.md",
+                            now_ts().get(..10).unwrap_or("2026-01-01")
+                        )
+                    });
+                    for item in items {
+                        let alias = item
+                            .alias
+                            .clone()
+                            .unwrap_or_else(|| "local/default".to_string());
+                        let mut start = json!({"alias": alias, "plan": plan});
+                        if let Some(c) = &item.client {
+                            start["client"] = json!(c);
+                        }
+                        if tf.append(&item.run, "run.start", start).is_ok() {
+                            let mut msg = json!({
+                                "role": "user",
+                                "content": redact_secrets(&item.content),
+                                "disposition": item.disposition,
+                            });
+                            if let Some(cid) = &item.client_message_id {
+                                msg["client_message_id"] = json!(cid);
+                            }
+                            if let Some(tr) = &item.target_run {
+                                msg["target_run"] = json!(tr);
+                            }
+                            if !item.atts.is_empty() {
+                                msg["attachments"] = json!(item
+                                    .atts
+                                    .iter()
+                                    .map(attachments::Meta::public)
+                                    .collect::<Vec<_>>());
+                            }
+                            if !item.already_recorded {
+                                let _ = tf.append(&item.run, "message", msg);
+                            }
+                            let _ = tf.append(
+                                &item.run,
+                                "message",
+                                json!({"role": "system", "content": "planloopd restarted before this queued message ran; marked as cancelled on recovery."}),
+                            );
+                            let _ = tf.append(&item.run, "run.end", json!({"status": "cancelled"}));
+                            closed += 1;
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_file(q_path);
         }
     }
     Ok(closed)
@@ -7580,6 +9855,135 @@ mod call_clock_tests {
     }
 }
 
+#[cfg(test)]
+mod steer_race_tests {
+    use super::*;
+
+    #[test]
+    fn unapplied_steer_on_run_ended_promotes_and_writes_steer_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::write(
+            paths.config(),
+            "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: { base_url: \"http://127.0.0.1:1/v1\", model: \"qwen3\" }\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths.clone()).unwrap();
+        let conv = engine.create_conversation().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let run1 = "run_01TESTRACE1".to_string();
+        let ctrl = Arc::new(ActiveRunControl::new(
+            run1.clone(),
+            CancellationToken::new(),
+            ActiveBackend::DirectToolLoop,
+        ));
+        lock(&engine.active).insert(conv.clone(), ActiveSlot::Running(ctrl.clone()));
+        lock(&engine.runs).insert(
+            run1.clone(),
+            RunInfo {
+                id: run1.clone(),
+                conv: conv.clone(),
+                state: "running".into(),
+                alias: "local/m".into(),
+                plan: "plans/2026-12-21-race.md".into(),
+                trace: paths.rel(&paths.trace(&conv)),
+                started: now_ts(),
+                ended: None,
+                error: None,
+                limit: None,
+                workflow: None,
+                cancel: CancellationToken::new(),
+                voice: Voice::Planloop,
+            },
+        );
+        engine
+            .append(
+                &conv,
+                &run1,
+                "run.start",
+                json!({"alias": "local/m", "plan": "plans/2026-12-21-race.md"}),
+            )
+            .unwrap();
+        engine
+            .append(
+                &conv,
+                &run1,
+                "message",
+                json!({"role": "user", "content": "Hello", "disposition": "started"}),
+            )
+            .unwrap();
+        engine
+            .append(
+                &conv,
+                &run1,
+                "message",
+                json!({
+                    "role": "user",
+                    "content": "Late tweak",
+                    "client_message_id": "cid-late",
+                    "disposition": "steered",
+                    "steered": true,
+                    "target_run": run1,
+                    "steer_id": "str_01LATE",
+                }),
+            )
+            .unwrap();
+        engine
+            .append(
+                &conv,
+                &run1,
+                "steer.accepted",
+                json!({
+                    "target_run": run1,
+                    "steer_id": "str_01LATE",
+                    "client_message_id": "cid-late",
+                    "content": "Late tweak",
+                }),
+            )
+            .unwrap();
+        lock(&ctrl.inner).steers.push_back(SteerItem {
+            steer_id: "str_01LATE".into(),
+            client_message_id: Some("cid-late".into()),
+            content: "Late tweak".into(),
+            atts: Vec::new(),
+            ts: now_ts(),
+        });
+
+        engine.handle_unapplied_steers_on_exit(&conv, &run1, "success");
+        engine
+            .append(&conv, &run1, "run.end", json!({"status": "success"}))
+            .unwrap();
+
+        let trace_text = std::fs::read_to_string(paths.trace(&conv)).unwrap();
+        assert!(
+            planloop_contract::validate_trace_replay(&trace_text).is_empty(),
+            "{trace_text}"
+        );
+        let evs = read_trace(&paths, &conv);
+        let rej = evs
+            .iter()
+            .find(|e| e["type"] == "steer.rejected")
+            .expect("steer.rejected event");
+        assert_eq!(rej["reason"], "run_ended");
+        assert_eq!(rej["steer_id"], "str_01LATE");
+        let promoted = rej["promoted_run"]
+            .as_str()
+            .expect("promoted_run present on run_ended");
+        assert!(promoted.starts_with("run_"));
+
+        let q = lock(&engine.queued);
+        let front = q
+            .get(&conv)
+            .and_then(|d| d.front())
+            .expect("promoted in queue");
+        assert_eq!(front.run, promoted);
+        assert_eq!(front.content, "Late tweak");
+        assert_eq!(front.client_message_id.as_deref(), Some("cid-late"));
+    }
+}
+
 /// A path compared the way exeat records it: resolved when it exists.
 fn same_path(p: &str) -> String {
     std::path::Path::new(p)
@@ -7755,6 +10159,21 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
                 // A request a scheduled task posted, not one the person just typed.
                 if e["scheduled"].is_string() {
                     r["scheduled"] = e["scheduled"].clone();
+                }
+                if e["client_message_id"].is_string() {
+                    r["client_message_id"] = e["client_message_id"].clone();
+                }
+                if e["disposition"].is_string() {
+                    r["disposition"] = e["disposition"].clone();
+                }
+                if e["steered"].is_boolean() {
+                    r["steered"] = e["steered"].clone();
+                }
+                if e["target_run"].is_string() {
+                    r["target_run"] = e["target_run"].clone();
+                }
+                if e["steer_id"].is_string() {
+                    r["steer_id"] = e["steer_id"].clone();
                 }
                 rows.push(r);
             }
