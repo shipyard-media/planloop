@@ -15,16 +15,23 @@
 //!   when it is not, the conversation is refused rather than silently moved elsewhere.
 //! - **Legacy**: conversations made before this existed (no `workspace` in `meta.json`), and
 //!   new ones under `conversations.workspace: shared`, keep using the shared folder as before.
+//!   #115: under `conversations.workspace: isolated` (the default), a legacy conversation that
+//!   never did anything that could have left files in the shared folder (no tools, coding,
+//!   attachments or agent turns: [`used_shared_folder`]) gets an isolated folder of its own on
+//!   its next message ([`adopt_isolated_if_unused`]). One with work of its own there keeps the
+//!   shared folder, so nothing it made is orphaned.
 //!
 //! Deleting a conversation removes its isolated folder only, never a project or the shared
 //! folder.
 
-use std::io;
+use std::io::{self, BufRead};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
-use crate::conversations::{self, WorkspaceMeta};
+use serde_json::Value;
+
+use crate::config::{Config, WorkspaceMode};
+use crate::conversations::{self, Meta, WorkspaceMeta};
 use crate::paths::Paths;
 
 /// A conversation's workspace: the host folder its tools, CLIs and previews work in.
@@ -146,6 +153,102 @@ pub fn resolve(paths: &Paths, cfg: &Config, conv: &str) -> Result<Option<Workspa
     }
 }
 
+/// Trace events a run logs without touching its folder: the conversation itself, model calls,
+/// questions, steering, memory and notifications. Anything else (tool calls, the coding
+/// workflow, files, previews, approvals, events this list does not know) may have.
+const FOLDERLESS_EVENTS: &[&str] = &[
+    "run.start",
+    "run.end",
+    "message",
+    "model.request",
+    "model.response",
+    "notify",
+    "question.asked",
+    "question.answered",
+    "steer.accepted",
+    "steer.applied",
+    "steer.rejected",
+    "memory.read",
+    "memory.write",
+];
+
+/// Whether one trace event shows the conversation may have put files in (or read files from)
+/// its folder: a tool call, the coding workflow, a file or preview, an attachment (copied into
+/// the folder's `.kip/uploads`), or a subscription agent (whose CLI works in the folder).
+fn event_used_folder(ev: &Value) -> bool {
+    let ty = ev["type"].as_str().unwrap_or("");
+    if !FOLDERLESS_EVENTS.contains(&ty) {
+        return true;
+    }
+    if ev["alias"]
+        .as_str()
+        .is_some_and(|a| a.starts_with("agent/"))
+    {
+        return true;
+    }
+    ev.get("attachments")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+}
+
+/// Whether a legacy conversation may have work of its own in the shared folder: it coded
+/// there (`coding_folder`), or its trace has an event that may have touched the folder. An
+/// unreadable trace line counts as used, so nothing is moved on a guess.
+pub fn used_shared_folder(paths: &Paths, conv: &str, meta: &Meta) -> bool {
+    if meta.coding_folder.is_some() {
+        return true;
+    }
+    let file = match std::fs::File::open(paths.trace(conv)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    for line in io::BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            return true;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(&line) {
+            Ok(ev) if !event_used_folder(&ev) => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// #115: gives a legacy conversation (no `workspace` in `meta.json`) its own isolated folder
+/// when new conversations get one (`conversations.workspace: isolated`) and it has no work of
+/// its own in the shared folder ([`used_shared_folder`]). Returns whether it moved. Callers
+/// make sure no run is going or queued, so a run never changes folders halfway.
+pub fn adopt_isolated_if_unused(paths: &Paths, cfg: &Config, conv: &str) -> io::Result<bool> {
+    if !valid_conv(conv) || cfg.conversations.workspace() != WorkspaceMode::Isolated {
+        return Ok(false);
+    }
+    // A meta.json that exists but can't be read is left alone, never overwritten.
+    let meta_file = paths.conv_dir(conv).join("meta.json");
+    match std::fs::read(&meta_file) {
+        Ok(bytes) => {
+            if serde_json::from_slice::<Meta>(&bytes).is_err() {
+                return Ok(false);
+            }
+        }
+        // No meta.json yet: a legacy conversation with default metadata.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        // Permission denied, I/O error, a directory: leave it alone.
+        Err(_) => return Ok(false),
+    }
+    let mut meta = conversations::read_meta(paths, conv);
+    if meta.workspace.is_some() || used_shared_folder(paths, conv, &meta) {
+        return Ok(false);
+    }
+    create_isolated(paths, conv)?;
+    meta.workspace = Some(WorkspaceMeta::Isolated);
+    conversations::write_meta(paths, conv, &meta)?;
+    Ok(true)
+}
+
 /// Makes a conversation's isolated folder, empty and private (0700), with no git repository
 /// yet. Making it again is fine.
 pub fn create_isolated(paths: &Paths, conv: &str) -> io::Result<PathBuf> {
@@ -176,9 +279,50 @@ pub fn create_isolated(paths: &Paths, conv: &str) -> io::Result<PathBuf> {
 
 /// Makes sure the workspace exists before a run uses it: an isolated folder that went missing
 /// is made again (empty). Projects and the shared folder are never made.
+///
+/// An isolated folder, or the `workspaces` folder above it, that exists as anything but a
+/// plain directory (a symlink, even one to a directory, or a file) is an error: symlinks are
+/// never followed out of `workspaces`. The isolated folder must also be the conversation's
+/// own `workspaces/<conv>`.
 pub fn ensure(paths: &Paths, conv: &str, ws: &Workspace) -> io::Result<()> {
-    if ws.is_isolated() && !ws.root().is_dir() {
+    if !ws.is_isolated() {
+        return Ok(());
+    }
+    if !valid_conv(conv) || ws.root() != paths.conv_workspace(conv) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not this conversation's folder", ws.root().display()),
+        ));
+    }
+    let workspaces = paths.workspaces();
+    for d in [workspaces.as_path(), ws.root()] {
+        if let Ok(m) = std::fs::symlink_metadata(d) {
+            if !m.file_type().is_dir() {
+                return Err(io::Error::other(format!(
+                    "{} is not a plain folder",
+                    d.display()
+                )));
+            }
+        }
+    }
+    if std::fs::symlink_metadata(ws.root()).is_err() {
         create_isolated(paths, conv)?;
+    }
+    let (Ok(real_ws), Ok(real_root)) = (
+        std::fs::canonicalize(&workspaces),
+        std::fs::canonicalize(ws.root()),
+    ) else {
+        return Err(io::Error::other(format!(
+            "{} could not be resolved",
+            ws.root().display()
+        )));
+    };
+    if real_root.parent() != Some(real_ws.as_path()) {
+        return Err(io::Error::other(format!(
+            "{} is outside {}",
+            ws.root().display(),
+            workspaces.display()
+        )));
     }
     Ok(())
 }
@@ -361,6 +505,148 @@ mod tests {
         assert!(resolve(&paths, &c, "nope").is_err());
     }
 
+    fn write_trace(paths: &Paths, conv: &str, events: &[serde_json::Value]) {
+        let text: String = events.iter().map(|e| format!("{e}\n")).collect();
+        std::fs::write(paths.trace(conv), text).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_conversation_without_work_of_its_own_gets_an_isolated_folder_115() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let shared = tempfile::tempdir().unwrap();
+        // An unrelated earlier project in the shared folder.
+        std::fs::write(shared.path().join("package.json"), "{}").unwrap();
+        let c = cfg(&format!(
+            "exeat:\n  tools: {{ project: \"{}\" }}\n",
+            shared.path().display()
+        ));
+
+        // Made before workspaces, named, never used: like "Test Convo" in #115.
+        std::fs::create_dir_all(paths.conv_dir("conv_OLDNEW1")).unwrap();
+        write_meta(
+            &paths,
+            "conv_OLDNEW1",
+            &Meta {
+                title: Some("Test Convo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(adopt_isolated_if_unused(&paths, &c, "conv_OLDNEW1").unwrap());
+        let meta = conversations::read_meta(&paths, "conv_OLDNEW1");
+        assert_eq!(meta.workspace, Some(WorkspaceMeta::Isolated));
+        assert_eq!(meta.title.as_deref(), Some("Test Convo"), "title kept");
+        let ws = resolve(&paths, &c, "conv_OLDNEW1").unwrap().unwrap();
+        assert!(ws.is_isolated());
+        assert!(ws.root().is_dir());
+        assert!(
+            !has_files(ws.root()),
+            "starts empty, not with the old project"
+        );
+        // Once isolated it stays put.
+        assert!(!adopt_isolated_if_unused(&paths, &c, "conv_OLDNEW1").unwrap());
+
+        // Plain chat only (messages and model calls): nothing of its own in the folder.
+        conv_with(&paths, "conv_CHAT1", None);
+        write_trace(
+            &paths,
+            "conv_CHAT1",
+            &[
+                json!({"type": "run.start", "alias": "frontier/haiku"}),
+                json!({"type": "message", "role": "user", "content": "hi"}),
+                json!({"type": "model.request", "alias": "frontier/haiku"}),
+                json!({"type": "message", "role": "assistant", "content": "hello"}),
+                json!({"type": "run.end", "status": "success"}),
+            ],
+        );
+        assert!(adopt_isolated_if_unused(&paths, &c, "conv_CHAT1").unwrap());
+
+        // Work of its own in the shared folder: it keeps the shared folder (continuity).
+        let used: &[(&str, serde_json::Value)] = &[
+            (
+                "conv_TOOL1",
+                json!({"type": "tool.call", "tool": "exeat.write"}),
+            ),
+            ("conv_WFLW1", json!({"type": "workflow.start", "roles": {}})),
+            (
+                "conv_FILE1",
+                json!({"type": "file.change", "path": "a.html"}),
+            ),
+            ("conv_PREV1", json!({"type": "preview", "path": "a.html"})),
+            (
+                "conv_AGNT1",
+                json!({"type": "run.start", "alias": "agent/claude"}),
+            ),
+            (
+                "conv_ATTS1",
+                json!({"type": "message", "role": "user", "attachments": [{"id": "att_1"}]}),
+            ),
+            ("conv_UNKN1", json!({"type": "something.new"})),
+        ];
+        for (conv, ev) in used {
+            conv_with(&paths, conv, None);
+            write_trace(
+                &paths,
+                conv,
+                &[json!({"type": "run.start", "alias": "local/q"}), ev.clone()],
+            );
+            assert!(
+                !adopt_isolated_if_unused(&paths, &c, conv).unwrap(),
+                "{conv}"
+            );
+            assert_eq!(
+                resolve(&paths, &c, conv).unwrap(),
+                Some(Workspace::Legacy(shared.path().to_path_buf())),
+                "{conv}"
+            );
+        }
+        // Coded there before (`coding_folder`), even with no trace left.
+        std::fs::create_dir_all(paths.conv_dir("conv_CODE1")).unwrap();
+        write_meta(
+            &paths,
+            "conv_CODE1",
+            &Meta {
+                coding_folder: Some(shared.path().display().to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!adopt_isolated_if_unused(&paths, &c, "conv_CODE1").unwrap());
+        // A trace line that can't be read: no move on a guess.
+        conv_with(&paths, "conv_BADT1", None);
+        std::fs::write(paths.trace("conv_BADT1"), "{not json\n").unwrap();
+        assert!(!adopt_isolated_if_unused(&paths, &c, "conv_BADT1").unwrap());
+        // A meta.json that can't be read is never overwritten.
+        std::fs::create_dir_all(paths.conv_dir("conv_BADM1")).unwrap();
+        std::fs::write(paths.conv_dir("conv_BADM1").join("meta.json"), "{oops").unwrap();
+        assert!(!adopt_isolated_if_unused(&paths, &c, "conv_BADM1").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(paths.conv_dir("conv_BADM1").join("meta.json")).unwrap(),
+            "{oops"
+        );
+        // A meta.json that exists but fails to read (here: a directory, so the read errors
+        // with something other than NotFound) is left alone, not treated as missing.
+        let bad_dir = paths.conv_dir("conv_BADR1").join("meta.json");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        assert!(!adopt_isolated_if_unused(&paths, &c, "conv_BADR1").unwrap());
+        assert!(bad_dir.is_dir(), "unreadable meta.json left as it was");
+        assert!(!paths.conv_workspace("conv_BADR1").exists());
+
+        // `conversations.workspace: shared`: everything stays on the shared folder.
+        let shared_mode = cfg(&format!(
+            "conversations:\n  workspace: shared\nexeat:\n  tools: {{ project: \"{}\" }}\n",
+            shared.path().display()
+        ));
+        conv_with(&paths, "conv_SHRD1", None);
+        assert!(!adopt_isolated_if_unused(&paths, &shared_mode, "conv_SHRD1").unwrap());
+        assert!(conversations::read_meta(&paths, "conv_SHRD1")
+            .workspace
+            .is_none());
+        assert!(!adopt_isolated_if_unused(&paths, &c, "conv_../../x").unwrap());
+    }
+
     #[test]
     fn an_attached_project_that_is_no_longer_configured_is_refused_not_moved() {
         let home = tempfile::tempdir().unwrap();
@@ -438,6 +724,44 @@ mod tests {
         let missing = home.path().join("not-made");
         ensure(&paths, "conv_NEW1", &Workspace::Legacy(missing.clone())).unwrap();
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn ensure_never_follows_a_symlink_out_of_workspaces() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let outside = tempfile::tempdir().unwrap();
+
+        // The conversation's folder is a symlink to a directory elsewhere.
+        std::fs::create_dir_all(paths.workspaces()).unwrap();
+        let link = paths.conv_workspace("conv_LINK1");
+        symlink(outside.path(), &link).unwrap();
+        let ws = Workspace::Isolated(link.clone());
+        assert!(ensure(&paths, "conv_LINK1", &ws).is_err());
+        // A dangling symlink is refused too, not created through.
+        let dangling = paths.conv_workspace("conv_DANG1");
+        symlink(outside.path().join("nope"), &dangling).unwrap();
+        assert!(ensure(&paths, "conv_DANG1", &Workspace::Isolated(dangling)).is_err());
+        assert!(!outside.path().join("nope").exists());
+
+        // A workspace that is not this conversation's own folder.
+        let other = Workspace::Isolated(outside.path().to_path_buf());
+        assert!(ensure(&paths, "conv_LINK1", &other).is_err());
+
+        // The workspaces folder itself is a symlink.
+        let home2 = tempfile::tempdir().unwrap();
+        let paths2 = Paths::under(home2.path());
+        symlink(outside.path(), paths2.workspaces()).unwrap();
+        let ws2 = Workspace::Isolated(paths2.conv_workspace("conv_LINK2"));
+        assert!(ensure(&paths2, "conv_LINK2", &ws2).is_err());
+        assert!(!outside.path().join("conv_LINK2").exists());
+
+        // A plain folder is fine, existing or not.
+        let ok = Workspace::Isolated(paths.conv_workspace("conv_PLAIN1"));
+        ensure(&paths, "conv_PLAIN1", &ok).unwrap();
+        ensure(&paths, "conv_PLAIN1", &ok).unwrap();
+        assert!(paths.conv_workspace("conv_PLAIN1").is_dir());
     }
 
     #[test]

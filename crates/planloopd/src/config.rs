@@ -62,8 +62,21 @@ pub enum EscalatePolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlannerCommands {
+    /// Run some planner `## Verify` commands without asking, when the `exeat.exec` tool policy
+    /// is `allow` (#115). Everywhere, that is commands that only read or check files
+    /// (`test -s page.html`, `grep -q total page.html`, `node --check app.js`). In an isolated
+    /// per-conversation workspace (`PLANLOOP_HOME/workspaces/<conv>`) it also includes
+    /// sandbox-local commands that run project code, such as `node --test tests/x.test.js`,
+    /// `node -e '...'`, `cargo test`, `pytest` or `npm test`, trusting the exeat container
+    /// and egress policy as the boundary. Installs, network programs, paths outside the
+    /// workspace and shell features that hide what runs always ask; in shared, legacy and
+    /// attached projects running project code (`node --test`, `node -e`) asks too. Commands
+    /// run without asking get a fixed system `PATH`. See `verify_check`.
     #[default]
+    Auto,
+    /// Ask before every planner command.
     Ask,
+    /// Never run planner commands.
     Never,
 }
 
@@ -1137,7 +1150,8 @@ mod tests {
         assert_eq!(w.enabled, WorkflowEnabled::Auto);
         assert_eq!(w.cross_family, CrossFamily::Prefer);
         assert_eq!(w.escalate, EscalatePolicy::ModelThenAsk);
-        assert_eq!(w.verify.planner_commands, PlannerCommands::Ask);
+        // #115: read-only planner checks run without asking by default.
+        assert_eq!(w.verify.planner_commands, PlannerCommands::Auto);
         assert_eq!(w.max_revisions(), 2);
         assert_eq!(w.max_verify_fixes(), 3);
         assert_eq!(w.timeout_minutes(), 20);
@@ -1152,6 +1166,16 @@ mod tests {
         assert_eq!(cw.cross_family, CrossFamily::Require);
         assert_eq!(cw.escalate, EscalatePolicy::Stop);
         assert_eq!(cw.verify.planner_commands, PlannerCommands::Never);
+        for (text, want) in [
+            ("auto", PlannerCommands::Auto),
+            ("ask", PlannerCommands::Ask),
+        ] {
+            let c: Config = serde_yaml_ng::from_str(&format!(
+                "models:\n  default: local/coder\n  aliases:\n    local/coder: {{ base_url: \"http://127.0.0.1:11434/v1\", model: q }}\nworkflows:\n  coding:\n    verify:\n      planner_commands: {text}\n"
+            ))
+            .unwrap();
+            assert_eq!(c.workflows.coding.verify.planner_commands, want, "{text}");
+        }
         assert_eq!(cw.max_revisions(), 5);
         assert_eq!(cw.max_verify_fixes(), 1);
         assert_eq!(cw.timeout_minutes(), 240);
