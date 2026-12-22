@@ -28,6 +28,7 @@ pub mod remote;
 pub mod schedule;
 pub mod server;
 pub mod settings;
+pub mod steer;
 pub mod steps;
 pub mod tailscale;
 pub mod tools;

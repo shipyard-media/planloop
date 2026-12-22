@@ -163,7 +163,11 @@ use crate::paths::Paths;
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let code = StatusCode::from_u16(self.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (code, Json(json!({"error": self.1}))).into_response()
+        let mut body = json!({"error": self.1});
+        if self.0 == 409 && self.1 == crate::engine::CLIENT_MESSAGE_ID_CONFLICT_MSG {
+            body["code"] = json!("client_message_id_conflict");
+        }
+        (code, Json(body)).into_response()
     }
 }
 
@@ -199,6 +203,105 @@ async fn health(State(e): State<Arc<Engine>>) -> Api {
     ok(e.health())
 }
 
+struct ParsedMessageInput<'a> {
+    content: &'a str,
+    alias: Option<&'a str>,
+    toolsets: Option<Vec<String>>,
+    attachments: Vec<String>,
+    voice: crate::voice::Voice,
+    time_zone: Option<&'a str>,
+    workflow: Option<&'a str>,
+    client_message_id: Option<&'a str>,
+    mode: Option<&'a str>,
+}
+
+fn parse_message_input<'a>(v: &'a Value) -> Result<ParsedMessageInput<'a>, ApiError> {
+    let content = v["content"]
+        .as_str()
+        .ok_or_else(|| ApiError(400, "`content` (string) is required".into()))?;
+    let alias = match &v["alias"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "`alias` must be a string".into())),
+    };
+    let toolsets = match &v["toolsets"] {
+        Value::Null => None,
+        Value::Array(a) => Some(
+            a.iter()
+                .map(|x| x.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| ApiError(400, "`toolsets` must be an array of strings".into()))?,
+        ),
+        _ => {
+            return Err(ApiError(
+                400,
+                "`toolsets` must be an array of strings".into(),
+            ))
+        }
+    };
+    let attachments = match &v["attachments"] {
+        Value::Null => Vec::new(),
+        Value::Array(a) => a
+            .iter()
+            .map(|x| x.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| ApiError(400, "`attachments` must be an array of ids".into()))?,
+        _ => {
+            return Err(ApiError(
+                400,
+                "`attachments` must be an array of ids".into(),
+            ))
+        }
+    };
+    let client = match &v["client"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "`client` must be a string".into())),
+    };
+    let voice = crate::voice::Voice::from_client(client);
+    let time_zone = match &v["time_zone"] {
+        Value::Null => None,
+        Value::String(tz) => Some(tz.as_str()),
+        _ => return Err(ApiError(400, "`time_zone` must be a string".into())),
+    };
+    let workflow = match &v["workflow"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => {
+            return Err(ApiError(
+                400,
+                "`workflow` must be a string (\"auto\", \"code\", or \"chat\")".into(),
+            ))
+        }
+    };
+    let client_message_id = match &v["client_message_id"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "`client_message_id` must be a string".into())),
+    };
+    let mode = match &v["mode"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => {
+            return Err(ApiError(
+                400,
+                "`mode` must be a string (\"auto\", \"steer\", \"interrupt\", or \"queue\")".into(),
+            ))
+        }
+    };
+    Ok(ParsedMessageInput {
+        content,
+        alias,
+        toolsets,
+        attachments,
+        voice,
+        time_zone,
+        workflow,
+        client_message_id,
+        mode,
+    })
+}
+
 /// `{"project"?: "/abs"}`: a configured project folder to work in. Without it the
 /// conversation gets an empty folder of its own (`conversations.workspace`).
 fn project_field(v: &Value) -> Result<Option<&str>, ApiError> {
@@ -214,8 +317,72 @@ fn project_field(v: &Value) -> Result<Option<&str>, ApiError> {
 
 async fn create_conversation(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
     let v = parse_body(&body)?;
+    let title = match &v["title"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "`title` must be a string or null".into())),
+    };
+    let alias = match &v["alias"] {
+        Value::Null => match &v["model"] {
+            Value::Null => None,
+            Value::String(s) => Some(s.as_str()),
+            _ => return Err(ApiError(400, "`model` must be a string or null".into())),
+        },
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(ApiError(400, "`alias` must be a string or null".into())),
+    };
+    let msg = match &v["message"] {
+        Value::Null => None,
+        Value::Object(_) => Some(parse_message_input(&v["message"])?),
+        _ => return Err(ApiError(400, "`message` must be an object".into())),
+    };
+    // Uploads belong to an existing conversation, so a conversation that does not exist yet
+    // cannot carry any: upload them after creating it, then send.
+    if msg.as_ref().is_some_and(|m| !m.attachments.is_empty()) {
+        return Err(ApiError(
+            400,
+            "`message.attachments` is not supported on `POST /v1/conversations`: attachments must be uploaded to an existing conversation before sending (create the conversation, upload with `POST /v1/conversations/{id}/attachments`, then send)".into(),
+        ));
+    }
     let project = project_field(&v)?;
-    Ok((StatusCode::CREATED, Json(e.create_conversation(project)?)))
+    let created = e.create_conversation_with(title, alias, project)?;
+    let conv_id = created["id"].as_str().unwrap_or_default().to_string();
+    let Some(m) = msg else {
+        return Ok((StatusCode::CREATED, Json(created)));
+    };
+    if let Some(tz) = m.time_zone {
+        e.note_time_zone(&conv_id, tz);
+    }
+    let receipt = match e
+        .post_message_with_options(
+            &conv_id,
+            m.content,
+            m.alias.or(alias),
+            m.toolsets,
+            m.attachments,
+            m.voice,
+            m.workflow,
+            m.client_message_id,
+            m.mode,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = e.delete_conversation_sync_cleanup(&conv_id);
+            return Err(err);
+        }
+    };
+    let mut out = created;
+    if out.get("alias").is_none() {
+        if let Some(a) = receipt["alias"].as_str() {
+            out["alias"] = json!(a);
+        }
+    }
+    out["run"] = receipt["run"].clone();
+    out["disposition"] = receipt["disposition"].clone();
+    out["receipt"] = receipt;
+    Ok((StatusCode::CREATED, Json(out)))
 }
 
 async fn set_conversation_workspace(
@@ -285,77 +452,23 @@ async fn conversation_assets(
 
 async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, body: Bytes) -> Api {
     let v = parse_body(&body)?;
-    let content = v["content"]
-        .as_str()
-        .ok_or_else(|| ApiError(400, "`content` (string) is required".into()))?;
-    let alias = match &v["alias"] {
-        Value::Null => None,
-        Value::String(s) => Some(s.as_str()),
-        _ => return Err(ApiError(400, "`alias` must be a string".into())),
-    };
-    let toolsets = match &v["toolsets"] {
-        Value::Null => None,
-        Value::Array(a) => Some(
-            a.iter()
-                .map(|x| x.as_str().map(str::to_string))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| ApiError(400, "`toolsets` must be an array of strings".into()))?,
-        ),
-        _ => {
-            return Err(ApiError(
-                400,
-                "`toolsets` must be an array of strings".into(),
-            ))
-        }
-    };
-    let attachments = match &v["attachments"] {
-        Value::Null => Vec::new(),
-        Value::Array(a) => a
-            .iter()
-            .map(|x| x.as_str().map(str::to_string))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| ApiError(400, "`attachments` must be an array of ids".into()))?,
-        _ => {
-            return Err(ApiError(
-                400,
-                "`attachments` must be an array of ids".into(),
-            ))
-        }
-    };
-    // The app that sent the message (`kip`): the run speaks as that app. Absent: Planloop.
-    let client = match &v["client"] {
-        Value::Null => None,
-        Value::String(s) => Some(s.as_str()),
-        _ => return Err(ApiError(400, "`client` must be a string".into())),
-    };
-    let voice = crate::voice::Voice::from_client(client);
-    // The app's time zone (IANA), for reminders the run sets.
-    match &v["time_zone"] {
-        Value::Null => {}
-        Value::String(tz) => e.note_time_zone(&conv, tz),
-        _ => return Err(ApiError(400, "`time_zone` must be a string".into())),
+    let m = parse_message_input(&v)?;
+    if let Some(tz) = m.time_zone {
+        e.note_time_zone(&conv, tz);
     }
-    let workflow = match &v["workflow"] {
-        Value::Null => None,
-        Value::String(s) => Some(s.as_str()),
-        _ => {
-            return Err(ApiError(
-                400,
-                "`workflow` must be a string (\"auto\", \"code\", or \"chat\")".into(),
-            ))
-        }
-    };
     Ok((
         StatusCode::ACCEPTED,
         Json(
-            e.post_message(
+            e.post_message_with_options(
                 &conv,
-                content,
-                alias,
-                toolsets,
-                attachments,
-                voice,
-                workflow,
+                m.content,
+                m.alias,
+                m.toolsets,
+                m.attachments,
+                m.voice,
+                m.workflow,
+                m.client_message_id,
+                m.mode,
             )
             .await?,
         ),

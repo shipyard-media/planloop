@@ -151,6 +151,29 @@
           "content": {
             "type": "string"
           },
+          "client_message_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "disposition": {
+            "enum": [
+              "started",
+              "steered",
+              "interrupted",
+              "stopped",
+              "queued"
+            ]
+          },
+          "steered": {
+            "type": "boolean"
+          },
+          "target_run": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/runId"
+          },
+          "steer_id": {
+            "$ref": "urn:planloop:schema:1:common#/$defs/steerId"
+          },
           "memory": {
             "type": "array",
             "items": {
@@ -860,6 +883,68 @@
           "stage_usage_total": {
             "$ref": "#/$defs/stageUsage"
           }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "type": { "const": "steer.accepted" } },
+        "required": ["type"]
+      },
+      "then": {
+        "description": "Mid-run steering message accepted into the active run.",
+        "required": ["target_run", "steer_id", "content"],
+        "properties": {
+          "target_run": { "$ref": "urn:planloop:schema:1:common#/$defs/runId" },
+          "steer_id": { "$ref": "urn:planloop:schema:1:common#/$defs/steerId" },
+          "client_message_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "content": { "type": "string" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "type": { "const": "steer.applied" } },
+        "required": ["type"]
+      },
+      "then": {
+        "description": "Mid-run steering message injected into model or stage context.",
+        "required": ["target_run", "steer_id", "at"],
+        "properties": {
+          "target_run": { "$ref": "urn:planloop:schema:1:common#/$defs/runId" },
+          "steer_id": { "$ref": "urn:planloop:schema:1:common#/$defs/steerId" },
+          "client_message_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "at": {
+            "enum": [
+              "before_model",
+              "after_tools",
+              "before_final",
+              "stage_boundary",
+              "after_cli_turn"
+            ]
+          },
+          "stage": {
+            "enum": ["plan", "code", "verify", "review", "revise", "re_review"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "type": { "const": "steer.rejected" } },
+        "required": ["type"]
+      },
+      "then": {
+        "description": "Accepted mid-run steer could not be applied before the run exited.",
+        "required": ["target_run", "steer_id", "reason"],
+        "properties": {
+          "target_run": { "$ref": "urn:planloop:schema:1:common#/$defs/runId" },
+          "steer_id": { "$ref": "urn:planloop:schema:1:common#/$defs/steerId" },
+          "client_message_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "reason": {
+            "enum": ["run_ended", "run_cancelled", "run_errored"]
+          },
+          "promoted_run": { "$ref": "urn:planloop:schema:1:common#/$defs/runId" }
         }
       }
     }
