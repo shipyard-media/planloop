@@ -2149,3 +2149,133 @@ conversations:
     );
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn steered_attachment_in_an_isolated_workspace_gets_its_real_bytes() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    std::fs::create_dir_all(&root).unwrap();
+    // No exeat.tools / exeat.projects: the conversation gets an isolated workspace, and the
+    // scoped config has no exeat project folder.
+    std::env::remove_var("EXEAT_SOCKET");
+
+    let hold_started = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
+    let model = MockModel::start().await;
+    model.push(MockReply::Hold {
+        reply: "First reply.".into(),
+        started: hold_started.clone(),
+        release: hold_release.clone(),
+    });
+    model.push(MockReply::Text("Steered reply.".into()));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen3" }}
+conversations:
+  auto_title: false
+"#,
+        model.base_url
+    );
+    std::fs::write(root.join("config.yaml"), yaml).unwrap();
+
+    let d = Daemon::start(&root).await;
+    let conv = blocking({
+        let c = d.client();
+        move || c.create_conversation().unwrap()
+    })
+    .await;
+
+    let (st1, b1) = blocking({
+        let c = d.client();
+        let cv = conv.clone();
+        move || {
+            c.request(
+                "POST",
+                &format!("/v1/conversations/{cv}/messages"),
+                Some(&json!({"content": "Hold on", "workflow": "chat"})),
+            )
+            .unwrap()
+        }
+    })
+    .await;
+    assert_eq!(st1, 202, "{b1}");
+    let run1 = b1["run"].as_str().unwrap().to_string();
+    tokio::time::timeout(Duration::from_secs(10), hold_started.notified())
+        .await
+        .expect("first model call held");
+
+    let payload = b"steer attachment contents: 0123456789".to_vec();
+    let att_id = {
+        let sock = d.socket.clone();
+        let cv = conv.clone();
+        let payload = payload.clone();
+        blocking(move || {
+            use std::io::{Read, Write};
+            let mut s = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+            let head = format!(
+                "POST /v1/conversations/{cv}/attachments?name=steer-note.txt HTTP/1.1\r\nHost: planloop\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(&payload).unwrap();
+            let mut buf = String::new();
+            s.read_to_string(&mut buf).unwrap();
+            let (_, body) = buf.split_once("\r\n\r\n").unwrap();
+            let v: Value = serde_json::from_str(body).unwrap();
+            v["id"].as_str().unwrap().to_string()
+        })
+        .await
+    };
+
+    let (st_s, b_s) = blocking({
+        let c = d.client();
+        let cv = conv.clone();
+        let aid = att_id.clone();
+        move || {
+            c.request(
+                "POST",
+                &format!("/v1/conversations/{cv}/messages"),
+                Some(&json!({"content": "Also read this note", "mode": "steer", "attachments": [aid]})),
+            )
+            .unwrap()
+        }
+    })
+    .await;
+    assert_eq!(st_s, 202, "{b_s}");
+    assert_eq!(b_s["disposition"], "steered", "{b_s}");
+    hold_release.notify_one();
+
+    let fin = tokio::time::timeout(Duration::from_secs(15), wait_run(&d, &run1))
+        .await
+        .expect("run finished");
+    assert_eq!(fin["state"], "success", "{fin}");
+
+    let uploads = root.join("workspaces").join(&conv).join(".kip/uploads");
+    let files: Vec<PathBuf> = std::fs::read_dir(&uploads)
+        .unwrap_or_else(|e| panic!("no uploads dir {}: {e}", uploads.display()))
+        .map(|e| e.unwrap().path())
+        .collect();
+    let note = files
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("steer-note"))
+        })
+        .unwrap_or_else(|| panic!("steer attachment not copied: {files:?}"));
+    let bytes = std::fs::read(note).unwrap();
+    assert!(
+        !bytes.is_empty(),
+        "steered attachment stayed a 0-byte placeholder"
+    );
+    assert_eq!(bytes, payload, "steered attachment content mismatch");
+
+    let evs = validate_trace(&root, &conv);
+    assert!(evs.iter().any(|e| e["type"] == "steer.applied"), "{evs:?}");
+    d.stop().await;
+}

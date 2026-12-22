@@ -1760,7 +1760,9 @@ fn extract_conversation_context(
     current_run: &str,
     fallback_user_content: &str,
 ) -> ConversationContext {
-    let trace = read_trace(paths, conv);
+    // Same promoted-steer ordering as the chat history: a promoted late steer sits right
+    // before its own follow-up run's start, never after another run's.
+    let trace = crate::engine::reorder_promoted_steers(read_trace(paths, conv));
     let mut ctx = ConversationContext::default();
     let mut seen_att_ids: BTreeSet<String> = BTreeSet::new();
     let mut user_texts: Vec<String> = Vec::new();
@@ -3358,7 +3360,7 @@ impl Engine {
                 if let Some(lim) = &ctx.limit_hit {
                     end["limit"] = lim.clone();
                 }
-                let _ = self.append(&ctx.conv, &ctx.run, "run.end", end);
+                let _ = self.append_run_end(&ctx.conv, &ctx.run, end);
                 self.write_summary(
                     &ctx.conv,
                     &ctx.run,
@@ -3383,10 +3385,9 @@ impl Engine {
                     "message",
                     json!({"role": "system", "content": format!("Run cancelled: {why}.")}),
                 );
-                let _ = self.append(
+                let _ = self.append_run_end(
                     &ctx.conv,
                     &ctx.run,
-                    "run.end",
                     json!({"status": "cancelled", "totals": ctx.totals.json(ms)}),
                 );
                 ("cancelled", None, None)
@@ -3403,10 +3404,9 @@ impl Engine {
                     "message",
                     json!({"role": "system", "content": format!("Workflow error: {err}")}),
                 );
-                let _ = self.append(
+                let _ = self.append_run_end(
                     &ctx.conv,
                     &ctx.run,
-                    "run.end",
                     json!({"status": "error", "totals": ctx.totals.json(ms)}),
                 );
                 ("error", Some(err), None)
@@ -4007,17 +4007,13 @@ Do not modify any files in the repository during planning; output only the markd
                 {
                     coder_tb.keep_only(&patterns);
                 }
+                // The coder's synthetic history is only its prompt: the request plus the
+                // guidance drained at stage boundaries (already applied and taken out of the
+                // steer queue). A steer accepted since then, e.g. while the diff snapshot was
+                // collected, is still queued and not in the prompt, so nothing is marked as
+                // already in history; the tool loop delivers it at its next checkpoint.
                 let steers_in_history: std::collections::HashSet<String> =
-                    crate::engine::read_trace(&self.paths, &ctx.conv)
-                        .iter()
-                        .filter(|e| {
-                            e["type"] == "message"
-                                && e["role"] == "user"
-                                && e["run"] == ctx.run.as_str()
-                                && e["disposition"] == "steered"
-                        })
-                        .filter_map(|e| e["steer_id"].as_str().map(str::to_string))
-                        .collect();
+                    std::collections::HashSet::new();
                 let synthetic_history = vec![json!({"role": "user", "content": prompt})];
                 let initial_steps = if !is_revise {
                     Some(ctx.planned_steps.clone())

@@ -319,6 +319,9 @@ pub(crate) struct ActiveRunControlInner {
     /// "stopped" user messages that arrived before run.start was written; flushed right
     /// after the run's first user message so they land after run.start.
     pub(crate) pending_stop_msgs: Vec<Value>,
+    /// True once this run's `run.end` is being written, so a concurrent stop never writes a
+    /// `"stopped"` message after `run.end` (which would break trace replay).
+    pub(crate) trace_ended: bool,
 }
 
 pub(crate) struct ActiveRunControl {
@@ -337,6 +340,7 @@ impl ActiveRunControl {
                 backend,
                 accepting_steers: true,
                 trace_ready: false,
+                trace_ended: false,
                 steers: VecDeque::new(),
                 pending_stop_msgs: Vec::new(),
                 interrupt_next: VecDeque::new(),
@@ -908,6 +912,33 @@ impl Engine {
         r
     }
 
+    /// Writes a run's `run.end`, marking the active run ended first under the same
+    /// `active` + `inner` locks that `SyncAction::Stop` holds while it writes, so a stop
+    /// racing the end of the run never lands a `"stopped"` message after `run.end`.
+    pub(crate) fn append_run_end(
+        &self,
+        conv: &str,
+        run: &str,
+        fields: Value,
+    ) -> Result<Value, String> {
+        let active = lock(&self.active);
+        let ctrl = match active.get(conv) {
+            Some(ActiveSlot::Running(c)) if c.run_id == run => Some(c.clone()),
+            _ => None,
+        };
+        let Some(ctrl) = ctrl else {
+            drop(active);
+            return self.append(conv, run, "run.end", fields);
+        };
+        let mut inner = lock(&ctrl.inner);
+        inner.trace_ended = true;
+        inner.pending_stop_msgs.clear();
+        let r = self.append(conv, run, "run.end", fields);
+        drop(inner);
+        drop(active);
+        r
+    }
+
     /// `assets.updated`: the media, files and links `ev` adds to the conversation's inspector
     /// (`GET /v1/conversations/{id}/assets`), in the same shapes, when it adds any. What the
     /// inspector already lists is not sent again.
@@ -1295,13 +1326,13 @@ impl Engine {
         if !exeat::socket_path().is_some_and(|p| p.exists()) {
             return;
         }
-        let (providers, _) = tokio::join!(
+        // Local exeat.sock probes only (health/addons). Upstream `/v1/models` lists are
+        // fetched lazily, TTL-cached, the first time a model list is requested, so daemon
+        // startup never sends upstream requests through exeat.
+        let _ = tokio::join!(
             self.refresh_health_egress_live(),
             self.refresh_sub_agents_live(),
         );
-        if !providers.is_empty() {
-            let _ = self.refresh_model_lists_live(&providers).await;
-        }
     }
 
     async fn refresh_health_egress_live(&self) -> Vec<String> {
@@ -3484,7 +3515,7 @@ impl Engine {
         }
         self.append(conv, &run, "run.start", start).ok()?;
         let _ = self.append(conv, &run, ty, fields);
-        let _ = self.append(conv, &run, "run.end", json!({"status": "success"}));
+        let _ = self.append_run_end(conv, &run, json!({"status": "success"}));
         Some(run)
     }
 
@@ -4691,7 +4722,10 @@ impl Engine {
                         active_guard.get(conv),
                         Some(ActiveSlot::Running(c)) if c.run_id == target_run
                     );
-                    if !inner.trace_ready && still_active {
+                    if inner.trace_ended {
+                        // The run already wrote `run.end` (it stays in `active` until
+                        // `drain_next`): never write after it.
+                    } else if !inner.trace_ready && still_active {
                         inner.pending_stop_msgs.push(msg_ev);
                     } else if still_active {
                         // Append even during teardown (accepting_steers == false): the run is
@@ -5069,7 +5103,7 @@ impl Engine {
                 end["reason"] = json!(r);
             }
             let _ = me.append(&conv, &run, "message", note);
-            let _ = me.append(&conv, &run, "run.end", end);
+            let _ = me.append_run_end(&conv, &run, end);
             let info = {
                 let mut runs = lock(&me.runs);
                 runs.get_mut(&run).map(|r| {
@@ -5099,10 +5133,9 @@ impl Engine {
                 json!({"role": "system", "content": format!("Run cancelled: {why}.")}),
             );
             let ms = t0.elapsed().as_millis() as u64;
-            let _ = self.append(
+            let _ = self.append_run_end(
                 &conv,
                 &run,
-                "run.end",
                 json!({"status": "cancelled", "totals": Totals::default().json(ms)}),
             );
             let info = {
@@ -5167,10 +5200,9 @@ impl Engine {
                 json!({"role": "system", "content": "Run cancelled: cancelled by you."}),
             );
             let ms = t0.elapsed().as_millis() as u64;
-            let _ = self.append(
+            let _ = self.append_run_end(
                 &conv,
                 &run,
-                "run.end",
                 json!({"status": "cancelled", "totals": Totals::default().json(ms)}),
             );
             let info = {
@@ -5963,10 +5995,9 @@ impl Engine {
             chain[0].subscription_agent.clone()
         {
             let schedule_caps = subscription_schedule_caps(cfg.as_ref());
-            let project_dir = cfg
-                .as_ref()
-                .and_then(|c| c.exeat.project_folder())
-                .map(PathBuf::from);
+            // The conversation's own folder, where its attachment placeholders were reserved
+            // (an isolated workspace has no `exeat.project_folder()`).
+            let project_dir = self.conv_folder(&conv);
             let mut total_tool_calls = 0u64;
             let mut cli_round = 0usize;
             let cli_outcome = loop {
@@ -6164,7 +6195,7 @@ impl Engine {
                 if let Some(reason) = end_reason {
                     end["reason"] = json!(reason);
                 }
-                let _ = self.append(&conv, &run, "run.end", end);
+                let _ = self.append_run_end(&conv, &run, end);
                 self.write_summary(
                     &conv, &run, end_status, &alias, &plan_rel, &totals, &content,
                 );
@@ -6185,10 +6216,9 @@ impl Engine {
                     json!({"role": "system", "content": format!("Run cancelled: {why}.")}),
                 );
                 self.finish_plan(&conv, &run, &plan_rel, &step, "cancelled");
-                let _ = self.append(
+                let _ = self.append_run_end(
                     &conv,
                     &run,
-                    "run.end",
                     json!({"status": "cancelled", "totals": totals.json(ms)}),
                 );
                 ("cancelled", None)
@@ -6222,7 +6252,7 @@ impl Engine {
                     limit_hit = Some(hit);
                 }
                 let _ = self.append(&conv, &run, "message", note);
-                let _ = self.append(&conv, &run, "run.end", end);
+                let _ = self.append_run_end(&conv, &run, end);
                 ("error", Some(msg))
             }
         };
@@ -6330,9 +6360,9 @@ impl Engine {
         let mut steered_after_tools = false;
         // `steers_in_history`: steers accepted before the caller read the trace; they are
         // already in `history`, so they are not injected again.
-        let project_dir = cfg
-            .and_then(|c| c.exeat.project_folder())
-            .map(PathBuf::from);
+        // The conversation's own folder, where its attachment placeholders were reserved
+        // (an isolated workspace has no `exeat.project_folder()`).
+        let project_dir = self.conv_folder(conv);
 
         if !skip_planning_call && use_steps && steps < max_steps {
             // 1. The planning call: no tools, only the request; its steps go into the plan file.
@@ -10703,7 +10733,7 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
 /// Moves each late steer that was promoted into a follow-up run (`steer.rejected` with
 /// `promoted_run`) to where that follow-up run starts, so it comes after the previous run's
 /// final assistant reply and is the newest user turn for the promoted run.
-fn reorder_promoted_steers(events: Vec<Value>) -> Vec<Value> {
+pub(crate) fn reorder_promoted_steers(events: Vec<Value>) -> Vec<Value> {
     use std::collections::HashMap;
     let mut promoted: HashMap<String, String> = HashMap::new();
     for e in &events {
@@ -10716,22 +10746,29 @@ fn reorder_promoted_steers(events: Vec<Value>) -> Vec<Value> {
     if promoted.is_empty() {
         return events;
     }
+    let started: std::collections::HashSet<String> = events
+        .iter()
+        .filter(|e| e["type"] == "run.start")
+        .filter_map(|e| e["run"].as_str().map(str::to_string))
+        .collect();
     let mut moved: Vec<(String, Value)> = Vec::new();
-    let mut rest: Vec<Value> = Vec::with_capacity(events.len());
-    for e in events {
+    let mut rest: Vec<(usize, Value)> = Vec::with_capacity(events.len());
+    for (idx, e) in events.into_iter().enumerate() {
         let sid = (e["type"] == "message" && e["role"] == "user" && e["disposition"] == "steered")
             .then(|| e["steer_id"].as_str())
             .flatten();
-        match sid.and_then(|s| promoted.get(s).map(|pr| (pr.clone(), s.to_string()))) {
-            Some((pr, _)) => moved.push((pr, e)),
-            None => rest.push(e),
+        match sid.and_then(|s| promoted.get(s).cloned()) {
+            Some(pr) if started.contains(&pr) => moved.push((pr, e)),
+            // Promoted, but its follow-up run has not started: held out of history.
+            Some(_) => {}
+            None => rest.push((idx, e)),
         }
     }
     if moved.is_empty() {
-        return rest;
+        return rest.into_iter().map(|(_, e)| e).collect();
     }
-    let mut out: Vec<Value> = Vec::with_capacity(rest.len() + moved.len());
-    for e in rest {
+    let mut out: Vec<(usize, Value)> = Vec::with_capacity(rest.len() + moved.len());
+    for (idx, e) in rest {
         // Insert right before the promoted run's first event (its run.start).
         if e["type"] == "run.start" {
             if let Some(run) = e["run"].as_str().map(str::to_string) {
@@ -10739,20 +10776,19 @@ fn reorder_promoted_steers(events: Vec<Value>) -> Vec<Value> {
                 while i < moved.len() {
                     if moved[i].0 == run {
                         let (_, m) = moved.remove(i);
-                        out.push(m);
+                        out.push((idx, m));
                     } else {
                         i += 1;
                     }
                 }
             }
         }
-        out.push(e);
+        out.push((idx, e));
     }
-    // A promoted run that has not started yet: its steer is still the newest turn.
-    for (_, m) in moved {
-        out.push(m);
-    }
-    out
+    // A promoted steer is placed only right before its own promoted run's run.start. While
+    // that run has not started, the steer is held out of history, so it is never appended
+    // after another promoted run's start, where that run would see it as its newest turn.
+    out.into_iter().map(|(_, e)| e).collect()
 }
 
 /// A request the daily usage limit stopped before anything was done, and that the person then
@@ -12257,5 +12293,157 @@ mod promoted_steer_order_tests {
             json!({"type": "message", "run": "run_a", "role": "assistant", "content": "Done"}),
         ];
         assert_eq!(reorder_promoted_steers(applied.clone()), applied);
+    }
+
+    #[test]
+    fn an_unstarted_second_promoted_steer_is_not_the_first_promoted_runs_newest_turn() {
+        let events = vec![
+            json!({"type": "run.start", "run": "run_a"}),
+            json!({"type": "message", "run": "run_a", "role": "user", "content": "Hello"}),
+            json!({"type": "message", "run": "run_a", "role": "user", "content": "Late one", "disposition": "steered", "steer_id": "str_1"}),
+            json!({"type": "message", "run": "run_a", "role": "user", "content": "Late two", "disposition": "steered", "steer_id": "str_2"}),
+            json!({"type": "message", "run": "run_a", "role": "assistant", "content": "Done"}),
+            json!({"type": "steer.rejected", "run": "run_a", "steer_id": "str_1", "reason": "run_ended", "promoted_run": "run_b"}),
+            json!({"type": "steer.rejected", "run": "run_a", "steer_id": "str_2", "reason": "run_ended", "promoted_run": "run_c"}),
+            json!({"type": "run.end", "run": "run_a"}),
+            json!({"type": "run.start", "run": "run_b"}),
+        ];
+        let msgs = |evs: Vec<Value>| -> Vec<String> {
+            reorder_promoted_steers(evs)
+                .iter()
+                .filter(|e| e["type"] == "message")
+                .map(|e| e["content"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // Only run_b has started: "Late two" waits for run_c instead of trailing run_b.
+        assert_eq!(msgs(events.clone()), vec!["Hello", "Done", "Late one"]);
+
+        // Once run_c starts, each promoted steer sits right before its own run.
+        let mut started = events;
+        started.push(
+            json!({"type": "message", "run": "run_b", "role": "assistant", "content": "One done"}),
+        );
+        started.push(json!({"type": "run.end", "run": "run_b"}));
+        started.push(json!({"type": "run.start", "run": "run_c"}));
+        assert_eq!(
+            msgs(started),
+            vec!["Hello", "Done", "Late one", "One done", "Late two"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod stop_after_run_end_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stop_after_run_end_never_writes_into_the_ended_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::write(
+            paths.config(),
+            r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: { base_url: "http://127.0.0.1:1/v1", model: "qwen3" }
+"#,
+        )
+        .unwrap();
+        let engine = Engine::open(paths.clone()).unwrap();
+        let conv = engine.create_conversation().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let run1 = "run_01TESTSTOP1".to_string();
+        let ctrl = Arc::new(ActiveRunControl::new(
+            run1.clone(),
+            CancellationToken::new(),
+            ActiveBackend::DirectToolLoop,
+        ));
+        lock(&engine.active).insert(conv.clone(), ActiveSlot::Running(ctrl.clone()));
+        lock(&ctrl.inner).trace_ready = true;
+        lock(&engine.runs).insert(
+            run1.clone(),
+            RunInfo {
+                id: run1.clone(),
+                conv: conv.clone(),
+                state: "running".into(),
+                alias: "local/m".into(),
+                plan: "plans/2026-12-21-stop.md".into(),
+                trace: paths.rel(&paths.trace(&conv)),
+                started: now_ts(),
+                ended: None,
+                error: None,
+                limit: None,
+                workflow: None,
+                cancel: CancellationToken::new(),
+                voice: Voice::Planloop,
+            },
+        );
+        engine
+            .append(
+                &conv,
+                &run1,
+                "run.start",
+                json!({"alias": "local/m", "plan": "plans/2026-12-21-stop.md"}),
+            )
+            .unwrap();
+        engine
+            .append(
+                &conv,
+                &run1,
+                "message",
+                json!({"role": "user", "content": "Hello", "disposition": "started"}),
+            )
+            .unwrap();
+        engine
+            .append(
+                &conv,
+                &run1,
+                "message",
+                json!({"role": "assistant", "content": "Hi"}),
+            )
+            .unwrap();
+        // The run ends but stays in active until drain_next removes it.
+        engine
+            .append_run_end(&conv, &run1, json!({"status": "success"}))
+            .unwrap();
+        assert!(lock(&ctrl.inner).trace_ended);
+        let before = read_trace(&paths, &conv).len();
+
+        let res = engine
+            .post_message_with_options(
+                &conv,
+                "stop",
+                None,
+                None,
+                Vec::new(),
+                Voice::Planloop,
+                Some("chat"),
+                None,
+                Some("stop"),
+            )
+            .await;
+        let after = read_trace(&paths, &conv);
+        let tail: Vec<&Value> = after.iter().skip(before).collect();
+        assert!(
+            tail.iter()
+                .all(|e| !(e["run"] == run1.as_str() && e["disposition"] == "stopped")),
+            "stop wrote into the ended run: {tail:?} (receipt {res:?})"
+        );
+        let text = std::fs::read_to_string(paths.trace(&conv)).unwrap();
+        let errs = planloop_contract::validate_trace_replay(&text);
+        assert!(errs.is_empty(), "trace replay failed: {errs:?}\n{text}");
+        let end_at = after
+            .iter()
+            .position(|e| e["type"] == "run.end" && e["run"] == run1.as_str())
+            .unwrap();
+        assert!(
+            after[end_at + 1..]
+                .iter()
+                .all(|e| e["run"] != run1.as_str()),
+            "{text}"
+        );
     }
 }
