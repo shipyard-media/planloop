@@ -2091,7 +2091,15 @@ impl Engine {
                     "agent_default": model_id.is_none(),
                 });
                 if !signed_in {
-                    v["why"] = json!(config::subscription_agent_error(agent));
+                    // The same words, and the same step that fixes it, as the agent's own row.
+                    let gap = self
+                        .subscription_gaps()
+                        .into_iter()
+                        .find(|(id, _)| id == agent)
+                        .map_or(exeat::SubscriptionGap::NotSignedIn, |(_, gap)| gap);
+                    let (why, needs) = config::subscription_gap_words(agent, gap);
+                    v["why"] = json!(why);
+                    v["needs"] = json!(needs);
                 }
                 aliases.push(v);
             }

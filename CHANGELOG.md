@@ -19,6 +19,9 @@ added when it is tagged.
 
 ### Changed
 
+- A saved default whose subscription isn't ready gives the same plain `why` and `needs` in
+  `GET /v1/models` as the agent's own row, and `GET /v1/coding-agents` passes
+  `subscription_signed_in` on, so an API key alone no longer reads as signed in (#136).
 - Kip offers and runs exactly the agent and subscription chosen (planloop#127, fixes #124).
   `GET /v1/models` lists every subscription a person may use (Claude Code, Codex, Grok Build,
   Antigravity), signed in or not: one that isn't ready is a single `available: false` row

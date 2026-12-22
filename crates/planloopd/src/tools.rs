@@ -275,6 +275,10 @@ pub fn coding_agents_json(addons: &Value, default_agent: &str) -> Value {
             "default": id == default_agent,
             "state": state(row, added),
         });
+        // `signed_in` is true with an API key alone, so an app needs this to tell them apart.
+        if let Some(subscription) = row["subscription_signed_in"].as_bool() {
+            v["subscription_signed_in"] = json!(subscription);
+        }
         if let Some(e) = error(row) {
             v["error"] = json!(e);
         }
@@ -1592,7 +1596,7 @@ mod tests {
         let addons = json!({
             "agents": [
                 {"name":"grok","title":"Grok Build","description":"xAI","installed":true,"signed_in":true},
-                {"name":"claude","title":"Claude Code","installed":false,"signed_in":false,"build":{"state":"building"}},
+                {"name":"claude","title":"Claude Code","installed":false,"signed_in":true,"subscription_signed_in":false,"build":{"state":"building"}},
                 {"name":"codex","title":"Codex","installed":false,"build":{"state":"failed","error":"no network"}},
                 {"name":"Bad Name","title":"x"}
             ],
@@ -1609,6 +1613,10 @@ mod tests {
         assert_eq!(a[0]["default"], true);
         assert_eq!(a[0]["state"], "added");
         assert_eq!(a[1]["state"], "adding");
+        // An API key is saved, the subscription isn't signed in.
+        assert_eq!(a[1]["signed_in"], true);
+        assert_eq!(a[1]["subscription_signed_in"], false);
+        assert!(a[0].get("subscription_signed_in").is_none());
         assert_eq!(a[2]["state"], "failed");
         assert_eq!(a[2]["error"], "no network");
         // The recipe is in, but its image isn't: not added yet.

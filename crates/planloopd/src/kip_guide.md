@@ -129,6 +129,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - Kip looks after its own background services on the Mac and restarts them by itself if one stops.
 - If something still isn't right, open Doctor: on the Mac, Settings › General › Background Services › Open Doctor; on iPhone and iPad, Settings › Doctor. It lists each part of Kip (Assistant, Workspace, Memory, Docker, each coding agent, Private network) in plain words, with a button to fix what needs it, like Restart, Open Docker, Set Up or Sign In.
 - Fixes that install something or start another app ask first. Signing in a coding agent is done on the Mac.
+- If the default model asks for a sign-in, choose Sign In… beside it in Settings › Model on the Mac. An API key and a subscription are separate: models from a subscription need the subscription's own sign-in, even when a key is saved.
 - To report a problem, use Copy Diagnostics in the Doctor on the Mac. It leaves out keys, tokens and the home folder's name.
 
 ## Getting help

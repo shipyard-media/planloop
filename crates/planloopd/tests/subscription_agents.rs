@@ -543,6 +543,28 @@ models:
         .collect();
     assert_eq!(ready.len(), 2);
 
+    // A saved default whose subscription isn't signed in gives the same reason and the same
+    // fix as the agent's own row (planloop#136).
+    std::fs::write(
+        root.join("config.yaml"),
+        cfg.replace("default: local/qwen3", "default: agent/grok/grok-build"),
+    )
+    .unwrap();
+    let c = d.client();
+    let m = tokio::task::spawn_blocking(move || c.call("GET", "/v1/models", None).unwrap())
+        .await
+        .unwrap();
+    let rows = m["aliases"].as_array().unwrap();
+    let saved = rows
+        .iter()
+        .find(|a| a["alias"] == "agent/grok/grok-build")
+        .expect("the saved default is listed");
+    let own = rows.iter().find(|a| a["alias"] == "agent/grok").unwrap();
+    assert_eq!(saved["available"], false, "{saved}");
+    assert_eq!(saved["why"], own["why"], "{saved}");
+    assert_eq!(saved["needs"], "sign_in", "{saved}");
+    std::fs::write(root.join("config.yaml"), cfg).unwrap();
+
     // 2. Setting default model to agent/claude succeeds; setting to unsigned agent/grok fails.
     let c = d.client();
     let set_def = tokio::task::spawn_blocking(move || {
