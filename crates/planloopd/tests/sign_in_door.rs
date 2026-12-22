@@ -129,6 +129,42 @@ async fn the_door_passes_the_code_and_cancel_only_to_exeat() {
         .unwrap();
     assert_eq!(r.status(), 400);
 
+    // A blank code, or one longer than exeat takes, is refused before exeat.
+    for code in ["   ".to_string(), "a".repeat(4097)] {
+        let r = http
+            .post(format!("{door}/v1/coding-agents/claude/sign-in"))
+            .bearer_auth(&mac.token)
+            .json(&json!({"method": "claude-subscription", "code": code}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+    }
+
+    // A `cancel_only` that isn't true or false is refused, never read as a sign-out.
+    for query in ["cancel_only=TRUE", "cancel_only=%74rue", "cancel_only"] {
+        let r = http
+            .delete(format!(
+                "{door}/v1/coding-agents/claude/sign-in/claude-subscription?{query}"
+            ))
+            .bearer_auth(&mac.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{query}");
+    }
+
+    // `cancel_only=1` counts too.
+    let r = http
+        .delete(format!(
+            "{door}/v1/coding-agents/claude/sign-in/claude-subscription?cancel_only=1"
+        ))
+        .bearer_auth(&mac.token)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+
     // Closing the sheet stops the login and keeps the saved sign-in.
     let r = http
         .delete(format!(
@@ -153,20 +189,22 @@ async fn the_door_passes_the_code_and_cancel_only_to_exeat() {
 
     let seen = seen.lock().unwrap().clone();
     let asked: Vec<(String, String, Value)> = seen;
-    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert_eq!(asked.len(), 4, "{asked:?}");
     assert_eq!(asked[0].0, "POST");
     assert_eq!(asked[0].1, "/v1/sign-in/claude");
     assert_eq!(
         asked[0].2,
         json!({"method": "claude-subscription", "code": "abc123#state"})
     );
-    assert_eq!(asked[1].0, "DELETE");
-    assert_eq!(
-        asked[1].1,
-        "/v1/sign-in/claude/claude-subscription?cancel_only=true"
-    );
-    assert_eq!(asked[2].0, "DELETE");
-    assert_eq!(asked[2].1, "/v1/sign-in/claude/claude-subscription");
+    for cancel in &asked[1..3] {
+        assert_eq!(cancel.0, "DELETE");
+        assert_eq!(
+            cancel.1,
+            "/v1/sign-in/claude/claude-subscription?cancel_only=true"
+        );
+    }
+    assert_eq!(asked[3].0, "DELETE");
+    assert_eq!(asked[3].1, "/v1/sign-in/claude/claude-subscription");
 
     let _ = stop.send(());
     let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;

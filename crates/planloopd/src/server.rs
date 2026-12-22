@@ -605,11 +605,20 @@ async fn sign_out_coding_agent(
     Path((id, method)): Path<(String, String)>,
     RawQuery(raw): RawQuery,
 ) -> Api {
-    // `?cancel_only=true` stops a sign-in that is waiting without signing the agent out.
-    let cancel_only = raw.as_deref().is_some_and(|q| {
-        q.split('&')
-            .any(|pair| matches!(pair, "cancel_only=true" | "cancel_only=1"))
-    });
+    // `?cancel_only=true` stops a sign-in that is waiting without signing the agent out. Any
+    // other `cancel_only` value is refused rather than read as a full sign-out.
+    let mut cancel_only = false;
+    for pair in raw.as_deref().unwrap_or("").split('&') {
+        if let Some(value) = pair.strip_prefix("cancel_only=") {
+            match value {
+                "true" | "1" => cancel_only = true,
+                "false" | "0" => {}
+                _ => return Err(ApiError(400, "`cancel_only` is true or false".into())),
+            }
+        } else if pair == "cancel_only" {
+            return Err(ApiError(400, "`cancel_only` is true or false".into()));
+        }
+    }
     ok(e.sign_out_coding_agent(&id, &method, cancel_only).await?)
 }
 

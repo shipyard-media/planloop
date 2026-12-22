@@ -574,12 +574,12 @@ pub struct Engine {
     compaction_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-/// A sign-in method's id, such as `xai` or `grok-account`.
 /// A pasted browser code: not blank, one line, and no longer than exeat takes.
 fn valid_sign_in_code(code: &str) -> bool {
     !code.trim().is_empty() && code.len() <= 4096 && !code.chars().any(char::is_control)
 }
 
+/// A sign-in method's id, such as `xai` or `grok-account`.
 fn valid_method(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
@@ -1306,7 +1306,8 @@ impl Engine {
     }
 
     /// `POST /v1/coding-agents/{id}/sign-in`: `{"method", "value"}` saves a key or token;
-    /// `{"method"}` alone starts an account sign-in. Only the Mac's own door and the socket
+    /// `{"method"}` alone starts an account sign-in; `{"method", "code"}` hands a code pasted
+    /// from the browser to a subscription sign-in that is waiting. Only the Mac's own door and the socket
     /// serve it (`remote`), so a key never crosses the network. The value is passed on and
     /// dropped; it is never logged or sent back.
     pub async fn sign_in_coding_agent(&self, id: &str, body: &Value) -> Result<Value, ApiError> {
