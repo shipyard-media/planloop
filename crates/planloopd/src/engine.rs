@@ -53,6 +53,8 @@ pub const CAPABILITIES: &[&str] = &[
     "previews",
     "work",
     "schedule",
+    "context_compaction",
+    "transcript_search",
 ];
 const MAX_MESSAGE: usize = 64 * 1024;
 /// What `active` holds for a conversation while it is being deleted, so no run starts in it.
@@ -305,6 +307,11 @@ struct QueuedMessage {
     ts: String,
 }
 
+struct PreparedContext {
+    summary: Option<crate::compaction::CompactionState>,
+    recent_messages: Vec<Value>,
+}
+
 /// Extra facts about a model call, filled by `Engine::call_model_noted`.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct CallNotes {
@@ -352,6 +359,8 @@ pub struct Engine {
     /// What each conversation's inspector already lists, so `assets.updated` only reports
     /// what is new (`crate::assets`). Filled from the trace the first time it is needed.
     assets: Mutex<HashMap<String, crate::assets::Seen>>,
+    /// Per-conversation async lock serializing compaction reads, summarization, and writes.
+    compaction_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// A sign-in method's id, such as `xai` or `grok-account`.
@@ -559,6 +568,7 @@ impl Engine {
             schedule,
             zones: Mutex::new(HashMap::new()),
             assets: Mutex::new(HashMap::new()),
+            compaction_locks: Mutex::new(HashMap::new()),
             paths,
             home,
             index: Mutex::new(index),
@@ -2140,6 +2150,7 @@ impl Engine {
         lock(&self.runs).retain(|_, r| r.conv != conv);
         lock(&self.zones).remove(conv);
         lock(&self.assets).remove(conv);
+        lock(&self.compaction_locks).remove(conv);
         for item in self.schedule.cancel_conv(conv) {
             self.emit_schedule("cancelled", &item, "");
         }
@@ -3849,120 +3860,143 @@ impl Engine {
             },
             None => Toolbox::empty(),
         };
-        // Reminders and scheduled tasks: before the run's tool sets narrow what it gets.
-        if let Some(c) = &cfg {
-            toolbox.add_schedule_tools(c, voice.is_product());
-        }
-        if let (Some(c), Some(sets)) = (&cfg, &toolsets) {
-            if let Ok(patterns) = c.tools.toolset_patterns(sets) {
-                toolbox.keep_only(&patterns);
-            }
-        }
-        toolbox.present_as(voice);
-        if let (Voice::Kip, Some(c)) = (voice, &cfg) {
-            let models = self.model_choices(c).await;
-            toolbox.add_kip_tools(c, &models, &chain[0].alias);
-        }
 
-        for p in toolbox.problems.clone() {
-            let _ = self.append(
-                &conv,
-                &run,
-                "message",
-                json!({"role": "system", "content": p}),
-            );
-        }
-        let max_steps = cfg
-            .as_ref()
-            .map(|c| c.tools.max_steps())
-            .unwrap_or(config::DEFAULT_MAX_STEPS);
-
-        let history: Vec<Value> = read_trace(&self.paths, &conv)
-            .into_iter()
-            .filter(|e| e["type"] == "message" && (e["role"] == "user" || e["role"] == "assistant"))
-            .map(|e| match e["attachments"].as_array() {
-                Some(atts) if e["role"] == "user" && !atts.is_empty() => {
-                    attachments::model_message(
-                        &self.paths,
-                        &conv,
-                        e["content"].as_str().unwrap_or(""),
-                        atts,
-                    )
+        let (outcome, totals, run_steps, proven, coverage_gap) = match self
+            .prepare_conversation_context(&conv, &run, cfg.as_ref(), &chain, &cancel)
+            .await
+        {
+            Err(e) => (Err(e), Totals::default(), Vec::new(), HashSet::new(), None),
+            Ok(prepared) => {
+                // Reminders, scheduled tasks, and transcript recall: before the run's tool sets
+                // narrow what it gets.
+                let toolsets_include_transcript = cfg.as_ref().is_some_and(|c| {
+                    toolsets.as_ref().is_some_and(|sets| {
+                        c.tools.toolset_patterns(sets).is_ok_and(|pats| {
+                            pats.iter().any(|p| {
+                                p == "*" || p == "transcript.*" || p.starts_with("transcript.")
+                            })
+                        })
+                    })
+                });
+                if let Some(c) = &cfg {
+                    toolbox.add_schedule_tools(c, voice.is_product());
+                    toolbox.add_transcript_tools(
+                        c,
+                        voice.is_product()
+                            || prepared.summary.is_some()
+                            || toolsets_include_transcript,
+                    );
                 }
-                _ => json!({"role": e["role"], "content": e["content"]}),
-            })
-            .collect();
-
-        let (outcome, totals, run_steps, proven, coverage_gap) =
-            if let Some(agent) = chain[0].subscription_agent.clone() {
-                // Schedule directives follow config.yaml's tools.approvals (see
-                // subscription_schedule_caps): ask needs the person's approval, and an
-                // unreadable config.yaml fails closed.
-                let schedule_caps = subscription_schedule_caps(cfg.as_ref());
-                let plan_view = Some(PlanView::new(&plan_rel, &step));
-                match self
-                    .run_subscription_agent_turn(
-                        &conv,
-                        &run,
-                        &agent,
-                        &chain[0].alias,
-                        chain[0].subscription_model.as_deref(),
-                        &history,
-                        cfg.as_ref(),
-                        &mut toolbox,
-                        plan_view,
-                        schedule_caps,
-                        SubscriptionAgentMode::Default,
-                        &cancel,
-                    )
-                    .await
-                {
-                    Ok((reply, used_alias, tool_calls)) => {
-                        let totals = Totals {
-                            tool_calls,
-                            ..Default::default()
-                        };
-                        (
-                            Ok((reply, used_alias)),
-                            totals,
-                            Vec::new(),
-                            HashSet::new(),
-                            None,
-                        )
+                if let (Some(c), Some(sets)) = (&cfg, &toolsets) {
+                    if let Ok(patterns) = c.tools.toolset_patterns(sets) {
+                        toolbox.keep_only(&patterns);
                     }
-                    Err(e) => (Err(e), Totals::default(), Vec::new(), HashSet::new(), None),
                 }
-            } else {
-                // The enforced plan loop runs only when config turns it on (tools.plan_steps,
-                // default off) and there are tools to step through. Otherwise plain tool loop.
-                let use_steps = !toolbox.specs.is_empty()
-                    && cfg.as_ref().map(|c| c.tools.plan_steps()).unwrap_or(false);
-                let res = self
-                    .run_tool_steps(
+                toolbox.present_as(voice);
+                if let (Voice::Kip, Some(c)) = (voice, &cfg) {
+                    let models = self.model_choices(c).await;
+                    toolbox.add_kip_tools(c, &models, &chain[0].alias);
+                }
+
+                for p in toolbox.problems.clone() {
+                    let _ = self.append(
                         &conv,
                         &run,
-                        &plan_rel,
-                        &step,
-                        &chain,
-                        &mut toolbox,
-                        cfg.as_ref(),
-                        &history,
-                        use_steps,
-                        None,
-                        max_steps,
-                        voice,
-                        true,
-                        &cancel,
+                        "message",
+                        json!({"role": "system", "content": p}),
+                    );
+                }
+                let max_steps = cfg
+                    .as_ref()
+                    .map(|c| c.tools.max_steps())
+                    .unwrap_or(config::DEFAULT_MAX_STEPS);
+
+                let compaction_block = prepared.summary.as_ref().map(|s| {
+                    crate::compaction::format_prompt_block(
+                        s,
+                        toolbox
+                            .function_for(crate::transcript::TRANSCRIPT_SEARCH)
+                            .as_deref(),
+                        toolbox
+                            .function_for(crate::transcript::TRANSCRIPT_READ)
+                            .as_deref(),
                     )
-                    .await;
-                (
-                    res.outcome,
-                    res.totals,
-                    res.run_steps,
-                    res.proven,
-                    res.coverage_gap,
-                )
-            };
+                });
+                let history = prepared.recent_messages;
+
+                if let Some(agent) = chain[0].subscription_agent.clone() {
+                    // Schedule directives follow config.yaml's tools.approvals (see
+                    // subscription_schedule_caps): ask needs the person's approval, and an
+                    // unreadable config.yaml fails closed.
+                    let schedule_caps = subscription_schedule_caps(cfg.as_ref());
+                    let plan_view = Some(PlanView::new(&plan_rel, &step));
+                    match self
+                        .run_subscription_agent_turn(
+                            &conv,
+                            &run,
+                            &agent,
+                            &chain[0].alias,
+                            chain[0].subscription_model.as_deref(),
+                            &history,
+                            compaction_block.as_deref(),
+                            cfg.as_ref(),
+                            &mut toolbox,
+                            plan_view,
+                            schedule_caps,
+                            SubscriptionAgentMode::Default,
+                            &cancel,
+                        )
+                        .await
+                    {
+                        Ok((reply, used_alias, tool_calls)) => {
+                            let totals = Totals {
+                                tool_calls,
+                                ..Default::default()
+                            };
+                            (
+                                Ok((reply, used_alias)),
+                                totals,
+                                Vec::new(),
+                                HashSet::new(),
+                                None,
+                            )
+                        }
+                        Err(e) => (Err(e), Totals::default(), Vec::new(), HashSet::new(), None),
+                    }
+                } else {
+                    // The enforced plan loop runs only when config turns it on (tools.plan_steps,
+                    // default off) and there are tools to step through. Otherwise plain tool loop.
+                    let use_steps = !toolbox.specs.is_empty()
+                        && cfg.as_ref().map(|c| c.tools.plan_steps()).unwrap_or(false);
+                    let res = self
+                        .run_tool_steps(
+                            &conv,
+                            &run,
+                            &plan_rel,
+                            &step,
+                            &chain,
+                            &mut toolbox,
+                            cfg.as_ref(),
+                            &history,
+                            compaction_block.as_deref(),
+                            use_steps,
+                            None,
+                            max_steps,
+                            voice,
+                            true,
+                            &cancel,
+                        )
+                        .await;
+                    (
+                        res.outcome,
+                        res.totals,
+                        res.run_steps,
+                        res.proven,
+                        res.coverage_gap,
+                    )
+                }
+            }
+        };
         // A plan that cannot be read cannot show that its steps were done: fail closed.
         let plan_unreadable =
             !run_steps.is_empty() && PlanDoc::load(&self.paths, &plan_rel).is_err();
@@ -4127,6 +4161,190 @@ impl Engine {
         self.drain_next(&conv);
     }
 
+    fn compaction_lock(&self, conv: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = lock(&self.compaction_locks);
+        map.entry(conv.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    async fn pick_compaction_target(
+        &self,
+        cfg: Option<&config::Config>,
+        chain: &[Resolved],
+        comp_cfg: &config::CompactionConfig,
+    ) -> Option<Resolved> {
+        if let (Some(alias), Some(c)) = (comp_cfg.model(), cfg) {
+            let egress = if c.models.aliases.contains_key(alias) {
+                self.egress_providers(c).await
+            } else if config::parse_discovered_alias(alias).is_some() {
+                self.live_egress_providers().await
+            } else {
+                Vec::new()
+            };
+            if let Ok(list) = c.resolve_with_agents(Some(alias), &egress, &[]) {
+                if let Some(t) = list.into_iter().find(|r| r.subscription_agent.is_none()) {
+                    return Some(t);
+                }
+            }
+        }
+        if let Some(t) = chain.iter().find(|r| r.subscription_agent.is_none()) {
+            return Some(t.clone());
+        }
+        if let Some(c) = cfg {
+            let egress = self.egress_providers(c).await;
+            if let Ok(list) = c.resolve_with_agents(None, &egress, &[]) {
+                if let Some(t) = list.into_iter().find(|r| r.subscription_agent.is_none()) {
+                    return Some(t);
+                }
+            }
+        }
+        None
+    }
+
+    async fn prepare_conversation_context(
+        &self,
+        conv: &str,
+        run: &str,
+        cfg: Option<&config::Config>,
+        chain: &[Resolved],
+        cancel: &CancellationToken,
+    ) -> Result<PreparedContext, ModelError> {
+        let lock_arc = self.compaction_lock(conv);
+        let _guard = tokio::select! {
+            g = lock_arc.lock() => g,
+            _ = cancel.cancelled() => return Err(ModelError::Cancelled),
+        };
+        let turns = crate::transcript::load_turns(&self.paths, conv);
+        let existing = crate::compaction::read_state(&self.paths, conv, &turns);
+        let comp_cfg = cfg
+            .map(|c| c.conversations.compaction.clone())
+            .unwrap_or_default();
+
+        if let Some(cutoff) =
+            crate::compaction::plan_cutoff(&turns, existing.as_ref(), &comp_cfg, HISTORY)
+        {
+            let already = existing.as_ref().map_or(0, |s| s.compacted_turn_count);
+            let newly_aged = &turns[already..cutoff];
+            let prior_summary = existing.as_ref().map(|s| s.summary.as_str());
+            let summary_max_chars = comp_cfg.summary_max_chars();
+            let target = self.pick_compaction_target(cfg, chain, &comp_cfg).await;
+            if cancel.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+
+            let (summary_text, method, model_alias) = if let Some(t) = target {
+                let summ_msgs = crate::compaction::build_summarizer_messages(
+                    prior_summary,
+                    newly_aged,
+                    summary_max_chars,
+                );
+                let summ_cancel = cancel.child_token();
+                let res = tokio::time::timeout(
+                    crate::compaction::COMPACTION_TIMEOUT,
+                    model::stream_chat(&self.http, &t, &summ_msgs, &[], &summ_cancel, |_| {}),
+                )
+                .await;
+                if cancel.is_cancelled() {
+                    return Err(ModelError::Cancelled);
+                }
+                match res {
+                    Ok(Ok(out)) => match crate::compaction::clean_model_summary(
+                        &out.content,
+                        summary_max_chars,
+                    ) {
+                        Some(s) => (s, "model", Some(t.alias)),
+                        None => (
+                            crate::compaction::extractive_summary(
+                                prior_summary,
+                                newly_aged,
+                                summary_max_chars,
+                            ),
+                            "extractive",
+                            None,
+                        ),
+                    },
+                    _ => (
+                        crate::compaction::extractive_summary(
+                            prior_summary,
+                            newly_aged,
+                            summary_max_chars,
+                        ),
+                        "extractive",
+                        None,
+                    ),
+                }
+            } else {
+                (
+                    crate::compaction::extractive_summary(
+                        prior_summary,
+                        newly_aged,
+                        summary_max_chars,
+                    ),
+                    "extractive",
+                    None,
+                )
+            };
+
+            let outcome = crate::compaction::build_outcome(
+                &turns,
+                existing.as_ref(),
+                cutoff,
+                summary_text,
+                method,
+                model_alias,
+            );
+            if cancel.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+            match crate::compaction::write_state(&self.paths, conv, &outcome.state) {
+                Ok(()) => {
+                    let _ =
+                        self.append(conv, run, "context.compacted", outcome.event_fields.clone());
+                    let mut ev = json!({"type": "context.compacted", "conv": conv, "run": run});
+                    if let Some(obj) = outcome.event_fields.as_object() {
+                        for (k, v) in obj {
+                            ev[k] = v.clone();
+                        }
+                    }
+                    self.emit(conv, run, ev);
+                }
+                Err(e) => {
+                    eprintln!("planloopd: compaction {conv}: failed to write compaction.json: {e}");
+                }
+            }
+            let recent_messages = turns[cutoff..]
+                .iter()
+                .map(|t| crate::transcript::to_model_message(&self.paths, conv, t))
+                .collect();
+            return Ok(PreparedContext {
+                summary: Some(outcome.state),
+                recent_messages,
+            });
+        }
+
+        if let Some(state) = existing.filter(|_| comp_cfg.enabled()) {
+            let recent_messages = turns[state.compacted_turn_count..]
+                .iter()
+                .map(|t| crate::transcript::to_model_message(&self.paths, conv, t))
+                .collect();
+            return Ok(PreparedContext {
+                summary: Some(state),
+                recent_messages,
+            });
+        }
+
+        let skip = turns.len().saturating_sub(HISTORY);
+        let recent_messages = turns[skip..]
+            .iter()
+            .map(|t| crate::transcript::to_model_message(&self.paths, conv, t))
+            .collect();
+        Ok(PreparedContext {
+            summary: None,
+            recent_messages,
+        })
+    }
+
     /// Reusable tool-calling loop used by both `run_loop` (plain chat) and `coding.rs`
     /// (coding/revision stages). When `initial_steps` is `Some`, those pre-planned steps are
     /// used directly and no duplicate planning call is made.
@@ -4141,6 +4359,7 @@ impl Engine {
         toolbox: &mut Toolbox,
         cfg: Option<&config::Config>,
         history: &[Value],
+        compaction_summary: Option<&str>,
         use_steps: bool,
         initial_steps: Option<Vec<(String, String)>>,
         max_steps: u32,
@@ -4148,7 +4367,11 @@ impl Engine {
         stream_deltas: bool,
         cancel: &CancellationToken,
     ) -> ToolLoopResult {
-        let skip = history.len().saturating_sub(HISTORY);
+        let skip = if compaction_summary.is_some() {
+            0
+        } else {
+            history.len().saturating_sub(HISTORY)
+        };
         let mut turn: Vec<Value> = Vec::new();
         let mut totals = Totals::default();
         let mut calls: Vec<StageCallUsage> = Vec::new();
@@ -4203,7 +4426,12 @@ impl Engine {
         if !skip_planning_call && use_steps && steps < max_steps {
             // 1. The planning call: no tools, only the request; its steps go into the plan file.
             steps += 1;
-            let mut msgs = vec![json!({"role": "system", "content": steps::planner_prompt()})];
+            let mut planner_sys = steps::planner_prompt();
+            if let Some(summary) = compaction_summary.map(str::trim).filter(|s| !s.is_empty()) {
+                planner_sys.push_str("\n\n");
+                planner_sys.push_str(summary);
+            }
+            let mut msgs = vec![json!({"role": "system", "content": planner_sys})];
             msgs.extend(history.iter().skip(skip).cloned());
             match self
                 .call_model(conv, run, chain, &msgs, &[], cancel, false)
@@ -4310,7 +4538,11 @@ impl Engine {
                     toolbox.specs.clone(),
                 )
             };
-            let system = system + &crate::preview::prompt_note(&tools);
+            let mut system = system + &crate::preview::prompt_note(&tools);
+            if let Some(summary) = compaction_summary.map(str::trim).filter(|s| !s.is_empty()) {
+                system.push_str("\n\n");
+                system.push_str(summary);
+            }
             let mut messages = vec![json!({"role": "system", "content": system})];
             let recent = &history[skip..];
             match (&plan_intro, recent.split_last()) {
@@ -5548,6 +5780,16 @@ impl Engine {
             finish(ok, &summary, json!({}));
             return (text, ok);
         }
+        if tool == crate::transcript::TRANSCRIPT_SEARCH {
+            let (ok, summary, text) = crate::transcript::exec_search(&self.paths, conv, &args);
+            finish(ok, &summary, json!({}));
+            return (text, ok);
+        }
+        if tool == crate::transcript::TRANSCRIPT_READ {
+            let (ok, summary, text) = crate::transcript::exec_read(&self.paths, conv, &args);
+            finish(ok, &summary, json!({}));
+            return (text, ok);
+        }
         if tool == USER_NOTIFY {
             let message = one_line(args["message"].as_str().unwrap_or("").trim(), 1000);
             if message.is_empty() {
@@ -6026,14 +6268,16 @@ impl Engine {
     /// keeping the latest user message intact and capping total size to `MAX_TASK_BYTES`.
     #[allow(dead_code)]
     fn format_subscription_prompt(history: &[Value], max_bytes: usize) -> String {
-        Self::format_subscription_prompt_with_context(history, None, max_bytes)
+        Self::format_subscription_prompt_with_context(history, None, None, max_bytes)
     }
 
     /// Format conversation history with an optional `[Session context]` preamble (local time,
-    /// timezone, and persistent scheduler instructions), capping total size to `max_bytes`.
+    /// timezone, and persistent scheduler instructions) and optional compacted summary,
+    /// capping total size to `max_bytes` while keeping the latest user message intact.
     fn format_subscription_prompt_with_context(
         history: &[Value],
         preamble: Option<&str>,
+        compaction_summary: Option<&str>,
         max_bytes: usize,
     ) -> String {
         let extract = |v: &Value| -> String {
@@ -6093,7 +6337,19 @@ impl Engine {
         if preamble_prefix.len() >= max_bytes {
             return trunc(preamble_prefix, max_bytes);
         }
-        let body_budget = max_bytes - preamble_prefix.len();
+        let after_preamble = max_bytes - preamble_prefix.len();
+        let latest_reserved = (latest_len + "User: ".len() + 2).min(after_preamble);
+        let compaction_budget = after_preamble.saturating_sub(latest_reserved);
+        let compaction_prefix = match compaction_summary.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cs) if compaction_budget >= 64 => {
+                format!(
+                    "{}\n\n",
+                    trunc(cs.to_string(), compaction_budget.saturating_sub(2))
+                )
+            }
+            _ => String::new(),
+        };
+        let body_budget = after_preamble.saturating_sub(compaction_prefix.len());
         let body = if turns.len() == 1 {
             trunc(turns[0].1.clone(), body_budget)
         } else {
@@ -6122,11 +6378,7 @@ impl Engine {
                 out
             }
         };
-        if preamble_prefix.is_empty() {
-            body
-        } else {
-            format!("{preamble_prefix}{body}")
-        }
+        format!("{preamble_prefix}{compaction_prefix}{body}")
     }
 
     /// Run a main chat conversation turn through a signed-in subscription coding agent CLI
@@ -6142,6 +6394,7 @@ impl Engine {
         alias: &str,
         model: Option<&str>,
         history: &[Value],
+        compaction_summary: Option<&str>,
         cfg: Option<&config::Config>,
         toolbox: &mut Toolbox,
         plan_view: Option<PlanView>,
@@ -6215,6 +6468,7 @@ impl Engine {
         let mut prompt = Self::format_subscription_prompt_with_context(
             history,
             Some(&preamble),
+            compaction_summary,
             crate::tools::MAX_TASK_BYTES,
         );
         if prompt.trim().is_empty() {
@@ -7888,6 +8142,7 @@ mod subscription_prompt_budget_tests {
         let prompt = Engine::format_subscription_prompt_with_context(
             &history,
             Some(&preamble),
+            None,
             crate::tools::MAX_TASK_BYTES,
         );
         assert!(
@@ -7906,7 +8161,28 @@ mod subscription_prompt_budget_tests {
         let prompt = Engine::format_subscription_prompt_with_context(
             &history,
             Some(&huge),
+            None,
             crate::tools::MAX_TASK_BYTES,
+        );
+        assert!(prompt.contains(user), "{prompt}");
+
+        // A compacted summary is placed between the preamble and recent turns while still
+        // guaranteeing the latest user message survives under MAX_TASK_BYTES.
+        let huge_compaction = format!(
+            "[Compacted earlier conversation summary]\n{}\n[/Compacted earlier conversation summary]",
+            "c".repeat(20000)
+        );
+        let prompt = Engine::format_subscription_prompt_with_context(
+            &history,
+            Some(&preamble),
+            Some(&huge_compaction),
+            crate::tools::MAX_TASK_BYTES,
+        );
+        assert!(prompt.len() <= crate::tools::MAX_TASK_BYTES);
+        assert!(prompt.starts_with("[Session context]"), "{prompt}");
+        assert!(
+            prompt.contains("[Compacted earlier conversation summary]"),
+            "{prompt}"
         );
         assert!(prompt.contains(user), "{prompt}");
     }
@@ -8036,7 +8312,15 @@ pub(crate) fn tool_target(tool: &str, args: &Value) -> Option<String> {
             .map(str::trim)
             .filter(|v| !v.is_empty())
     };
-    let raw = if tool == "exeat.install" {
+    let raw = if tool == crate::transcript::TRANSCRIPT_READ {
+        if let Some(a) = args.get("around").and_then(Value::as_u64) {
+            format!("turn #{a}")
+        } else if let Some(o) = args.get("offset").and_then(Value::as_u64) {
+            format!("turns {o}..")
+        } else {
+            "transcript".to_string()
+        }
+    } else if tool == "exeat.install" {
         // What is installed, not the folder it's for.
         let packages: Vec<&str> = args["packages"]
             .as_array()

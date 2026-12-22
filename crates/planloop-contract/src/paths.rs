@@ -117,6 +117,9 @@ impl Paths {
     pub fn trace(&self, conv: &str) -> PathBuf {
         self.conv_dir(conv).join("trace.jsonl")
     }
+    pub fn compaction(&self, conv: &str) -> PathBuf {
+        self.conv_dir(conv).join("compaction.json")
+    }
     pub fn summary(&self, conv: &str) -> PathBuf {
         self.conv_dir(conv).join("summary.md")
     }
@@ -168,6 +171,10 @@ mod tests {
         assert_eq!(
             p.trace("conv_01ABCD"),
             PathBuf::from("/Users/me/Planloop/sessions/conv_01ABCD/trace.jsonl")
+        );
+        assert_eq!(
+            p.compaction("conv_01ABCD"),
+            PathBuf::from("/Users/me/Planloop/sessions/conv_01ABCD/compaction.json")
         );
         assert_eq!(
             p.conv_workspace("conv_01ABCD"),

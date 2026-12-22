@@ -2,7 +2,7 @@
 //! plus per-CLI MCP config builders, RAII guards, and strict lockdown settings.
 //!
 //! planloopd exposes its `Toolbox` (host MCP servers like Musterbook, `schedule.*`,
-//! `user.*`, `preview.*`, `kip.*`, `exeat.run`) over a 0600 Unix domain socket inside a 0700
+//! `transcript.*`, `user.*`, `preview.*`, `kip.*`, `exeat.run`) over a 0600 Unix domain socket inside a 0700
 //! tempdir. The CLI spawns `planloopd mcp-bridge --socket <sock>`, which relays newline-
 //! delimited JSON-RPC 2.0 between stdio and the Unix socket. All tool calls flow through
 //! `Engine::exec_bridged_tool` so allow/ask/deny policies, `ask_person` approvals, secret

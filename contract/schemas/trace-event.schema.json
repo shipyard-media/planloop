@@ -862,6 +862,48 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": { "type": { "const": "context.compacted" } },
+        "required": ["type"]
+      },
+      "then": {
+        "description": "Automatic rolling compaction rolled older turns into compaction.json.",
+        "required": [
+          "compacted_turns",
+          "newly_compacted_turns",
+          "kept_recent_turns",
+          "watermark_seq",
+          "watermark_message_id",
+          "watermark_turn_index",
+          "compaction_count",
+          "summary_chars",
+          "estimated_summary_tokens",
+          "active_chars_before",
+          "active_chars_after",
+          "estimated_tokens_before",
+          "estimated_tokens_after",
+          "method"
+        ],
+        "properties": {
+          "compacted_turns": { "type": "integer", "minimum": 1 },
+          "newly_compacted_turns": { "type": "integer", "minimum": 1 },
+          "kept_recent_turns": { "type": "integer", "minimum": 1 },
+          "watermark_seq": { "type": "integer", "minimum": 1 },
+          "watermark_message_id": { "type": "string", "pattern": "^msg_[0-9]+$" },
+          "watermark_turn_index": { "type": "integer", "minimum": 0 },
+          "compaction_count": { "type": "integer", "minimum": 1 },
+          "summary_chars": { "type": "integer", "minimum": 1 },
+          "estimated_summary_tokens": { "type": "integer", "minimum": 1 },
+          "active_chars_before": { "type": "integer", "minimum": 0 },
+          "active_chars_after": { "type": "integer", "minimum": 0 },
+          "estimated_tokens_before": { "type": "integer", "minimum": 0 },
+          "estimated_tokens_after": { "type": "integer", "minimum": 0 },
+          "method": { "enum": ["model", "extractive"] },
+          "model_alias": { "$ref": "urn:planloop:schema:1:common#/$defs/modelAlias" }
+        }
+      }
     }
   ],
   "$defs": {

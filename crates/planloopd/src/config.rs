@@ -141,6 +141,57 @@ impl CodingWorkflow {
     }
 }
 
+pub const DEFAULT_COMPACTION_ENABLED: bool = true;
+pub const DEFAULT_COMPACTION_MAX_ACTIVE_CHARS: usize = 48_000;
+pub const DEFAULT_COMPACTION_KEEP_RECENT_TURNS: usize = 8;
+pub const DEFAULT_COMPACTION_SUMMARY_MAX_CHARS: usize = 4_000;
+
+/// Automatic rolling context compaction settings under `conversations.compaction`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CompactionConfig {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub max_active_chars: Option<usize>,
+    #[serde(default)]
+    pub keep_recent_turns: Option<usize>,
+    #[serde(default)]
+    pub summary_max_chars: Option<usize>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+impl CompactionConfig {
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(DEFAULT_COMPACTION_ENABLED)
+    }
+
+    pub fn max_active_chars(&self) -> usize {
+        self.max_active_chars
+            .unwrap_or(DEFAULT_COMPACTION_MAX_ACTIVE_CHARS)
+            .clamp(200, 1_000_000)
+    }
+
+    pub fn keep_recent_turns(&self) -> usize {
+        self.keep_recent_turns
+            .unwrap_or(DEFAULT_COMPACTION_KEEP_RECENT_TURNS)
+            .clamp(2, 200)
+    }
+
+    pub fn summary_max_chars(&self) -> usize {
+        self.summary_max_chars
+            .unwrap_or(DEFAULT_COMPACTION_SUMMARY_MAX_CHARS)
+            .clamp(256, 32_000)
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Conversations {
     /// After a conversation's first reply, ask the model that answered for a short name
@@ -154,6 +205,9 @@ pub struct Conversations {
     /// before. A conversation may still be attached to a configured project either way.
     #[serde(default)]
     pub workspace: Option<WorkspaceMode>,
+    /// Automatic rolling context compaction for long-lived conversations.
+    #[serde(default)]
+    pub compaction: CompactionConfig,
 }
 
 /// `conversations.workspace`.
@@ -264,6 +318,7 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ("notify", &["user.notify", "user.send_file"][..]),
         ("plan", &["plan.update"][..]),
         ("schedule", &["schedule.*"][..]),
+        ("transcript", &["transcript.*"][..]),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
@@ -325,7 +380,7 @@ pub struct Tools {
     #[serde(default)]
     pub plan_steps: Option<bool>,
     /// Named sets of tools (`server.tool` or `server.*`), added to or replacing the built-in
-    /// sets (files, web, exec, delegate, memory, ask, notify, plan, schedule).
+    /// sets (files, web, exec, delegate, memory, ask, notify, plan, schedule, transcript).
     #[serde(default)]
     pub toolsets: BTreeMap<String, Vec<String>>,
     /// The sets a run gets when it names none. Empty: every tool.
@@ -1064,5 +1119,39 @@ mod tests {
         let cfg: Config =
             serde_yaml_ng::from_str("schema: 1\nmodels:\n  default: local/x\n  aliases:\n    local/x: { base_url: \"http://127.0.0.1:1\", model: x }\nexeat:\n  default_agent: grok\n").unwrap();
         assert_eq!(cfg.exeat.default_agent(), "grok");
+    }
+
+    #[test]
+    fn compaction_config_defaults_clamping_and_toolset() {
+        let cfg: Config = serde_yaml_ng::from_str(
+            "schema: 1\nmodels:\n  default: local/x\n  aliases:\n    local/x: { base_url: \"http://127.0.0.1:1\", model: x }\n",
+        )
+        .unwrap();
+        let cc = &cfg.conversations.compaction;
+        assert!(cc.enabled());
+        assert_eq!(cc.max_active_chars(), DEFAULT_COMPACTION_MAX_ACTIVE_CHARS);
+        assert_eq!(cc.keep_recent_turns(), DEFAULT_COMPACTION_KEEP_RECENT_TURNS);
+        assert_eq!(cc.summary_max_chars(), DEFAULT_COMPACTION_SUMMARY_MAX_CHARS);
+        assert_eq!(cc.model(), None);
+
+        let clamped: Config = serde_yaml_ng::from_str(
+            "schema: 1\nmodels:\n  default: local/x\n  aliases:\n    local/x: { base_url: \"http://127.0.0.1:1\", model: x }\nconversations:\n  compaction:\n    enabled: false\n    max_active_chars: 10\n    keep_recent_turns: 999\n    summary_max_chars: 50\n    model: \"  local/small  \"\n",
+        )
+        .unwrap();
+        let c2 = &clamped.conversations.compaction;
+        assert!(!c2.enabled());
+        assert_eq!(c2.max_active_chars(), 200);
+        assert_eq!(c2.keep_recent_turns(), 200);
+        assert_eq!(c2.summary_max_chars(), 256);
+        assert_eq!(c2.model(), Some("local/small"));
+
+        let empty_model: Config = serde_yaml_ng::from_str(
+            "schema: 1\nmodels:\n  default: local/x\n  aliases:\n    local/x: { base_url: \"http://127.0.0.1:1\", model: x }\nconversations:\n  compaction:\n    model: \"   \"\n",
+        )
+        .unwrap();
+        assert_eq!(empty_model.conversations.compaction.model(), None);
+
+        let patterns = cfg.tools.toolset_patterns(&["transcript".into()]).unwrap();
+        assert_eq!(patterns, ["transcript.*"]);
     }
 }
