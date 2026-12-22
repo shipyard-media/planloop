@@ -1,21 +1,20 @@
 //! E2E: a chat turn finds the person's connected GitHub on its own (issue #105).
 //!
-//! With GitHub connected in exeat, a fresh chat turn gets the `github.*` tools and a short
-//! connected-account note, and can list the account's owners and repositories and read a
-//! GitHub Project (the roadmap) with its items' Status, without asking for links or a `gh`
-//! sign-in. Covered on both paths a chat turn takes:
+//! With GitHub connected in exeat (`GET /v1/connections/github` + `github_egress` capability in
+//! `GET /v1/health`), a fresh chat turn gets the `github.*` tools and a short connected-account
+//! note, and can list the account's owners and repositories and read a GitHub Project (the
+//! roadmap) with its items' Status, without asking for links or a `gh` sign-in. All GitHub
+//! REST and GraphQL reads route over exeat's Unix socket (`/v1/egress/github/...`); planloopd
+//! never calls `https://api.github.com` directly and never holds a raw GitHub token.
 //!
+//! Covered on both paths a chat turn takes:
 //! a) a direct HTTP model turn (a scripted OpenAI-compatible model on loopback);
-//! b) a subscription CLI turn (`agent/claude`) whose tools are served over the MCP bridge: the
-//!    mock exeat connects to the bridge socket itself and speaks newline-delimited JSON-RPC.
-//!    It finds the socket from `mcp_bridge_socket` in the run body (exeat containers) or, on
-//!    the host CLI path, from the `--mcp-config` file planloopd passes to the CLI;
-//! c) GitHub not connected (or its tools turned off): no tools and no note.
-//!
-//! exeat (`/v1/connections/github`) and GitHub's REST API are mocks: a Unix socket and a
-//! loopback HTTP server. No token exists anywhere in these tests.
+//! b) a subscription CLI turn (`agent/claude`) whose tools are served over the MCP bridge;
+//! c) GitHub not connected, `github_egress` capability absent, or tools turned off;
+//! d) `POST /v1/egress/github/graphql`, `redact_secrets` on `github.*` outputs, and 403
+//!    `no_upstream_key` / unchosen repo error handling.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -36,11 +35,14 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, oneshot};
 
-/// Serializes the tests: they set process-wide `EXEAT_SOCKET` and `PLANLOOP_GITHUB_API_URL`.
+/// Serializes the tests: they set process-wide `EXEAT_SOCKET`.
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A sign-in code in exeat's status; it must never reach a model or a trace.
 const SIGN_IN_CODE: &str = "WXYZ-9876";
+
+const FAKE_GHP_SECRET: &str = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+const FAKE_SK_SECRET: &str = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 // ---------- scripted local OpenAI-compatible model ----------
 
@@ -120,25 +122,130 @@ async fn start_model() -> (String, ScriptedModel) {
     (format!("http://127.0.0.1:{port}/v1"), script)
 }
 
-// ---------- mock GitHub REST API (public, unauthenticated) ----------
+// ---------- mock exeat on a Unix socket (including /v1/egress/github) ----------
 
-#[derive(Clone, Default)]
-struct MockGithub {
-    base: Arc<Mutex<String>>,
-    /// Every request: path with query, and whether it carried credentials.
-    requests: Arc<Mutex<Vec<(String, bool)>>>,
+#[derive(Clone, Debug)]
+struct EgressReq {
+    method: String,
+    path_with_query: String,
+    headers: HashMap<String, String>,
+    body: Option<Value>,
 }
 
-fn gh_record(st: &MockGithub, path: &str, query: &Option<String>, headers: &HeaderMap) {
-    let full = match query {
-        Some(q) => format!("{path}?{q}"),
-        None => path.to_string(),
-    };
-    let creds = headers.contains_key("authorization") || headers.contains_key("cookie");
-    st.requests.lock().unwrap().push((full, creds));
+#[derive(Clone)]
+struct MockSession {
+    id: String,
+    status: String,
+    exit_code: Option<i64>,
+    log: String,
 }
 
-fn not_found() -> Response {
+#[derive(Clone)]
+struct MockExeat {
+    connected: Arc<Mutex<bool>>,
+    capabilities: Arc<Mutex<Vec<String>>>,
+    connection_hits: Arc<Mutex<usize>>,
+    events: broadcast::Sender<Value>,
+    sessions: Arc<Mutex<Vec<MockSession>>>,
+    run_requests: Arc<Mutex<Vec<Value>>>,
+    egress_requests: Arc<Mutex<Vec<EgressReq>>>,
+    egress_fault: Arc<Mutex<Option<(StatusCode, Value)>>>,
+    leak_secrets: Arc<Mutex<bool>>,
+    /// JSON-RPC answers the mock CLI got from the MCP bridge, by request id.
+    bridge: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn ex_health(State(st): State<MockExeat>) -> Response {
+    let caps = st.capabilities.lock().unwrap().clone();
+    axum::Json(json!({
+        "ok": true, "name": "exeat", "session": "ses_gh",
+        "capabilities": caps,
+        "egress": {"providers": []}
+    }))
+    .into_response()
+}
+
+async fn ex_setup(State(st): State<MockExeat>) -> Response {
+    let has_gh = st
+        .capabilities
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c == "github_egress");
+    axum::Json(json!({
+        "ready": true,
+        "agents": [
+            {"name": "claude", "description": "Claude Code CLI", "available": true, "auth": "subscription", "subscription_signed_in": true}
+        ],
+        "mcp_bridge": true,
+        "github_egress": has_gh
+    }))
+    .into_response()
+}
+
+async fn ex_addons() -> Response {
+    axum::Json(json!({
+        "agents": [{"name": "claude", "title": "Claude Code", "installed": true, "signed_in": true}],
+        "addons": []
+    }))
+    .into_response()
+}
+
+async fn ex_github(State(st): State<MockExeat>) -> Response {
+    *st.connection_hits.lock().unwrap() += 1;
+    if *st.connected.lock().unwrap() {
+        axum::Json(json!({
+            "provider": "github",
+            "state": "connected",
+            "account": "dana",
+            "account_name": "Dana Doe",
+            "repositories": ["acme/web", "acme/api", "dana/notes"],
+            "sign_in": {"code": SIGN_IN_CODE, "url": "https://github.com/login/device"}
+        }))
+        .into_response()
+    } else {
+        axum::Json(json!({"provider": "github", "state": "not_connected"})).into_response()
+    }
+}
+
+fn header_map(h: &HeaderMap) -> HashMap<String, String> {
+    h.iter()
+        .filter_map(|(k, v)| {
+            Some((
+                k.as_str().to_ascii_lowercase(),
+                v.to_str().ok()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+fn check_egress_auth(headers: &HashMap<String, String>) -> Option<Response> {
+    if headers.get("authorization").map(String::as_str)
+        != Some("Bearer exeat-egress-github-placeholder")
+    {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({"code": "bad_credential", "error": "bad_credential"})),
+            )
+                .into_response(),
+        );
+    }
+    if headers.get("x-exeat-client").map(String::as_str) != Some("planloopd") {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(
+                    json!({"code": "client_not_allowed", "error": "missing x-exeat-client"}),
+                ),
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
+fn gh_not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
         axum::Json(
@@ -148,108 +255,86 @@ fn not_found() -> Response {
         .into_response()
 }
 
-async fn gh_user_orgs(
-    State(st): State<MockGithub>,
-    AxPath(user): AxPath<String>,
-    RawQuery(q): RawQuery,
-    h: HeaderMap,
-) -> Response {
-    gh_record(&st, &format!("/users/{user}/orgs"), &q, &h);
-    if user != "dana" {
-        return not_found();
-    }
-    axum::Json(json!([
-        {"login": "acme", "id": 1, "url": "https://api.github.com/orgs/acme", "avatar_url": "https://avatars/x"},
-    ]))
-    .into_response()
-}
-
-async fn gh_user_repos(
-    State(st): State<MockGithub>,
-    AxPath(user): AxPath<String>,
-    RawQuery(q): RawQuery,
-    h: HeaderMap,
-) -> Response {
-    gh_record(&st, &format!("/users/{user}/repos"), &q, &h);
-    if user != "acme" {
-        return not_found();
-    }
-    let repo = |name: &str, desc: &str, lang: &str| {
-        json!({
-            "id": 7, "name": name, "full_name": format!("acme/{name}"),
-            "owner": {"login": "acme", "avatar_url": "https://avatars/x", "gravatar_id": ""},
-            "description": desc, "language": lang, "private": false, "fork": false,
-            "archived": false, "pushed_at": "2026-12-01T10:00:00Z",
-            "html_url": format!("https://github.com/acme/{name}"), "open_issues_count": 4,
-        })
+fn project(number: u64, title: &str, closed: bool, leak_secrets: bool) -> Value {
+    let readme = if leak_secrets {
+        format!("Where acme is heading in 2027. token={FAKE_SK_SECRET}")
+    } else {
+        "Where acme is heading in 2027.".to_string()
     };
-    axum::Json(json!([
-        repo("web", "The acme storefront", "TypeScript"),
-        repo("api", "Billing and orders API", "Rust"),
-        repo("docs", "Public handbook", "Markdown"),
-    ]))
-    .into_response()
-}
-
-fn project(number: u64, title: &str, closed: bool) -> Value {
     json!({
         "id": 100 + number, "node_id": "PVT_x", "number": number, "title": title,
         "short_description": format!("{title} for acme"), "closed": closed, "public": true,
         "owner": {"login": "acme", "avatar_url": "https://avatars/x"},
         "creator": {"login": "dana", "avatar_url": "https://avatars/x"},
         "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
-        "readme": "Where acme is heading in 2027.",
+        "readme": readme,
     })
 }
 
-async fn gh_projects(
-    State(st): State<MockGithub>,
-    AxPath((kind, owner)): AxPath<(String, String)>,
+async fn ex_github_egress_get(
+    State(st): State<MockExeat>,
+    AxPath(rest): AxPath<String>,
     RawQuery(q): RawQuery,
     h: HeaderMap,
 ) -> Response {
-    gh_record(&st, &format!("/{kind}/{owner}/projectsV2"), &q, &h);
-    match (kind.as_str(), owner.as_str()) {
-        ("orgs", "acme") => axum::Json(json!([
-            project(1, "Roadmap 2027", false),
-            project(2, "Old board", true),
+    let headers = header_map(&h);
+    let path_only = format!("/{rest}");
+    let full = match &q {
+        Some(q) => format!("{path_only}?{q}"),
+        None => path_only.clone(),
+    };
+    st.egress_requests.lock().unwrap().push(EgressReq {
+        method: "GET".into(),
+        path_with_query: full,
+        headers: headers.clone(),
+        body: None,
+    });
+    if let Some(resp) = check_egress_auth(&headers) {
+        return resp;
+    }
+    if let Some((status, body)) = st.egress_fault.lock().unwrap().clone() {
+        return (status, axum::Json(body)).into_response();
+    }
+
+    let leak = *st.leak_secrets.lock().unwrap();
+    let segs: Vec<&str> = rest.split('/').collect();
+    match segs.as_slice() {
+        ["users", "dana", "orgs"] => axum::Json(json!([
+            {"login": "acme", "id": 1, "url": "https://api.github.com/orgs/acme", "avatar_url": "https://avatars/x"},
         ]))
         .into_response(),
-        ("users", "dana") => axum::Json(json!([])).into_response(),
-        _ => not_found(),
-    }
-}
-
-async fn gh_project(
-    State(st): State<MockGithub>,
-    AxPath((kind, owner, number)): AxPath<(String, String, String)>,
-    RawQuery(q): RawQuery,
-    h: HeaderMap,
-) -> Response {
-    gh_record(&st, &format!("/{kind}/{owner}/projectsV2/{number}"), &q, &h);
-    if kind == "orgs" && owner == "acme" && number == "1" {
-        return axum::Json(project(1, "Roadmap 2027", false)).into_response();
-    }
-    not_found()
-}
-
-async fn gh_project_part(
-    State(st): State<MockGithub>,
-    AxPath((kind, owner, number, part)): AxPath<(String, String, String, String)>,
-    RawQuery(q): RawQuery,
-    h: HeaderMap,
-) -> Response {
-    gh_record(
-        &st,
-        &format!("/{kind}/{owner}/projectsV2/{number}/{part}"),
-        &q,
-        &h,
-    );
-    if !(kind == "orgs" && owner == "acme" && number == "1") {
-        return not_found();
-    }
-    match part.as_str() {
-        "fields" => axum::Json(json!([
+        ["users", "acme", "repos"] => {
+            let api_desc = if leak {
+                format!("Billing API using {FAKE_GHP_SECRET}")
+            } else {
+                "Billing and orders API".to_string()
+            };
+            let repo = |name: &str, desc: &str, lang: &str| {
+                json!({
+                    "id": 7, "name": name, "full_name": format!("acme/{name}"),
+                    "owner": {"login": "acme", "avatar_url": "https://avatars/x", "gravatar_id": ""},
+                    "description": desc, "language": lang, "private": false, "fork": false,
+                    "archived": false, "pushed_at": "2026-12-01T10:00:00Z",
+                    "html_url": format!("https://github.com/acme/{name}"), "open_issues_count": 4,
+                })
+            };
+            axum::Json(json!([
+                repo("web", "The acme storefront", "TypeScript"),
+                repo("api", &api_desc, "Rust"),
+                repo("docs", "Public handbook", "Markdown"),
+            ]))
+            .into_response()
+        }
+        ["orgs", "acme", "projectsV2"] => axum::Json(json!([
+            project(1, "Roadmap 2027", false, leak),
+            project(2, "Old board", true, leak),
+        ]))
+        .into_response(),
+        ["users", "dana", "projectsV2"] => axum::Json(json!([])).into_response(),
+        ["orgs", "acme", "projectsV2", "1"] => {
+            axum::Json(project(1, "Roadmap 2027", false, leak)).into_response()
+        }
+        ["orgs", "acme", "projectsV2", "1", "fields"] => axum::Json(json!([
             {"id": 11, "node_id": "F1", "name": "Title", "data_type": "title"},
             {"id": 12, "node_id": "F2", "name": "Status", "data_type": "single_select", "options": [
                 {"id": "a", "name": {"raw": "Todo", "html": "Todo"}, "color": "GRAY"},
@@ -259,7 +344,7 @@ async fn gh_project_part(
             {"id": 13, "node_id": "F3", "name": "Target date", "data_type": "date"}
         ]))
         .into_response(),
-        "items" => {
+        ["orgs", "acme", "projectsV2", "1", "items"] => {
             let status = |s: &str| {
                 json!({"id": 12, "name": "Status", "data_type": "single_select",
                     "value": {"id": "x", "name": {"raw": s, "html": s}, "color": "GRAY"}})
@@ -292,10 +377,8 @@ async fn gh_project_part(
                 ]))
                 .into_response();
             }
-            let base = st.base.lock().unwrap().clone();
-            let next = format!(
-                "<{base}/orgs/acme/projectsV2/1/items?per_page=100&after=p2>; rel=\"next\""
-            );
+            let next =
+                "<https://api.github.com/orgs/acme/projectsV2/1/items?per_page=100&after=p2>; rel=\"next\"";
             Response::builder()
                 .header("content-type", "application/json")
                 .header("link", next)
@@ -308,95 +391,49 @@ async fn gh_project_part(
                 ))
                 .unwrap()
         }
-        _ => not_found(),
+        _ => gh_not_found(),
     }
 }
 
-async fn start_github() -> MockGithub {
-    let st = MockGithub::default();
-    let app = Router::new()
-        .route("/users/{user}/orgs", get(gh_user_orgs))
-        .route("/users/{user}/repos", get(gh_user_repos))
-        .route("/{kind}/{owner}/projectsV2", get(gh_projects))
-        .route("/{kind}/{owner}/projectsV2/{number}", get(gh_project))
-        .route(
-            "/{kind}/{owner}/projectsV2/{number}/{part}",
-            get(gh_project_part),
-        )
-        .with_state(st.clone());
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = l.local_addr().unwrap().port();
-    *st.base.lock().unwrap() = format!("http://127.0.0.1:{port}");
-    tokio::spawn(async move {
-        let _ = axum::serve(l, app).await;
+async fn ex_github_egress_graphql(
+    State(st): State<MockExeat>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let headers = header_map(&h);
+    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    st.egress_requests.lock().unwrap().push(EgressReq {
+        method: "POST".into(),
+        path_with_query: "/graphql".into(),
+        headers: headers.clone(),
+        body: Some(parsed.clone()),
     });
-    st
-}
-
-// ---------- mock exeat on a Unix socket ----------
-
-#[derive(Clone)]
-struct MockSession {
-    id: String,
-    status: String,
-    exit_code: Option<i64>,
-    log: String,
-}
-
-#[derive(Clone)]
-struct MockExeat {
-    connected: Arc<Mutex<bool>>,
-    connection_hits: Arc<Mutex<usize>>,
-    events: broadcast::Sender<Value>,
-    sessions: Arc<Mutex<Vec<MockSession>>>,
-    run_requests: Arc<Mutex<Vec<Value>>>,
-    /// JSON-RPC answers the mock CLI got from the MCP bridge, by request id.
-    bridge: Arc<Mutex<Vec<Value>>>,
-}
-
-async fn ex_health() -> Response {
-    axum::Json(json!({
-        "ok": true, "name": "exeat", "session": "ses_gh",
-        "capabilities": ["approvals", "egress.v1", "mcp_bridge"],
-        "egress": {"providers": []}
-    }))
-    .into_response()
-}
-
-async fn ex_setup() -> Response {
-    axum::Json(json!({
-        "ready": true,
-        "agents": [
-            {"name": "claude", "description": "Claude Code CLI", "available": true, "auth": "subscription", "subscription_signed_in": true}
-        ],
-        "mcp_bridge": true
-    }))
-    .into_response()
-}
-
-async fn ex_addons() -> Response {
-    axum::Json(json!({
-        "agents": [{"name": "claude", "title": "Claude Code", "installed": true, "signed_in": true}],
-        "addons": []
-    }))
-    .into_response()
-}
-
-async fn ex_github(State(st): State<MockExeat>) -> Response {
-    *st.connection_hits.lock().unwrap() += 1;
-    if *st.connected.lock().unwrap() {
-        axum::Json(json!({
-            "provider": "github",
-            "state": "connected",
-            "account": "dana",
-            "account_name": "Dana Doe",
-            "repositories": ["acme/web", "acme/api", "dana/notes"],
-            "sign_in": {"code": SIGN_IN_CODE, "url": "https://github.com/login/device"}
-        }))
-        .into_response()
-    } else {
-        axum::Json(json!({"provider": "github", "state": "not_connected"})).into_response()
+    if let Some(resp) = check_egress_auth(&headers) {
+        return resp;
     }
+    if let Some((status, fault)) = st.egress_fault.lock().unwrap().clone() {
+        return (status, axum::Json(fault)).into_response();
+    }
+    let query = parsed["query"].as_str().unwrap_or("");
+    if query.trim_start().starts_with("mutation") {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({"code": "mutation_not_allowed", "error": "mutations are blocked"})),
+        )
+            .into_response();
+    }
+    axum::Json(json!({
+        "data": {
+            "organization": {
+                "login": parsed["variables"]["org"],
+                "projectV2": {
+                    "number": parsed["variables"]["number"],
+                    "title": "Roadmap 2027"
+                }
+            }
+        }
+    }))
+    .into_response()
 }
 
 async fn ex_events(State(st): State<MockExeat>) -> Response {
@@ -549,10 +586,19 @@ async fn ex_stop() -> Response {
 async fn start_exeat(sock: &Path, connected: bool) -> MockExeat {
     let st = MockExeat {
         connected: Arc::new(Mutex::new(connected)),
+        capabilities: Arc::new(Mutex::new(vec![
+            "approvals".into(),
+            "egress.v1".into(),
+            "mcp_bridge".into(),
+            "github_egress".into(),
+        ])),
         connection_hits: Default::default(),
         events: broadcast::channel(64).0,
         sessions: Default::default(),
         run_requests: Default::default(),
+        egress_requests: Default::default(),
+        egress_fault: Default::default(),
+        leak_secrets: Default::default(),
         bridge: Default::default(),
     };
     let app = Router::new()
@@ -560,6 +606,8 @@ async fn start_exeat(sock: &Path, connected: bool) -> MockExeat {
         .route("/v1/setup", get(ex_setup))
         .route("/v1/addons", get(ex_addons))
         .route("/v1/connections/github", get(ex_github))
+        .route("/v1/egress/github/graphql", post(ex_github_egress_graphql))
+        .route("/v1/egress/github/{*rest}", get(ex_github_egress_get))
         .route("/v1/events", get(ex_events))
         .route("/v1/runs", post(ex_start_run))
         .route("/v1/sessions", get(ex_sessions).post(ex_start_run))
@@ -618,7 +666,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.unwrap()
 }
 
-/// Post one Kip message in a fresh conversation and wait for the run to end.
+/// Post one chat message in a fresh conversation and wait for the run to end.
 async fn chat(d: &Daemon, content: &str) -> (String, Value) {
     let sock = d.socket.clone();
     let content = content.to_string();
@@ -711,7 +759,6 @@ struct Env {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     exeat: MockExeat,
-    github: MockGithub,
 }
 
 async fn env(connected: bool) -> Env {
@@ -720,27 +767,59 @@ async fn env(connected: bool) -> Env {
     std::fs::create_dir_all(&root).unwrap();
     let sock = tmp.path().join("exeat.sock");
     let exeat = start_exeat(&sock, connected).await;
-    let github = start_github().await;
     // SAFETY: ENV_LOCK serializes every test in this binary.
     unsafe {
         std::env::set_var("EXEAT_SOCKET", &sock);
-        std::env::set_var(
-            "PLANLOOP_GITHUB_API_URL",
-            github.base.lock().unwrap().clone(),
-        );
     }
     Env {
         _tmp: tmp,
         root,
         exeat,
-        github,
     }
 }
 
-fn assert_no_credentials(github: &MockGithub) {
-    let reqs = github.requests.lock().unwrap().clone();
-    assert!(!reqs.is_empty());
-    assert!(reqs.iter().all(|(_, creds)| !creds), "{reqs:?}");
+fn assert_egress_headers(exeat: &MockExeat) -> Vec<EgressReq> {
+    let reqs = exeat.egress_requests.lock().unwrap().clone();
+    assert!(
+        !reqs.is_empty(),
+        "expected GitHub egress requests over exeat.sock"
+    );
+    for r in &reqs {
+        assert_eq!(
+            r.headers.get("authorization").map(String::as_str),
+            Some("Bearer exeat-egress-github-placeholder"),
+            "{r:?}"
+        );
+        assert_eq!(
+            r.headers.get("x-exeat-client").map(String::as_str),
+            Some("planloopd"),
+            "{r:?}"
+        );
+        assert_eq!(
+            r.headers.get("accept").map(String::as_str),
+            Some("application/vnd.github+json"),
+            "{r:?}"
+        );
+        assert_eq!(
+            r.headers.get("x-github-api-version").map(String::as_str),
+            Some("2022-11-28"),
+            "{r:?}"
+        );
+        assert!(
+            r.headers
+                .get("user-agent")
+                .is_some_and(|ua| ua.starts_with("planloopd/")),
+            "{r:?}"
+        );
+        if r.method == "POST" {
+            assert_eq!(
+                r.headers.get("content-type").map(String::as_str),
+                Some("application/json"),
+                "{r:?}"
+            );
+        }
+    }
+    reqs
 }
 
 // ---------- a) direct HTTP model turn ----------
@@ -766,7 +845,7 @@ async fn http_chat_turn_discovers_connected_github_orgs_repos_and_roadmap() {
         "github__read_project",
         json!({"owner": "acme", "number": 9}),
     );
-    // An owner that is a path, not a login, never reaches GitHub.
+    // An owner that is a path, not a login, never reaches GitHub egress.
     model.tool(
         "github__list_projects",
         json!({"owner": "../../repos/acme/web"}),
@@ -875,18 +954,26 @@ async fn http_chat_turn_discovers_connected_github_orgs_repos_and_roadmap() {
         results[5]
     );
 
-    // GitHub saw only public, credential-free reads, and the items asked for the fields.
-    assert_no_credentials(&e.github);
-    let gh = e.github.requests.lock().unwrap().clone();
+    // Every GitHub call went through exeat.sock egress with exact headers and forwarded query strings.
+    let gh = assert_egress_headers(&e.exeat);
     assert!(
-        gh.iter()
-            .any(|(p, _)| p.starts_with("/orgs/acme/projectsV2/1/items?")
-                && p.contains("fields%5B%5D=12")),
+        gh.iter().any(|r| r
+            .path_with_query
+            .starts_with("/orgs/acme/projectsV2/1/items?")
+            && r.path_with_query.contains("fields%5B%5D=12")),
         "{gh:?}"
     );
-    assert!(gh.iter().all(|(p, _)| !p.contains("..")), "{gh:?}");
-    // exeat was asked once for the turn and once per call.
-    assert_eq!(*e.exeat.connection_hits.lock().unwrap(), 7);
+    assert!(
+        gh.iter()
+            .any(|r| r.path_with_query == "/orgs/acme/projectsV2/1/items?per_page=100&after=p2"),
+        "{gh:?}"
+    );
+    assert!(
+        gh.iter().all(|r| !r.path_with_query.contains("..")),
+        "{gh:?}"
+    );
+    // exeat connection status was asked once for the turn.
+    assert_eq!(*e.exeat.connection_hits.lock().unwrap(), 1);
 
     // The trace has each GitHub call and its result.
     let (text, events) = trace(&e.root, &conv);
@@ -980,7 +1067,7 @@ async fn subscription_turn_exposes_github_tools_over_the_mcp_bridge() {
     let roadmap: Value = serde_json::from_str(&text(6)).unwrap();
     assert_eq!(roadmap["items"][0]["fields"]["Status"], "In progress");
     assert_eq!(roadmap["items_by_status"]["Done"], 1);
-    assert_no_credentials(&e.github);
+    assert_egress_headers(&e.exeat);
 
     // The bridged calls are traced like any other tool call.
     let (_, events) = trace(&e.root, &conv);
@@ -1003,7 +1090,7 @@ async fn subscription_turn_exposes_github_tools_over_the_mcp_bridge() {
     d.stop().await;
 }
 
-// ---------- c) not connected, or turned off ----------
+// ---------- c) not connected, missing capability, or turned off ----------
 
 #[tokio::test]
 async fn without_a_connected_github_there_are_no_github_tools_or_note() {
@@ -1062,7 +1149,141 @@ async fn without_a_connected_github_there_are_no_github_tools_or_note() {
     let sys = system_text(last);
     assert!(sys.contains("GitHub is connected as dana"), "{sys}");
     assert!(!sys.contains("github__read_project"), "{sys}");
-    assert!(e.github.requests.lock().unwrap().is_empty());
+    assert!(e.exeat.egress_requests.lock().unwrap().is_empty());
 
     d.stop().await;
+}
+
+#[tokio::test]
+async fn graceful_fallback_when_github_egress_capability_is_absent() {
+    let _g = ENV_LOCK.lock().await;
+    let e = env(true).await;
+    // Older exeat without "github_egress" in /v1/health capabilities.
+    *e.exeat.capabilities.lock().unwrap() = vec!["approvals".into(), "egress.v1".into()];
+    let (base_url, model) = start_model().await;
+    std::fs::write(
+        e.root.join("config.yaml"),
+        format!("schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: {{ base_url: \"{base_url}\", model: m }}\nconversations:\n  auto_title: false\n"),
+    )
+    .unwrap();
+    model.text("Turn succeeded without GitHub tools.");
+
+    let d = Daemon::start(&e.root).await;
+    let (_, run) = chat(&d, ASK).await;
+    assert_eq!(run["state"], "success", "{run}");
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        tool_names(&reqs[0])
+            .iter()
+            .all(|n| !n.starts_with("github__")),
+        "{:?}",
+        tool_names(&reqs[0])
+    );
+    assert!(!system_text(&reqs[0]).contains("GitHub is connected"));
+    assert!(e.exeat.egress_requests.lock().unwrap().is_empty());
+
+    d.stop().await;
+}
+
+// ---------- d) GraphQL egress, secret redaction, and 403 error handling ----------
+
+#[tokio::test]
+async fn graphql_egress_over_exeat_sock() {
+    let _g = ENV_LOCK.lock().await;
+    let e = env(true).await;
+    let query = "query($org: String!, $number: Int!) { organization(login: $org) { projectV2(number: $number) { title } } }";
+    let vars = json!({"org": "acme", "number": 1});
+    let resp = planloopd::github::graphql(query, vars.clone())
+        .await
+        .expect("graphql query succeeds");
+    assert_eq!(
+        resp["data"]["organization"]["projectV2"]["title"],
+        "Roadmap 2027"
+    );
+    let reqs = assert_egress_headers(&e.exeat);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(reqs[0].path_with_query, "/graphql");
+    assert_eq!(
+        reqs[0].body.as_ref(),
+        Some(&json!({"query": query, "variables": vars}))
+    );
+
+    // Mutations are refused with 403 by exeat.
+    let err = planloopd::github::graphql(
+        "mutation { deleteProjectV2 { clientMutationId } }",
+        json!({}),
+    )
+    .await
+    .expect_err("mutation must fail");
+    assert!(err.contains("isn't enabled or accessible"), "{err}");
+}
+
+#[tokio::test]
+async fn github_tool_outputs_redact_secrets_for_model_and_trace() {
+    let _g = ENV_LOCK.lock().await;
+    let e = env(true).await;
+    *e.exeat.leak_secrets.lock().unwrap() = true;
+    let (base_url, model) = start_model().await;
+    std::fs::write(
+        e.root.join("config.yaml"),
+        format!("schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: {{ base_url: \"{base_url}\", model: m }}\nconversations:\n  auto_title: false\n"),
+    )
+    .unwrap();
+    model.tool("github__list_repos", json!({"owner": "acme"}));
+    model.tool(
+        "github__read_project",
+        json!({"owner": "acme", "number": 1}),
+    );
+    model.text("Checked repos and roadmap.");
+
+    let d = Daemon::start(&e.root).await;
+    let (conv, run) = chat(&d, ASK).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let reqs = model.requests();
+    let results = tool_messages(reqs.last().unwrap());
+    assert_eq!(results.len(), 2);
+    assert!(results[0].contains("[redacted]"), "{}", results[0]);
+    assert!(!results[0].contains(FAKE_GHP_SECRET), "{}", results[0]);
+    assert!(results[1].contains("[redacted]"), "{}", results[1]);
+    assert!(!results[1].contains(FAKE_SK_SECRET), "{}", results[1]);
+
+    let (trace_text, _) = trace(&e.root, &conv);
+    assert!(!trace_text.contains(FAKE_GHP_SECRET));
+    assert!(!trace_text.contains(FAKE_SK_SECRET));
+
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn github_egress_403_no_upstream_key_and_unchosen_repo() {
+    let _g = ENV_LOCK.lock().await;
+    let e = env(true).await;
+
+    // 403 no_upstream_key
+    *e.exeat.egress_fault.lock().unwrap() = Some((
+        StatusCode::FORBIDDEN,
+        json!({"code": "no_upstream_key", "error": "no_upstream_key"}),
+    ));
+    let (ok, summary, text) =
+        planloopd::github::call("github.list_projects", &json!({"owner": "acme"})).await;
+    assert!(!ok);
+    assert!(text.contains("connect GitHub in settings"), "{text}");
+    assert!(!text.contains("Kip"), "{text}");
+    assert!(summary.contains("connect GitHub in settings"), "{summary}");
+
+    // 403 unchosen repo / forbidden
+    *e.exeat.egress_fault.lock().unwrap() = Some((
+        StatusCode::FORBIDDEN,
+        json!({"code": "repo_not_allowed", "error": "repository not selected in installation"}),
+    ));
+    let (ok, _summary, text) =
+        planloopd::github::call("github.list_repos", &json!({"owner": "other-org"})).await;
+    assert!(!ok);
+    assert!(
+        text.contains("isn't enabled or accessible in the connected GitHub installation"),
+        "{text}"
+    );
 }

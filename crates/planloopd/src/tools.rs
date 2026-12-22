@@ -218,6 +218,8 @@ pub struct Toolbox {
     idempotent: HashMap<String, bool>,
     /// The models `kip.switch_model` may offer (Kip runs only).
     pub kip_models: Vec<ModelChoice>,
+    /// The connected GitHub fetched once for this turn, if any.
+    pub(crate) github: Option<crate::github::Connection>,
 }
 
 pub fn function_name(dotted: &str) -> String {
@@ -247,6 +249,7 @@ impl Toolbox {
             read_only: HashMap::new(),
             idempotent: HashMap::new(),
             kip_models: vec![],
+            github: None,
         }
     }
 

@@ -44,6 +44,13 @@ pub struct SubscriptionModelInfo {
 
 /// exeat's cap for `tail_bytes`.
 pub const MAX_LOG_TAIL: usize = 4 * 1024 * 1024;
+/// The stand-in bearer token planloopd sends to exeat's GitHub egress.
+pub const GITHUB_EGRESS_PLACEHOLDER: &str = "exeat-egress-github-placeholder";
+/// Maximum response body size read from exeat's GitHub egress (8 MiB).
+pub const MAX_GITHUB_EGRESS_BODY: usize = 8 * 1024 * 1024;
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
+const GITHUB_EGRESS_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_HEAD_BYTES: usize = 64 * 1024;
 
 /// The socket path: `$EXEAT_SOCKET`, else `~/.exeat/exeat.sock`.
 pub fn socket_path() -> Option<PathBuf> {
@@ -87,6 +94,8 @@ pub struct Response {
     pub content_type: String,
     /// `x-exeat-truncated: true` on the log route: only the tail was sent.
     pub truncated: bool,
+    pub link: Option<String>,
+    pub ratelimit_remaining: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -235,41 +244,76 @@ pub struct ExeatCapabilities {
     pub subscription_auth: bool,
 }
 
-/// Recent `GET /v1/setup` responses, keyed by exeat socket. Resolving a message's model
-/// reads `/v1/setup` just before the turn starts; the turn's capability probe reuses that
-/// response (once, within [`SETUP_REUSE_WINDOW`]) so each turn reads `/v1/setup` once
+/// Recent `GET /v1/setup` and `GET /v1/health` responses, keyed by exeat socket.
+/// Resolving a message's model reads `/v1/setup` and checking GitHub reads `/v1/health`
+/// just before the turn starts; the turn's capability probe reuses each response (once,
+/// within [`PROBE_REUSE_WINDOW`]) so each turn reads `/v1/health` and `/v1/setup` once
 /// (Bosun review on PR #102).
-type RecentSetup = Vec<(PathBuf, Instant, Result<Response, String>)>;
-static RECENT_SETUP: std::sync::Mutex<RecentSetup> = std::sync::Mutex::new(Vec::new());
-const SETUP_REUSE_WINDOW: Duration = Duration::from_secs(2);
+type RecentResponses = Vec<(PathBuf, Instant, Result<Response, String>)>;
+static RECENT_SETUP: std::sync::Mutex<RecentResponses> = std::sync::Mutex::new(Vec::new());
+static RECENT_HEALTH: std::sync::Mutex<RecentResponses> = std::sync::Mutex::new(Vec::new());
+const PROBE_REUSE_WINDOW: Duration = Duration::from_secs(2);
 
-fn recent_setup_lock() -> std::sync::MutexGuard<'static, RecentSetup> {
-    RECENT_SETUP.lock().unwrap_or_else(|e| e.into_inner())
+fn recent_lock(
+    cell: &'static std::sync::Mutex<RecentResponses>,
+) -> std::sync::MutexGuard<'static, RecentResponses> {
+    cell.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Client {
-    /// `GET /v1/setup`, remembering the outcome for the turn's capability probe.
-    async fn setup_within(&self, limit: Duration) -> Result<Response, String> {
-        let res = self.request_within("GET", "/v1/setup", None, limit).await;
-        let mut cache = recent_setup_lock();
-        cache.retain(|(sock, at, _)| *sock != self.socket && at.elapsed() < SETUP_REUSE_WINDOW);
+    async fn cached_get(
+        &self,
+        cell: &'static std::sync::Mutex<RecentResponses>,
+        path: &str,
+        limit: Duration,
+    ) -> Result<Response, String> {
+        let res = self.request_within("GET", path, None, limit).await;
+        let mut cache = recent_lock(cell);
+        cache.retain(|(sock, at, _)| *sock != self.socket && at.elapsed() < PROBE_REUSE_WINDOW);
         cache.push((self.socket.clone(), Instant::now(), res.clone()));
         res
+    }
+
+    async fn take_cached_or_get(
+        &self,
+        cell: &'static std::sync::Mutex<RecentResponses>,
+        path: &str,
+        limit: Duration,
+    ) -> Result<Response, String> {
+        {
+            let mut cache = recent_lock(cell);
+            if let Some(i) = cache
+                .iter()
+                .position(|(sock, at, _)| *sock == self.socket && at.elapsed() < PROBE_REUSE_WINDOW)
+            {
+                return cache.remove(i).2;
+            }
+        }
+        self.request_within("GET", path, None, limit).await
+    }
+
+    /// `GET /v1/setup`, remembering the outcome for the turn's capability probe.
+    async fn setup_within(&self, limit: Duration) -> Result<Response, String> {
+        self.cached_get(&RECENT_SETUP, "/v1/setup", limit).await
     }
 
     /// `/v1/setup` for the capability probe: the response model resolution just read, if it
     /// is recent, otherwise a fresh request.
     async fn take_setup_for_probe(&self, limit: Duration) -> Result<Response, String> {
-        {
-            let mut cache = recent_setup_lock();
-            if let Some(i) = cache
-                .iter()
-                .position(|(sock, at, _)| *sock == self.socket && at.elapsed() < SETUP_REUSE_WINDOW)
-            {
-                return cache.remove(i).2;
-            }
-        }
-        self.request_within("GET", "/v1/setup", None, limit).await
+        self.take_cached_or_get(&RECENT_SETUP, "/v1/setup", limit)
+            .await
+    }
+
+    /// `GET /v1/health`, remembering the outcome for the turn's capability probe.
+    async fn health_within(&self, limit: Duration) -> Result<Response, String> {
+        self.cached_get(&RECENT_HEALTH, "/v1/health", limit).await
+    }
+
+    /// `/v1/health` for the capability probe: the response already read for this turn, if
+    /// recent, otherwise a fresh request.
+    async fn take_health_for_probe(&self, limit: Duration) -> Result<Response, String> {
+        self.take_cached_or_get(&RECENT_HEALTH, "/v1/health", limit)
+            .await
     }
 }
 
@@ -312,6 +356,9 @@ struct Head {
     chunked: bool,
     truncated: bool,
     content_type: String,
+    content_length: Option<usize>,
+    link: Option<String>,
+    ratelimit_remaining: Option<String>,
 }
 
 /// Split off the response head once `buf` holds all of it.
@@ -332,18 +379,144 @@ fn parse_head(buf: &mut Vec<u8>) -> Result<Option<Head>, String> {
         chunked: false,
         truncated: false,
         content_type: String::new(),
+        content_length: None,
+        link: None,
+        ratelimit_remaining: None,
     };
     for l in lines {
-        let lower = l.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("transfer-encoding:") {
-            head.chunked = v.contains("chunked");
-        } else if let Some(v) = lower.strip_prefix("x-exeat-truncated:") {
-            head.truncated = v.trim() == "true";
-        } else if let Some(v) = lower.strip_prefix("content-type:") {
-            head.content_type = v.trim().to_string();
+        let Some((name, val)) = l.split_once(':') else {
+            continue;
+        };
+        let val = val.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "transfer-encoding" => {
+                head.chunked = val.to_ascii_lowercase().contains("chunked");
+            }
+            "x-exeat-truncated" => {
+                head.truncated = val.eq_ignore_ascii_case("true");
+            }
+            "content-type" => {
+                head.content_type = val.to_ascii_lowercase();
+            }
+            "content-length" => {
+                head.content_length = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| "bad content-length from exeat".to_string())?,
+                );
+            }
+            "link" if !val.is_empty() => match &mut head.link {
+                Some(existing) => {
+                    existing.push_str(", ");
+                    existing.push_str(val);
+                }
+                None => head.link = Some(val.to_string()),
+            },
+            "x-ratelimit-remaining" if !val.is_empty() => {
+                head.ratelimit_remaining = Some(val.to_string());
+            }
+            _ => {}
         }
     }
     Ok(Some(head))
+}
+
+/// Validate a `/v1/egress/github/...` request target: rejects control/whitespace bytes,
+/// backslashes, encoded path separators (`%2f`/`%5c`), and literal or percent-encoded
+/// dot segments (`.` / `..`) in the path portion before any `?`.
+fn valid_github_egress_path(path: &str) -> bool {
+    if !path.starts_with("/v1/egress/github/") || path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let path_only = path.split('?').next().unwrap_or("");
+    let lower = path_only.to_ascii_lowercase();
+    if lower.contains('\\') || lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    !lower
+        .split('/')
+        .any(|seg| matches!(seg, "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."))
+}
+
+/// Read an HTTP/1.1 response whose body never exceeds `max_body` bytes.
+async fn read_bounded_response(s: &mut UnixStream, max_body: usize) -> Result<Response, String> {
+    let mut raw = Vec::new();
+    let head = loop {
+        if let Some(h) = parse_head(&mut raw)? {
+            break h;
+        }
+        if raw.len() > MAX_HEAD_BYTES {
+            return Err("exeat response headers too large".into());
+        }
+        let mut chunk = [0u8; 8192];
+        let n = s
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("exeat: {e}"))?;
+        if n == 0 {
+            return Err("exeat closed the connection early".into());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    };
+    if head.content_length.is_some_and(|len| len > max_body) {
+        return Err(format!("GitHub egress response exceeded {max_body} bytes"));
+    }
+    let mut body = Vec::new();
+    if head.chunked {
+        loop {
+            let done = dechunk(&mut raw, &mut body)?;
+            if body.len() > max_body || raw.len() > max_body.saturating_add(MAX_HEAD_BYTES) {
+                return Err(format!("GitHub egress response exceeded {max_body} bytes"));
+            }
+            if done {
+                break;
+            }
+            let mut chunk = [0u8; 8192];
+            let n = s
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("exeat: {e}"))?;
+            if n == 0 {
+                return Err("exeat closed the connection early".into());
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+    } else {
+        if raw.len() > max_body {
+            return Err(format!("GitHub egress response exceeded {max_body} bytes"));
+        }
+        body.extend_from_slice(&raw);
+        loop {
+            if let Some(len) = head.content_length {
+                if body.len() >= len {
+                    body.truncate(len);
+                    break;
+                }
+            }
+            let mut chunk = [0u8; 8192];
+            let n = s
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("exeat: {e}"))?;
+            if n == 0 {
+                if head.content_length.is_some_and(|len| body.len() < len) {
+                    return Err("exeat closed the connection before full body".into());
+                }
+                break;
+            }
+            if body.len().saturating_add(n) > max_body {
+                return Err(format!("GitHub egress response exceeded {max_body} bytes"));
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+    }
+    Ok(Response {
+        status: head.status,
+        content_type: head.content_type,
+        truncated: head.truncated,
+        link: head.link,
+        ratelimit_remaining: head.ratelimit_remaining,
+        body,
+    })
 }
 
 /// The name planloopd gives exeat on every egress call (`x-exeat-client`).
@@ -428,6 +601,8 @@ impl Client {
                 status: head.status,
                 content_type: head.content_type,
                 truncated: head.truncated,
+                link: head.link,
+                ratelimit_remaining: head.ratelimit_remaining,
                 body,
             })
         };
@@ -547,6 +722,58 @@ impl Client {
         (agents, agy_disabled_by_setup)
     }
 
+    /// Whether exeat's `GET /v1/health` advertises the `github_egress` capability.
+    pub async fn has_github_egress(&self) -> bool {
+        let Ok(r) = self.health_within(HEALTH_TIMEOUT).await else {
+            return false;
+        };
+        if !r.ok() {
+            return false;
+        }
+        r.json()["capabilities"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| x == "github_egress"))
+    }
+
+    /// Bounded request to exeat's GitHub egress (`/v1/egress/github/<rest-path>` or
+    /// `/v1/egress/github/graphql`). Follows no HTTP redirects, captures upstream `link` and
+    /// `x-ratelimit-remaining`, and caps the body read at [`MAX_GITHUB_EGRESS_BODY`].
+    pub async fn github_egress_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Response, String> {
+        if !valid_github_egress_path(path) {
+            return Err("invalid GitHub egress path".into());
+        }
+        let fut = async {
+            let mut s = self.connect().await?;
+            let payload = body.map(|b| b.to_string());
+            let ua = concat!("planloopd/", env!("CARGO_PKG_VERSION"));
+            let mut req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nAuthorization: Bearer {GITHUB_EGRESS_PLACEHOLDER}\r\nx-exeat-client: {CLIENT}\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nUser-Agent: {ua}\r\n"
+            );
+            if let Some(p) = &payload {
+                req.push_str(&format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    p.len()
+                ));
+            }
+            req.push_str("\r\n");
+            if let Some(p) = &payload {
+                req.push_str(p);
+            }
+            s.write_all(req.as_bytes())
+                .await
+                .map_err(|e| format!("exeat: {e}"))?;
+            read_bounded_response(&mut s, MAX_GITHUB_EGRESS_BODY).await
+        };
+        tokio::time::timeout(GITHUB_EGRESS_TIMEOUT, fut)
+            .await
+            .map_err(|_| format!("exeat gave no answer to {method} {path}"))?
+    }
+
     /// E1 discovery: the providers exeat's egress serves. `GET /v1/health` must list the
     /// `egress.v1` capability and the provider under `egress.providers`; anything else
     /// (older exeat, no egress, not running) is an empty list. /v1/models is never probed.
@@ -583,7 +810,7 @@ impl Client {
     /// is `Ok` with both flags `false`.
     pub async fn probe_capabilities(&self, agent: &str) -> Result<ExeatCapabilities, String> {
         let (health, setup) = tokio::join!(
-            self.request_within("GET", "/v1/health", None, Duration::from_secs(2)),
+            self.take_health_for_probe(Duration::from_secs(2)),
             self.take_setup_for_probe(Duration::from_secs(2)),
         );
         let health = match health {
@@ -980,5 +1207,154 @@ mod subscription_agent_tests {
         assert!(!got[1].models.is_empty());
         assert_eq!(got[1].models[0].id, "gpt-6.2-astra");
         assert!(got[1].models[0].default);
+    }
+}
+
+#[cfg(test)]
+mod github_egress_tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    async fn one_shot_server(raw_response: Vec<u8>) -> (tempfile::TempDir, Client) {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("exeat.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = l.accept().await {
+                let mut req = [0u8; 4096];
+                let _ = s.read(&mut req).await;
+                let _ = s.write_all(&raw_response).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        (dir, Client { socket: sock })
+    }
+
+    #[tokio::test]
+    async fn github_egress_enforces_max_body_and_no_redirects() {
+        // Content-Length exceeding MAX_GITHUB_EGRESS_BODY is rejected immediately.
+        let header_too_big = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            MAX_GITHUB_EGRESS_BODY + 1
+        );
+        let (_d1, c1) = one_shot_server(header_too_big.into_bytes()).await;
+        let err = c1
+            .github_egress_request("GET", "/v1/egress/github/users/dana", None)
+            .await
+            .err()
+            .expect("must reject oversized Content-Length");
+        assert!(err.contains("exceeded"), "{err}");
+
+        // Streamed body without Content-Length exceeding MAX_GITHUB_EGRESS_BODY is also rejected.
+        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n".to_vec();
+        raw.resize(raw.len() + MAX_GITHUB_EGRESS_BODY + 100, b'a');
+        let (_d2, c2) = one_shot_server(raw).await;
+        let err = c2
+            .github_egress_request("GET", "/v1/egress/github/users/dana", None)
+            .await
+            .err()
+            .expect("must reject oversized streamed body");
+        assert!(err.contains("exceeded"), "{err}");
+
+        // Redirects (302) are never followed: returned directly as status 302.
+        let redirect =
+            b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/\r\nContent-Length: 2\r\n\r\n{}"
+                .to_vec();
+        let (_d3, c3) = one_shot_server(redirect).await;
+        let res = c3
+            .github_egress_request("GET", "/v1/egress/github/users/dana", None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, 302);
+    }
+
+    #[tokio::test]
+    async fn github_egress_captures_case_insensitive_headers_and_checks_capability() {
+        let raw = b"HTTP/1.1 200 OK\r\nLiNk: <https://api.github.com/orgs/acme/projectsV2?after=AbC>; rel=\"next\"\r\nX-RateLimit-Remaining: 42\r\nContent-Length: 2\r\n\r\n[]".to_vec();
+        let (_d1, c1) = one_shot_server(raw).await;
+        let res = c1
+            .github_egress_request("GET", "/v1/egress/github/orgs/acme/projectsV2", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            res.link.as_deref(),
+            Some("<https://api.github.com/orgs/acme/projectsV2?after=AbC>; rel=\"next\"")
+        );
+        assert_eq!(res.ratelimit_remaining.as_deref(), Some("42"));
+
+        let health_yes = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 48\r\n\r\n{\"ok\":true,\"capabilities\":[\"egress.v1\",\"github_egress\"]}".to_vec();
+        // Recompute exact length cleanly:
+        let body_yes = br#"{"ok":true,"capabilities":["egress.v1","github_egress"]}"#;
+        let mut resp_yes = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body_yes.len()
+        )
+        .into_bytes();
+        resp_yes.extend_from_slice(body_yes);
+        let _ = health_yes;
+        let (_d2, c2) = one_shot_server(resp_yes).await;
+        assert!(c2.has_github_egress().await);
+
+        let body_no = br#"{"ok":true,"capabilities":["egress.v1"]}"#;
+        let mut resp_no = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body_no.len()
+        )
+        .into_bytes();
+        resp_no.extend_from_slice(body_no);
+        let (_d3, c3) = one_shot_server(resp_no).await;
+        assert!(!c3.has_github_egress().await);
+    }
+
+    #[test]
+    fn parse_head_rejects_malformed_or_overflowing_content_length() {
+        for cl in ["not-a-number", "999999999999999999999999999999", "-5"] {
+            let mut raw = format!("HTTP/1.1 200 OK\r\nContent-Length: {cl}\r\n\r\n").into_bytes();
+            let err = parse_head(&mut raw)
+                .err()
+                .expect("should reject invalid content-length");
+            assert!(err.contains("content-length"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_response_rejects_premature_eof_before_content_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("trunc.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"ok\":true}")
+                .await;
+        });
+        let client = Client { socket: sock };
+        let err = client
+            .github_egress_request("GET", "/v1/egress/github/users/dana/orgs", None)
+            .await
+            .err()
+            .expect("should reject truncated body");
+        assert!(err.contains("before full body"), "{err}");
+        srv.await.unwrap();
+    }
+
+    #[test]
+    fn valid_github_egress_path_rejects_encoded_separators_and_dot_segments() {
+        assert!(valid_github_egress_path(
+            "/v1/egress/github/orgs/acme/repos?per_page=100"
+        ));
+        assert!(valid_github_egress_path("/v1/egress/github/graphql"));
+        for bad in [
+            "/v1/egress/github/orgs/acme/%2e%2e%2fusers/dana",
+            "/v1/egress/github/orgs/acme/%2Fusers/dana",
+            "/v1/egress/github/orgs/acme/%5cusers/dana",
+            "/v1/egress/github/orgs/../users/dana",
+            "/v1/egress/github/orgs/%2e/users/dana",
+            "/v1/egress/other/foo",
+        ] {
+            assert!(!valid_github_egress_path(bad), "should reject {bad}");
+        }
     }
 }
