@@ -60,6 +60,7 @@ pub const CAPABILITIES: &[&str] = &[
     "fast_submit",
     "mid_run_steer",
     "create_and_send",
+    "doctor",
 ];
 pub const CLIENT_MESSAGE_ID_CONFLICT_MSG: &str =
     "client_message_id was already used with different content";
@@ -536,6 +537,8 @@ pub struct Engine {
     pub(crate) home: Option<std::path::PathBuf>,
     pub(crate) devices: Arc<crate::devices::Devices>,
     pub(crate) profile_updates: Mutex<()>,
+    /// Kip on the Mac's latest health report, and fixes other devices asked it for.
+    pub(crate) doctor: Mutex<crate::doctor::DoctorBoard>,
     pub(crate) index: Mutex<Index>,
     bus: broadcast::Sender<BusEvent>,
     pub(crate) runs: Mutex<HashMap<String, RunInfo>>,
@@ -836,6 +839,7 @@ impl Engine {
         let engine = Arc::new(Self {
             devices: Arc::new(crate::devices::Devices::new(&paths)),
             profile_updates: Mutex::new(()),
+            doctor: Mutex::new(crate::doctor::DoctorBoard::default()),
             previews,
             schedule,
             zones: Mutex::new(HashMap::new()),

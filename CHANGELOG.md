@@ -47,6 +47,7 @@ added when it is tagged.
   is `…/dismiss`). Each offer applies once, expires after a day, and goes through the same calls
   as Settings, so every paired device updates at once. Pairing, devices, connections, websites,
   software, sign-ins and keys can't be offered.
+- Kip's Doctor reaches iPhone and iPad (kip#123). Kip on the Mac sends its health report with `PUT /v1/doctor` (socket or admin device only); every paired device reads it with `GET /v1/doctor` and can ask the Mac to run a fix the report offers them with `POST /v1/doctor/fixes`. planloopd only relays: it checks the request against the report, broadcasts `doctor.fix`, and drops the request once the Mac's next report lists it as handled. Capability `doctor`.
 - A chat turn knows when GitHub is connected (fixes #105). planloopd checks exeat's `GET /v1/health` (`github_egress` capability) and `GET /v1/connections/github` once per turn and, when connected, offers the read-only `github.overview`, `github.list_repos`, `github.list_projects` and `github.read_project` tools and a short connected-account note, on direct model turns and on subscription CLI turns over the MCP bridge. All GitHub REST (`GET /v1/egress/github/<rest-path>`) and read-only GraphQL (`POST /v1/egress/github/graphql`) calls route through exeat's Unix socket with `Authorization: Bearer exeat-egress-github-placeholder` and `x-exeat-client: planloopd`; planloopd makes zero direct `https://api.github.com` calls, holds no GitHub token, bounds egress responses to 8 MiB, and runs `redact_secrets` on `github.*` outputs.
 
 ### Fixed
