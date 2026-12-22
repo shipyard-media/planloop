@@ -626,6 +626,27 @@ pub fn subscription_provider_label(agent: &str) -> &'static str {
     }
 }
 
+/// Why a subscription agent can't be picked, in plain words, and the step that fixes it
+/// (`sign_in` or `add`), for `GET /v1/models`. Never names the building blocks.
+pub fn subscription_gap_words(
+    agent: &str,
+    gap: crate::exeat::SubscriptionGap,
+) -> (String, &'static str) {
+    let name = subscription_provider_label(agent);
+    match gap {
+        crate::exeat::SubscriptionGap::NotSignedIn => (
+            format!("Sign in to {name} in Kip on your Mac to use it."),
+            "sign_in",
+        ),
+        crate::exeat::SubscriptionGap::NotAdded => (
+            format!(
+                "{name} isn't added on your Mac yet. Add it under Coding Agents in Kip's settings."
+            ),
+            "add",
+        ),
+    }
+}
+
 /// Error returned when a subscription agent alias is requested but not currently signed in or
 /// available in exeat.
 pub fn subscription_agent_error(agent: &str) -> String {

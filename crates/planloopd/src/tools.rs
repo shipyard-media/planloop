@@ -34,7 +34,9 @@ pub const KIP_GUIDE_TEXT: &str = include_str!("kip_guide.md");
 /// exeat refuses longer tasks (`docs/API.md`, `POST /v1/sessions`).
 pub const MAX_TASK_BYTES: usize = 8 * 1024;
 /// `agy` is Google's Antigravity CLI (Gemini models); it needs exeat with `policies/agy.yaml`.
-pub const EXEAT_AGENTS: &[&str] = &["claude", "codex", "grok", "agy", "ollama"];
+/// Order is the fallback order when the default isn't ready: Claude Code (the default), then
+/// Grok Build, then the rest.
+pub const EXEAT_AGENTS: &[&str] = &["claude", "grok", "codex", "agy", "ollama"];
 /// The coding agent `exeat.run` uses when the request names none: Claude Code, unless
 /// `exeat.default_agent` or the default picked in an app says otherwise. When it isn't set
 /// up, the first agent that is runs.
@@ -71,6 +73,129 @@ pub struct AgentChoice {
 /// a setup report (an older exeat, or it didn't answer) the preferred agent is sent as is and
 /// exeat's own error says what is missing.
 pub fn choose_exeat_agent(preferred: &str, setup: Option<&Value>) -> Result<AgentChoice, String> {
+    choose_exeat_agent_with_addons(preferred, setup, None)
+}
+
+/// Whether exeat's `GET /v1/addons` says `agent`'s image isn't on this Mac. Unknown (no
+/// answer, no row, no `installed`) is not "missing".
+pub fn agent_image_missing(addons: Option<&Value>, agent: &str) -> bool {
+    addons
+        .and_then(|a| a["agents"].as_array())
+        .and_then(|rows| rows.iter().find(|r| r["name"].as_str() == Some(agent)))
+        .is_some_and(|r| r["installed"].as_bool() == Some(false))
+}
+
+/// The plain sentence for an agent whose image isn't on this Mac (planloop#124).
+pub fn agent_not_added_words(agent: &str) -> String {
+    format!(
+        "{} isn't added on this Mac yet. It can be added under Coding Agents in Kip's settings",
+        agent_display_name(agent)
+    )
+}
+
+/// exeat refused to start `agent`'s run: the reason in plain words, never the container
+/// engine's own error text (planloop#124). The raw text is only matched, not repeated, except
+/// as a short tail when nothing here recognises it.
+pub fn plain_start_refusal(agent: &str, raw: &str) -> String {
+    let who = agent_display_name(agent);
+    let lower = raw.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if has(&[
+        "no such image",
+        "unable to find image",
+        "pull access denied",
+        "image not found",
+        "manifest unknown",
+        "repository does not exist",
+        "image is not built",
+        "isn't built",
+        "not installed",
+    ]) {
+        return format!("{}.", agent_not_added_words(agent));
+    }
+    if has(&[
+        "cannot connect to the docker daemon",
+        "docker daemon is not running",
+        "is the docker daemon running",
+        "no container engine",
+        "container engine is not running",
+    ]) {
+        return format!(
+            "{who} couldn't start because the sandbox on this Mac isn't running. Opening Kip on the Mac starts it again."
+        );
+    }
+    if has(&[
+        "not signed in",
+        "no sign-in",
+        "needs a sign-in",
+        "login required",
+    ]) {
+        return subscription_sign_in_words(agent);
+    }
+    let first = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let short: String = first.chars().take(160).collect();
+    if short.is_empty() {
+        format!("{who} couldn't start on this Mac.")
+    } else {
+        format!("{who} couldn't start on this Mac ({short}).")
+    }
+}
+
+/// A subscription agent that needs a new sign-in. The first words are the ones Kip looks for
+/// to show its Sign In card (`SubscriptionSignInRequirement`), so keep them.
+pub fn subscription_sign_in_words(agent: &str) -> String {
+    format!(
+        "subscription agent `agent/{agent}` is not signed in, or its sign-in expired. Sign in to {} again in Kip on the Mac.",
+        agent_display_name(agent)
+    )
+}
+
+/// Whether the end of a failed CLI run reads as a sign-in problem (an expired or missing
+/// subscription login), so the person is asked to sign in again instead of shown the CLI's
+/// own words.
+pub fn looks_like_sign_in_failure(output: &str) -> bool {
+    let tail: String = output
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    [
+        "please run /login",
+        "run /login",
+        "not logged in",
+        "please log in",
+        "log in again",
+        "sign in again",
+        "login again",
+        "invalid api key",
+        "authentication_error",
+        "oauth token has expired",
+        "token has expired",
+        "token expired",
+        "session expired",
+        "re-authenticate",
+        "reauthenticate",
+        "not authenticated",
+        "credentials have expired",
+    ]
+    .iter()
+    .any(|w| tail.contains(w))
+}
+
+/// `choose_exeat_agent`, also skipping an agent whose image `addons` (`GET /v1/addons`) says
+/// isn't on this Mac, so a run never starts one that would fail with a container error.
+pub fn choose_exeat_agent_with_addons(
+    preferred: &str,
+    setup: Option<&Value>,
+    addons: Option<&Value>,
+) -> Result<AgentChoice, String> {
     let as_is = || AgentChoice {
         agent: preferred.to_string(),
         note: None,
@@ -82,13 +207,16 @@ pub fn choose_exeat_agent(preferred: &str, setup: Option<&Value>) -> Result<Agen
     let usable = |name: &str| {
         find(name).is_some_and(|a| {
             a["available"].as_bool() == Some(true) && a["auth"].as_str() != Some("none")
-        })
+        }) && !agent_image_missing(addons, name)
     };
     if usable(preferred) {
         return Ok(as_is());
     }
     let who = agent_display_name(preferred);
     let why = match find(preferred) {
+        Some(_) if agent_image_missing(addons, preferred) => {
+            format!("{who} isn't added on this Mac")
+        }
         Some(a) if a["available"].as_bool() == Some(true) => format!("{who} isn't signed in"),
         _ => format!("{who} isn't set up on this Mac"),
     };
@@ -112,7 +240,7 @@ pub fn choose_exeat_agent(preferred: &str, setup: Option<&Value>) -> Result<Agen
             )),
         }),
         None => Err(format!(
-            "{why}, and no other coding agent is ready. Sign in to one first (for {who}: `exeat login {preferred}`)."
+            "{why}, and no other coding agent is ready. Add one and sign in to it under Coding Agents in Kip's settings on the Mac."
         )),
     }
 }
@@ -1057,7 +1185,7 @@ mod tests {
         let agents = &spec["function"]["parameters"]["properties"]["agent"]["enum"];
         assert_eq!(
             agents,
-            &serde_json::json!(["claude", "codex", "grok", "agy", "ollama"])
+            &serde_json::json!(["claude", "grok", "codex", "agy", "ollama"])
         );
     }
 
@@ -1202,7 +1330,33 @@ mod tests {
             e.starts_with("Grok Build isn't signed in, and no other coding agent is ready"),
             "{e}"
         );
-        assert!(e.contains("exeat login grok"), "{e}");
+        // Plain words: where to fix it, never a Terminal command (planloop#127).
+        assert!(e.contains("Coding Agents"), "{e}");
+        assert!(!e.contains("exeat"), "{e}");
+
+        // An agent whose image isn't on this Mac is skipped too, never started (planloop#124).
+        let both = setup(json!([
+            {"name":"claude","available":true,"auth":"subscription"},
+            {"name":"codex","available":true,"auth":"subscription"}
+        ]));
+        let addons = json!({"agents":[
+            {"name":"claude","installed":false},
+            {"name":"codex","installed":true}
+        ]});
+        let c = choose_exeat_agent_with_addons("claude", Some(&both), Some(&addons)).unwrap();
+        assert_eq!(c.agent, "codex");
+        assert_eq!(
+            c.note.as_deref(),
+            Some("Claude Code isn't added on this Mac, so Codex ran this instead.")
+        );
+        // Unknown `installed` doesn't block an agent.
+        let unknown = json!({"agents":[{"name":"claude"}]});
+        assert_eq!(
+            choose_exeat_agent_with_addons("claude", Some(&both), Some(&unknown))
+                .unwrap()
+                .agent,
+            "claude"
+        );
 
         // An older exeat with no setup report: send the preferred agent and let exeat answer.
         assert_eq!(
@@ -1223,6 +1377,49 @@ mod tests {
             choose_exeat_agent("codex", Some(&no_key)).unwrap().agent,
             "codex"
         );
+    }
+
+    #[test]
+    fn start_refusals_and_sign_in_failures_read_in_plain_words() {
+        let raw = "docker: Error response from daemon: pull access denied for exeat-codex, repository does not exist";
+        let m = plain_start_refusal("codex", raw);
+        assert_eq!(
+            m,
+            "Codex isn't added on this Mac yet. It can be added under Coding Agents in Kip's settings."
+        );
+        assert!(!m.to_ascii_lowercase().contains("docker"), "{m}");
+        let m = plain_start_refusal(
+            "claude",
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock",
+        );
+        assert!(
+            m.starts_with("Claude Code couldn't start because the sandbox"),
+            "{m}"
+        );
+        assert!(!m.to_ascii_lowercase().contains("docker"), "{m}");
+        let m = plain_start_refusal("agy", "agy: not signed in");
+        assert!(
+            m.starts_with("subscription agent `agent/agy` is not signed in"),
+            "{m}"
+        );
+        assert_eq!(
+            plain_start_refusal("grok", ""),
+            "Grok Build couldn't start on this Mac."
+        );
+
+        assert!(looks_like_sign_in_failure(
+            "working...\nInvalid API key · Please run /login\n"
+        ));
+        assert!(looks_like_sign_in_failure("Error: OAuth token has expired"));
+        assert!(!looks_like_sign_in_failure(
+            "error[E0425]: cannot find value `x`"
+        ));
+        let w = subscription_sign_in_words("codex");
+        assert!(
+            w.starts_with("subscription agent `agent/codex` is not signed in"),
+            "{w}"
+        );
+        assert!(w.contains("Sign in to Codex again"), "{w}");
     }
 
     #[test]

@@ -729,7 +729,12 @@ impl Client {
     /// got no answer is a failure and is not cached).
     pub async fn subscription_agents_probe_uncached(
         &self,
-    ) -> (Vec<SubscriptionAgentInfo>, bool, bool) {
+    ) -> (
+        Vec<SubscriptionAgentInfo>,
+        Vec<(String, SubscriptionGap)>,
+        bool,
+        bool,
+    ) {
         let (setup_res, addons_res) = tokio::join!(
             self.request_within("GET", "/v1/setup", None, Duration::from_secs(2)),
             self.request_within("GET", "/v1/addons", None, Duration::from_secs(2)),
@@ -742,6 +747,7 @@ impl Client {
             .filter(|r| r.ok())
             .map(|r| r.json());
         let agents = parse_subscription_agents(setup_ok.as_ref(), addons_ok.as_ref());
+        let gaps = parse_subscription_gaps(setup_ok.as_ref(), addons_ok.as_ref());
         let socket_exists = self.socket.exists();
         let agy_disabled_by_setup = match &setup_res {
             Ok(r) if r.ok() => match setup_ok.as_ref().and_then(|s| s["agents"].as_array()) {
@@ -754,7 +760,7 @@ impl Client {
             Ok(_) => true,
             Err(_) => socket_exists || addons_res.is_ok(),
         };
-        (agents, agy_disabled_by_setup, answered)
+        (agents, gaps, agy_disabled_by_setup, answered)
     }
 
     async fn subscription_agents_with_agy_policy_inner(
@@ -1090,6 +1096,86 @@ fn agy_row_explicitly_denied(row: &Value) -> bool {
         .any(|k| row[*k].as_bool() == Some(true))
 }
 
+/// Why one of the subscription agents a person may use (`config::SUBSCRIPTION_AGENTS`) can't
+/// run right now, so an app can offer the step that fixes it instead of hiding the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscriptionGap {
+    /// Signed in, but the agent itself isn't on this Mac (exeat's `/v1/addons` says
+    /// `installed: false`). A run would fail with a container error (planloop#124).
+    NotAdded,
+    /// No sign-in for it is saved (or exeat doesn't know the agent at all).
+    NotSignedIn,
+}
+
+/// Whether one subscription agent is ready, from its `/v1/setup` and `/v1/addons` rows, and
+/// the auth label to report. `None` gap means ready.
+fn subscription_readiness(
+    s_row: Option<&Value>,
+    a_row: Option<&Value>,
+) -> (Option<SubscriptionGap>, String) {
+    let (signed_in, auth) = if let Some(s) = s_row {
+        let avail = s["available"].as_bool() == Some(true);
+        let auth_str = s["auth"].as_str().unwrap_or("").trim();
+        // Containerized subscription profiles (exeat#45) report readiness with
+        // `subscription_signed_in`. When present it decides sign-in; a signed-in
+        // subscription agent is usable even if the loaded policy's `available` flag
+        // only describes API-key agents.
+        match s["subscription_signed_in"].as_bool() {
+            Some(sub) => (sub, "subscription".to_string()),
+            None => {
+                let signed_in = !auth_str.is_empty() && auth_str != "none";
+                (avail && signed_in, auth_str.to_string())
+            }
+        }
+    } else if let Some(a) = a_row {
+        // Without a setup row, `installed` must be reported as true (older behaviour).
+        let installed = a["installed"].as_bool() == Some(true);
+        let signed_in = a["signed_in"].as_bool() == Some(true);
+        let auth_str = a["auth"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("subscription");
+        if signed_in && !installed {
+            return (Some(SubscriptionGap::NotAdded), auth_str.to_string());
+        }
+        (signed_in, auth_str.to_string())
+    } else {
+        (false, String::new())
+    };
+    if !signed_in {
+        return (Some(SubscriptionGap::NotSignedIn), auth);
+    }
+    // Signed in, but `/v1/addons` says its image isn't on this Mac: not ready (planloop#124).
+    // An unknown `installed` (no container engine to ask) doesn't block it.
+    if a_row.is_some_and(|a| a["installed"].as_bool() == Some(false)) {
+        return (Some(SubscriptionGap::NotAdded), auth);
+    }
+    (None, auth)
+}
+
+/// The subscription agents a person may use that can't run right now, and why, in
+/// `config::SUBSCRIPTION_AGENTS` order. Every agent not in `parse_subscription_agents` is here.
+pub fn parse_subscription_gaps(
+    setup: Option<&Value>,
+    addons: Option<&Value>,
+) -> Vec<(String, SubscriptionGap)> {
+    let setup_agents = setup.and_then(|s| s["agents"].as_array());
+    let addon_agents = addons.and_then(|a| a["agents"].as_array());
+    crate::config::SUBSCRIPTION_AGENTS
+        .iter()
+        .filter_map(|&id| {
+            let s_row =
+                setup_agents.and_then(|arr| arr.iter().find(|r| r["name"].as_str() == Some(id)));
+            let a_row =
+                addon_agents.and_then(|arr| arr.iter().find(|r| r["name"].as_str() == Some(id)));
+            subscription_readiness(s_row, a_row)
+                .0
+                .map(|gap| (id.to_string(), gap))
+        })
+        .collect()
+}
+
 pub fn parse_subscription_agents(
     setup: Option<&Value>,
     addons: Option<&Value>,
@@ -1103,32 +1189,8 @@ pub fn parse_subscription_agents(
         let a_row =
             addon_agents.and_then(|arr| arr.iter().find(|r| r["name"].as_str() == Some(id)));
 
-        let (usable, auth) = if let Some(s) = s_row {
-            let avail = s["available"].as_bool() == Some(true);
-            let auth_str = s["auth"].as_str().unwrap_or("").trim();
-            // Containerized subscription profiles (exeat#45) report readiness with
-            // `subscription_signed_in`. When present it decides sign-in; a signed-in
-            // subscription agent is usable even if the loaded policy's `available` flag
-            // only describes API-key agents.
-            match s["subscription_signed_in"].as_bool() {
-                Some(sub) => (sub, "subscription".to_string()),
-                None => {
-                    let signed_in = !auth_str.is_empty() && auth_str != "none";
-                    (avail && signed_in, auth_str.to_string())
-                }
-            }
-        } else if let Some(a) = a_row {
-            let installed = a["installed"].as_bool() == Some(true);
-            let signed_in = a["signed_in"].as_bool() == Some(true);
-            let auth_str = a["auth"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("subscription");
-            (installed && signed_in, auth_str.to_string())
-        } else {
-            (false, String::new())
-        };
+        let (gap, auth) = subscription_readiness(s_row, a_row);
+        let usable = gap.is_none();
 
         if !usable {
             continue;
