@@ -274,7 +274,10 @@ impl Toolbox {
                         };
                         let dotted = format!("{name}.{tool}");
                         let func = function_name(&dotted);
-                        if !valid_dotted(&dotted) || func.len() > 64 || tb.names.contains_key(&func)
+                        if func == "web__search"
+                            || !valid_dotted(&dotted)
+                            || func.len() > 64
+                            || tb.names.contains_key(&func)
                         {
                             continue;
                         }
@@ -357,6 +360,12 @@ impl Toolbox {
             tb.specs.push(plan_update_spec());
             tb.names
                 .insert(function_name(PLAN_UPDATE), PLAN_UPDATE.into());
+        }
+        let search = crate::web_search::NAME;
+        if cfg.tools.policy(search) != Policy::Deny {
+            tb.names.insert(function_name(search), search.into());
+            tb.read_only.insert(search.into(), true);
+            tb.specs.push(crate::web_search::spec());
         }
         tb
     }
@@ -648,7 +657,12 @@ impl Toolbox {
         use crate::schedule::{
             add_spec, cancel_spec, list_spec, SCHEDULE_ADD, SCHEDULE_CANCEL, SCHEDULE_LIST,
         };
-        if !product && self.specs.is_empty() {
+        if !product
+            && self
+                .names
+                .values()
+                .all(|name| name == crate::web_search::NAME)
+        {
             return;
         }
         let ro = self.knows_read_only();

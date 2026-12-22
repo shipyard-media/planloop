@@ -24,6 +24,11 @@
     "tools": {
       "type": "object",
       "properties": {
+        "web_search": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "provider": { "enum": ["tavily", "exa", "brave"], "default": "tavily" } }
+        },
         "mcp_servers": {
           "type": "object",
           "propertyNames": { "pattern": "^[A-Za-z0-9_-]{1,64}$", "not": { "enum": ["exeat", "user"] } },

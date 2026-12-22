@@ -50,6 +50,8 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Websites and permissions
 
+- Ask Kip to look something up on the web. When search is set up, it can find pages and give you links.
+
 - When you need a website that isn't allowed yet, Kip asks with a card: Allow Once, Always Allow or Don't Allow.
 - Settings › Allowed Websites lists the sites allowed always. Removing one means Kip asks again next time.
 - Some steps, like running something on the Mac, also ask first with Allow and Don't Allow. A request that isn't answered in time stops by itself, and the card shows the time left.

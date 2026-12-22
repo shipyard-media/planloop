@@ -5238,6 +5238,22 @@ impl Engine {
             );
         }
 
+        if tool == crate::web_search::NAME {
+            let result = tokio::select! {
+                result = crate::web_search::search(cfg.map(|c| c.tools.web_search.provider).unwrap_or_default(), &args) => result,
+                _ = cancel.cancelled() => Err("Search cancelled."),
+            };
+            return match result {
+                Ok(text) => {
+                    finish(true, "Search completed", json!({}));
+                    (text, true)
+                }
+                Err(reason) => {
+                    finish(false, reason, json!({}));
+                    (format!("Error: {reason}"), false)
+                }
+            };
+        }
         let Some(session) = toolbox.session(server) else {
             finish(false, "server is not running", json!({}));
             return (
