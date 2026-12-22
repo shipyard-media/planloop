@@ -516,9 +516,14 @@
           },
           "image": {
             "type": "boolean"
+          },
+          "url": {
+            "type": "string",
+            "pattern": "^/v1/(conversations/conv_[0-9A-Za-z]{4,32}/)?files/",
+            "description": "PROPOSED: where paired devices load the file: /v1/conversations/{conv}/files/{path} for the conversation's own workspace, /v1/files/{path} for the shared project folder."
           }
         },
-        "description": "PROPOSED: something the model showed the person with user.show, from the project folder."
+        "description": "PROPOSED: something the model showed the person with user.show, from the conversation's workspace."
       }
     },
     {

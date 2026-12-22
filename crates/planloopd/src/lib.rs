@@ -37,5 +37,6 @@ pub mod util;
 pub mod voice;
 mod web_search;
 pub mod workflow;
+pub mod workspace;
 
 pub use server::{serve, serve_with, Reach, RemoteListener, ServeOptions};

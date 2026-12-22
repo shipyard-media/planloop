@@ -656,6 +656,21 @@ models:
     {
         let reqs = ex.run_requests.lock().unwrap();
         assert_eq!(reqs[0]["agent"], "claude");
+        // The CLI runs in the conversation's own folder, never in sessions/ (#104).
+        assert_eq!(
+            reqs[0]["project"],
+            root.join("workspaces").join(&conv_id).display().to_string(),
+            "{}",
+            reqs[0]
+        );
+        assert!(
+            reqs[0]["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("This turn is read-only."),
+            "{}",
+            reqs[0]
+        );
         assert_eq!(
             reqs[0]["command"],
             serde_json::json!([

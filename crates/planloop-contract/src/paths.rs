@@ -2,7 +2,7 @@
 //!
 //! | What | Default on macOS | Elsewhere (Linux, CI) | Override |
 //! |---|---|---|---|
-//! | Home: `config.yaml`, `plans/`, `sessions/` | `~/Planloop` | `~/Planloop` | `PLANLOOP_HOME` |
+//! | Home: `config.yaml`, `plans/`, `sessions/`, `workspaces/` | `~/Planloop` | `~/Planloop` | `PLANLOOP_HOME` |
 //! | Socket (0600, parent dir 0700) | `~/Library/Application Support/Planloop/planloop.sock` | `$XDG_RUNTIME_DIR/planloop/planloop.sock`, else `$PLANLOOP_HOME/.run/planloop.sock` | `PLANLOOP_SOCKET` |
 //! | Derived index | `~/Library/Caches/Planloop/index.sqlite` | `$XDG_CACHE_HOME/planloop/index.sqlite`, else `~/.cache/planloop/index.sqlite` | `PLANLOOP_CACHE` (a directory) |
 
@@ -105,6 +105,15 @@ impl Paths {
     pub fn conv_dir(&self, conv: &str) -> PathBuf {
         self.sessions().join(conv)
     }
+    /// Where each conversation's own working folder lives: beside `sessions/`, never inside
+    /// it, so a conversation's files never include its trace or meta.
+    pub fn workspaces(&self) -> PathBuf {
+        self.home.join("workspaces")
+    }
+    /// One conversation's isolated working folder (`workspaces/<conv>`).
+    pub fn conv_workspace(&self, conv: &str) -> PathBuf {
+        self.workspaces().join(conv)
+    }
     pub fn trace(&self, conv: &str) -> PathBuf {
         self.conv_dir(conv).join("trace.jsonl")
     }
@@ -159,6 +168,10 @@ mod tests {
         assert_eq!(
             p.trace("conv_01ABCD"),
             PathBuf::from("/Users/me/Planloop/sessions/conv_01ABCD/trace.jsonl")
+        );
+        assert_eq!(
+            p.conv_workspace("conv_01ABCD"),
+            PathBuf::from("/Users/me/Planloop/workspaces/conv_01ABCD")
         );
         assert_eq!(
             p.pid_file(),
