@@ -6081,10 +6081,11 @@ impl Engine {
                     .filter_map(|e| e["steer_id"].as_str().map(str::to_string))
                     .collect();
 
-                // A single-artifact turn (`crate::artifact`): the focused instruction, and a snapshot
-                // of the workspace so the files it creates get `file.change` and `preview` events.
+                // A single-artifact turn (`crate::artifact`): a snapshot of the workspace so the
+                // files it creates get `file.change` and `preview` events, then the focused
+                // instruction. Without a snapshot (no valid workspace folder) the turn stays an
+                // ordinary read-only chat turn: never fail open to write mode.
                 if artifact {
-                    crate::artifact::add_instruction(&mut history);
                     artifact_before = match self
                         .turn_root(cfg.as_ref(), &conv)
                         .as_deref()
@@ -6098,12 +6099,10 @@ impl Engine {
                         None => None,
                     };
                 }
-                // A subscription agent may write only in a single-artifact turn; chat stays read-only.
-                let sub_mode = if artifact {
-                    SubscriptionAgentMode::CodingWrite
-                } else {
-                    SubscriptionAgentMode::Default
-                };
+                let sub_mode = artifact_subscription_mode(artifact, artifact_before.is_some());
+                if sub_mode == SubscriptionAgentMode::ArtifactWrite {
+                    crate::artifact::add_instruction(&mut history);
+                }
 
                 if let Some(agent) = chain[0].subscription_agent.clone() {
                     let schedule_caps = subscription_schedule_caps(cfg.as_ref());
@@ -10565,6 +10564,11 @@ pub enum SubscriptionAgentMode {
     /// Coding workflow implementation/revision stage (`code` / `revise`; enables
     /// `--mode accept-edits` for `agy`, bare `agent/agy` uses `gemini-4-hydrogen-high`).
     CodingWrite,
+    /// Single-artifact chat turn (`crate::artifact`): may create and edit files but may not run
+    /// shell commands. claude gets `acceptEdits` with file tools only (no `Bash`, no
+    /// `NotebookEdit`); `agy` accepts edits and uses the code model like [`Self::CodingWrite`].
+    /// Only used when the workspace snapshot exists (see [`artifact_subscription_mode`]).
+    ArtifactWrite,
 }
 
 impl SubscriptionAgentMode {
@@ -10572,10 +10576,31 @@ impl SubscriptionAgentMode {
         match self {
             SubscriptionAgentMode::Default => crate::agy::DEFAULT_CHAT_MODEL,
             SubscriptionAgentMode::PlanOrReview => crate::agy::DEFAULT_PLAN_REVIEW_MODEL,
-            SubscriptionAgentMode::CodingWrite => crate::agy::DEFAULT_CODE_MODEL,
+            SubscriptionAgentMode::CodingWrite | SubscriptionAgentMode::ArtifactWrite => {
+                crate::agy::DEFAULT_CODE_MODEL
+            }
         }
     }
 }
+
+/// The subscription-agent mode for a chat turn. A single-artifact turn writes only when its
+/// workspace snapshot exists (`snapshot_ok`); otherwise it fails closed to read-only chat.
+pub(crate) fn artifact_subscription_mode(
+    artifact: bool,
+    snapshot_ok: bool,
+) -> SubscriptionAgentMode {
+    if artifact && snapshot_ok {
+        SubscriptionAgentMode::ArtifactWrite
+    } else {
+        SubscriptionAgentMode::Default
+    }
+}
+
+/// Tools a single-artifact claude turn may use without prompting: file tools only, no shell.
+pub(crate) const CLAUDE_ARTIFACT_ALLOWED_TOOLS: &str = "Edit,Write,Read,Glob,Grep,MultiEdit";
+
+/// Tools a single-artifact claude turn may never use (deny rules win over the permission mode).
+pub(crate) const CLAUDE_ARTIFACT_DISALLOWED_TOOLS: &str = "Bash,NotebookEdit";
 
 /// Session settings for read-only agy turns (chat, plan, review): deny shell commands and
 /// file writes. Passed inline with `--settings`, so no host file is needed in the container.
@@ -10611,6 +10636,17 @@ pub(crate) fn subscription_agent_command_args(
             "--allowedTools".to_string(),
             "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit".to_string(),
         ],
+        // A single-artifact turn writes files but never runs shell commands: file tools are
+        // auto-approved, and `Bash` / `NotebookEdit` are denied outright (deny rules win over
+        // `acceptEdits`, so a permissive host policy cannot re-enable them).
+        ("claude", SubscriptionAgentMode::ArtifactWrite) => vec![
+            "--permission-mode".to_string(),
+            "acceptEdits".to_string(),
+            "--allowedTools".to_string(),
+            CLAUDE_ARTIFACT_ALLOWED_TOOLS.to_string(),
+            "--disallowedTools".to_string(),
+            CLAUDE_ARTIFACT_DISALLOWED_TOOLS.to_string(),
+        ],
         // Containerized `agy`: headless text I/O. exeat starts agy as
         // `agy --dangerously-skip-permissions`, so chat and plan/review turns must be made
         // read-only by planloop's own args. `--mode=plan` is not enough: it only works while
@@ -10620,14 +10656,14 @@ pub(crate) fn subscription_agent_command_args(
         // session permission deny rules for shell commands and file writes. Deny rules hold
         // even after `--dangerously-skip-permissions` (verified live: `/goal`, edit, write and
         // shell requests were all refused, while file reads still worked). Only code/revise
-        // stages accept edits.
-        ("agy", SubscriptionAgentMode::CodingWrite) => vec![
+        // stages and single-artifact turns accept edits.
+        ("agy", SubscriptionAgentMode::CodingWrite | SubscriptionAgentMode::ArtifactWrite) => vec![
             "--input-format=text".to_string(),
             "--output-format=text".to_string(),
             "--disable-slash-commands".to_string(),
             "--mode=accept-edits".to_string(),
         ],
-        ("agy", _) => vec![
+        ("agy", SubscriptionAgentMode::Default | SubscriptionAgentMode::PlanOrReview) => vec![
             "--input-format=text".to_string(),
             "--output-format=text".to_string(),
             "--disable-slash-commands".to_string(),
@@ -10638,7 +10674,7 @@ pub(crate) fn subscription_agent_command_args(
         // args, and a later `--permission-mode plan` would be needed to win. Deny rules win
         // over the permission mode (verified live with claude 2.1.337), so chat and
         // plan/review turns disallow every writing tool.
-        ("claude", _) => vec![
+        ("claude", SubscriptionAgentMode::Default | SubscriptionAgentMode::PlanOrReview) => vec![
             "--disallowedTools".to_string(),
             crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
         ],
@@ -12766,6 +12802,91 @@ mod subscription_agent_command_args_tests {
                 "--disable-slash-commands".to_string(),
                 "--mode=accept-edits".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn artifact_write_lets_claude_edit_files_but_never_run_shell() {
+        let args = subscription_agent_command_args("claude", SubscriptionAgentMode::ArtifactWrite);
+        assert_eq!(
+            args,
+            vec![
+                "--permission-mode",
+                "acceptEdits",
+                "--allowedTools",
+                "Edit,Write,Read,Glob,Grep,MultiEdit",
+                "--disallowedTools",
+                "Bash,NotebookEdit",
+            ]
+        );
+        let allowed = &args[args.iter().position(|a| a == "--allowedTools").unwrap() + 1];
+        for tool in allowed.split(',') {
+            assert!(
+                tool != "Bash" && tool != "NotebookEdit",
+                "{tool} must not be auto-approved: {args:?}"
+            );
+        }
+        for tool in ["Edit", "Write", "Read", "Glob", "Grep", "MultiEdit"] {
+            assert!(allowed.split(',').any(|t| t == tool), "{tool}: {args:?}");
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("bypassPermissions") || a.contains("dangerously-skip")),
+            "{args:?}"
+        );
+        // Chat stays read-only.
+        assert_eq!(
+            subscription_agent_command_args("claude", SubscriptionAgentMode::Default),
+            vec![
+                "--disallowedTools".to_string(),
+                crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn artifact_write_matches_coding_write_for_agy_and_others() {
+        assert_eq!(
+            subscription_agent_command_args("agy", SubscriptionAgentMode::ArtifactWrite),
+            subscription_agent_command_args("agy", SubscriptionAgentMode::CodingWrite),
+        );
+        assert!(
+            !subscription_agent_command_args("agy", SubscriptionAgentMode::ArtifactWrite)
+                .iter()
+                .any(|a| a == crate::engine::AGY_READ_ONLY_SETTINGS)
+        );
+        assert_eq!(
+            SubscriptionAgentMode::ArtifactWrite.default_agy_model(),
+            SubscriptionAgentMode::CodingWrite.default_agy_model(),
+        );
+        for agent in ["codex", "grok", "opencode"] {
+            assert!(
+                subscription_agent_command_args(agent, SubscriptionAgentMode::ArtifactWrite)
+                    .is_empty(),
+                "{agent}"
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_mode_fails_closed_without_a_workspace_snapshot() {
+        use super::artifact_subscription_mode;
+        assert_eq!(
+            artifact_subscription_mode(true, true),
+            SubscriptionAgentMode::ArtifactWrite
+        );
+        assert_eq!(
+            artifact_subscription_mode(true, false),
+            SubscriptionAgentMode::Default
+        );
+        assert_eq!(
+            artifact_subscription_mode(false, true),
+            SubscriptionAgentMode::Default
+        );
+        assert_eq!(
+            artifact_subscription_mode(false, false),
+            SubscriptionAgentMode::Default
         );
     }
 }

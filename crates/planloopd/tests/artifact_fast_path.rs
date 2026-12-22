@@ -935,8 +935,8 @@ async fn http_model_single_artifact_runs_one_turn_with_file_change_and_preview()
     daemon.stop().await;
 }
 
-/// `agent/claude` takes the same single turn in `CodingWrite` mode (with
-/// `--permission-mode acceptEdits`), in a shared project that happens to hold a stray
+/// `agent/claude` takes the same single turn in `ArtifactWrite` mode (with
+/// `--permission-mode acceptEdits`, file tools only, no shell), in a shared project that happens to hold a stray
 /// `package.json`; the file it writes gets `file.change` and `preview`.
 #[tokio::test]
 async fn subscription_agent_single_artifact_writes_with_accept_edits() {
@@ -983,9 +983,11 @@ async fn subscription_agent_single_artifact_writes_with_accept_edits() {
             "--permission-mode",
             "acceptEdits",
             "--allowedTools",
-            "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit"
+            "Edit,Write,Read,Glob,Grep,MultiEdit",
+            "--disallowedTools",
+            "Bash,NotebookEdit"
         ]),
-        "a single-artifact turn runs claude in CodingWrite mode: {}",
+        "a single-artifact turn runs claude in ArtifactWrite mode (no shell): {}",
         reqs[0]
     );
     let prompt = reqs[0]["prompt"].as_str().unwrap();

@@ -819,15 +819,36 @@ fn edits_existing_file(words: &[Word], i: usize) -> bool {
             .any(|w| EDITED_FILE_NOUNS.contains(&w.text.as_str()))
 }
 
+/// Folders that attached photos and documents are named from (`~/Downloads/receipt.png`,
+/// `/Users/me/Desktop/scan.pdf`).
+const ATTACHMENT_DIRS: &[&str] = &[
+    "desktop",
+    "downloads",
+    "documents",
+    "pictures",
+    "photos",
+    "screenshots",
+];
+
+/// A hidden file or folder segment (`.ssh`, `.env`, `.github`); not `.`, `..` or `...`.
+fn is_hidden_segment(s: &str) -> bool {
+    s.len() > 1 && s.starts_with('.') && !s.starts_with("..")
+}
+
 /// A whitespace-separated token that names a file or folder of a codebase: `src/app.rs`,
-/// `crates/…`, `./…`, `package.json`, `Cargo.toml`, `main.py`.
+/// `crates/…`, `./…`, `package.json`, `Cargo.toml`, `main.py`. Project-path signals (project
+/// files, `..`, hidden folders, subfolders of `.`, absolute paths) win over the attachment
+/// exemption, so `./data/users.csv`, `../secrets.txt`, `~/.ssh/notes.txt` and `/etc/notes.txt`
+/// are code paths while `./receipt.png` and `~/Downloads/receipt.jpg` are input.
 fn names_code_path(token: &str) -> bool {
-    let t = token
+    let trimmed = token
         .trim_start_matches(['`', '\'', '"', '(', '[', '<'])
         .trim_end_matches(['`', '\'', '"', ')', ']', '>', ',', ';', ':', '.', '!', '?']);
-    if t.is_empty() || t.contains("://") {
+    if trimmed.is_empty() || trimmed.contains("://") {
         return false;
     }
+    let lower = trimmed.to_ascii_lowercase();
+    let t = lower.as_str();
     let segments: Vec<&str> = t.split('/').filter(|s| !s.is_empty()).collect();
     // `src/…`, `crates/…`, and the folder itself (`src/`).
     if SOURCE_DIRS.contains(&segments.first().copied().unwrap_or(""))
@@ -835,19 +856,40 @@ fn names_code_path(token: &str) -> bool {
     {
         return true;
     }
-    // An attached photo or document named by its name or path (`Photo.jpeg`,
-    // `IMG_1234.HEIC`, `~/Downloads/receipt.png`, `.heic`) is input, not a project file.
     let last = segments.last().copied().unwrap_or("");
+    // `requirements.txt`, `CMakeLists.txt`, `./Makefile`.
+    if PROJECT_FILES.contains(&last) {
+        return true;
+    }
+    // Leaving the workspace (`../secrets.txt`, `docs/../x`).
+    if segments.contains(&"..") {
+        return true;
+    }
+    // A hidden folder or file inside a path (`~/.ssh/notes.txt`, `./.env`).
+    if t.contains('/') && segments.iter().any(|s| is_hidden_segment(s)) {
+        return true;
+    }
+    // An attached photo or document named by its name or path (`Photo.jpeg`,
+    // `IMG_1234.HEIC`, `./receipt.png`, `~/Downloads/receipt.png`, `.heic`) is input, not a
+    // project file, but only directly in `.` / `~` or under a usual attachment folder.
     if last
         .rsplit_once('.')
         .is_some_and(|(_, ext)| ATTACHMENT_EXTENSIONS.contains(&ext))
     {
-        return false;
+        let dirs = &segments[..segments.len() - 1];
+        let in_attachment_dir = dirs.iter().any(|d| ATTACHMENT_DIRS.contains(d));
+        let input = if t.starts_with('/') {
+            in_attachment_dir
+        } else if t.starts_with("~/") {
+            dirs == ["~"] || in_attachment_dir
+        } else if t.starts_with("./") {
+            dirs == ["."]
+        } else {
+            true
+        };
+        return !input;
     }
     if t.starts_with("./") || t.starts_with("../") || t.starts_with("~/") {
-        return true;
-    }
-    if PROJECT_FILES.contains(&t) {
         return true;
     }
     // A dotfile or dot-folder (`.github`, `.env`, `.gitignore`), not an artifact extension
@@ -1075,6 +1117,9 @@ pub struct WorkspaceSnapshot {
     pub hashes: BTreeMap<String, String>,
     /// The scan reached its cap, so a file missing from `files` may still be there.
     pub truncated: bool,
+    /// Folders (relative, `""` for the root) whose every entry was read before the cap: a
+    /// file missing from `files` in one of them was not there, even when `truncated`.
+    pub complete_dirs: HashSet<String>,
 }
 
 /// Bounded, symlink-safe snapshot of the regular files under `root`. Hidden entries (`.git`,
@@ -1103,10 +1148,16 @@ fn snapshot_with(root: &Path, before: Option<&WorkspaceSnapshot>) -> WorkspaceSn
     let mut queue: VecDeque<(PathBuf, String, usize)> =
         VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
     'scan: while let Some((dir, prefix, depth)) = queue.pop_front() {
+        // A folder that could not be listed is not known, so it is never marked complete.
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
+        let mut complete = true;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
             let name_os = entry.file_name();
             let Some(name) = name_os.to_str() else {
                 continue;
@@ -1115,6 +1166,7 @@ fn snapshot_with(root: &Path, before: Option<&WorkspaceSnapshot>) -> WorkspaceSn
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
+                complete = false;
                 continue;
             };
             if ft.is_symlink() {
@@ -1135,34 +1187,41 @@ fn snapshot_with(root: &Path, before: Option<&WorkspaceSnapshot>) -> WorkspaceSn
                     queue.push_back((entry.path(), rel, depth + 1));
                 }
             } else if ft.is_file() {
-                if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
-                    if !meta.file_type().is_file() {
-                        continue;
-                    }
-                    let mtime_nanos = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    let ctime_nanos =
-                        meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128;
-                    let recent = (mtime_nanos as i128).max(ctime_nanos) >= racy_nanos;
-                    let rehash = before.is_some_and(|b| b.hashes.contains_key(&rel));
-                    if (recent || rehash) && meta.len() <= MAX_RACY_BYTES {
-                        racy.push(rel.clone());
-                    }
-                    out.files.insert(
-                        rel,
-                        FileSig {
-                            len: meta.len(),
-                            mtime_nanos,
-                            ctime_nanos,
-                            ino: meta.ino(),
-                        },
-                    );
+                let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                    complete = false;
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    // Swapped during the scan: not known either way.
+                    complete = false;
+                    continue;
                 }
+                let mtime_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let ctime_nanos = meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128;
+                let recent = (mtime_nanos as i128).max(ctime_nanos) >= racy_nanos;
+                let rehash = before.is_some_and(|b| b.hashes.contains_key(&rel));
+                if (recent || rehash) && meta.len() <= MAX_RACY_BYTES {
+                    racy.push(rel.clone());
+                }
+                out.files.insert(
+                    rel,
+                    FileSig {
+                        len: meta.len(),
+                        mtime_nanos,
+                        ctime_nanos,
+                        ino: meta.ino(),
+                    },
+                );
             }
+        }
+        // Only a listing that ran to its end (the cap breaks out above) is complete.
+        if complete {
+            out.complete_dirs.insert(prefix);
         }
     }
     // Files `before` hashed first, so the comparison never loses them to the cap.
@@ -1189,7 +1248,13 @@ pub async fn snapshot_after_async(root: PathBuf, before: WorkspaceSnapshot) -> W
 
 /// Files created or modified between two snapshots, shallowest first, at most
 /// [`MAX_CHANGED_FILES`]. A file `before` lacks counts as new only when the `before` scan was
-/// complete, so a truncated scan never reports a file that was there all along.
+/// complete or listed the file's folder to its end, so a truncated scan never reports a file
+/// that was there all along. A truncated `after` scan only reports fewer files.
+/// The relative folder of a relative file path (`""` for a file in the root).
+fn parent_dir(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
 pub fn changed_files(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot) -> Vec<String> {
     let mut changed: Vec<String> = after
         .files
@@ -1201,7 +1266,9 @@ pub fn changed_files(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot) -> V
                 _ => None,
             },
             Some(_) => Some(path.clone()),
-            None if !before.truncated => Some(path.clone()),
+            None if !before.truncated || before.complete_dirs.contains(parent_dir(path)) => {
+                Some(path.clone())
+            }
             None => None,
         })
         .collect();
@@ -1330,21 +1397,141 @@ const INABILITY: &[&str] = &[
     "failed to",
 ];
 
-/// What the inability must be about, in the same clause right after it: writing, creating or
-/// saving a file, or the permission to.
-const WRITE_WORDS: &[&str] = &[
-    "write",
-    "writing",
+/// Inabilities that are themselves about permission ("I'm not allowed to", "I'm not
+/// permitted to"): any write verb right after them is a refusal.
+const PERMISSION_INABILITY: &[&str] = &[
+    "i'm not allowed",
+    "i am not allowed",
+    "i wasn't allowed",
+    "i was not allowed",
+    "i'm not permitted",
+    "i am not permitted",
+];
+
+/// Verbs that are a write capability on their own ("I can't write", "unable to save").
+const WRITE_VERBS: &[&str] = &["write", "writing", "save", "saving"];
+
+/// Verbs that are a write capability only with a file as their object ("I can't create the
+/// file", "I couldn't create index.html"), not "I can't create the page without the totals".
+const FILE_VERBS: &[&str] = &[
     "create",
     "creating",
-    "save",
-    "saving",
     "edit",
     "editing",
     "modify",
-    "permission",
-    "permissions",
+    "modifying",
 ];
+
+/// Words skipped between an inability and its verb ("I can't seem to write", "I was unable
+/// to actually save").
+const INABILITY_FILLERS: &[&str] = &[
+    "to",
+    "be",
+    "seem",
+    "actually",
+    "currently",
+    "really",
+    "directly",
+    "even",
+    "just",
+    "any",
+];
+
+/// Objects that make a [`FILE_VERBS`] verb a file write.
+const FILE_OBJECTS: &[&str] = &[
+    "file",
+    "files",
+    "folder",
+    "folders",
+    "directory",
+    "directories",
+];
+
+/// What, elsewhere in the sentence, makes "I can't … create" or "I don't have … access" about
+/// write permission rather than about missing information.
+const WRITE_CONTEXT: &[&str] = &[
+    "read-only",
+    "readonly",
+    "workspace",
+    "file access",
+    "file system",
+    "filesystem",
+    "sandbox",
+    "blocked",
+    "denied",
+    "policy",
+];
+
+/// A word of a clause, with surrounding punctuation trimmed but a filename's dots kept
+/// (`index.html`).
+fn clause_words(clause: &str) -> Vec<&str> {
+    clause
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_')))
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// A filename like `index.html` or `page.svg` (a dot between word characters).
+fn is_filename(word: &str) -> bool {
+    word.rsplit_once('.').is_some_and(|(stem, ext)| {
+        stem.chars().any(|c| c.is_alphabetic())
+            && !ext.is_empty()
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// Whether the words right after an inability name a write capability directly: a write verb
+/// ("write", "save"), or a create/edit verb whose object is a file ("create the file", "create
+/// index.html"). `skip` lets fillers come first ("I can't seem to write").
+fn names_write_capability(words: &[&str], skip: bool) -> bool {
+    let mut rest = words.iter().copied().peekable();
+    if skip {
+        while rest.next_if(|w| INABILITY_FILLERS.contains(w)).is_some() {}
+    }
+    let Some(verb) = rest.next() else {
+        return false;
+    };
+    if WRITE_VERBS.contains(&verb) {
+        return true;
+    }
+    FILE_VERBS.contains(&verb)
+        && rest
+            .take(3)
+            .any(|w| FILE_OBJECTS.contains(&w) || is_filename(w))
+}
+
+/// Whether an inability (`marker`, followed by `clause` in a `sentence`) is about writing.
+/// Subjectless markers ("unable to", "failed to") must be followed at once by a write; "I …"
+/// markers count when the inability is directly a write capability ("I can't write", "I'm not
+/// able to create index.html", "I don't have write access"), names permission ("I don't have
+/// permission"), or has a write verb nearby in a sentence about permission ("read-only",
+/// "workspace", "sandbox", "blocked"). Missing information ("I don't have the totals to create
+/// the page", "I can't see the receipt clearly enough to create the page") is not a refusal.
+fn inability_is_about_writing(marker: &str, clause: &str, sentence: &str) -> bool {
+    let words = clause_words(clause);
+    let subject =
+        marker.starts_with("i ") || marker.starts_with("i'm ") || marker.starts_with("i am ");
+    if !subject {
+        return names_write_capability(&words, false);
+    }
+    if names_write_capability(&words, true) {
+        return true;
+    }
+    let near: Vec<&str> = words.iter().copied().take(5).collect();
+    if near
+        .iter()
+        .any(|w| matches!(*w, "permission" | "permissions"))
+    {
+        return true;
+    }
+    let write_near = near
+        .iter()
+        .any(|w| WRITE_VERBS.contains(w) || FILE_VERBS.contains(w) || *w == "access");
+    write_near
+        && (PERMISSION_INABILITY.contains(&marker)
+            || WRITE_CONTEXT.iter().any(|c| sentence.contains(c)))
+}
 
 /// A reply that says the agent could not write (missing permission, blocked writes), when it
 /// changed no file. Returns the sentence that says so.
@@ -1409,18 +1596,7 @@ pub fn write_refusal(reply: &str) -> Option<String> {
                     .split([',', ';', ':', '(', ')'])
                     .next()
                     .unwrap_or("");
-                let bare = !marker.starts_with("i ");
-                let near: Vec<&str> = clause
-                    .split(|c: char| !(c.is_alphanumeric() || c == '\''))
-                    .filter(|w| !w.is_empty())
-                    .take(if bare { 1 } else { 5 })
-                    .collect();
-                let hit = if bare {
-                    near.iter()
-                        .any(|w| matches!(*w, "write" | "create" | "save"))
-                } else {
-                    near.iter().any(|w| WRITE_WORDS.contains(w))
-                };
+                let hit = inability_is_about_writing(marker, clause, sentence);
                 if hit {
                     return Some(quote(sentence));
                 }
@@ -1441,6 +1617,16 @@ Check that exeat lets {agent} write in this conversation's folder (its policy sh
 }
 
 // ---------- the turn's file events ----------
+
+/// The HTML pages to preview: changed files whose content hash was read as a regular file
+/// (`file_hash` refuses a symlink swapped in after the scan), never the raw changed list.
+fn preview_pages(hashes: &[(String, Option<String>)]) -> Vec<String> {
+    hashes
+        .iter()
+        .filter(|(rel, hash)| hash.is_some() && is_html(rel))
+        .map(|(rel, _)| rel.clone())
+        .collect()
+}
 
 impl Engine {
     /// After a single-artifact turn: every file the turn created or modified in the workspace
@@ -1481,9 +1667,9 @@ impl Engine {
             .filter_map(|e| Some((e["path"].as_str()?.into(), e["hash"].as_str()?.into())))
             .collect();
         let root_c = root.to_path_buf();
-        let rels = changed.clone();
         let hashes: Vec<(String, Option<String>)> = tokio::task::spawn_blocking(move || {
-            rels.into_iter()
+            changed
+                .into_iter()
                 .map(|rel| {
                     let h = file_hash(&root_c, &rel);
                     (rel, h)
@@ -1492,6 +1678,7 @@ impl Engine {
         })
         .await
         .unwrap_or_default();
+        let pages = preview_pages(&hashes);
         for (rel, hash) in hashes {
             let Some(hash) = hash else { continue };
             if !traced.contains(&(rel.clone(), hash.clone())) {
@@ -1515,7 +1702,6 @@ impl Engine {
                 }),
             );
         }
-        let pages: Vec<String> = changed.into_iter().filter(|r| is_html(r)).collect();
         if !pages.is_empty() {
             self.emit_auto_html_previews(conv, run, root, &pages, cancel)
                 .await;
@@ -1741,6 +1927,129 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_scan_still_sees_new_files_in_fully_listed_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::write(root.join("notes.md"), "# n").unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        for i in 0..MAX_SCAN_ENTRIES + 100 {
+            std::fs::write(root.join(format!("data/row{i}.txt")), "").unwrap();
+        }
+        let before = snapshot_workspace(root);
+        assert!(before.truncated);
+        assert!(
+            before.complete_dirs.contains(""),
+            "{:?}",
+            before.complete_dirs
+        );
+        assert!(!before.complete_dirs.contains("data"));
+
+        std::fs::write(root.join("index.html"), "<p>new</p>").unwrap();
+        std::fs::write(root.join("data/new.html"), "<p>new</p>").unwrap();
+        let mut after = snapshot_workspace(root);
+        // Whether or not the capped listing reached it, a file in the truncated folder is
+        // never reported as new.
+        after
+            .files
+            .entry("data/new.html".into())
+            .or_insert(FileSig {
+                len: 10,
+                mtime_nanos: 1,
+                ctime_nanos: 1,
+                ino: 1,
+            });
+        assert_eq!(changed_files(&before, &after), vec!["index.html"]);
+    }
+
+    #[test]
+    fn only_fully_listed_folders_are_complete() {
+        let before = WorkspaceSnapshot {
+            truncated: true,
+            complete_dirs: HashSet::from(["".to_string(), "docs".to_string()]),
+            ..Default::default()
+        };
+        let sig = FileSig {
+            len: 1,
+            mtime_nanos: 1,
+            ctime_nanos: 1,
+            ino: 1,
+        };
+        let after = WorkspaceSnapshot {
+            files: ["a.html", "docs/b.md", "docs/deep/c.md", "other/d.md"]
+                .into_iter()
+                .map(|p| (p.to_string(), sig))
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(changed_files(&before, &after), vec!["a.html", "docs/b.md"]);
+        assert_eq!(parent_dir("a.html"), "");
+        assert_eq!(parent_dir("docs/deep/c.md"), "docs/deep");
+    }
+
+    #[test]
+    fn an_unlistable_folder_is_never_complete() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let locked = d.path().join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&locked).is_err();
+        let snap = snapshot_workspace(d.path());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(snap.complete_dirs.contains(""));
+        // Root ignores mode bits; only check when the folder really could not be listed.
+        if unreadable {
+            assert!(!snap.complete_dirs.contains("locked"));
+        }
+    }
+
+    #[test]
+    fn preview_pages_skip_files_whose_hash_failed() {
+        let hashes = vec![
+            ("index.html".to_string(), Some("h1".to_string())),
+            ("swapped.html".to_string(), None),
+            ("notes.md".to_string(), Some("h2".to_string())),
+            ("sub/Page.HTM".to_string(), Some("h3".to_string())),
+        ];
+        assert_eq!(preview_pages(&hashes), vec!["index.html", "sub/Page.HTM"]);
+    }
+
+    #[test]
+    fn subject_inabilities_about_writing_are_refusals() {
+        for reply in [
+            "I'm unable to write index.html.",
+            "I'm not able to create index.html.",
+            "I'm not allowed to write files.",
+            "I'm not permitted to save.",
+            "I am unable to save the page here.",
+            "I can't write the file.",
+            "I couldn't create index.html.",
+            "I can't save index.html.",
+            "I can't create the file.",
+            "I don't have write access to /work.",
+            "I can't seem to write anything here.",
+            "I can't create the page because the workspace is read-only.",
+        ] {
+            assert!(write_refusal(reply).is_some(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn clarifying_inabilities_are_not_refusals() {
+        for reply in [
+            "I don't have the receipt totals to create the page — can you upload a clearer photo?",
+            "I can't see the receipt clearly enough to create the page",
+            "I can't create the page without the totals. Could you type them in?",
+            "I didn't have the tip percentage, so I used 20%. Created split.html.",
+            "I cannot tell which items are shared. Can you list them?",
+            "I'm unable to read the photo. Could you send it again?",
+            "Unable to create the page until I know how many people are splitting it.",
+        ] {
+            assert!(write_refusal(reply).is_none(), "{reply}");
+        }
+    }
+
+    #[test]
     fn file_hash_matches_fnv_of_contents() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("a.html");
@@ -1801,6 +2110,34 @@ mod tests {
         }
         // A project folder stays a project path whatever the file is.
         assert!(names_code_path("src/assets/logo.png"));
+        // Project files, leaving the workspace, hidden folders, subfolders of `.` and
+        // system paths win over the attachment exemption.
+        for t in [
+            "requirements.txt",
+            "CMakeLists.txt",
+            "cmakelists.txt",
+            "./requirements.txt",
+            "../secrets.txt",
+            "docs/../../notes.txt",
+            "/etc/notes.txt",
+            "./data/users.csv",
+            "~/.ssh/notes.txt",
+            "./.env",
+            "~/projects/app/data.csv",
+        ] {
+            assert!(names_code_path(t), "{t}");
+        }
+        for t in [
+            "~/receipt.png",
+            "~/Downloads/Receipt.JPG",
+            "IMG_1234.HEIC",
+            ".txt",
+        ] {
+            assert!(!names_code_path(t), "{t}");
+        }
+        no("Make me a quick html file to split ./data/users.csv");
+        no("Make me a quick html page from ../secrets.txt");
+        no("Make an html page listing ~/.ssh/notes.txt");
         assert!(names_code_path("src/"));
         no("Make an html page in src/");
         no("Make an html gallery of src/assets/logo.png");
