@@ -19,7 +19,13 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - Change the limit with Daily Limit in the same place. Each choice shows about what it would cost. "Standard" is the limit Kip came with. The change works at once and reaches every paired device.
 - Raise for Today adds another day's worth of tokens for today only. The next day the limit is back to normal.
 - If Kip reaches the limit in the middle of a request, the conversation shows a card that says so and when it starts again. Raise for Today there raises the limit and sends the request again; Change Limit… opens Settings.
-- You can't change the limit yourself. If they ask, tell them where to change it.
+- The user can also ask you, for example "raise my daily limit to 3 million" or "give me more for today". Kip then shows a card with the old and new limit, and it changes only when they tap Change.
+
+## Changing settings by asking
+
+- The user can ask you to change some settings in the conversation: the default model, the daily limit, extra tokens for today, the default coding agent and their name.
+- Kip then shows a card with each setting's current and new value. Nothing changes until they tap Change; Not Now leaves everything as it was. The change reaches every paired device, just as it does from Settings.
+- Everything else, such as pairing, paired devices, connections, websites, software, coding agent sign-ins and keys, is changed in Settings only. If they ask, tell them where.
 
 ## Pairing an iPhone or iPad
 
