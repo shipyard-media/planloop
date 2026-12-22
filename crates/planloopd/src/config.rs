@@ -347,6 +347,7 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ("schedule", &["schedule.*"][..]),
         ("transcript", &["transcript.*"][..]),
         ("github", &["github.*"][..]),
+        ("apple", &["contacts.*", "notes.*", "reminders.*"][..]),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
@@ -419,8 +420,9 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// Policy for a dotted tool name. Built-in asks (memory and skill writes, Hashmark exports and
-    /// `open_in_hashmark`) can be tightened to `deny` but never loosened to `allow`.
+    /// Policy for a dotted tool name. Built-in asks (memory and skill writes, Hashmark exports,
+    /// `open_in_hashmark`, and changes to Apple Contacts, Notes and Reminders) can be tightened
+    /// to `deny` but never loosened to `allow`.
     pub fn policy(&self, tool: &str) -> Policy {
         let server = tool.split('.').next().unwrap_or("");
         let configured = self
@@ -429,7 +431,8 @@ impl Tools {
             .or_else(|| self.approvals.get(&format!("{server}.*")))
             .or_else(|| self.approvals.get("*"))
             .and_then(|s| parse_policy(s));
-        match (builtin_ask(tool), configured) {
+        let always_asks = builtin_ask(tool) || crate::apple::always_asks(tool);
+        match (always_asks, configured) {
             (true, Some(Policy::Deny)) => Policy::Deny,
             (true, _) => Policy::Ask,
             (false, Some(p)) => p,

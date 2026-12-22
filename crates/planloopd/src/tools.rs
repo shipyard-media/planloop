@@ -419,7 +419,9 @@ impl Toolbox {
                 "musterbook" => "memory".to_string(),
                 "hashmark" => "documents".to_string(),
                 crate::github::NOTE_KEY => "GitHub".to_string(),
-                other => other.to_string(),
+                other => crate::apple::notes_label(other)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| other.to_string()),
             };
             self.instructions.insert(label, text);
         }
