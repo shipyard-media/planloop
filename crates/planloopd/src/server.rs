@@ -960,13 +960,28 @@ fn connections_router() -> Router {
 }
 
 /// The routes exeat serves under `/v1/connections`, and whether only the Mac may call them.
-/// A remote MCP server's name, as exeat takes it.
-fn mcp_name_ok(name: &str) -> bool {
-    name.len() <= 32
-        && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+/// exeat's connector list with each address cut to its host.
+fn connector_list(v: &Value) -> Value {
+    let servers: Vec<Value> = v["servers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            let host = s["host"].as_str().map(str::to_string).unwrap_or_else(|| {
+                reqwest::Url::parse(s["url"].as_str().unwrap_or(""))
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_default()
+            });
+            json!({
+                "name": s["name"],
+                "host": host,
+                "has_token": s["has_token"].as_bool().unwrap_or(false),
+                "added": s["added"],
+            })
+        })
+        .collect();
+    json!({ "servers": servers })
 }
 
 pub(crate) fn connection_route(method: &str, path: &str) -> Option<bool> {
@@ -997,10 +1012,9 @@ pub(crate) fn connection_route(method: &str, path: &str) -> Option<bool> {
         }
         ("DELETE", ["v1", "connections", "github"]) => Some(true),
         ("POST", ["v1", "connections", "github", "clone"]) => Some(true),
-        // Remote MCP servers (connectors): anyone paired may see the list; only the Mac adds or
-        // removes one, since adding one hands the agent a person's account.
+        // Remote MCP servers (connectors): any paired device may see the list. Adding or
+        // removing one goes from the Mac straight to exeat, so a token never passes here.
         ("GET", ["v1", "connections", "mcp"]) => Some(false),
-        ("PUT" | "DELETE", ["v1", "connections", "mcp", name]) if mcp_name_ok(name) => Some(true),
         _ => None,
     }
 }
@@ -1035,6 +1049,11 @@ async fn connections_pass(
         .await
         .map_err(|e| ApiError(503, planloop_contract::redact_secrets(&e)))?;
     let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if r.ok() && path == "/v1/connections/mcp" {
+        // A connector's address can carry a secret in its path or query: paired devices get
+        // its host and nothing more.
+        return Ok((status, Json(connector_list(&r.json()))));
+    }
     if r.ok() {
         Ok((status, Json(r.json())))
     } else {
@@ -1644,20 +1663,16 @@ mod connection_route_tests {
         );
         assert_eq!(connection_route("POST", "/v1/connections/cloudflare"), None);
         assert_eq!(connection_route("GET", "/v1/connections/mcp"), Some(false));
-        assert_eq!(
-            connection_route("PUT", "/v1/connections/mcp/shop"),
-            Some(true)
-        );
-        assert_eq!(
-            connection_route("DELETE", "/v1/connections/mcp/shop"),
-            Some(true)
-        );
-        assert_eq!(
-            connection_route("PUT", "/v1/connections/mcp/../github"),
-            None
-        );
-        assert_eq!(connection_route("PUT", "/v1/connections/mcp/Shop"), None);
-        assert_eq!(connection_route("POST", "/v1/connections/mcp/shop"), None);
+        for method in ["PUT", "DELETE", "POST"] {
+            assert_eq!(connection_route(method, "/v1/connections/mcp/shop"), None);
+        }
+        let listed = super::connector_list(&serde_json::json!({"servers": [
+            {"name": "shop", "url": "https://mcp.shop.example/mcp?key=abc", "host": "mcp.shop.example", "has_token": true, "added": "2026-12-22"},
+            {"name": "old", "url": "https://old.example/k/secret"}
+        ]}));
+        assert!(!listed.to_string().contains("abc") && !listed.to_string().contains("secret"));
+        assert_eq!(listed["servers"][0]["host"], "mcp.shop.example");
+        assert_eq!(listed["servers"][1]["host"], "old.example");
         assert_eq!(
             connection_route("PUT", "/v1/connections/github/pulls/o/r/1/merge"),
             None

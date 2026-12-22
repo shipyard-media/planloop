@@ -74,27 +74,36 @@ enum Link {
 impl Session {
     /// Start the server and run `initialize` + `tools/list`.
     pub async fn start(name: &str, server: &McpServer) -> Result<Self, String> {
-        tokio::time::timeout(START_TIMEOUT, Self::start_inner(name, server))
+        let mut s = Self::open(name, server)?;
+        let outcome = tokio::time::timeout(START_TIMEOUT, s.handshake())
             .await
-            .map_err(|_| format!("no answer within {}s", START_TIMEOUT.as_secs()))?
+            .map_err(|_| format!("no answer within {}s", START_TIMEOUT.as_secs()))
+            .and_then(|r| r);
+        if let Err(e) = outcome {
+            // A remote session the server already opened is ended, not left behind. A child
+            // process is killed when it is dropped.
+            if let Link::Http(h) = &mut s.link {
+                h.close().await;
+            }
+            return Err(e);
+        }
+        Ok(s)
     }
 
-    async fn start_inner(name: &str, server: &McpServer) -> Result<Self, String> {
+    fn open(name: &str, server: &McpServer) -> Result<Self, String> {
         let link = if server.is_remote() {
             let remote = server.remote.as_deref().unwrap_or(name);
             Link::Http(HttpLink::through_exeat(remote)?)
         } else {
             Self::spawn(server)?
         };
-        let mut s = Self {
+        Ok(Self {
             name: name.to_string(),
             tools: vec![],
             instructions: None,
             link,
             next_id: 0,
-        };
-        s.handshake().await?;
-        Ok(s)
+        })
     }
 
     fn spawn(server: &McpServer) -> Result<Link, String> {
@@ -315,9 +324,15 @@ impl HttpLink {
             .client
             .stream_raw("POST", &self.path, &self.headers(true), body.as_bytes())
             .await?;
-        if let Some(id) = st.header("mcp-session-id") {
-            if !id.is_empty() && id.len() <= 512 && id.bytes().all(|b| (0x21..0x7f).contains(&b)) {
-                self.session = Some(id.to_string());
+        // The session id is the one `initialize` hands out; later answers can't change it.
+        if msg["method"] == "initialize" {
+            if let Some(id) = st.header("mcp-session-id") {
+                if !id.is_empty()
+                    && id.len() <= 512
+                    && id.bytes().all(|b| (0x21..0x7f).contains(&b))
+                {
+                    self.session = Some(id.to_string());
+                }
             }
         }
         if !(200..300).contains(&st.status) {
@@ -354,9 +369,11 @@ impl HttpLink {
     ) -> Result<Value, String> {
         let mut pending: Vec<u8> = Vec::new();
         let mut total = 0usize;
+        let mut scanned = 0;
         loop {
-            while let Some((event, used)) = next_event(&pending) {
+            while let Some((event, used)) = next_event(&pending, scanned) {
                 pending.drain(..used);
+                scanned = 0;
                 let Some(data) = event else { continue };
                 let Ok(v) = serde_json::from_str::<Value>(&data) else {
                     continue;
@@ -375,6 +392,7 @@ impl HttpLink {
                     }
                 }
             }
+            scanned = pending.len();
             match st.next_bounded(MAX_REMOTE_BODY).await {
                 Some(Ok(chunk)) => {
                     total += chunk.len();
@@ -435,10 +453,19 @@ async fn read_all(st: &mut crate::exeat::Stream, limit: usize) -> Result<Vec<u8>
 }
 
 /// The next complete Server-Sent Event in `buf`: its joined `data` (None for an event without
-/// data, like a comment or keep-alive) and how many bytes it used.
-fn next_event(buf: &[u8]) -> Option<(Option<String>, usize)> {
-    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|i| i + 2);
-    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
+/// data, like a comment or keep-alive) and how many bytes it used. `from` is how much of `buf`
+/// was already searched without finding one, so a long event is not rescanned.
+fn next_event(buf: &[u8], from: usize) -> Option<(Option<String>, usize)> {
+    let start = from.saturating_sub(3).min(buf.len());
+    let tail = &buf[start..];
+    let lf = tail
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|i| start + i + 2);
+    let crlf = tail
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| start + i + 4);
     let end = match (lf, crlf) {
         (Some(a), Some(b)) => a.min(b),
         (a, b) => a.or(b)?,
@@ -516,12 +543,14 @@ mod tests {
     #[test]
     fn sse_events_join_data_lines_and_skip_comments() {
         let buf = b": ping\n\ndata: {\"a\":\ndata: 1}\r\n\r\nrest";
-        let (first, used) = next_event(buf).unwrap();
+        let (first, used) = next_event(buf, 0).unwrap();
         assert_eq!(first, None);
-        let (second, used2) = next_event(&buf[used..]).unwrap();
+        let (second, used2) = next_event(&buf[used..], 0).unwrap();
         assert_eq!(second.as_deref(), Some("{\"a\":\n1}"));
         assert_eq!(&buf[used + used2..], b"rest");
-        assert!(next_event(b"data: partial\n").is_none());
+        assert!(next_event(b"data: partial\n", 0).is_none());
+        // A blank line split across reads is found from the last offset.
+        assert_eq!(next_event(b"data: x\n\n", 8).map(|e| e.1), Some(9));
     }
 
     #[test]

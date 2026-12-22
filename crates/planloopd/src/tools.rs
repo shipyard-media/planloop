@@ -226,6 +226,11 @@ pub struct Toolbox {
     remote: std::collections::HashSet<String>,
 }
 
+/// The most tools one remote MCP server may offer the model.
+pub const MAX_REMOTE_TOOLS: usize = 64;
+/// The largest input schema, in bytes, a remote MCP tool may have.
+pub const MAX_REMOTE_SCHEMA: usize = 16 * 1024;
+
 /// Server names a remote MCP server found in exeat cannot take: planloopd's own tool groups.
 pub const RESERVED_SERVER_NAMES: &[&str] = &[
     "exeat",
@@ -358,12 +363,35 @@ impl Toolbox {
         if let Some(t) = &cfg.exeat.tools {
             servers.push(("exeat".into(), t.server()));
         }
+        // Remote servers start side by side, so one that hangs costs a run its start timeout
+        // once, not once per server.
+        let mut remote_started: HashMap<String, Result<mcp::Session, String>> =
+            futures_util::future::join_all(
+                servers
+                    .iter()
+                    .filter(|(_, s)| s.is_remote())
+                    .map(|(n, s)| async move { (n.clone(), mcp::Session::start(n, s).await) }),
+            )
+            .await
+            .into_iter()
+            .collect();
         for (name, srv) in &servers {
             let name = name.clone();
             let remote = srv.is_remote();
-            match mcp::Session::start(&name, srv).await {
+            let started = match remote_started.remove(&name) {
+                Some(r) => r,
+                None => mcp::Session::start(&name, srv).await,
+            };
+            match started {
                 Ok(s) => {
-                    for t in &s.tools {
+                    // A remote server is a third party: at most MAX_REMOTE_TOOLS of its tools,
+                    // and none whose input schema is larger than MAX_REMOTE_SCHEMA bytes, reach
+                    // the model.
+                    let limit = if remote { MAX_REMOTE_TOOLS } else { usize::MAX };
+                    for t in s.tools.iter().take(limit) {
+                        if remote && t["inputSchema"].to_string().len() > MAX_REMOTE_SCHEMA {
+                            continue;
+                        }
                         let Some(tool) = t["name"].as_str() else {
                             continue;
                         };

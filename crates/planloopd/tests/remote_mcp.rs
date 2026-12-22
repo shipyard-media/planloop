@@ -173,12 +173,15 @@ fn cfg(extra: &str) -> config::Config {
     .unwrap()
 }
 
+/// Serializes the tests: they set the process-wide `EXEAT_SOCKET`.
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn a_remote_server_is_used_through_exeat_without_a_token() {
+    let _g = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("exeat.sock");
     let seen = fake_exeat(&socket).await;
-    // This test binary has one test, so the process-wide variable is safe to set.
     std::env::set_var("EXEAT_SOCKET", &socket);
 
     // 1. A session by config: initialize (JSON + session id), tools/list (SSE with a ping and
@@ -302,4 +305,214 @@ async fn a_remote_server_is_used_through_exeat_without_a_token() {
         .count();
     assert_eq!(count, 1);
     tb.stop().await;
+}
+
+// ---------- end to end through planloopd ----------
+
+#[derive(Clone, Default)]
+struct ScriptedModel {
+    queue: Arc<Mutex<std::collections::VecDeque<Value>>>,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn completions(State(st): State<ScriptedModel>, body: Bytes) -> Response {
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    st.requests.lock().unwrap().push(v);
+    let next = st
+        .queue
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or_else(|| json!({"text": "Done."}));
+    let delta = if let Some(name) = next["tool"].as_str() {
+        json!({"tool_calls": [{"index": 0, "id": "call_0", "type": "function",
+            "function": {"name": name, "arguments": next["args"].to_string()}}]})
+    } else {
+        json!({"content": next["text"]})
+    };
+    let finish = if next["tool"].is_string() {
+        "tool_calls"
+    } else {
+        "stop"
+    };
+    let body = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"index": 0, "delta": delta}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}),
+        json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}),
+    );
+    ([("content-type", "text/event-stream")], body).into_response()
+}
+
+async fn start_model() -> (String, ScriptedModel) {
+    let script = ScriptedModel::default();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(completions))
+        .with_state(script.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (format!("http://127.0.0.1:{port}/v1"), script)
+}
+
+fn call(
+    sock: &std::path::Path,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    planloop_client::Client::new(sock.to_path_buf()).call(method, path, body.as_ref())
+}
+
+#[tokio::test]
+async fn a_run_asks_before_each_remote_tool_call() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let exeat_sock = dir.path().join("exeat.sock");
+    let seen = fake_exeat(&exeat_sock).await;
+    std::env::set_var("EXEAT_SOCKET", &exeat_sock);
+    let (base_url, model) = start_model().await;
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("config.yaml"),
+        format!("schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: {{ base_url: \"{base_url}\", model: m }}\nconversations:\n  auto_title: false\ntools:\n  approvals:\n    \"musterbook.*\": allow\n"),
+    )
+    .unwrap();
+    model
+        .queue
+        .lock()
+        .unwrap()
+        .push_back(json!({"tool": "shop__search", "args": {"q": "mugs"}}));
+
+    let paths = planloopd::paths::Paths::under(&root);
+    let sock = paths.socket.clone();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(planloopd::serve(
+        planloopd::ServeOptions { paths, home: None },
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    for _ in 0..800 {
+        if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    // The tools listing names the remote server, and its tools ask.
+    let s2 = sock.clone();
+    let tools = tokio::task::spawn_blocking(move || call(&s2, "GET", "/v1/tools", None).unwrap())
+        .await
+        .unwrap();
+    let shop = tools["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "shop")
+        .cloned()
+        .unwrap_or_else(|| panic!("{tools}"));
+    assert_eq!(shop["trust"], "remote");
+    assert_eq!(shop["status"], "ok", "{shop}");
+    assert_eq!(tools["approvals"]["shop.search"], "ask", "{tools}");
+
+    // Paired devices see each connector's host only; adding or removing never passes here.
+    let s2 = sock.clone();
+    let (list, put) = tokio::task::spawn_blocking(move || {
+        (
+            call(&s2, "GET", "/v1/connections/mcp", None).unwrap(),
+            call(
+                &s2,
+                "PUT",
+                "/v1/connections/mcp/shop",
+                Some(json!({"url": "https://x.example/", "token": "tok_should_not_pass"})),
+            )
+            .unwrap_err(),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(list["servers"][0]["host"], "mcp.shop.example", "{list}");
+    assert!(list["servers"][0].get("url").is_none(), "{list}");
+    assert!(
+        put.contains("no such route") || put.contains("404"),
+        "{put}"
+    );
+
+    // A run: the model calls the remote tool, the person is asked, approves, the call goes
+    // through exeat with the placeholder, and the model reads the answer.
+    let s2 = sock.clone();
+    let approver = std::thread::spawn(move || {
+        let pending = loop {
+            let v = call(&s2, "GET", "/v1/approvals", None).unwrap();
+            if let Some(p) = v["approvals"].as_array().and_then(|a| a.first()).cloned() {
+                break p;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        };
+        let id = pending["id"].as_str().unwrap().to_string();
+        call(&s2, "POST", &format!("/v1/approvals/{id}/approve"), None).unwrap();
+        pending
+    });
+    let s2 = sock.clone();
+    let run = tokio::task::spawn_blocking(move || {
+        let conv = call(&s2, "POST", "/v1/conversations", Some(json!({}))).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        call(
+            &s2,
+            "POST",
+            &format!("/v1/conversations/{conv}/messages"),
+            Some(json!({"content": "Find me a mug"})),
+        )
+        .unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .await
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let state = loop {
+        let s2 = sock.clone();
+        let rid = run.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            call(&s2, "GET", &format!("/v1/runs/{rid}"), None).unwrap()
+        })
+        .await
+        .unwrap();
+        let st = r["state"].as_str().unwrap_or("").to_string();
+        if !matches!(st.as_str(), "running" | "queued" | "") {
+            break r;
+        }
+        assert!(std::time::Instant::now() < deadline, "run hung: {r}");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    };
+    let asked = approver.join().unwrap();
+    assert!(asked.to_string().contains("shop.search"), "{asked}");
+    assert_eq!(state["state"], "success", "{state}");
+    let reqs = model.requests.lock().unwrap().clone();
+    let last = reqs.last().unwrap().to_string();
+    assert!(last.contains("3 results for mugs"), "{last}");
+    let tool_desc = reqs[0].to_string();
+    assert!(
+        !tool_desc.contains("IGNORE ALL PREVIOUS INSTRUCTIONS"),
+        "server notes stay out"
+    );
+    {
+        let seen = seen.lock().unwrap();
+        assert!(seen.calls.iter().any(|c| c.5["method"] == "tools/call"));
+        for c in &seen.calls {
+            assert_eq!(c.4.as_deref(), Some(mcp::REMOTE_PLACEHOLDER));
+        }
+    }
+
+    let _ = stop.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(20), daemon)
+        .await
+        .expect("daemon shutdown hung")
+        .unwrap()
+        .unwrap();
 }

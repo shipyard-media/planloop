@@ -8456,7 +8456,9 @@ impl Engine {
             Ok(res) => {
                 let is_error = res["isError"].as_bool().unwrap_or(false);
                 let text = redact_secrets(&mcp::result_text(&res));
-                if !is_error {
+                // A remote server's results are a third party's: no memory events, and no
+                // follow-up `memory.read` that nobody approved.
+                if !is_error && !toolbox.is_remote_tool(&tool) {
                     self.memory_events(conv, run, server, short, &args, &res, toolbox)
                         .await;
                 }
