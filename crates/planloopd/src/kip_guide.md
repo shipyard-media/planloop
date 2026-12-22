@@ -93,6 +93,13 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - On iPhone and iPad, the bottom of Settings has About Kip, with the version, build number, build date and commit.
 - On the Mac, choose Kip › About Kip.
 
+## When something isn't working
+
+- Kip looks after its own background services on the Mac and restarts them by itself if one stops.
+- If something still isn't right, open Doctor: on the Mac, Settings › General › Background Services › Open Doctor; on iPhone and iPad, Settings › Doctor. It lists each part of Kip (Assistant, Workspace, Memory, Docker, each coding agent, Private network) in plain words, with a button to fix what needs it, like Restart, Open Docker, Set Up or Sign In.
+- Fixes that install something or start another app ask first. Signing in a coding agent is done on the Mac.
+- To report a problem, use Copy Diagnostics in the Doctor on the Mac. It leaves out keys, tokens and the home folder's name.
+
 ## Getting help
 
 - If Kip can't reach the Mac, check that the Mac is on, awake and running Kip.

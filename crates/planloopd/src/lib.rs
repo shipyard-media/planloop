@@ -14,6 +14,7 @@ pub mod compaction;
 pub mod config;
 pub mod conversations;
 pub mod devices;
+pub mod doctor;
 pub mod engine;
 pub mod evidence;
 pub mod exeat;
