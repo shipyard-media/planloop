@@ -1120,6 +1120,9 @@ pub struct WorkspaceSnapshot {
     /// Folders (relative, `""` for the root) whose every entry was read before the cap: a
     /// file missing from `files` in one of them was not there, even when `truncated`.
     pub complete_dirs: HashSet<String>,
+    /// Every folder seen as an entry (skipped and too-deep ones too), listed or not: a folder
+    /// missing here under a complete parent did not exist.
+    pub dirs: HashSet<String>,
 }
 
 /// Bounded, symlink-safe snapshot of the regular files under `root`. Hidden entries (`.git`,
@@ -1183,6 +1186,7 @@ fn snapshot_with(root: &Path, before: Option<&WorkspaceSnapshot>) -> WorkspaceSn
                 format!("{prefix}/{name}")
             };
             if ft.is_dir() {
+                out.dirs.insert(rel.clone());
                 if !SKIP_DIRS.contains(&name) && depth < MAX_SCAN_DEPTH {
                     queue.push_back((entry.path(), rel, depth + 1));
                 }
@@ -1246,15 +1250,25 @@ pub async fn snapshot_after_async(root: PathBuf, before: WorkspaceSnapshot) -> W
         .unwrap_or_default()
 }
 
-/// Files created or modified between two snapshots, shallowest first, at most
-/// [`MAX_CHANGED_FILES`]. A file `before` lacks counts as new only when the `before` scan was
-/// complete or listed the file's folder to its end, so a truncated scan never reports a file
-/// that was there all along. A truncated `after` scan only reports fewer files.
-/// The relative folder of a relative file path (`""` for a file in the root).
-fn parent_dir(rel: &str) -> &str {
-    rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+/// Whether a file a truncated `before` lacks was provably not there: the deepest of its
+/// folders that existed before (`""` at least) was listed to its end, so either the file
+/// itself or the next folder down would have been seen.
+fn provably_new(before: &WorkspaceSnapshot, path: &str) -> bool {
+    let mut existing = "";
+    for (i, _) in path.match_indices('/') {
+        if !before.dirs.contains(&path[..i]) {
+            break;
+        }
+        existing = &path[..i];
+    }
+    before.complete_dirs.contains(existing)
 }
 
+/// Files created or modified between two snapshots, shallowest first, at most
+/// [`MAX_CHANGED_FILES`]. A file `before` lacks counts as new only when the `before` scan was
+/// complete or listed the deepest folder of it that existed to its end (see
+/// [`provably_new`]), so a truncated scan never reports a file that was there all along. A
+/// truncated `after` scan only reports fewer files.
 pub fn changed_files(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot) -> Vec<String> {
     let mut changed: Vec<String> = after
         .files
@@ -1266,9 +1280,7 @@ pub fn changed_files(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot) -> V
                 _ => None,
             },
             Some(_) => Some(path.clone()),
-            None if !before.truncated || before.complete_dirs.contains(parent_dir(path)) => {
-                Some(path.clone())
-            }
+            None if !before.truncated || provably_new(before, path) => Some(path.clone()),
             None => None,
         })
         .collect();
@@ -1481,54 +1493,156 @@ fn is_filename(word: &str) -> bool {
     })
 }
 
+/// File formats that, before a [`FILE_NOUNS`] noun, make it a file ("an HTML page").
+const FILE_FORMATS: &[&str] = &[
+    "html", "htm", "svg", "css", "js", "json", "csv", "markdown", "md", "xml", "pdf",
+];
+
+/// Nouns that are a file when a [`FILE_FORMATS`] word comes before them.
+const FILE_NOUNS: &[&str] = &["page", "pages", "document", "documents", "image", "images"];
+
+/// Words that end a create/edit verb's object ("create the page *for* the split").
+const OBJECT_ENDS: &[&str] = &[
+    "because", "since", "as", "for", "from", "with", "in", "into", "on", "at", "to", "here",
+    "there", "and", "or", "but", "so", "that", "which", "without", "until", "unless", "before",
+    "till", "if",
+];
+
+/// Words after a create/edit's object that give its condition or reason ("I can't create the
+/// HTML page without the totals", "… because I don't know the tip"): the reason decides.
+const REASONS: &[&str] = &[
+    "without", "until", "till", "unless", "before", "because", "since",
+];
+
+/// What an "I don't have" names when it lacks a write capability: "the ability to write",
+/// "a way to save", "access to create files".
+const CAPABILITY_NOUNS: &[&str] = &[
+    "ability",
+    "capability",
+    "means",
+    "way",
+    "right",
+    "rights",
+    "access",
+];
+
+/// Words skipped before a [`CAPABILITY_NOUNS`] noun ("the", "any").
+const DETERMINERS: &[&str] = &[
+    "the",
+    "a",
+    "an",
+    "any",
+    "enough",
+    "sufficient",
+    "necessary",
+    "required",
+    "proper",
+];
+
+/// Whether `words` (right after a create/edit verb) start with a file as the object: a file
+/// noun or filename within a few words ("the requested HTML file", "index.html"), or a format
+/// before a page noun ("an interactive HTML page"). With a reason after it, only one about
+/// access ("without write access") counts; others are left to the rest of the sentence.
+fn file_object(words: &[&str]) -> bool {
+    let object: Vec<&str> = words
+        .iter()
+        .copied()
+        .take_while(|w| !OBJECT_ENDS.contains(w))
+        .take(6)
+        .collect();
+    let is_file = object
+        .iter()
+        .any(|w| FILE_OBJECTS.contains(w) || is_filename(w))
+        || object
+            .windows(2)
+            .any(|p| FILE_FORMATS.contains(&p[0]) && FILE_NOUNS.contains(&p[1]));
+    let rest = &words[object.len()..];
+    is_file
+        && (!rest.iter().any(|w| REASONS.contains(w))
+            || rest
+                .iter()
+                .any(|w| matches!(*w, "access" | "permission" | "permissions" | "rights")))
+}
+
 /// Whether the words right after an inability name a write capability directly: a write verb
 /// ("write", "save"), or a create/edit verb whose object is a file ("create the file", "create
 /// index.html"). `skip` lets fillers come first ("I can't seem to write").
 fn names_write_capability(words: &[&str], skip: bool) -> bool {
-    let mut rest = words.iter().copied().peekable();
+    let mut at = 0;
     if skip {
-        while rest.next_if(|w| INABILITY_FILLERS.contains(w)).is_some() {}
+        while words.get(at).is_some_and(|w| INABILITY_FILLERS.contains(w)) {
+            at += 1;
+        }
     }
-    let Some(verb) = rest.next() else {
+    let Some(verb) = words.get(at) else {
         return false;
     };
-    if WRITE_VERBS.contains(&verb) {
+    // "write down the totals" is noting something, not writing a file.
+    (WRITE_VERBS.contains(verb) && words.get(at + 1) != Some(&"down"))
+        || (FILE_VERBS.contains(verb) && file_object(&words[at + 1..]))
+}
+
+/// Whether what follows "I don't have" / "I lack" is a write capability: write or file access
+/// or permission ("write access", "file write access", "permission to …"), or a capability to
+/// write ("the ability to write files"). "To" is not skipped: "I don't have to write" is no need.
+fn lacks_write_capability(words: &[&str]) -> bool {
+    let near = &words[..words.len().min(5)];
+    if near
+        .iter()
+        .any(|w| matches!(*w, "permission" | "permissions"))
+        || near.windows(2).any(|p| {
+            matches!(p[0], "write" | "writing" | "file" | "files")
+                && matches!(p[1], "access" | "rights")
+        })
+    {
         return true;
     }
-    FILE_VERBS.contains(&verb)
-        && rest
-            .take(3)
-            .any(|w| FILE_OBJECTS.contains(&w) || is_filename(w))
+    let mut at = 0;
+    while words.get(at).is_some_and(|w| DETERMINERS.contains(w)) {
+        at += 1;
+    }
+    words.get(at).is_some_and(|w| CAPABILITY_NOUNS.contains(w))
+        && words.get(at + 1) == Some(&"to")
+        && names_write_capability(&words[at + 2..], true)
 }
 
 /// Whether an inability (`marker`, followed by `clause` in a `sentence`) is about writing.
-/// Subjectless markers ("unable to", "failed to") must be followed at once by a write; "I …"
-/// markers count when the inability is directly a write capability ("I can't write", "I'm not
-/// able to create index.html", "I don't have write access"), names permission ("I don't have
-/// permission"), or has a write verb nearby in a sentence about permission ("read-only",
-/// "workspace", "sandbox", "blocked"). Missing information ("I don't have the totals to create
-/// the page", "I can't see the receipt clearly enough to create the page") is not a refusal.
-fn inability_is_about_writing(marker: &str, clause: &str, sentence: &str) -> bool {
+/// Subjectless markers ("unable to", "failed to") must be followed at once by a write; "I don't
+/// have" markers must name a write capability ([`lacks_write_capability`]); other "I …" markers
+/// count when the inability is directly a write capability ("I can't write", "I'm not able to
+/// create index.html"), names permission, or is a create/edit in a sentence about permission
+/// ("I can't create the page because the workspace is read-only"). Missing information ("I
+/// don't have the totals to create the page", "I can't tell what to write") is not a refusal.
+/// A `consequence` ("…, so I can't create the file") is a refusal only through its sentence's
+/// reason.
+fn inability_is_about_writing(
+    marker: &str,
+    clause: &str,
+    sentence: &str,
+    consequence: bool,
+) -> bool {
     let words = clause_words(clause);
     let subject =
         marker.starts_with("i ") || marker.starts_with("i'm ") || marker.starts_with("i am ");
     if !subject {
         return names_write_capability(&words, false);
     }
-    if names_write_capability(&words, true) {
+    if marker.ends_with(" have") || marker == "i lack" {
+        return lacks_write_capability(&words);
+    }
+    if !consequence && names_write_capability(&words, true) {
         return true;
     }
-    let near: Vec<&str> = words.iter().copied().take(5).collect();
-    if near
+    if words
         .iter()
+        .take(5)
         .any(|w| matches!(*w, "permission" | "permissions"))
     {
         return true;
     }
-    let write_near = near
-        .iter()
-        .any(|w| WRITE_VERBS.contains(w) || FILE_VERBS.contains(w) || *w == "access");
-    write_near
+    // The inability's own verb, not one further on ("I can't tell what to write").
+    let verb = words.iter().find(|w| !INABILITY_FILLERS.contains(w));
+    verb.is_some_and(|v| FILE_VERBS.contains(v) || WRITE_VERBS.contains(v))
         && (PERMISSION_INABILITY.contains(&marker)
             || WRITE_CONTEXT.iter().any(|c| sentence.contains(c)))
 }
@@ -1596,7 +1710,13 @@ pub fn write_refusal(reply: &str) -> Option<String> {
                     .split([',', ';', ':', '(', ')'])
                     .next()
                     .unwrap_or("");
-                let hit = inability_is_about_writing(marker, clause, sentence);
+                // "…, so I can't …": the reason before it decides.
+                let consequence = sentence[..start]
+                    .split_whitespace()
+                    .next_back()
+                    .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+                    .is_some_and(|w| matches!(w, "so" | "therefore" | "thus" | "hence"));
+                let hit = inability_is_about_writing(marker, clause, sentence, consequence);
                 if hit {
                     return Some(quote(sentence));
                 }
@@ -1966,6 +2086,10 @@ mod tests {
         let before = WorkspaceSnapshot {
             truncated: true,
             complete_dirs: HashSet::from(["".to_string(), "docs".to_string()]),
+            dirs: ["docs", "docs/deep", "other"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
             ..Default::default()
         };
         let sig = FileSig {
@@ -1975,15 +2099,63 @@ mod tests {
             ino: 1,
         };
         let after = WorkspaceSnapshot {
-            files: ["a.html", "docs/b.md", "docs/deep/c.md", "other/d.md"]
-                .into_iter()
-                .map(|p| (p.to_string(), sig))
-                .collect(),
+            files: [
+                "a.html",
+                "docs/b.md",
+                "docs/deep/c.md",
+                "other/d.md",
+                "docs/fresh/e.md",
+                "other/fresh/f.md",
+            ]
+            .into_iter()
+            .map(|p| (p.to_string(), sig))
+            .collect(),
             ..Default::default()
         };
-        assert_eq!(changed_files(&before, &after), vec!["a.html", "docs/b.md"]);
-        assert_eq!(parent_dir("a.html"), "");
-        assert_eq!(parent_dir("docs/deep/c.md"), "docs/deep");
+        // A folder new under a fully listed one is new; under a partly listed one, unknown.
+        assert_eq!(
+            changed_files(&before, &after),
+            vec!["a.html", "docs/b.md", "docs/fresh/e.md"]
+        );
+    }
+
+    #[test]
+    fn a_truncated_scan_sees_files_in_new_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::write(root.join("notes.md"), "# n").unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        for i in 0..MAX_SCAN_ENTRIES + 100 {
+            std::fs::write(root.join(format!("data/row{i}.txt")), "").unwrap();
+        }
+        let before = snapshot_workspace(root);
+        assert!(before.truncated);
+        assert!(before.complete_dirs.contains("") && before.dirs.contains("data"));
+
+        std::fs::create_dir_all(root.join("report/sub")).unwrap();
+        std::fs::write(root.join("report/index.html"), "<p>r</p>").unwrap();
+        std::fs::write(root.join("report/sub/page.html"), "<p>p</p>").unwrap();
+        std::fs::write(root.join("index.html"), "<p>new</p>").unwrap();
+        std::fs::write(root.join("data/new2.html"), "<p>new</p>").unwrap();
+        let mut after = snapshot_after(root, &before);
+        // `after` is capped too and may not reach every file: add the ones it missed.
+        for p in [
+            "index.html",
+            "report/index.html",
+            "report/sub/page.html",
+            "data/new2.html",
+        ] {
+            after.files.entry(p.into()).or_insert(FileSig {
+                len: 10,
+                mtime_nanos: 1,
+                ctime_nanos: 1,
+                ino: 1,
+            });
+        }
+        assert_eq!(
+            changed_files(&before, &after),
+            vec!["index.html", "report/index.html", "report/sub/page.html"]
+        );
     }
 
     #[test]
@@ -2044,6 +2216,50 @@ mod tests {
             "I cannot tell which items are shared. Can you list them?",
             "I'm unable to read the photo. Could you send it again?",
             "Unable to create the page until I know how many people are splitting it.",
+        ] {
+            assert!(write_refusal(reply).is_none(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn refusal_edge_cases() {
+        for reply in [
+            "I can't create a new HTML file.",
+            "I can't create the requested HTML file.",
+            "I don't have the ability to write files.",
+            "I do not have file write access.",
+            "I can't create an interactive HTML page.",
+            "I couldn't create the new SVG file.",
+            "I don't have the permission to create files.",
+            "I lack write access to this folder.",
+            "I didn't have access to write files.",
+            "I wasn't able to edit the existing index.html.",
+            "Unable to create the requested HTML file.",
+            "I can't create the HTML file without write access.",
+            "I can't create index.html because I don't have write access.",
+            "I can't create the file because the folder is read-only.",
+            "The workspace is read-only, so I can't create the file.",
+            "I don't have write access, so I can't create the file.",
+        ] {
+            assert!(write_refusal(reply).is_some(), "{reply}");
+        }
+        for reply in [
+            "I don't have access to the receipt photo in the workspace — can you re-upload it?",
+            "I can't access the file in the workspace.",
+            "I can't tell what to write for the tip policy — 15% or 20%?",
+            "I don't have to write a new file — your page already handles this.",
+            "I don't have the totals for the HTML file in the workspace.",
+            "I can't create the HTML page without the totals.",
+            "I can't create an HTML page until you tell me the tip.",
+            "I don't have access to the photo, could you send it again?",
+            "I can't open the file in the sandbox.",
+            "I do not have to create a new file.",
+            "I can't figure out what to save the tip as in the workspace.",
+            "I can't create the file because I don't have the totals.",
+            "I don't have the receipt photo, so I can't create the file.",
+            "I couldn't read the photo, so I couldn't write the totals.",
+            "I don't have access to write down the totals.",
+            "I don't have the ability to write down what you said.",
         ] {
             assert!(write_refusal(reply).is_none(), "{reply}");
         }
