@@ -291,8 +291,12 @@ models:
     for bare in ["agent/claude", "agent/codex", "agent/agy"] {
         assert!(find(bare).is_none(), "{bare} listed although not default");
     }
+    // Unsigned grok is one unavailable row asking for a sign-in (planloop#127).
     assert!(
-        aliases.iter().all(|a| a["agent"] != "grok"),
+        aliases
+            .iter()
+            .filter(|a| a["agent"] == "grok")
+            .all(|a| a["alias"] == "agent/grok" && a["available"] == false),
         "unsigned grok"
     );
 
@@ -327,7 +331,9 @@ models:
     );
 
     let subs = m["subscription_agents"].as_array().unwrap();
-    assert_eq!(subs.len(), 3);
+    // Every subscription is summarised; the signed-out one (grok) is unavailable.
+    assert_eq!(subs.len(), 4);
+    assert_eq!(subs.iter().filter(|a| a["available"] == true).count(), 3);
     let claude_sa = subs.iter().find(|a| a["agent"] == "claude").unwrap();
     assert_eq!(claude_sa["alias"], "agent/claude");
     assert_eq!(claude_sa["group"], "Claude Code");

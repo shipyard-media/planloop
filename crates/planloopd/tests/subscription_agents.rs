@@ -521,15 +521,27 @@ models:
         "{aliases:?}"
     );
 
-    assert!(
-        find("agent/grok").is_none(),
-        "unsigned grok must not be surfaced"
-    );
-    assert!(
-        find("agent/agy").is_none(),
-        "unavailable agy must not be surfaced"
-    );
-    assert_eq!(m["subscription_agents"].as_array().unwrap().len(), 2);
+    // Signed-out grok and agy are listed only as unavailable rows that ask for a sign-in
+    // (planloop#127), never as models to pick.
+    for agent in ["grok", "agy"] {
+        let row = find(&format!("agent/{agent}")).expect("signed-out agent listed");
+        assert_eq!(row["available"], false, "{row}");
+        assert_eq!(row["needs"], "sign_in", "{row}");
+        assert!(
+            aliases
+                .iter()
+                .filter(|a| a["agent"] == agent)
+                .all(|a| a["available"] == false),
+            "{agent} not offered as ready"
+        );
+    }
+    let ready: Vec<_> = m["subscription_agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["available"] == true)
+        .collect();
+    assert_eq!(ready.len(), 2);
 
     // 2. Setting default model to agent/claude succeeds; setting to unsigned agent/grok fails.
     let c = d.client();
