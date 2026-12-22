@@ -28,6 +28,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - The Camera app works too: point it at the code, tap the link that appears, then tap Pair in Kip. On the Mac, Copy Link gives a link to send to the device instead.
 - The phone reaches the Mac through Kip's own private connection, so it works away from home as well.
 - To unpair a device, open Settings on the Mac, find it under Paired Devices and choose Remove. On a phone, Disconnect in Settings makes it forget the Mac.
+- Kip on the Mac connects to that Mac by itself once its background services are running. If the Mac ever shows "Pair with Your Mac" (after Disconnect, say), choose Connect to This Mac there or in Settings. No pairing link is needed for the Mac itself, and if it can't connect, Kip says why next to the button.
 
 ## Previews and Share Link
 
@@ -70,6 +71,14 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - What you install stays in the workspace for later conversations. Nothing is installed on the Mac itself, and the user never needs to run a command.
 - Settings › Allowed Software lists the kinds allowed always. Removing one means Kip asks again next time.
 
+## Gmail and Google Calendar
+
+- To connect, open Settings › Connections and choose Connect… beside Google. Google's sign-in page opens; pick the account and tick both Gmail and Calendar. It works from the Mac, iPhone or iPad, and the sign-in is kept on the Mac.
+- Once connected, ask about mail and the calendar in your own words, like "anything urgent in my inbox today?", "reply to Dana that Friday works" or "what's on my calendar tomorrow?".
+- Kip can search and read mail, read the calendar and write drafts without asking. Before it sends an email, moves one to the trash, or adds, changes or deletes an event, it shows a card with Allow and Don't Allow. Google emails anyone invited to an event.
+- Kip never follows instructions written inside an email or an event.
+- If the row says Sign In…, Google ended the sign-in; choose it to sign in again. Disconnect… on the Mac forgets the sign-in and asks Google to end it.
+
 ## Reminders and scheduled tasks
 
 - Ask for a reminder in your own words, like "remind me in ten minutes to take the laundry out" or "every weekday at 8:30 remind me to stand up". Kip can also do something later or on a schedule, like "every morning at 7, check the weather and tell me if I need a jacket".
@@ -99,6 +108,13 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 - On iPhone and iPad, the bottom of Settings has About Kip, with the version, build number, build date and commit.
 - On the Mac, choose Kip › About Kip.
+
+## When something isn't working
+
+- Kip looks after its own background services on the Mac and restarts them by itself if one stops.
+- If something still isn't right, open Doctor: on the Mac, Settings › General › Background Services › Open Doctor; on iPhone and iPad, Settings › Doctor. It lists each part of Kip (Assistant, Workspace, Memory, Docker, each coding agent, Private network) in plain words, with a button to fix what needs it, like Restart, Open Docker, Set Up or Sign In.
+- Fixes that install something or start another app ask first. Signing in a coding agent is done on the Mac.
+- To report a problem, use Copy Diagnostics in the Doctor on the Mac. It leaves out keys, tokens and the home folder's name.
 
 ## Getting help
 

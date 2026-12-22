@@ -773,12 +773,12 @@ workflows:
     // 7. #101: subscription agy only ever runs inside exeat containers. A host `agy` binary
     //    on PATH must never make agent/agy appear when exeat does not report a signed-in
     //    subscription agy.
+    // A signed-out agy is still listed, unavailable, so Kip can offer Sign In (planloop#127);
+    // it must never be offered as ready.
     let no_agy = |m: &Value| {
-        !m["aliases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["alias"].as_str().unwrap_or("").starts_with("agent/agy"))
+        !m["aliases"].as_array().unwrap().iter().any(|a| {
+            a["alias"].as_str().unwrap_or("").starts_with("agent/agy") && a["available"] != false
+        })
     };
     for mode in [0usize, 1, 3, 4, 6, 2] {
         setup_mode.store(mode, Ordering::SeqCst);

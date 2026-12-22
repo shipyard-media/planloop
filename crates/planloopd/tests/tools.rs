@@ -9274,6 +9274,151 @@ async fn review74b_insert_into_table_with_column_list_is_a_table_write() {
     assert_eq!(r.state, "error", "{:?}", r.error);
     assert_eq!(end_reason(dir.path(), &r.conv), "no_write_made");
 }
+
+// ---------- Apple Contacts, Notes and Reminders (kip#88) ----------
+
+/// Kip's Mac helper, as a script: `status` reports what macOS allows, and `mcp reminders`
+/// answers as a Reminders server with one read and one write, logging each call to the file
+/// named next to the script.
+const MOCK_APPLE_HELPER: &str = r#"#!/bin/sh
+log="$(dirname "$0")/apple-calls.log"
+if [ "$1" = status ]; then
+  echo '{"contacts":"granted","notes":"not_determined","reminders":"granted"}'
+  exit 0
+fi
+[ "$1" = mcp ] && [ "$2" = reminders ] || exit 2
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"kip-connections","version":"0"},"instructions":"APPLE-REMINDERS-NOTES"}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"lists","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"create","inputSchema":{"type":"object","properties":{"title":{"type":"string"}}}}]}}\n' "$id" ;;
+    *'"tools/call"'*)
+      case "$line" in
+        *'"name":"lists"'*) echo lists >> "$log"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"Groceries, Home"}],"isError":false}}\n' "$id" ;;
+        *'"name":"create"'*) echo create >> "$log"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"Added"}],"isError":false}}\n' "$id" ;;
+      esac ;;
+  esac
+done
+"#;
+
+fn mock_apple_helper() -> PathBuf {
+    static HELPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HELPER
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap().keep();
+            let script = dir.join("kip-connections");
+            std::fs::write(&script, MOCK_APPLE_HELPER).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::env::set_var(planloopd::apple::HELPER_ENV, &script);
+            script
+        })
+        .clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apple_connections_turn_on_from_kip_and_their_writes_always_ask() {
+    let helper = mock_apple_helper();
+    let log = helper.with_file_name("apple-calls.log");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    // `allow` can't loosen a change to Apple Reminders.
+    write_config(
+        &root,
+        &model,
+        "tools:\n  approvals:\n    reminders.create: allow\n",
+    );
+    let d = Daemon::start(&root).await;
+
+    let c = d.client();
+    let v = blocking(move || c.call("GET", "/v1/connections/apple", None).unwrap()).await;
+    assert_eq!(v["available"], true);
+    assert_eq!(
+        v["connections"],
+        json!([
+            {"id": "contacts", "enabled": false, "access": "granted"},
+            {"id": "notes", "enabled": false, "access": "not_determined"},
+            {"id": "reminders", "enabled": false, "access": "granted"},
+        ])
+    );
+
+    let c = d.client();
+    let v = blocking(move || {
+        c.call(
+            "PUT",
+            "/v1/connections/apple/reminders",
+            Some(&json!({"enabled": true})),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(v["connections"][2]["enabled"], true);
+    let c = d.client();
+    let e = blocking(move || {
+        c.call(
+            "PUT",
+            "/v1/connections/apple/photos",
+            Some(&json!({"enabled": true})),
+        )
+        .unwrap_err()
+    })
+    .await;
+    assert!(e.contains("404") || e.contains("no connection"), "{e}");
+    let c = d.client();
+    let e = blocking(move || {
+        c.call(
+            "PUT",
+            "/v1/connections/apple/notes",
+            Some(&json!({"enabled": "yes"})),
+        )
+        .unwrap_err()
+    })
+    .await;
+    assert!(e.contains("enabled"), "{e}");
+    // GitHub still goes to the sandbox's own routes, which aren't running here.
+    let c = d.client();
+    let e = blocking(move || c.call("GET", "/v1/connections/github", None).unwrap_err()).await;
+    assert!(e.contains("exeat") || e.contains("503"), "{e}");
+
+    // The connection's tools are there, its write asks, and its read doesn't.
+    let c = d.client();
+    let t = blocking(move || c.call("GET", "/v1/tools", None).unwrap()).await;
+    assert_eq!(t["approvals"]["reminders.create"], "ask", "{t}");
+    assert!(t["approvals"].get("reminders.lists").is_none(), "{t}");
+
+    model.push(call("reminders__lists", json!({})));
+    model.push(call("reminders__create", json!({"title": "Buy milk"})));
+    model.push(call("reminders__create", json!({"title": "Call Dana"})));
+    model.push(Turn::Text("Added one."));
+    let person = approver(d.client(), vec![true, false]);
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "add milk to my list", |_| {}).unwrap()).await;
+    let asked = person.join().unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0]["tool"], "reminders.create");
+    assert_eq!(asked[0]["label"], "reminders.create: Buy milk");
+    assert_eq!(mcp_log(&log), ["lists", "create"]);
+    let system = system_of(&model.requests()[0]);
+    assert!(system.contains("APPLE-REMINDERS-NOTES"), "{system}");
+
+    // Off again: the tools go.
+    let c = d.client();
+    blocking(move || {
+        c.call(
+            "PUT",
+            "/v1/connections/apple/reminders",
+            Some(&json!({"enabled": false})),
+        )
+        .unwrap()
+    })
+    .await;
+    let c = d.client();
+    let t = blocking(move || c.call("GET", "/v1/tools", None).unwrap()).await;
+    assert!(t["approvals"].get("reminders.create").is_none(), "{t}");
+    d.stop().await;
+}
+
 /// Stands in for `exeat mcp` with a browser: `browser_handoff` answers with a store's cart page.
 const FAKE_EXEAT_BROWSER: &str = r#"#!/bin/sh
 while IFS= read -r line; do

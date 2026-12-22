@@ -6,6 +6,7 @@
 //! approvals (M4); and sandboxed work through exeat's socket API (M3).
 
 pub mod agy;
+pub mod apple;
 pub mod artifact;
 pub mod assets;
 pub mod attachments;
@@ -14,10 +15,12 @@ pub mod compaction;
 pub mod config;
 pub mod conversations;
 pub mod devices;
+pub mod doctor;
 pub mod engine;
 pub mod evidence;
 pub mod exeat;
 pub mod github;
+pub mod google;
 pub mod index;
 pub mod links;
 pub mod mcp;

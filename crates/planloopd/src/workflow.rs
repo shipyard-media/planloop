@@ -32,8 +32,25 @@ pub const STRUCTURAL_LINE_THRESHOLD: usize = 300;
 /// Frontier provider preference order for planning and reviewing.
 const FRONTIER_PROVIDERS: &[&str] = &["anthropic", "openai", "xai", "gemini"];
 
-/// Preferred subscription coding agent order.
-const DEFAULT_AGENT_CODERS: &[&str] = &["agent/claude", "agent/codex", "agent/agy"];
+/// Subscription coding agent order after the person's own choice (planloop#127): the default
+/// coding agent (`exeat.default_agent`, or the one picked in an app) always leads, then these.
+const DEFAULT_AGENT_CODERS: &[&str] = &["agent/claude", "agent/grok", "agent/codex", "agent/agy"];
+
+/// The subscription coding agents in the order the coding workflow tries them: the person's
+/// default coding agent first, then `DEFAULT_AGENT_CODERS`.
+fn agent_coder_order(cfg: &Config) -> Vec<String> {
+    let mut order = Vec::new();
+    let preferred = cfg.exeat.default_agent();
+    if config::SUBSCRIPTION_AGENTS.contains(&preferred) {
+        order.push(format!("agent/{preferred}"));
+    }
+    for a in DEFAULT_AGENT_CODERS {
+        if !order.iter().any(|o| o == a) {
+            order.push((*a).to_string());
+        }
+    }
+    order
+}
 
 /// Lifecycle stages of the built-in coding workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2237,10 +2254,10 @@ pub fn select_roles(
             }
         }
     } else {
-        // Subscription coding agents first.
-        for agent in DEFAULT_AGENT_CODERS {
-            if avail.is_available(cfg, agent) {
-                push_unique(&mut coder_chain, &mut coder_seen, (*agent).to_string());
+        // Subscription coding agents first, the person's own choice leading.
+        for agent in agent_coder_order(cfg) {
+            if avail.is_available(cfg, &agent) {
+                push_unique(&mut coder_chain, &mut coder_seen, agent);
             }
         }
         // #114: a chain led by a subscription agent never falls back into paid models on its
@@ -2360,6 +2377,15 @@ pub fn config_for_selected_model(
     available_agents: &[String],
 ) -> Config {
     let mut out = cfg.clone();
+    // A conversation running on a subscription agent (`agent/<cli>[/<model>]`) codes with that
+    // same agent when it is ready, ahead of the default coding agent (planloop#127).
+    if !cfg.models.aliases.contains_key(selected) {
+        if let Some((agent, _)) = config::parse_subscription_model_alias(selected.trim()) {
+            if is_candidate_available(cfg, &format!("agent/{agent}"), &[], available_agents) {
+                out.exeat.default_agent = Some(agent.to_string());
+            }
+        }
+    }
     if !is_agy_selection(cfg, selected)
         || !is_candidate_available(cfg, "agent/agy", &[], available_agents)
     {
@@ -4595,6 +4621,69 @@ models:
         assert!(!Family::Unknown.is_different_from(&Family::Anthropic));
         assert!(!Family::Anthropic.is_different_from(&Family::Unknown));
         assert!(!Family::Unknown.is_different_from(&Family::Unknown));
+    }
+
+    #[test]
+    fn coder_follows_the_persons_choice_and_includes_grok_build() {
+        // planloop#127: Grok Build is a coder like the others, the default coding agent leads,
+        // and a conversation running on a subscription agent codes with that same agent.
+        let egress = vec!["openai/gpt-5-mini".to_string()];
+        let all = vec![
+            "claude".to_string(),
+            "codex".to_string(),
+            "grok".to_string(),
+            "agy".to_string(),
+        ];
+
+        // Nobody picked: the built-in default leads (Claude Code), every ready agent follows.
+        let cfg = base_cfg();
+        let roles = select_roles(&cfg, &egress, &all).unwrap();
+        assert_eq!(roles.coder, "agent/claude");
+        assert_eq!(
+            &roles.coder_fallbacks[..3],
+            ["agent/grok", "agent/codex", "agent/agy"]
+        );
+
+        // The default coding agent picked in Kip (settings.json) leads.
+        let mut picked = base_cfg();
+        picked.exeat.default_agent = Some("grok".into());
+        assert_eq!(
+            select_roles(&picked, &egress, &all).unwrap().coder,
+            "agent/grok"
+        );
+
+        // A picked default that isn't ready is skipped, never started.
+        let ready = vec!["claude".to_string(), "codex".to_string()];
+        assert_eq!(
+            select_roles(&picked, &egress, &ready).unwrap().coder,
+            "agent/claude"
+        );
+
+        // Only Grok Build is signed in: it codes, where before nothing did.
+        let only_grok = vec!["grok".to_string()];
+        assert_eq!(
+            select_roles(&cfg, &egress, &only_grok).unwrap().coder,
+            "agent/grok"
+        );
+
+        // The conversation's own subscription pick leads coding, ahead of the default.
+        let conv_cfg = config_for_selected_model(&cfg, "agent/codex/gpt-6.2-astra", &all);
+        assert_eq!(
+            select_roles(&conv_cfg, &egress, &all).unwrap().coder,
+            "agent/codex"
+        );
+        // ...but only when it is ready.
+        let conv_cfg = config_for_selected_model(&cfg, "agent/codex/gpt-6.2-astra", &ready[..1]);
+        assert_eq!(
+            select_roles(&conv_cfg, &egress, &ready[..1]).unwrap().coder,
+            "agent/claude"
+        );
+        // A non-subscription pick leaves the default coding agent in charge.
+        let conv_cfg = config_for_selected_model(&cfg, "local/coder", &all);
+        assert_eq!(
+            select_roles(&conv_cfg, &egress, &all).unwrap().coder,
+            "agent/claude"
+        );
     }
 
     #[test]
