@@ -348,6 +348,7 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ("schedule", &["schedule.*"][..]),
         ("transcript", &["transcript.*"][..]),
         ("github", &["github.*"][..]),
+        ("google", &["google.*"][..]),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
@@ -366,9 +367,14 @@ pub enum Policy {
     Deny,
 }
 
-/// Tools that always need a person, whatever config.yaml says (config can only tighten these).
+/// Tools that always need a person, whatever config.yaml says (config can only tighten these):
+/// memory and skill writes, Hashmark exports, and Google sends, trash and calendar changes.
 pub fn builtin_ask(tool: &str) -> bool {
     let t = tool.split_once('.').map(|(_, t)| t).unwrap_or(tool);
+    // Sending mail, trashing it and changing the calendar: every time.
+    if tool.starts_with("google.") && crate::google::ASK_EVERY_TIME.contains(&t) {
+        return true;
+    }
     matches!(
         t,
         "memory.write"

@@ -221,6 +221,7 @@ pub struct Toolbox {
     pub kip_models: Vec<ModelChoice>,
     /// The connected GitHub fetched once for this turn, if any.
     pub(crate) github: Option<crate::github::Connection>,
+    pub(crate) google: Option<crate::google::Connection>,
     /// Servers in this run that are remote MCP servers (reached through exeat). Their tools are
     /// `ask` unless the config names them, and their hints are not trusted.
     remote: std::collections::HashSet<String>,
@@ -242,6 +243,7 @@ pub const RESERVED_SERVER_NAMES: &[&str] = &[
     "web",
     "schedule",
     "github",
+    "google",
     "files",
     "shell",
     "memory",
@@ -326,6 +328,7 @@ impl Toolbox {
             idempotent: HashMap::new(),
             kip_models: vec![],
             github: None,
+            google: None,
             remote: Default::default(),
         }
     }
@@ -555,6 +558,7 @@ impl Toolbox {
                 "musterbook" => "memory".to_string(),
                 "hashmark" => "documents".to_string(),
                 crate::github::NOTE_KEY => "GitHub".to_string(),
+                crate::google::NOTE_KEY => "Google".to_string(),
                 other => other.to_string(),
             };
             self.instructions.insert(label, text);

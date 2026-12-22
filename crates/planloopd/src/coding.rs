@@ -551,7 +551,7 @@ impl ExecOutcome {
 }
 
 /// Decode standard base64, ignoring ASCII whitespace. None on invalid input.
-fn b64_decode(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         Some(match c {
             b'A'..=b'Z' => (c - b'A') as u32,
