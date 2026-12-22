@@ -6407,24 +6407,28 @@ impl Engine {
     /// run's start (after the previous run's reply), and a promoted steer whose follow-up run
     /// has not started is held out. Turns before keep_from (compacted into the summary, or
     /// older than the HISTORY window) stay out, except a promoted steer from before
-    /// keep_from that moved to sit among the kept turns after reordering: it is kept there,
-    /// unless it was compacted into the summary (then it is only in the summary).
+    /// keep_from that moved to sit among the kept turns after reordering. Raw turn order
+    /// decides what compaction folds, but such a steer belongs to its follow-up run, which
+    /// never records the request again, so it stays verbatim while that follow-up run is
+    /// still in the kept window (including while that run has not replied yet).
     fn recent_history_messages(
         &self,
         conv: &str,
         turns: &[crate::transcript::TranscriptTurn],
         keep_from: usize,
-        keep_moved_promoted: bool,
     ) -> Vec<Value> {
         let raw = read_trace(&self.paths, conv);
         let index_by_seq: HashMap<u64, usize> =
             turns.iter().map(|t| (t.seq, t.turn_index)).collect();
-        let promoted: HashSet<String> = raw
-            .iter()
-            .filter(|e| e["type"] == "steer.rejected")
-            .filter(|e| e["promoted_run"].is_string())
-            .filter_map(|e| e["steer_id"].as_str().map(str::to_string))
-            .collect();
+        let mut promoted_run_of: HashMap<String, String> = HashMap::new();
+        for e in &raw {
+            if e["type"] == "steer.rejected" {
+                if let (Some(sid), Some(pr)) = (e["steer_id"].as_str(), e["promoted_run"].as_str())
+                {
+                    promoted_run_of.insert(sid.to_string(), pr.to_string());
+                }
+            }
+        }
         let ordered: Vec<Value> = reorder_promoted_steers(raw)
             .into_iter()
             .filter(|e| e["type"] == "message" && (e["role"] == "user" || e["role"] == "assistant"))
@@ -6432,11 +6436,7 @@ impl Engine {
         let turn_of = |e: &Value| -> Option<usize> {
             index_by_seq.get(&e["seq"].as_u64().unwrap_or(0)).copied()
         };
-        // Where the kept window starts in reordered order.
-        let window_start = ordered
-            .iter()
-            .position(|e| turn_of(e).is_some_and(|i| i >= keep_from))
-            .unwrap_or(ordered.len());
+        let kept = |e: &Value| turn_of(e).is_some_and(|i| i >= keep_from);
         ordered
             .iter()
             .enumerate()
@@ -6447,12 +6447,28 @@ impl Engine {
                 if i >= keep_from {
                     return true;
                 }
-                let moved_promoted = e["role"] == "user"
-                    && e["disposition"] == "steered"
-                    && e["steer_id"]
-                        .as_str()
-                        .is_some_and(|sid| promoted.contains(sid));
-                keep_moved_promoted && moved_promoted && *pos >= window_start
+                if e["role"] != "user" || e["disposition"] != "steered" {
+                    return false;
+                }
+                let Some(promoted_run) = e["steer_id"]
+                    .as_str()
+                    .and_then(|sid| promoted_run_of.get(sid))
+                else {
+                    return false;
+                };
+                // The follow-up run's own turns carry its run id; the promoted steer keeps
+                // the id of the run it was sent to.
+                let mut follow_up_turns = ordered
+                    .iter()
+                    .filter(|m| m["run"].as_str() == Some(promoted_run.as_str()))
+                    .peekable();
+                if follow_up_turns.peek().is_some() {
+                    // Kept while any of the follow-up run's turns is kept.
+                    return follow_up_turns.any(kept);
+                }
+                // The follow-up run has not replied yet: keep the steer unless a later run's
+                // kept turn follows it, which means that run is already past.
+                !ordered[pos + 1..].iter().any(kept)
             })
             .map(|(_, e)| match e["attachments"].as_array() {
                 Some(atts) if e["role"] == "user" && !atts.is_empty() => {
@@ -6579,7 +6595,7 @@ impl Engine {
                     eprintln!("planloopd: compaction {conv}: failed to write compaction.json: {e}");
                 }
             }
-            let recent_messages = self.recent_history_messages(conv, &turns, cutoff, false);
+            let recent_messages = self.recent_history_messages(conv, &turns, cutoff);
             return Ok(PreparedContext {
                 summary: Some(outcome.state),
                 recent_messages,
@@ -6588,7 +6604,7 @@ impl Engine {
 
         if let Some(state) = existing.filter(|_| comp_cfg.enabled()) {
             let recent_messages =
-                self.recent_history_messages(conv, &turns, state.compacted_turn_count, false);
+                self.recent_history_messages(conv, &turns, state.compacted_turn_count);
             return Ok(PreparedContext {
                 summary: Some(state),
                 recent_messages,
@@ -6596,7 +6612,7 @@ impl Engine {
         }
 
         let skip = turns.len().saturating_sub(HISTORY);
-        let recent_messages = self.recent_history_messages(conv, &turns, skip, true);
+        let recent_messages = self.recent_history_messages(conv, &turns, skip);
         Ok(PreparedContext {
             summary: None,
             recent_messages,
@@ -12857,5 +12873,361 @@ models:
                 .all(|e| e["run"] != run1.as_str()),
             "{text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod promoted_steer_compaction_tests {
+    use super::*;
+
+    struct Trace {
+        events: Vec<Value>,
+        seq: u64,
+    }
+
+    impl Trace {
+        fn new() -> Self {
+            Self {
+                events: Vec::new(),
+                seq: 0,
+            }
+        }
+        fn push(&mut self, mut e: Value) {
+            self.seq += 1;
+            e["seq"] = json!(self.seq);
+            self.events.push(e);
+        }
+        fn start(&mut self, run: &str) {
+            self.push(json!({"type": "run.start", "run": run}));
+        }
+        fn end(&mut self, run: &str) {
+            self.push(json!({"type": "run.end", "run": run}));
+        }
+        fn user(&mut self, run: &str, text: &str) {
+            self.push(json!({"type": "message", "run": run, "role": "user", "content": text}));
+        }
+        fn assistant(&mut self, run: &str, text: &str) {
+            self.push(json!({"type": "message", "run": run, "role": "assistant", "content": text}));
+        }
+        fn steer(&mut self, run: &str, id: &str, text: &str) {
+            self.push(json!({"type": "message", "run": run, "role": "user", "content": text, "disposition": "steered", "steer_id": id}));
+        }
+        fn promote(&mut self, run: &str, id: &str, promoted_run: &str) {
+            self.push(json!({"type": "steer.rejected", "run": run, "steer_id": id, "reason": "run_ended", "promoted_run": promoted_run}));
+        }
+        fn pairs(&mut self, n: usize) {
+            for i in 1..=n {
+                let run = format!("run_q{i}");
+                self.start(&run);
+                self.user(&run, &format!("Question {i}"));
+                self.assistant(&run, &format!("Answer {i}"));
+                self.end(&run);
+            }
+        }
+    }
+
+    fn setup(trace: &Trace) -> (tempfile::TempDir, Arc<Engine>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::write(
+            paths.config(),
+            "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: { base_url: \"http://127.0.0.1:1/v1\", model: \"qwen3\" }\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths.clone()).unwrap();
+        let conv = engine.create_conversation().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let body: String = trace.events.iter().map(|e| format!("{e}\n")).collect();
+        std::fs::write(paths.trace(&conv), body).unwrap();
+        (dir, engine, conv)
+    }
+
+    fn contents(msgs: &[Value]) -> Vec<String> {
+        msgs.iter()
+            .map(|m| m["content"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    fn count(msgs: &[Value], text: &str) -> usize {
+        msgs.iter().filter(|m| m["content"] == text).count()
+    }
+
+    /// Bosun's review scenario: a late steer promoted into run_b, with a second late steer
+    /// promoted to a run that has not started, and the previous run's reply "Done".
+    fn bosun_trace() -> Trace {
+        let mut t = Trace::new();
+        t.pairs(6);
+        t.start("run_a");
+        t.user("run_a", "Question 7");
+        t.steer("run_a", "str_1", "PROMOTED-STEER-TEXT");
+        t.steer("run_a", "str_2", "SECOND-LATE-STEER");
+        t.assistant("run_a", "Done");
+        t.promote("run_a", "str_1", "run_b");
+        t.promote("run_a", "str_2", "run_c");
+        t.end("run_a");
+        t.start("run_b");
+        t
+    }
+
+    #[test]
+    fn compacted_history_keeps_a_promoted_steer_moved_into_the_kept_window() {
+        let trace = bosun_trace();
+        let (_dir, engine, conv) = setup(&trace);
+        let turns = crate::transcript::load_turns(&engine.paths, &conv);
+        let n = turns.len();
+
+        // Without compaction the promoted run sees its request last.
+        let plain = contents(&engine.recent_history_messages(&conv, &turns, n.saturating_sub(40)));
+        assert_eq!(
+            plain.last().map(String::as_str),
+            Some("PROMOTED-STEER-TEXT")
+        );
+
+        // Compacted with keep_from = len - 2 (turns kept: the held-out str_2 and "Done").
+        let compacted = engine.recent_history_messages(&conv, &turns, n - 2);
+        let got = contents(&compacted);
+        assert_eq!(
+            got,
+            vec!["Done".to_string(), "PROMOTED-STEER-TEXT".to_string()]
+        );
+        assert_eq!(count(&compacted, "PROMOTED-STEER-TEXT"), 1);
+        assert_eq!(count(&compacted, "SECOND-LATE-STEER"), 0);
+    }
+
+    #[test]
+    fn compacted_history_keeps_the_promoted_request_when_held_out_steers_fill_the_window() {
+        // Held-out steers are turns too: when they and nothing else kept follow "Done",
+        // no kept turn is visible before the moved steer.
+        let mut t = Trace::new();
+        t.pairs(6);
+        t.start("run_a");
+        t.user("run_a", "Question 7");
+        t.steer("run_a", "str_1", "PROMOTED-STEER-TEXT");
+        t.assistant("run_a", "Done");
+        t.steer("run_a", "str_2", "SECOND-LATE-STEER");
+        t.steer("run_a", "str_3", "THIRD-LATE-STEER");
+        t.promote("run_a", "str_1", "run_b");
+        t.promote("run_a", "str_2", "run_c");
+        t.promote("run_a", "str_3", "run_d");
+        t.end("run_a");
+        t.start("run_b");
+        let (_dir, engine, conv) = setup(&t);
+        let turns = crate::transcript::load_turns(&engine.paths, &conv);
+        let n = turns.len();
+        let got = contents(&engine.recent_history_messages(&conv, &turns, n - 2));
+        assert_eq!(got.last().map(String::as_str), Some("PROMOTED-STEER-TEXT"));
+        assert_eq!(
+            got.iter().filter(|c| *c == "PROMOTED-STEER-TEXT").count(),
+            1
+        );
+        assert!(!got
+            .iter()
+            .any(|c| c == "SECOND-LATE-STEER" || c == "THIRD-LATE-STEER"));
+    }
+
+    #[test]
+    fn compacted_history_keeps_the_promoted_request_beside_its_follow_up_runs_kept_reply() {
+        let mut t = bosun_trace();
+        t.assistant("run_b", "Working on it");
+        let (_dir, engine, conv) = setup(&t);
+        let turns = crate::transcript::load_turns(&engine.paths, &conv);
+        let n = turns.len();
+        // Kept raw window starts at run_b's reply; "Done" is compacted.
+        let got = contents(&engine.recent_history_messages(&conv, &turns, n - 1));
+        assert_eq!(
+            got,
+            vec![
+                "PROMOTED-STEER-TEXT".to_string(),
+                "Working on it".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn compacted_history_leaves_an_old_promoted_steer_in_the_summary_only() {
+        let mut t = bosun_trace();
+        t.assistant("run_b", "Tweaked");
+        t.end("run_b");
+        t.start("run_c");
+        t.assistant("run_c", "Second tweak");
+        t.end("run_c");
+        for i in 8..=11 {
+            let run = format!("run_q{i}");
+            t.start(&run);
+            t.user(&run, &format!("Question {i}"));
+            t.assistant(&run, &format!("Answer {i}"));
+            t.end(&run);
+        }
+        let (_dir, engine, conv) = setup(&t);
+        let turns = crate::transcript::load_turns(&engine.paths, &conv);
+        // Keep only the last two turns: both promoted runs are compacted.
+        let n = turns.len();
+        let got = contents(&engine.recent_history_messages(&conv, &turns, n - 2));
+        assert_eq!(
+            got,
+            vec!["Question 11".to_string(), "Answer 11".to_string()]
+        );
+
+        // Keep from run_c's request onward: str_2 moved before run_c, and run_b is compacted.
+        let c_reply = turns
+            .iter()
+            .position(|t| t.content == "Second tweak")
+            .unwrap();
+        let got = contents(&engine.recent_history_messages(&conv, &turns, c_reply));
+        assert_eq!(count_str(&got, "PROMOTED-STEER-TEXT"), 0);
+        assert_eq!(got.first().map(String::as_str), Some("SECOND-LATE-STEER"));
+        assert_eq!(count_str(&got, "SECOND-LATE-STEER"), 1);
+    }
+
+    fn count_str(v: &[String], s: &str) -> usize {
+        v.iter().filter(|c| *c == s).count()
+    }
+}
+
+#[cfg(test)]
+mod promoted_steer_compaction_context_tests {
+    use super::*;
+
+    fn trace_lines() -> String {
+        let mut seq = 0u64;
+        let mut out = String::new();
+        let mut push = |mut e: Value| {
+            seq += 1;
+            e["seq"] = json!(seq);
+            out.push_str(&format!("{e}\n"));
+        };
+        for i in 1..=6 {
+            let run = format!("run_q{i}");
+            push(json!({"type": "run.start", "run": run}));
+            push(
+                json!({"type": "message", "run": run, "role": "user", "content": format!("Question {i}")}),
+            );
+            push(
+                json!({"type": "message", "run": run, "role": "assistant", "content": format!("Answer {i} {}", "a".repeat(60))}),
+            );
+            push(json!({"type": "run.end", "run": run}));
+        }
+        push(json!({"type": "run.start", "run": "run_a"}));
+        push(json!({"type": "message", "run": "run_a", "role": "user", "content": "Question 7"}));
+        push(
+            json!({"type": "message", "run": "run_a", "role": "user", "content": "PROMOTED-STEER-TEXT", "disposition": "steered", "steer_id": "str_1"}),
+        );
+        push(
+            json!({"type": "message", "run": "run_a", "role": "user", "content": "SECOND-LATE-STEER", "disposition": "steered", "steer_id": "str_2"}),
+        );
+        push(json!({"type": "message", "run": "run_a", "role": "assistant", "content": "Done"}));
+        push(
+            json!({"type": "steer.rejected", "run": "run_a", "steer_id": "str_1", "reason": "run_ended", "promoted_run": "run_b"}),
+        );
+        push(
+            json!({"type": "steer.rejected", "run": "run_a", "steer_id": "str_2", "reason": "run_ended", "promoted_run": "run_c"}),
+        );
+        push(json!({"type": "run.end", "run": "run_a"}));
+        push(json!({"type": "run.start", "run": "run_b"}));
+        out
+    }
+
+    fn setup(compaction_yaml: &str) -> (tempfile::TempDir, Arc<Engine>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::write(
+            paths.config(),
+            format!(
+                "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: {{ base_url: \"http://127.0.0.1:1/v1\", model: \"qwen3\" }}\nconversations:\n  compaction:\n{compaction_yaml}"
+            ),
+        )
+        .unwrap();
+        let engine = Engine::open(paths.clone()).unwrap();
+        let conv = engine.create_conversation().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        std::fs::write(paths.trace(&conv), trace_lines()).unwrap();
+        (dir, engine, conv)
+    }
+
+    fn texts(msgs: &[Value]) -> Vec<String> {
+        msgs.iter()
+            .map(|m| m["content"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn promoted_run_context_reusing_a_summary_ends_with_the_promoted_steer() {
+        let (_dir, engine, conv) = setup("    enabled: true\n");
+        let turns = crate::transcript::load_turns(&engine.paths, &conv);
+        let cutoff = turns.len() - 2;
+        let wm = &turns[cutoff - 1];
+        let state = crate::compaction::CompactionState {
+            version: crate::compaction::COMPACTION_SCHEMA_VERSION,
+            last_compacted_seq: wm.seq,
+            last_compacted_message_id: wm.message_id.clone(),
+            last_compacted_turn_index: cutoff - 1,
+            compacted_turn_count: cutoff,
+            compaction_count: 1,
+            updated_at: "2026-12-21T00:00:00Z".into(),
+            method: "extractive".into(),
+            model_alias: None,
+            summary: "### Goals\nEarlier questions.".into(),
+        };
+        crate::compaction::write_state(&engine.paths, &conv, &state).unwrap();
+        assert!(crate::compaction::read_state(&engine.paths, &conv, &turns).is_some());
+
+        let cfg = config::load(&engine.paths.config()).unwrap();
+        let prepared = engine
+            .prepare_conversation_context(
+                &conv,
+                "run_btest01",
+                Some(&cfg),
+                &[],
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(prepared.summary.is_some(), "existing summary is reused");
+        let got = texts(&prepared.recent_messages);
+        assert_eq!(
+            got.last().map(String::as_str),
+            Some("PROMOTED-STEER-TEXT"),
+            "{got:?}"
+        );
+        assert_eq!(
+            got.iter().filter(|c| *c == "PROMOTED-STEER-TEXT").count(),
+            1
+        );
+        assert!(!got.iter().any(|c| c == "SECOND-LATE-STEER"));
+    }
+
+    #[tokio::test]
+    async fn promoted_run_context_after_a_new_compaction_pass_ends_with_the_promoted_steer() {
+        let (_dir, engine, conv) =
+            setup("    enabled: true\n    max_active_chars: 200\n    keep_recent_turns: 2\n");
+        let cfg = config::load(&engine.paths.config()).unwrap();
+        let prepared = engine
+            .prepare_conversation_context(
+                &conv,
+                "run_btest01",
+                Some(&cfg),
+                &[],
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(prepared.summary.is_some(), "a new compaction pass ran");
+        let turns = crate::transcript::load_turns(&engine.paths, &conv);
+        assert!(crate::compaction::read_state(&engine.paths, &conv, &turns).is_some());
+        let got = texts(&prepared.recent_messages);
+        assert_eq!(
+            got.last().map(String::as_str),
+            Some("PROMOTED-STEER-TEXT"),
+            "{got:?}"
+        );
+        assert_eq!(
+            got.iter().filter(|c| *c == "PROMOTED-STEER-TEXT").count(),
+            1
+        );
+        assert!(!got.iter().any(|c| c == "SECOND-LATE-STEER"));
     }
 }
