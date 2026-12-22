@@ -959,7 +959,6 @@ fn connections_router() -> Router {
         )
 }
 
-/// The routes exeat serves under `/v1/connections`, and whether only the Mac may call them.
 /// exeat's connector list with each address cut to its host.
 fn connector_list(v: &Value) -> Value {
     let servers: Vec<Value> = v["servers"]
@@ -984,6 +983,13 @@ fn connector_list(v: &Value) -> Value {
     json!({ "servers": servers })
 }
 
+/// Whether a path is the connector list, however its slashes are written: the routing and
+/// exeat both trim them, so the host-only cut must too.
+fn is_connector_list(path: &str) -> bool {
+    path.trim_matches('/') == "v1/connections/mcp"
+}
+
+/// The routes exeat serves under `/v1/connections`, and whether only the Mac may call them.
 pub(crate) fn connection_route(method: &str, path: &str) -> Option<bool> {
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let name_ok = |p: &str| {
@@ -1049,7 +1055,7 @@ async fn connections_pass(
         .await
         .map_err(|e| ApiError(503, planloop_contract::redact_secrets(&e)))?;
     let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    if r.ok() && path == "/v1/connections/mcp" {
+    if r.ok() && is_connector_list(path) {
         // A connector's address can carry a secret in its path or query: paired devices get
         // its host and nothing more.
         return Ok((status, Json(connector_list(&r.json()))));
@@ -1663,6 +1669,9 @@ mod connection_route_tests {
         );
         assert_eq!(connection_route("POST", "/v1/connections/cloudflare"), None);
         assert_eq!(connection_route("GET", "/v1/connections/mcp"), Some(false));
+        assert!(super::is_connector_list("/v1/connections/mcp/"));
+        assert!(super::is_connector_list("//v1/connections/mcp"));
+        assert!(!super::is_connector_list("/v1/connections/github"));
         for method in ["PUT", "DELETE", "POST"] {
             assert_eq!(connection_route(method, "/v1/connections/mcp/shop"), None);
         }

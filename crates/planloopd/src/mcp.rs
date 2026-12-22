@@ -324,7 +324,13 @@ impl HttpLink {
             .client
             .stream_raw("POST", &self.path, &self.headers(true), body.as_bytes())
             .await?;
-        // The session id is the one `initialize` hands out; later answers can't change it.
+        if !(200..300).contains(&st.status) {
+            let status = st.status;
+            let text = read_all(&mut st, 64 * 1024).await.unwrap_or_default();
+            return Err(refusal(status, &text, self.session.is_some()));
+        }
+        // The session id is the one a successful `initialize` hands out; later answers can't
+        // change it.
         if msg["method"] == "initialize" {
             if let Some(id) = st.header("mcp-session-id") {
                 if !id.is_empty()
@@ -334,11 +340,6 @@ impl HttpLink {
                     self.session = Some(id.to_string());
                 }
             }
-        }
-        if !(200..300).contains(&st.status) {
-            let status = st.status;
-            let text = read_all(&mut st, 64 * 1024).await.unwrap_or_default();
-            return Err(refusal(status, &text, self.session.is_some()));
         }
         let Some(want) = want else {
             return Ok(None);
