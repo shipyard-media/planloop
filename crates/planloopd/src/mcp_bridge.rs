@@ -928,8 +928,18 @@ impl ClaudeMcpConfigGuard {
         if self.strict {
             out.push("--strict-mcp-config".to_string());
         }
+        out.extend(claude_allow_bridge_args());
         out
     }
+}
+
+/// Lets Claude Code call every tool of the `planloop` server. Headless Claude Code refuses an MCP
+/// tool that no rule allows, read-only ones too, and has nobody to ask (planloop#141). This
+/// approves nothing by itself: planloopd checks each call against its own approval policy when
+/// it arrives (`Engine::exec_bridged_tool`) and asks the person where that says so. A second
+/// `--allowedTools` adds to the first.
+fn claude_allow_bridge_args() -> [String; 2] {
+    ["--allowedTools".to_string(), "mcp__planloop".to_string()]
 }
 
 /// Escape `s` as a TOML basic string (`"..."`).
@@ -1057,6 +1067,7 @@ impl ContainerClaudeMcpConfig {
         if self.strict {
             out.push("--strict-mcp-config".to_string());
         }
+        out.extend(claude_allow_bridge_args());
         out
     }
 }
@@ -1131,6 +1142,8 @@ mod tests {
                 "--mcp-config".to_string(),
                 default_path.to_string_lossy().into_owned(),
                 "--strict-mcp-config".to_string(),
+                "--allowedTools".to_string(),
+                "mcp__planloop".to_string(),
             ]
         );
         let parsed: Value = serde_json::from_slice(&std::fs::read(&default_path).unwrap()).unwrap();
@@ -1161,6 +1174,8 @@ mod tests {
             vec![
                 "--mcp-config".to_string(),
                 coding_guard.path().to_string_lossy().into_owned(),
+                "--allowedTools".to_string(),
+                "mcp__planloop".to_string(),
             ]
         );
 
@@ -1177,6 +1192,8 @@ mod tests {
             vec![
                 "--mcp-config".to_string(),
                 artifact_guard.path().to_string_lossy().into_owned(),
+                "--allowedTools".to_string(),
+                "mcp__planloop".to_string(),
             ]
         );
     }

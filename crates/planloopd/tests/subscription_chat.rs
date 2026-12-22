@@ -1,6 +1,7 @@
-//! A message planloopd couldn't run yet: refused for a missing sign-in, sent again after it,
-//! and what a busy Mac, an agent that isn't added, or an outdated image must not turn into
-//! (shipyard-media/kip#142, planloop#138, planloop#139, shipyard-media/exeat#67).
+//! A chat on a Claude subscription, end to end against a stand-in exeat: messages refused for a
+//! missing sign-in and sent again after it, what a busy Mac or an outdated image must not turn
+//! into, Kip's own tools and their approvals, and which model does a coding job
+//! (shipyard-media/kip#142, shipyard-media/exeat#67, planloop#138, #139, #141, #142).
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,9 @@ struct Fake {
     slow: Duration,
     exit_code: i64,
     log: String,
+    /// A `tools/call` the agent makes through the bridge, and what came back.
+    call: Option<Value>,
+    result: Option<Value>,
     runs: Vec<Value>,
     updates: Vec<String>,
 }
@@ -41,9 +45,43 @@ fn fake() -> Shared {
         slow: Duration::ZERO,
         exit_code: 0,
         log: "It works.\n".into(),
+        call: None,
+        result: None,
         runs: vec![],
         updates: vec![],
     }))
+}
+
+/// What headless Claude Code does with an MCP tool: without an allow rule for the server the
+/// call never leaves it (checked with 2.1.356).
+fn cli_allows(body: &Value) -> bool {
+    let args: Vec<&str> = body["command"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    args.windows(2)
+        .any(|w| w[0] == "--allowedTools" && w[1].split(',').any(|t| t == "mcp__planloop"))
+}
+
+async fn call_tool(st: Shared, body: Value, call: Value) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let result = if !cli_allows(&body) {
+        json!("Claude requested permissions to use this tool, but you haven't granted it yet.")
+    } else {
+        let sock = body["mcp_bridge_socket"].as_str().unwrap();
+        let stream = tokio::net::UnixStream::connect(sock).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call});
+        write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let answer = BufReader::new(read).lines().next_line().await.unwrap();
+        serde_json::from_str(&answer.unwrap()).unwrap()
+    };
+    st.lock().unwrap().result = Some(result);
 }
 
 async fn answer(st: &Shared, make: impl Fn(&Fake) -> Value) -> Response {
@@ -108,9 +146,14 @@ async fn start_exeat(sock: &Path, st: Shared) {
             "/v1/sessions",
             get(|State(st): State<Shared>| async move {
                 let f = st.lock().unwrap();
+                let status = if f.call.is_some() && f.result.is_none() {
+                    "running"
+                } else {
+                    "exited"
+                };
                 let rows: Vec<Value> = (1..=f.runs.len())
                     .map(|n| {
-                        json!({"id": format!("sbx_test{n:04}"), "status": "exited",
+                        json!({"id": format!("sbx_test{n:04}"), "status": status,
                                "agent": "claude", "exit_code": f.exit_code})
                     })
                     .collect();
@@ -119,7 +162,10 @@ async fn start_exeat(sock: &Path, st: Shared) {
             .post(
                 |State(st): State<Shared>, axum::Json(body): axum::Json<Value>| async move {
                     let mut f = st.lock().unwrap();
-                    f.runs.push(body);
+                    f.runs.push(body.clone());
+                    if let Some(call) = f.call.clone() {
+                        tokio::spawn(call_tool(Arc::clone(&st), body, call));
+                    }
                     axum::Json(json!({"id": format!("sbx_test{:04}", f.runs.len()),
                                       "status": "running"}))
                 },
@@ -232,6 +278,10 @@ impl Daemon {
 }
 
 async fn home(st: &Shared) -> tempfile::TempDir {
+    home_with(st, "").await
+}
+
+async fn home_with(st: &Shared, more: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("exeat.sock");
     start_exeat(&sock, st.clone()).await;
@@ -239,7 +289,7 @@ async fn home(st: &Shared) -> tempfile::TempDir {
     unsafe { std::env::set_var("EXEAT_SOCKET", &sock) };
     std::fs::write(
         dir.path().join("config.yaml"),
-        "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: { base_url: \"http://127.0.0.1:9/v1\", model: m }\nconversations:\n  auto_title: false\n",
+        format!("schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: {{ base_url: \"http://127.0.0.1:9/v1\", model: m }}\nconversations:\n  auto_title: false\n{more}"),
     )
     .unwrap();
     dir
@@ -457,4 +507,74 @@ async fn an_outdated_agent_is_updated_once_and_answers_without_a_broken_tool_ser
         .unwrap()
         .contains("finishing an update"));
     d.stop().await;
+}
+
+fn reminder() -> Value {
+    json!({"name": "schedule__add", "arguments": {"kind": "reminder", "text": "stretch", "at": "2030-01-01T09:00"}})
+}
+
+/// planloop#141: every one of Kip's tools was refused by the CLI before planloopd saw the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reminder_asked_for_in_a_claude_chat_is_set() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    st.lock().unwrap().call = Some(reminder());
+    let dir = home(&st).await;
+    let d = Daemon::start(dir.path()).await;
+    let conv = d.conversation().await;
+    let run = d
+        .send(
+            &conv,
+            json!({"content": "Remind me in 3 minutes to stretch", "client": "kip"}),
+        )
+        .await;
+    assert_eq!(run["state"], "success", "{run}");
+    let result = st.lock().unwrap().result.clone().unwrap();
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let (_, items) = d.call("GET", "/v1/schedule", None).await;
+    assert!(items.to_string().contains("stretch"), "{items}");
+    d.stop().await;
+}
+
+/// Letting the CLI call Kip's tools approves none of them: the person is still asked, and
+/// Don't Allow still stops the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_that_needs_a_yes_still_asks_in_a_claude_chat() {
+    let _g = ENV_LOCK.lock().await;
+    for allow in [false, true] {
+        let st = fake();
+        st.lock().unwrap().call = Some(reminder());
+        let dir = home_with(&st, "tools:\n  approvals:\n    schedule.add: ask\n").await;
+        let d = Daemon::start(dir.path()).await;
+        let conv = d.conversation().await;
+        let sending = d.send(
+            &conv,
+            json!({"content": "Remind me to stretch", "client": "kip"}),
+        );
+        let deciding = async {
+            for _ in 0..200 {
+                let (_, list) = d.call("GET", "/v1/approvals", None).await;
+                let pending = list["approvals"].as_array().or(list.as_array()).cloned();
+                if let Some(a) = pending.as_ref().and_then(|l| l.first()) {
+                    assert!(st.lock().unwrap().result.is_none(), "ran before the answer");
+                    let (_, items) = d.call("GET", "/v1/schedule", None).await;
+                    assert!(!items.to_string().contains("stretch"), "{items}");
+                    let verb = if allow { "approve" } else { "deny" };
+                    let path = format!("/v1/approvals/{}/{verb}", a["id"].as_str().unwrap());
+                    let (status, r) = d.call("POST", &path, Some(json!({}))).await;
+                    assert!(status < 300, "{r}");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            panic!("nobody was asked");
+        };
+        let (run, ()) = tokio::join!(sending, deciding);
+        assert_eq!(run["state"], "success", "{run}");
+        let result = st.lock().unwrap().result.clone().unwrap();
+        assert_eq!(result["result"]["isError"], !allow, "{result}");
+        let (_, items) = d.call("GET", "/v1/schedule", None).await;
+        assert_eq!(items.to_string().contains("stretch"), allow, "{items}");
+        d.stop().await;
+    }
 }

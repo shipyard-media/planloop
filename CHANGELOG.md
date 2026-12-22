@@ -19,6 +19,16 @@ added when it is tagged.
 
 ### Changed
 
+- Kip's own tools work in a chat on a Claude subscription: Claude Code is now allowed to call the
+  `planloop` MCP server, in chat, coding and single-file turns alike. It refused every one of
+  them, reminders included. planloopd still checks each call against its approvals and asks the
+  person where they say so (#141).
+- A coding job in a chat on a Claude subscription is planned and reviewed on that subscription
+  too, unless `config.yaml` or the app sets other roles (#142). A provider that refuses its key
+  is named in the error, with where to replace the key.
+- One word no longer makes a message a coding job: "test" or "build" alone isn't both what to do
+  and what to do it to, everyday tests ("my blood test") aren't code, and a request for a
+  reminder stays in chat (#143).
 - A message refused before its run did anything (not signed in, for one) counts as unsent.
   Sending it again with the same `client_message_id` starts a new run and may carry the same
   attachments; until now it got the refused run's receipt back and was never answered. Its

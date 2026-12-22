@@ -5058,7 +5058,7 @@ Do not modify any files in the repository during planning; output only the markd
                 continue;
             };
             if let Some(sub_agent) = chain[0].subscription_agent.as_deref() {
-                if sub_agent != "agy" {
+                if !workflow::can_review(sub_agent) {
                     ctx.finish_stage(self, false, None);
                     last_err = format!(
                         "reviewer alias `{cand_alias}` is a subscription coding agent with write access and cannot run as reviewer"

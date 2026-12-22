@@ -695,6 +695,47 @@ const QUESTION_ONLY_PREFIXES: &[&str] = &[
     "show me how",
 ];
 
+/// Asking to be reminded of something is never a coding job, whatever the something is.
+const REMINDER_PHRASES: &[&str] = &["remind me", "set a reminder", "set an alarm", "set a timer"];
+
+/// Words before "test" that make it an everyday one ("my blood test", "a math test").
+const EVERYDAY_TESTS: &[&str] = &[
+    "allergy",
+    "biology",
+    "blood",
+    "chemistry",
+    "covid",
+    "driver's",
+    "drivers",
+    "driving",
+    "dna",
+    "drug",
+    "english",
+    "entrance",
+    "eye",
+    "french",
+    "hearing",
+    "history",
+    "lab",
+    "language",
+    "math",
+    "maths",
+    "medical",
+    "physics",
+    "practice",
+    "pregnancy",
+    "road",
+    "science",
+    "skin",
+    "spanish",
+    "spelling",
+    "stress",
+    "swim",
+    "taste",
+    "vision",
+    "vocabulary",
+];
+
 const CODE_VERBS: &[&str] = &[
     "implement",
     "add",
@@ -1599,6 +1640,21 @@ impl Scan {
             self.awaiting_write_object = true;
         }
         self.word_texts.push(word.to_string());
+        if matches!(word, "test" | "tests")
+            && self
+                .prev_word
+                .as_deref()
+                .is_some_and(|p| EVERYDAY_TESTS.contains(&p))
+        {
+            self.words.push(WordTok {
+                clause: self.clause,
+                negated,
+                is_verb: false,
+                is_noun: false,
+                is_artifact: false,
+            });
+            return;
+        }
         if CODE_VERBS.contains(&word) && !negated {
             self.verbs.push((idx, self.clause, word == "write"));
         }
@@ -1659,7 +1715,20 @@ impl Scan {
             .any(|(i, (w, ok))| *ok && (!w.negated || ext_fix[i]))
             || self.refs.iter().any(|r| !r.1);
         if unneg_noun {
-            return !self.verbs.is_empty() || self.words.iter().any(|w| w.is_verb && !w.negated);
+            // "test" and "build" are in both lists. One word is not both what to do and what to
+            // do it to: "Kip test: why is the sky blue?" asks for no code (planloop#143).
+            let verbs: Vec<usize> = (0..self.words.len())
+                .filter(|&i| self.words[i].is_verb && !self.words[i].negated)
+                .collect();
+            return self.refs.iter().any(|r| !r.1)
+                || self
+                    .words
+                    .iter()
+                    .zip(&noun_ok)
+                    .enumerate()
+                    .any(|(i, (w, ok))| {
+                        *ok && (!w.negated || ext_fix[i]) && verbs.iter().any(|&v| v != i)
+                    });
         }
         if self.suppressed.is_empty() {
             return false;
@@ -1746,6 +1815,15 @@ pub fn looks_like_coding(content: &str) -> bool {
         return false;
     }
     let normalized = lower.replace('\u{2019}', "'");
+    if REMINDER_PHRASES.iter().any(|p| {
+        normalized.find(p).is_some_and(|at| {
+            !normalized[..at]
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| CODE_VERBS.contains(&w))
+        })
+    }) {
+        return false;
+    }
     let mut scan = Scan::new();
     {
         let mut it = normalized.split_whitespace();
@@ -2355,6 +2433,12 @@ fn agy_stage_alias(model: &str) -> String {
     config::subscription_model_alias("agy", model)
 }
 
+/// Whether a subscription agent can review code: planloop's own arguments keep it from writing
+/// (`subscription_agent_command_args`, `PlanOrReview`). Codex and Grok Build have none.
+pub fn can_review(agent: &str) -> bool {
+    matches!(agent, "agy" | "claude")
+}
+
 /// Config to select coding workflow roles from when the conversation's selected model is an
 /// `agent/agy` alias (#85).
 ///
@@ -2385,6 +2469,31 @@ pub fn config_for_selected_model(
                 out.exeat.default_agent = Some(agent.to_string());
             }
         }
+    }
+    // Claude plans and reviews on the subscription too (planloop#142): otherwise the first API
+    // provider with a key plans, which charges for it, or fails the job when that key is bad.
+    let selected = selected.trim();
+    if !cfg.models.aliases.contains_key(selected)
+        && matches!(
+            config::parse_subscription_model_alias(selected),
+            Some(("claude", _))
+        )
+        && is_candidate_available(cfg, "agent/claude", &[], available_agents)
+    {
+        let require_cross = cfg.workflows.coding.cross_family == config::CrossFamily::Require;
+        let roles = &mut out.workflows.coding.roles;
+        if roles.planner.is_empty() {
+            roles.planner = vec![selected.to_string()];
+        }
+        if !require_cross {
+            if roles.reviewer.is_empty() {
+                roles.reviewer = vec![selected.to_string()];
+            }
+            if roles.rereviewer.is_empty() {
+                roles.rereviewer = vec![selected.to_string()];
+            }
+        }
+        return out;
     }
     if !is_agy_selection(cfg, selected)
         || !is_candidate_available(cfg, "agent/agy", &[], available_agents)
@@ -2437,14 +2546,12 @@ fn select_reviewer_with_availability(
     let coder_family = family_for_alias(cfg, coder);
 
     // Reviewer (respecting cross_family).
-    // Subscription coding agents with write access (claude/codex/grok) are never eligible as
-    // reviewers or re-reviewers. Unmodified `agent/agy` can run strictly read-only (no
-    // `--mode accept-edits`), so it is eligible when configured or when no API/local reviewer exists.
+    // Subscription coding agents planloop can't keep from writing (codex, grok) are never
+    // eligible as reviewers or re-reviewers. The others are when configured, when the
+    // conversation runs on them, or when no API/local reviewer exists.
     let is_review_eligible = |c: &str| {
-        let allowed = matches!(
-            config::parse_subscription_model_alias(c),
-            None | Some(("agy", _))
-        );
+        let allowed =
+            config::parse_subscription_model_alias(c).is_none_or(|(agent, _)| can_review(agent));
         allowed && avail.is_available(cfg, c)
     };
     let reviewer_pool: Vec<String> = if !wf.roles.reviewer.is_empty() {
@@ -5574,7 +5681,7 @@ workflows:
     roles:
       planner: [agent/claude]
       coder: [local/m]
-      reviewer: [agent/claude, agent/codex]
+      reviewer: [agent/grok, agent/codex]
 "#,
         )
         .unwrap();
@@ -5782,12 +5889,7 @@ workflows:
 
         // A conversation that selected something other than agy keeps the defaults.
         let cfg = parse_cfg(AGY_LIVE_CFG);
-        for selected in [
-            "agent/claude",
-            "frontier/haiku",
-            "xai/grok-4",
-            "agent/codex",
-        ] {
+        for selected in ["frontier/haiku", "xai/grok-4", "agent/codex"] {
             let role_cfg = config_for_selected_model(&cfg, selected, &agents);
             assert_eq!(
                 select_roles(&role_cfg, &egress, &agents).unwrap(),
@@ -5803,6 +5905,71 @@ workflows:
             select_roles(&role_cfg, &egress, &no_agy).unwrap(),
             select_roles(&cfg, &egress, &no_agy).unwrap()
         );
+    }
+
+    /// planloop#142: an xAI key that no longer works must not plan a Claude subscription's job.
+    #[test]
+    fn a_claude_subscription_chat_plans_codes_and_reviews_on_claude() {
+        let cfg = parse_cfg(
+            "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: { base_url: \"http://127.0.0.1:11434/v1\", model: m }\n",
+        );
+        let egress = vec!["xai".to_string(), "xai/grok-4".to_string()];
+        let agents = vec!["claude".to_string(), "codex".to_string()];
+        assert_eq!(
+            select_roles(&cfg, &egress, &agents).unwrap().planner,
+            "xai/grok-4"
+        );
+
+        let chat = "agent/claude/claude-sonnet-5-5";
+        let role_cfg = config_for_selected_model(&cfg, chat, &agents);
+        let roles = select_roles(&role_cfg, &egress, &agents).unwrap();
+        assert_eq!(roles.planner, chat);
+        assert_eq!(roles.coder, "agent/claude");
+        assert_eq!(roles.reviewer, chat);
+        assert_eq!(roles.rereviewer, chat);
+        assert!(roles.reviewer_fallbacks.is_empty());
+
+        // Roles the person set stay, and a signed-out Claude changes nothing.
+        let mut set = cfg.clone();
+        set.workflows.coding.roles.planner = vec!["xai/grok-4".into()];
+        let set = config_for_selected_model(&set, chat, &agents);
+        assert_eq!(
+            select_roles(&set, &egress, &agents).unwrap().planner,
+            "xai/grok-4"
+        );
+        let codex = vec!["codex".to_string()];
+        let out = config_for_selected_model(&cfg, chat, &codex);
+        assert!(out.workflows.coding.roles.planner.is_empty());
+    }
+
+    /// planloop#143.
+    #[test]
+    fn everyday_tests_and_reminders_stay_in_chat() {
+        for chat in [
+            "In one sentence, why is the sky blue?",
+            "Kip test: in one sentence, why is the sky blue?",
+            "When is my blood test?",
+            "My driving test is on Friday, any tips?",
+            "Remind me tomorrow to study for my math test",
+            "Add my blood test to the calendar",
+            "This is just a test",
+            "Remind me to fix the config file tomorrow",
+            "Please remind me at 5 to update the server",
+            "Set a reminder to review the build",
+        ] {
+            assert!(!looks_like_coding(chat), "{chat}");
+        }
+        for code in [
+            "Add unit tests for the config parser",
+            "Fix the failing test",
+            "Fix the build",
+            "Test the parser",
+            "Build a web page",
+            "Test src/config.rs",
+            "Add a function that will remind me to stretch",
+        ] {
+            assert!(looks_like_coding(code), "{code}");
+        }
     }
 
     #[test]
