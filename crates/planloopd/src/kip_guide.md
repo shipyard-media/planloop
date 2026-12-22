@@ -113,6 +113,13 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - To delete one, swipe it left in the list or use the same menu.
 - Drag conversations to put them in the order they like. The order, names and deletions reach every paired device.
 
+## Setting up a Mac
+
+- The Mac that does Kip's work needs Apple silicon and macOS 26 or later. A Mac used only to open Kip can have macOS 14 or later: on the first Mac, choose Pair iPhone or iPad in Settings and copy the link, then paste it in Kip's Settings on the other Mac.
+- The first time, Kip shows Set Up Kip's Workspace. The workspace is where Kip runs code and browses, kept apart from the Mac's own files and network. It takes three steps: install Apple's free container tool from the page Kip opens, protect the Mac, and download the workspace (a few minutes, about 1 GB).
+- Protecting the Mac adds a firewall rule that keeps the workspace from reaching the Mac and the network except through Kip. macOS asks for an administrator's password for it, once. Kip never sees the password. The rule stays on after a restart.
+- They can choose Not Now. Chatting works without the workspace; running code and browsing wait for it. The Doctor has the same steps for later.
+
 ## Version and build
 
 - On iPhone and iPad, the bottom of Settings has About Kip, with the version, build number, build date and commit.
@@ -121,7 +128,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 ## When something isn't working
 
 - Kip looks after its own background services on the Mac and restarts them by itself if one stops.
-- If something still isn't right, open Doctor: on the Mac, Settings › General › Background Services › Open Doctor; on iPhone and iPad, Settings › Doctor. It lists each part of Kip (Assistant, Workspace, Memory, Docker, each coding agent, Private network) in plain words, with a button to fix what needs it, like Restart, Open Docker, Set Up or Sign In.
+- If something still isn't right, open Doctor: on the Mac, Settings › General › Background Services › Open Doctor; on iPhone and iPad, Settings › Doctor. It lists each part of Kip (Assistant, Workspace, Memory, Apple's container tool, each coding agent, Private network) in plain words, with a button to fix what needs it, like Restart, Start, Set Up or Sign In.
 - Fixes that install something or start another app ask first. Signing in a coding agent is done on the Mac.
 - To report a problem, use Copy Diagnostics in the Doctor on the Mac. It leaves out keys, tokens and the home folder's name.
 
