@@ -221,6 +221,7 @@ pub struct Toolbox {
     pub kip_models: Vec<ModelChoice>,
     /// The connected GitHub fetched once for this turn, if any.
     pub(crate) github: Option<crate::github::Connection>,
+    pub(crate) google: Option<crate::google::Connection>,
 }
 
 pub fn function_name(dotted: &str) -> String {
@@ -251,6 +252,7 @@ impl Toolbox {
             idempotent: HashMap::new(),
             kip_models: vec![],
             github: None,
+            google: None,
         }
     }
 
@@ -419,6 +421,7 @@ impl Toolbox {
                 "musterbook" => "memory".to_string(),
                 "hashmark" => "documents".to_string(),
                 crate::github::NOTE_KEY => "GitHub".to_string(),
+                crate::google::NOTE_KEY => "Google".to_string(),
                 other => crate::apple::notes_label(other)
                     .map(str::to_string)
                     .unwrap_or_else(|| other.to_string()),
