@@ -5981,11 +5981,26 @@ impl Engine {
                             || toolsets_include_transcript,
                     );
                 }
+                // The person's connected GitHub (asked of exeat once per turn), likewise.
+                let github = match &cfg {
+                    Some(_) => tokio::select! {
+                        g = crate::github::connection() => g,
+                        _ = cancel.cancelled() => None,
+                    },
+                    None => None,
+                };
+                if let (Some(c), Some(_)) = (&cfg, &github) {
+                    crate::github::add_tools(&mut toolbox, c);
+                }
                 if let (Some(c), Some(sets)) = (&cfg, &toolsets) {
                     if let Ok(patterns) = c.tools.toolset_patterns(sets) {
                         toolbox.keep_only(&patterns);
                     }
                 }
+                if let Some(g) = &github {
+                    crate::github::add_note(&mut toolbox, g);
+                }
+                toolbox.github = github;
                 toolbox.present_as(voice);
                 if let (Voice::Kip, Some(c)) = (voice, &cfg) {
                     let models = self.model_choices(c).await;
@@ -8144,6 +8159,16 @@ impl Engine {
         }
         if tool == crate::transcript::TRANSCRIPT_READ {
             let (ok, summary, text) = crate::transcript::exec_read(&self.paths, conv, &args);
+            finish(ok, &summary, json!({}));
+            return (text, ok);
+        }
+        if tool.starts_with("github.") {
+            let (ok, summary, text) = tokio::select! {
+                r = crate::github::call_with(&tool, &args, toolbox.github.as_ref()) => r,
+                _ = cancel.cancelled() => (false, "cancelled".to_string(), "Error: cancelled".to_string()),
+            };
+            let summary = redact_secrets(&summary);
+            let text = redact_secrets(&text);
             finish(ok, &summary, json!({}));
             return (text, ok);
         }
