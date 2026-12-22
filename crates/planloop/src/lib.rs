@@ -360,6 +360,9 @@ impl Client {
             }
             match ev["type"].as_str() {
                 Some("message") => {
+                    if ev["role"] == "user" {
+                        continue;
+                    }
                     if let Some(d) = ev["delta"].as_str() {
                         content_out.push_str(d);
                         on_token(d);
@@ -381,7 +384,7 @@ impl Client {
                         plan = p.to_string();
                     }
                     let state = ev["run"]["state"].as_str().unwrap_or("").to_string();
-                    if state != "running" && state != "queued" {
+                    if state != "running" && state != "queued" && state != "cancelling" {
                         return Ok(ChatResult {
                             conv,
                             run,

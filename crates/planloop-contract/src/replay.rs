@@ -24,6 +24,7 @@ struct RunState {
     ended: bool,
     open_tools: BTreeSet<String>,
     open_approvals: BTreeSet<String>,
+    open_steers: BTreeSet<String>,
     open_stages: Vec<(String, usize)>,
     workflow_started: Option<usize>,
     workflow_ended: bool,
@@ -152,6 +153,28 @@ pub fn validate_trace_replay(jsonl: &str) -> Vec<Violation> {
                     ));
                 }
             }
+            "steer.accepted" => {
+                let sid = s("steer_id");
+                if !state.open_steers.insert(sid.clone()) {
+                    bad(format!("duplicate steer_id {sid} in {run}"));
+                }
+            }
+            "steer.applied" => {
+                let sid = s("steer_id");
+                if !state.open_steers.remove(&sid) {
+                    bad(format!(
+                        "steer.applied for {sid} without an open steer.accepted in {run}"
+                    ));
+                }
+            }
+            "steer.rejected" => {
+                let sid = s("steer_id");
+                if !state.open_steers.remove(&sid) {
+                    bad(format!(
+                        "steer.rejected for {sid} without an open steer.accepted in {run}"
+                    ));
+                }
+            }
             "workflow.start" => {
                 if state.workflow_started.is_some() && !state.workflow_ended {
                     bad(format!(
@@ -212,6 +235,10 @@ pub fn validate_trace_replay(jsonl: &str) -> Vec<Violation> {
                         "run.end with unresolved approvals: {}",
                         ids.join(", ")
                     ));
+                }
+                if !state.open_steers.is_empty() {
+                    let ids: Vec<_> = state.open_steers.iter().cloned().collect();
+                    bad(format!("run.end with unclosed steers: {}", ids.join(", ")));
                 }
                 if !state.open_stages.is_empty() {
                     let names: Vec<_> = state
@@ -327,6 +354,62 @@ mod tests {
                 .iter()
                 .any(|v| v.message.contains("unclosed workflow")),
             "{errs_eof:?}"
+        );
+    }
+
+    #[test]
+    fn steer_events_validate_and_reject_after_run_end_or_unmatched() {
+        let valid = concat!(
+            r#"{"v":1,"ts":"2026-12-21T10:00:00Z","conv":"conv_01STR1","run":"run_str1","seq":1,"type":"run.start","alias":"local/coder","plan":"plans/2026-12-21-x.md"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-21T10:00:01Z","conv":"conv_01STR1","run":"run_str1","seq":2,"type":"message","role":"user","content":"Build X","client_message_id":"msg-1","disposition":"started"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-21T10:00:02Z","conv":"conv_01STR1","run":"run_str1","seq":3,"type":"message","role":"user","content":"Actually use Postgres","client_message_id":"msg-2","disposition":"steered","steered":true,"target_run":"run_str1","steer_id":"str_01ABCD"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-21T10:00:03Z","conv":"conv_01STR1","run":"run_str1","seq":4,"type":"steer.accepted","target_run":"run_str1","steer_id":"str_01ABCD","client_message_id":"msg-2","content":"Actually use Postgres"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-21T10:00:04Z","conv":"conv_01STR1","run":"run_str1","seq":5,"type":"steer.applied","target_run":"run_str1","steer_id":"str_01ABCD","client_message_id":"msg-2","at":"before_model"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-21T10:00:05Z","conv":"conv_01STR1","run":"run_str1","seq":6,"type":"message","role":"user","content":"One more tweak","client_message_id":"msg-3","disposition":"steered","steered":true,"target_run":"run_str1","steer_id":"str_02EFGH"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-21T10:00:06Z","conv":"conv_01STR1","run":"run_str1","seq":7,"type":"steer.accepted","target_run":"run_str1","steer_id":"str_02EFGH","client_message_id":"msg-3","content":"One more tweak"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-21T10:00:07Z","conv":"conv_01STR1","run":"run_str1","seq":8,"type":"steer.rejected","target_run":"run_str1","steer_id":"str_02EFGH","client_message_id":"msg-3","reason":"run_ended","promoted_run":"run_str2"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-21T10:00:08Z","conv":"conv_01STR1","run":"run_str1","seq":9,"type":"run.end","status":"success"}"#,
+            "\n",
+        );
+        let errs = validate_trace_replay(valid);
+        assert!(errs.is_empty(), "{errs:?}");
+
+        let after_end = concat!(
+            r#"{"v":1,"ts":"2026-12-21T10:00:00Z","conv":"conv_01STR2","run":"run_str1","seq":1,"type":"run.start","alias":"local/coder","plan":"plans/2026-12-21-x.md"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-21T10:00:01Z","conv":"conv_01STR2","run":"run_str1","seq":2,"type":"run.end","status":"success"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-21T10:00:02Z","conv":"conv_01STR2","run":"run_str1","seq":3,"type":"steer.accepted","target_run":"run_str1","steer_id":"str_01ABCD","content":"late"}"#,
+            "\n",
+        );
+        let errs = validate_trace_replay(after_end);
+        assert!(
+            errs.iter()
+                .any(|v| v.message.contains("after run_str1 ended")),
+            "{errs:?}"
+        );
+
+        let unmatched = concat!(
+            r#"{"v":1,"ts":"2026-12-21T10:00:00Z","conv":"conv_01STR3","run":"run_str1","seq":1,"type":"run.start","alias":"local/coder","plan":"plans/2026-12-21-x.md"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-21T10:00:01Z","conv":"conv_01STR3","run":"run_str1","seq":2,"type":"steer.applied","target_run":"run_str1","steer_id":"str_01ABCD","at":"before_model"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-12-21T10:00:02Z","conv":"conv_01STR3","run":"run_str1","seq":3,"type":"run.end","status":"success"}"#,
+            "\n",
+        );
+        let errs = validate_trace_replay(unmatched);
+        assert!(
+            errs.iter()
+                .any(|v| v.message.contains("without an open steer.accepted")),
+            "{errs:?}"
         );
     }
 }

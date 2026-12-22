@@ -799,7 +799,7 @@ async fn wait_run(d: &Daemon, run: &str) -> Value {
         for _ in 0..400 {
             let r = c.call("GET", &format!("/v1/runs/{rid}"), None).unwrap();
             let st = r["state"].as_str().unwrap_or("");
-            if st != "running" && st != "queued" {
+            if st != "running" && st != "queued" && st != "cancelling" {
                 return r;
             }
             std::thread::sleep(Duration::from_millis(25));
