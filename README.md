@@ -127,6 +127,8 @@ tools:
   mcp_servers:             # optional; started by planloopd over stdio for each run
     musterbook:  { command: "musterbook", args: ["mcp"], trust: host }
     hashmark: { command: "hashmark", args: ["mcp"], trust: host }   # DMG/Homebrew Hashmark 1.0.2+
+    shop: { trust: remote, remote: shop }  # a remote MCP server exeat keeps, with its token (optional:
+                                           # servers added in exeat are found without an entry)
   approvals:               # optional; server.tool, server.* or * → allow | ask | deny
     musterbook.memory.write: ask        # memory writes and appends are always at least ask
     exeat.run: ask                   # ask before every sandbox run (default: allow)

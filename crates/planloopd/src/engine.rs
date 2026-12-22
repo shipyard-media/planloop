@@ -1169,7 +1169,7 @@ impl Engine {
         let mut servers = Vec::new();
         let mut memory: Option<String> = None;
         let mut approvals = serde_json::Map::new();
-        let mut note_policy = |name: &str| match cfg.tools.policy(name) {
+        let mut note_policy = |name: &str, remote: bool| match cfg.tools.policy_for(name, remote) {
             config::Policy::Allow => {}
             config::Policy::Ask => {
                 approvals.insert(name.into(), json!("ask"));
@@ -1178,9 +1178,20 @@ impl Engine {
                 approvals.insert(name.into(), json!("deny"));
             }
         };
-        for (name, srv) in &cfg.tools.mcp_servers {
-            let mut entry = json!({"name": name, "trust": srv.trust, "command": srv.command});
-            if srv.trust != "host" {
+        let mut listed: Vec<(String, config::McpServer)> = cfg
+            .tools
+            .mcp_servers
+            .iter()
+            .map(|(n, s)| (n.clone(), s.clone()))
+            .collect();
+        listed.extend(crate::tools::discover_remotes(&cfg).await);
+        for (name, srv) in &listed {
+            let mut entry = if srv.is_remote() {
+                json!({"name": name, "trust": srv.trust, "remote": srv.remote.as_deref().unwrap_or(name)})
+            } else {
+                json!({"name": name, "trust": srv.trust, "command": srv.command})
+            };
+            if !srv.runs_in_planloopd() {
                 entry["status"] = json!(
                     "not started: sandbox MCP servers are not supported in v0.1; use exeat.run"
                 );
@@ -1193,11 +1204,14 @@ impl Engine {
                         .iter()
                         .filter_map(|t| t["name"].as_str().map(|n| format!("{name}.{n}")))
                         .collect();
-                    if memory.is_none() && names.iter().any(|n| n.ends_with(".memory.search")) {
+                    if memory.is_none()
+                        && !srv.is_remote()
+                        && names.iter().any(|n| n.ends_with(".memory.search"))
+                    {
                         memory = Some(name.clone());
                     }
                     for n in &names {
-                        note_policy(n);
+                        note_policy(n, srv.is_remote());
                     }
                     entry["status"] = json!("ok");
                     entry["tools"] = json!(names);
@@ -1214,7 +1228,7 @@ impl Engine {
             let reachable = sock
                 .as_ref()
                 .is_some_and(|p| std::os::unix::net::UnixStream::connect(p).is_ok());
-            note_policy(EXEAT_RUN);
+            note_policy(EXEAT_RUN, false);
             servers.push(json!({
                 "name": "exeat", "trust": "exeat", "socket": sock,
                 "status": if reachable { "ok" } else { "not reachable" },
@@ -8073,7 +8087,7 @@ impl Engine {
         let retryable = toolbox.resolve(&call.name).is_some_and(|t| {
             t != EXEAT_RUN
                 && t != PLAN_UPDATE
-                && cfg.is_some_and(|c| c.tools.policy(&t) == config::Policy::Allow)
+                && cfg.is_some_and(|c| toolbox.policy(c, &t) == config::Policy::Allow)
         });
         // Reads and idempotent tools retry on any transient error; other writes only on a
         // structured signal that nothing was done (a numeric status 429 or an errno of
@@ -8240,7 +8254,7 @@ impl Engine {
             return (hint, false);
         }
         let policy = cfg
-            .map(|c| c.tools.policy(&tool))
+            .map(|c| toolbox.policy(c, &tool))
             .unwrap_or(config::Policy::Deny);
         match policy {
             config::Policy::Deny => {

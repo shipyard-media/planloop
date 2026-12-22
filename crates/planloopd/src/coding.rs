@@ -7193,6 +7193,7 @@ for raw in sys.stdin:
             command: "python3".into(),
             args: vec![script.display().to_string()],
             trust: "host".into(),
+            remote: None,
         };
         let session = crate::mcp::Session::start("exeat", &server).await.unwrap();
         let mut tb = Toolbox::empty();

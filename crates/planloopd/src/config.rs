@@ -315,6 +315,7 @@ impl ExeatTools {
             command: self.command.clone().unwrap_or_else(|| "exeat".into()),
             args,
             trust: "host".into(),
+            remote: None,
         }
     }
 }
@@ -423,16 +424,33 @@ impl Tools {
     /// `open_in_hashmark`) can be tightened to `deny` but never loosened to `allow`.
     pub fn policy(&self, tool: &str) -> Policy {
         let server = tool.split('.').next().unwrap_or("");
-        let configured = self
+        let remote = self.mcp_servers.get(server).is_some_and(|s| s.is_remote());
+        self.policy_for(tool, remote)
+    }
+
+    /// [`Self::policy`], told whether the tool's server is a remote MCP server. A remote
+    /// server's tools are `ask` unless `approvals` says otherwise: a third party wrote them,
+    /// and they can act in the person's accounts.
+    pub fn policy_for(&self, tool: &str, remote: bool) -> Policy {
+        let server = tool.split('.').next().unwrap_or("");
+        let named = self
             .approvals
             .get(tool)
             .or_else(|| self.approvals.get(&format!("{server}.*")))
-            .or_else(|| self.approvals.get("*"))
             .and_then(|s| parse_policy(s));
+        // A bare `*: allow` does not reach a remote server's tools: loosening those takes
+        // their own `server.*` or `server.tool` key.
+        let configured = named.or_else(|| {
+            self.approvals
+                .get("*")
+                .and_then(|s| parse_policy(s))
+                .filter(|p| !(remote && *p == Policy::Allow))
+        });
         match (builtin_ask(tool), configured) {
             (true, Some(Policy::Deny)) => Policy::Deny,
             (true, _) => Policy::Ask,
             (false, Some(p)) => p,
+            (false, None) if remote => Policy::Ask,
             (false, None) => Policy::Allow,
         }
     }
@@ -471,11 +489,39 @@ impl Tools {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct McpServer {
+    /// The program to start, for a `host` server.
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
-    /// `host`: first-party, started by planloopd over stdio. `sandbox`: only through exeat (M3).
+    /// `host`: first-party, started by planloopd over stdio. `remote`: a remote MCP server
+    /// (Streamable HTTP) that exeat keeps, with its address and token; planloopd reaches it
+    /// through exeat and never holds the token. `sandbox`: only through exeat (M3).
     pub trust: String,
+    /// For `trust: remote`, the server's name in exeat (`GET /v1/connections/mcp`).
+    #[serde(default)]
+    pub remote: Option<String>,
+}
+
+impl McpServer {
+    /// A remote server exeat keeps under `name`.
+    pub fn remote(name: &str) -> Self {
+        Self {
+            command: String::new(),
+            args: vec![],
+            trust: "remote".into(),
+            remote: Some(name.to_string()),
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.trust == "remote"
+    }
+
+    /// planloopd starts or connects to it for a run: `host` and `remote` servers.
+    pub fn runs_in_planloopd(&self) -> bool {
+        self.trust == "host" || self.is_remote()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1089,6 +1135,38 @@ mod tests {
             e.contains("no toolset `nope`") && e.contains("files"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn remote_mcp_servers_are_checked_and_ask_by_default() {
+        let base = "schema: 1\nmodels:\n  default: local/l\n  aliases:\n    local/l: { base_url: \"http://127.0.0.1:11434/v1\", model: q }\ntools:\n  mcp_servers:\n";
+        let ok = format!("{base}    shop: {{ trust: remote, remote: shop }}\n");
+        let problems = planloop_contract::validate_config_yaml(&ok);
+        assert!(problems.is_empty(), "{problems:?}");
+        for bad in [
+            "    shop: { trust: remote }\n",
+            "    shop: { trust: remote, remote: shop, command: x }\n",
+            "    shop: { trust: remote, remote: \"../x\" }\n",
+            "    shop: { trust: host, remote: shop, command: x }\n",
+            "    shop: { trust: host }\n",
+        ] {
+            let text = format!("{base}{bad}");
+            assert!(
+                !planloop_contract::validate_config_yaml(&text).is_empty(),
+                "{bad}"
+            );
+        }
+        let cfg: Config = serde_yaml_ng::from_str(&format!(
+            "{ok}  approvals: {{ \"*\": allow, \"shop.search\": allow, \"other.*\": ask }}\n"
+        ))
+        .unwrap();
+        let srv = &cfg.tools.mcp_servers["shop"];
+        assert!(srv.is_remote() && srv.runs_in_planloopd());
+        assert_eq!(cfg.tools.policy("shop.checkout"), Policy::Ask);
+        assert_eq!(cfg.tools.policy("shop.search"), Policy::Allow);
+        assert_eq!(cfg.tools.policy("musterbook.memory.search"), Policy::Allow);
+        assert_eq!(cfg.tools.policy_for("found.tool", true), Policy::Ask);
+        assert_eq!(cfg.tools.policy_for("found.tool", false), Policy::Allow);
     }
 
     #[test]

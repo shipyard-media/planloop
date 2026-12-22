@@ -960,6 +960,15 @@ fn connections_router() -> Router {
 }
 
 /// The routes exeat serves under `/v1/connections`, and whether only the Mac may call them.
+/// A remote MCP server's name, as exeat takes it.
+fn mcp_name_ok(name: &str) -> bool {
+    name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 pub(crate) fn connection_route(method: &str, path: &str) -> Option<bool> {
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let name_ok = |p: &str| {
@@ -988,6 +997,10 @@ pub(crate) fn connection_route(method: &str, path: &str) -> Option<bool> {
         }
         ("DELETE", ["v1", "connections", "github"]) => Some(true),
         ("POST", ["v1", "connections", "github", "clone"]) => Some(true),
+        // Remote MCP servers (connectors): anyone paired may see the list; only the Mac adds or
+        // removes one, since adding one hands the agent a person's account.
+        ("GET", ["v1", "connections", "mcp"]) => Some(false),
+        ("PUT" | "DELETE", ["v1", "connections", "mcp", name]) if mcp_name_ok(name) => Some(true),
         _ => None,
     }
 }
@@ -1630,6 +1643,21 @@ mod connection_route_tests {
             None
         );
         assert_eq!(connection_route("POST", "/v1/connections/cloudflare"), None);
+        assert_eq!(connection_route("GET", "/v1/connections/mcp"), Some(false));
+        assert_eq!(
+            connection_route("PUT", "/v1/connections/mcp/shop"),
+            Some(true)
+        );
+        assert_eq!(
+            connection_route("DELETE", "/v1/connections/mcp/shop"),
+            Some(true)
+        );
+        assert_eq!(
+            connection_route("PUT", "/v1/connections/mcp/../github"),
+            None
+        );
+        assert_eq!(connection_route("PUT", "/v1/connections/mcp/Shop"), None);
+        assert_eq!(connection_route("POST", "/v1/connections/mcp/shop"), None);
         assert_eq!(
             connection_route("PUT", "/v1/connections/github/pulls/o/r/1/merge"),
             None

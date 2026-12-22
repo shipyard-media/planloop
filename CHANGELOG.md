@@ -8,6 +8,10 @@ added when it is tagged.
 
 ## [Unreleased]
 
+### Added
+
+- Remote MCP servers over the Streamable HTTP transport (#95). A `tools.mcp_servers` entry with `trust: remote` and `remote: <name>` names a server that exeat keeps, with its address and token; servers added in exeat (`GET /v1/connections/mcp`) are found for each run without a config entry. planloopd speaks to them through exeat's socket at `/v1/egress/mcp/<name>` with a placeholder, so the token never reaches planloopd, the model or the sandbox. JSON and Server-Sent Events answers, `Mcp-Session-Id`, `MCP-Protocol-Version`, a mid-stream `ping` and the closing `DELETE` are handled. A remote server's tools are `ask` unless `approvals` names them (a bare `*: allow` does not reach them), its `readOnlyHint` and `idempotentHint` are not trusted, and its `instructions` are not passed to the model. `GET`, `PUT` and `DELETE /v1/connections/mcp…` pass through to exeat; adding or removing one is Mac only.
+
 ### Changed
 
 - Longer default runs and approval waits. `tools.max_steps` defaults to 100 model calls per run
