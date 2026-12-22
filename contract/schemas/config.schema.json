@@ -34,12 +34,16 @@
           "propertyNames": { "pattern": "^[A-Za-z0-9_-]{1,64}$", "not": { "enum": ["exeat", "user"] } },
           "additionalProperties": {
             "type": "object",
-            "required": ["command", "trust"],
+            "required": ["trust"],
             "properties": {
               "command": { "type": "string", "minLength": 1 },
               "args":    { "type": "array", "items": { "type": "string" } },
-              "trust":   { "enum": ["host", "sandbox"] }
-            }
+              "trust":   { "enum": ["host", "sandbox", "remote"] },
+              "remote":  { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$", "description": "For trust: remote, the server's name in exeat (GET /v1/connections/mcp). exeat keeps its address and token; planloopd never holds the token." }
+            },
+            "if": { "properties": { "trust": { "const": "remote" } } },
+            "then": { "required": ["remote"], "not": { "required": ["command"] } },
+            "else": { "required": ["command"], "not": { "required": ["remote"] } }
           }
         },
         "approvals": {

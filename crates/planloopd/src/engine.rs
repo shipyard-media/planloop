@@ -595,7 +595,7 @@ fn valid_method(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-fn valid_id(prefix: &str, id: &str) -> bool {
+pub(crate) fn valid_id(prefix: &str, id: &str) -> bool {
     id.strip_prefix(prefix).is_some_and(|b| {
         (4..=32).contains(&b.len()) && b.chars().all(|c| c.is_ascii_alphanumeric())
     })
@@ -1183,7 +1183,7 @@ impl Engine {
         let mut servers = Vec::new();
         let mut memory: Option<String> = None;
         let mut approvals = serde_json::Map::new();
-        let mut note_policy = |name: &str| match cfg.tools.policy(name) {
+        let mut note_policy = |name: &str, remote: bool| match cfg.tools.policy_for(name, remote) {
             config::Policy::Allow => {}
             config::Policy::Ask => {
                 approvals.insert(name.into(), json!("ask"));
@@ -1192,9 +1192,20 @@ impl Engine {
                 approvals.insert(name.into(), json!("deny"));
             }
         };
-        for (name, srv) in &cfg.tools.mcp_servers {
-            let mut entry = json!({"name": name, "trust": srv.trust, "command": srv.command});
-            if srv.trust != "host" {
+        let mut listed: Vec<(String, config::McpServer)> = cfg
+            .tools
+            .mcp_servers
+            .iter()
+            .map(|(n, s)| (n.clone(), s.clone()))
+            .collect();
+        listed.extend(crate::tools::discover_remotes(&cfg).await);
+        for (name, srv) in &listed {
+            let mut entry = if srv.is_remote() {
+                json!({"name": name, "trust": srv.trust, "remote": srv.remote.as_deref().unwrap_or(name)})
+            } else {
+                json!({"name": name, "trust": srv.trust, "command": srv.command})
+            };
+            if !srv.runs_in_planloopd() {
                 entry["status"] = json!(
                     "not started: sandbox MCP servers are not supported in v0.1; use exeat.run"
                 );
@@ -1207,11 +1218,14 @@ impl Engine {
                         .iter()
                         .filter_map(|t| t["name"].as_str().map(|n| format!("{name}.{n}")))
                         .collect();
-                    if memory.is_none() && names.iter().any(|n| n.ends_with(".memory.search")) {
+                    if memory.is_none()
+                        && !srv.is_remote()
+                        && names.iter().any(|n| n.ends_with(".memory.search"))
+                    {
                         memory = Some(name.clone());
                     }
                     for n in &names {
-                        note_policy(n);
+                        note_policy(n, srv.is_remote());
                     }
                     entry["status"] = json!("ok");
                     entry["tools"] = json!(names);
@@ -1228,7 +1242,7 @@ impl Engine {
             let reachable = sock
                 .as_ref()
                 .is_some_and(|p| std::os::unix::net::UnixStream::connect(p).is_ok());
-            note_policy(EXEAT_RUN);
+            note_policy(EXEAT_RUN, false);
             servers.push(json!({
                 "name": "exeat", "trust": "exeat", "socket": sock,
                 "status": if reachable { "ok" } else { "not reachable" },
@@ -1785,7 +1799,7 @@ impl Engine {
 
     /// Providers exeat's egress serves right now, asked only when config.yaml has a
     /// `via: exeat` alias (one `GET /v1/health` on the exeat socket per message).
-    async fn egress_providers(&self, cfg: &config::Config) -> Vec<String> {
+    pub(crate) async fn egress_providers(&self, cfg: &config::Config) -> Vec<String> {
         if !cfg
             .models
             .aliases
@@ -2111,7 +2125,10 @@ impl Engine {
     }
 
     /// The models a Kip conversation can use right now, by the names people know them by.
-    async fn model_choices(&self, cfg: &config::Config) -> Vec<crate::tools::ModelChoice> {
+    pub(crate) async fn model_choices(
+        &self,
+        cfg: &config::Config,
+    ) -> Vec<crate::tools::ModelChoice> {
         let egress = self.egress_providers(cfg).await;
         let mut seen_pairs: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
@@ -8211,7 +8228,7 @@ impl Engine {
         let retryable = toolbox.resolve(&call.name).is_some_and(|t| {
             t != EXEAT_RUN
                 && t != PLAN_UPDATE
-                && cfg.is_some_and(|c| c.tools.policy(&t) == config::Policy::Allow)
+                && cfg.is_some_and(|c| toolbox.policy(c, &t) == config::Policy::Allow)
         });
         // Reads and idempotent tools retry on any transient error; other writes only on a
         // structured signal that nothing was done (a numeric status 429 or an errno of
@@ -8378,7 +8395,7 @@ impl Engine {
             return (hint, false);
         }
         let policy = cfg
-            .map(|c| c.tools.policy(&tool))
+            .map(|c| toolbox.policy(c, &tool))
             .unwrap_or(config::Policy::Deny);
         match policy {
             config::Policy::Deny => {
@@ -8465,6 +8482,17 @@ impl Engine {
                 format!("Kip now shows the user a Switch button for {}. The conversation switches only if they tap it, from their next message on. Tell them that in one short sentence.", m.name),
                 true,
             );
+        }
+        if tool == crate::app_settings::KIP_SETTINGS
+            || tool == crate::app_settings::KIP_CHANGE_SETTINGS
+        {
+            // The redacted arguments: anything that looks like a key never reaches a setting.
+            let models = toolbox.kip_models.clone();
+            let (ok, summary, text) = self
+                .kip_settings_tool(conv, run, tc, &tool, &args, &models)
+                .await;
+            finish(ok, &summary, json!({}));
+            return (text, ok);
         }
         if tool.starts_with("schedule.") {
             let (ok, summary, text) = self.schedule_tool(conv, run, tc, &tool, &args);
@@ -8590,7 +8618,9 @@ impl Engine {
             Ok(res) => {
                 let is_error = res["isError"].as_bool().unwrap_or(false);
                 let text = redact_secrets(&mcp::result_text(&res));
-                if !is_error {
+                // A remote server's results are a third party's: no memory events, and no
+                // follow-up `memory.read` that nobody approved.
+                if !is_error && !toolbox.is_remote_tool(&tool) {
                     self.memory_events(conv, run, server, short, &args, &res, toolbox)
                         .await;
                 }

@@ -184,6 +184,8 @@ pub struct Stream {
     pub status: u16,
     pub content_type: String,
     pub retry_after: Option<String>,
+    /// Response headers, names in lowercase.
+    pub headers: Vec<(String, String)>,
     chunked: bool,
     s: UnixStream,
     raw: Vec<u8>,
@@ -191,6 +193,14 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// A response header by its lowercase name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
     /// The next piece of the body, `None` at the end.
     pub async fn next(&mut self) -> Option<Result<Vec<u8>, String>> {
         self.next_bounded(usize::MAX).await
@@ -971,25 +981,47 @@ impl Client {
         headers: &[(&str, String)],
         body: &Value,
     ) -> Result<Stream, String> {
-        let mut s = self.connect().await?;
         let payload = if method == "GET" {
             String::new()
         } else {
             body.to_string()
         };
+        let mut all: Vec<(&str, String)> = vec![
+            ("Accept", "text/event-stream, application/json".into()),
+            ("Content-Type", "application/json".into()),
+        ];
+        all.extend(headers.iter().cloned());
+        self.stream_raw(method, path, &all, payload.as_bytes())
+            .await
+    }
+
+    /// [`Self::stream`] with every request header given by the caller and a raw body (sent with
+    /// its length, even when empty). The response's headers are kept on the [`Stream`].
+    pub async fn stream_raw(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<Stream, String> {
+        let mut s = self.connect().await?;
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nAccept: text/event-stream, application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
-            payload.len()
+            "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
         );
         if let Some(p) = person_header() {
             req.push_str(&format!("X-Exeat-Person: {p}\r\n"));
         }
         for (k, v) in headers {
+            if v.contains(['\r', '\n']) {
+                return Err(format!("header {k} holds a line break"));
+            }
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         req.push_str("\r\n");
-        req.push_str(&payload);
-        s.write_all(req.as_bytes())
+        let mut bytes = req.into_bytes();
+        bytes.extend_from_slice(body);
+        s.write_all(&bytes)
             .await
             .map_err(|e| format!("exeat: {e}"))?;
         let mut raw = Vec::new();
@@ -1014,15 +1046,21 @@ impl Client {
                 break h;
             }
         };
-        let retry_after = head_lines.split("\r\n").find_map(|l| {
-            l.to_ascii_lowercase()
-                .strip_prefix("retry-after:")
-                .map(|v| v.trim().to_string())
-        });
+        let headers: Vec<(String, String)> = head_lines
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        let retry_after = headers
+            .iter()
+            .find(|(k, _)| k == "retry-after")
+            .map(|(_, v)| v.clone());
         Ok(Stream {
             status: head.status,
             content_type: head.content_type,
             retry_after,
+            headers,
             chunked: head.chunked,
             s,
             raw,

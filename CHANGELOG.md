@@ -10,6 +10,7 @@ added when it is tagged.
 
 ### Added
 
+- Remote MCP servers over the Streamable HTTP transport (#95). A `tools.mcp_servers` entry with `trust: remote` and `remote: <name>` names a server that exeat keeps, with its address and token; servers added in exeat (`GET /v1/connections/mcp`) are found for each run without a config entry. planloopd speaks to them through exeat's socket at `/v1/egress/mcp/<name>` with a placeholder, so the token never reaches planloopd, the model or the sandbox. JSON and Server-Sent Events answers, `Mcp-Session-Id`, `MCP-Protocol-Version`, a mid-stream `ping` and the closing `DELETE` are handled. A remote server's tools are `ask` unless `approvals` names them (a bare `*: allow` does not reach them), its `readOnlyHint` and `idempotentHint` are not trusted, and its `instructions` are not passed to the model. `GET /v1/connections/mcp` passes exeat's list to paired devices with each address cut to its host; adding or removing a server goes from the Mac straight to exeat, so a token never passes through planloopd. A remote server offers the model at most 64 tools with input schemas of at most 16 KiB, remote servers start side by side, a failed start ends the remote session, and a remote tool's result never triggers memory events.
 - Gmail and Google Calendar tools (`google.*`) when Google is connected in exeat and exeat advertises
   `google_egress`: search and read mail, write drafts, send, trash, and list, add, change or
   delete events. Sending, trash and every calendar change are built-in approvals that config
@@ -60,6 +61,14 @@ added when it is tagged.
   `{"admin": true}`, owner's Mac only) for Kip in that person's own Mac login, which pairs as
   an admin device in the owner's space. The people routes and `manages_people` in `GET /v1/me`
   now take any device of the owner's space, so their phone can add and remove people too.
+- Kip can change some of its own settings from a conversation (shipyard-media/kip#99). Kip runs
+  get `kip__settings`, which reads the default model, daily limit, today's limit, default coding
+  agent and the person's name, and `kip__change_settings`, which checks the requested changes and
+  sends a `settings.offer` event with each setting's old and new value. Nothing changes until the
+  person taps Change on the card (`POST /v1/conversations/{id}/settings-offers/{tc}/apply`; Not Now
+  is `…/dismiss`). Each offer applies once, expires after a day, and goes through the same calls
+  as Settings, so every paired device updates at once. Pairing, devices, connections, websites,
+  software, sign-ins and keys can't be offered.
 - Kip's Doctor reaches iPhone and iPad (kip#123). Kip on the Mac sends its health report with `PUT /v1/doctor` (socket or admin device only); every paired device reads it with `GET /v1/doctor` and can ask the Mac to run a fix the report offers them with `POST /v1/doctor/fixes`. planloopd only relays: it checks the request against the report, broadcasts `doctor.fix`, and drops the request once the Mac's next report lists it as handled. Capability `doctor`.
 - A chat turn knows when GitHub is connected (fixes #105). planloopd checks exeat's `GET /v1/health` (`github_egress` capability) and `GET /v1/connections/github` once per turn and, when connected, offers the read-only `github.overview`, `github.list_repos`, `github.list_projects` and `github.read_project` tools and a short connected-account note, on direct model turns and on subscription CLI turns over the MCP bridge. All GitHub REST (`GET /v1/egress/github/<rest-path>`) and read-only GraphQL (`POST /v1/egress/github/graphql`) calls route through exeat's Unix socket with `Authorization: Bearer exeat-egress-github-placeholder` and `x-exeat-client: planloopd`; planloopd makes zero direct `https://api.github.com` calls, holds no GitHub token, bounds egress responses to 8 MiB, and runs `redact_secrets` on `github.*` outputs.
 
