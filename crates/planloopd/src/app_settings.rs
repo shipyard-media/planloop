@@ -493,11 +493,18 @@ pub fn describe(cur: &Current) -> String {
 /// Where an offer stands.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OfferState {
-    /// Still waiting for a tap: the requested changes and when the offer was made.
+    /// Waiting for a tap: the requested changes, when the offer was made, the settings an
+    /// earlier tap already changed (skipped on Try Again), and for `extra_today` when the day
+    /// it was offered for ends.
     Open {
         changes: Vec<(Setting, Value)>,
         ts: String,
+        done: Vec<Setting>,
+        resets_at: Option<String>,
     },
+    /// A tap is applying it, or one stopped part way and couldn't record what landed: never
+    /// applied again, so an extra amount for today is never added twice.
+    Busy,
     Applied,
     Dismissed,
     Missing,
@@ -533,7 +540,9 @@ fn edit_offer(
     let mut all = read_offers(path);
     let mut entry = all.remove(tc).unwrap_or(Value::Null);
     edit(&mut entry);
-    all.insert(tc.to_string(), entry);
+    if !entry.is_null() {
+        all.insert(tc.to_string(), entry);
+    }
     if all.len() > KEEP_OFFERS {
         let mut by_age: Vec<(String, String)> = all
             .iter()
@@ -550,6 +559,33 @@ fn edit_offer(
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Moves offer `tc` to `to` only if its state is one of `from` (a missing state reads as
+/// `open`), merging `extra` into it. False when it was in another state, so a Not Now and a
+/// Change that race can never both win.
+fn move_offer(
+    path: &std::path::Path,
+    tc: &str,
+    from: &[&str],
+    to: &str,
+    extra: Value,
+) -> Result<bool, String> {
+    let mut moved = false;
+    edit_offer(path, tc, |e| {
+        if e.is_null() {
+            return;
+        }
+        let now = e["state"].as_str().unwrap_or("open");
+        if from.contains(&now) {
+            e["state"] = json!(to);
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                e[k] = v.clone();
+            }
+            moved = true;
+        }
+    })?;
+    Ok(moved)
+}
+
 /// Finds the offer `tc` in a conversation's offers file.
 pub fn offer_state(offers: &serde_json::Map<String, Value>, tc: &str) -> OfferState {
     let Some(e) = offers.get(tc) else {
@@ -558,6 +594,7 @@ pub fn offer_state(offers: &serde_json::Map<String, Value>, tc: &str) -> OfferSt
     match e["state"].as_str() {
         Some("applied") => OfferState::Applied,
         Some("dismissed") => OfferState::Dismissed,
+        Some("applying") => OfferState::Busy,
         _ => OfferState::Open {
             changes: e["changes"]
                 .as_array()
@@ -569,7 +606,44 @@ pub fn offer_state(offers: &serde_json::Map<String, Value>, tc: &str) -> OfferSt
                 })
                 .collect(),
             ts: e["ts"].as_str().unwrap_or_default().to_string(),
+            done: e["done"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|k| Setting::parse(k.as_str()?))
+                .collect(),
+            resets_at: e["resets_at"].as_str().map(str::to_string),
         },
+    }
+}
+
+/// Not Now on offer `tc`, under the same guard as Change, so the two never race. `Ok(true)`
+/// when it was put away now or already, 409 while a Change is applying it or after it changed
+/// something.
+pub fn dismiss_offer(path: &std::path::Path, key: String, tc: &str) -> Result<bool, ApiError> {
+    let Some(_guard) = Applying::start(key) else {
+        return Err(ApiError::new(
+            409,
+            "These settings are being changed right now.",
+        ));
+    };
+    match offer_state(&read_offers(path), tc) {
+        OfferState::Missing => Err(ApiError::new(404, "unknown settings card")),
+        OfferState::Dismissed => Ok(false),
+        OfferState::Busy => Err(ApiError::new(
+            409,
+            "These settings are being changed right now.",
+        )),
+        OfferState::Applied => Err(ApiError::new(409, "These settings were changed already.")),
+        OfferState::Open { .. } => {
+            let moved = move_offer(path, tc, &["open"], "dismissed", json!({}))
+                .map_err(|e| ApiError::new(500, redact_secrets(&e)))?;
+            if moved {
+                Ok(true)
+            } else {
+                Err(ApiError::new(409, "These settings were changed already."))
+            }
+        }
     }
 }
 
@@ -688,12 +762,22 @@ impl Engine {
         };
         let list: Vec<Value> = changes.iter().map(Change::json).collect();
         let fields = json!({"tc": tc, "changes": list});
-        let kept = edit_offer(&offers_path(&self.paths, conv), tc, |e| {
-            *e = json!({"ts": crate::util::now_ts(), "changes": list, "state": "open"});
-        });
+        let path = offers_path(&self.paths, conv);
+        let mut entry = json!({"ts": crate::util::now_ts(), "changes": list, "state": "open"});
+        if changes.iter().any(|c| c.setting == Setting::ExtraToday) {
+            // "For today" means the day it was offered on; Change after it ends is refused.
+            if let Ok(u) = &cur.usage {
+                entry["resets_at"] = u["resets_at"].clone();
+            }
+        }
+        let kept = edit_offer(&path, tc, |e| *e = entry);
         let traced = kept.and_then(|()| {
             self.append(conv, run, "settings.offer", fields.clone())
                 .map(|_| ())
+                .inspect_err(|_| {
+                    // Not offered, so it can't be applied either.
+                    let _ = move_offer(&path, tc, &["open"], "dismissed", json!({}));
+                })
         });
         if let Err(e) = traced {
             return (
@@ -778,13 +862,24 @@ impl Engine {
         let Some(_guard) = Applying::start(format!("{conv}/{tc}")) else {
             return Err(ApiError::new(
                 409,
-                "These settings are being changed already.",
+                "These settings are being changed right now.",
             ));
         };
         // Read under the guard, so a tap that just finished is seen.
         let offers = self.settings_offers(conv, tc)?;
-        let (requested, ts) = match offer_state(&offers, tc) {
-            OfferState::Open { changes, ts } => (changes, ts),
+        let (requested, ts, already, resets_at) = match offer_state(&offers, tc) {
+            OfferState::Open {
+                changes,
+                ts,
+                done,
+                resets_at,
+            } => (changes, ts, done, resets_at),
+            OfferState::Busy => {
+                return Err(ApiError::new(
+                    409,
+                    "These settings are being changed right now.",
+                ))
+            }
             OfferState::Applied => {
                 return Err(ApiError::new(409, "These settings were changed already."))
             }
@@ -800,23 +895,51 @@ impl Engine {
             ));
         }
         let cur = self.current_settings(None).await;
+        let todo: Vec<(Setting, Value)> = requested
+            .into_iter()
+            .filter(|(s, _)| !already.contains(s))
+            .collect();
+        if todo.iter().any(|(s, _)| *s == Setting::ExtraToday) {
+            let now = cur
+                .usage
+                .as_ref()
+                .ok()
+                .and_then(|u| u["resets_at"].as_str());
+            if resets_at.is_some() && now != resets_at.as_deref() {
+                return Err(ApiError::new(
+                    410,
+                    "This card was for a day that's over. Ask Kip again.",
+                ));
+            }
+        }
         // Check every change before applying any, so a stale card changes nothing.
         let mut checked = Vec::new();
-        for (setting, value) in &requested {
+        for (setting, value) in &todo {
             let v = (!value.is_null()
                 || matches!(setting, Setting::DailyLimit | Setting::YourName))
             .then_some(value);
             checked.push(check(*setting, v, &cur).map_err(|e| ApiError::new(409, e))?);
         }
-        let mut done = Vec::new();
+        let path = offers_path(&self.paths, conv);
+        let storage = |e: String| ApiError::new(500, redact_secrets(&e));
+        // Marked before anything changes: if what lands can't be recorded afterwards, the
+        // offer stays busy and is never applied twice.
+        if !move_offer(&path, tc, &["open"], "applying", json!({})).map_err(storage)? {
+            return Err(ApiError::new(409, "These settings were changed already."));
+        }
+        let mut landed: Vec<Setting> = already.clone();
+        let mut changed = Vec::new();
         let mut error = None;
         for c in &checked {
             if c.is_noop() {
-                done.push(c.json());
+                landed.push(c.setting);
                 continue;
             }
             match self.apply_change(c).await {
-                Ok(()) => done.push(c.json()),
+                Ok(()) => {
+                    landed.push(c.setting);
+                    changed.push(c.json());
+                }
                 Err(e) => {
                     error = Some(e.1);
                     break;
@@ -824,19 +947,17 @@ impl Engine {
             }
         }
         let ok = error.is_none();
-        let mut fields = json!({"tc": tc, "ok": ok, "changes": done});
+        let mut fields = json!({"tc": tc, "ok": ok, "changes": changed});
         if let Some(e) = &error {
             fields["error"] = json!(e);
         }
-        // A tap that changed nothing leaves the card open, so it can be tried again.
-        if !done.is_empty() {
-            let applied = fields.clone();
-            edit_offer(&offers_path(&self.paths, conv), tc, |e| {
-                e["state"] = json!("applied");
-                e["applied"] = applied;
-                e["applied_at"] = json!(crate::util::now_ts());
-            })
-            .map_err(|e| ApiError::new(500, redact_secrets(&e)))?;
+        if ok {
+            let extra = json!({"applied": fields, "applied_at": crate::util::now_ts()});
+            move_offer(&path, tc, &["applying"], "applied", extra).map_err(storage)?;
+        } else {
+            // Try Again applies the rest, skipping what already changed.
+            let keys: Vec<&str> = landed.iter().map(|s| s.key()).collect();
+            move_offer(&path, tc, &["applying"], "open", json!({"done": keys})).map_err(storage)?;
         }
         let mut ev = json!({"type": "settings.applied", "conv": conv});
         for (k, v) in fields.as_object().into_iter().flatten() {
@@ -849,23 +970,15 @@ impl Engine {
     /// `POST /v1/conversations/{id}/settings-offers/{tc}/dismiss`: Not Now. Every device puts
     /// the card away, and a later Change is refused.
     pub async fn dismiss_settings_offer(&self, conv: &str, tc: &str) -> Result<Value, ApiError> {
-        let offers = self.settings_offers(conv, tc)?;
-        match offer_state(&offers, tc) {
-            OfferState::Open { .. } => {}
-            OfferState::Missing => return Err(ApiError::new(404, "unknown settings card")),
-            OfferState::Applied | OfferState::Dismissed => {
-                return Ok(json!({"tc": tc, "dismissed": true}))
-            }
+        self.settings_offers(conv, tc)?;
+        let now = dismiss_offer(&offers_path(&self.paths, conv), format!("{conv}/{tc}"), tc)?;
+        if now {
+            self.emit(
+                conv,
+                "",
+                json!({"type": "settings.dismissed", "conv": conv, "tc": tc}),
+            );
         }
-        edit_offer(&offers_path(&self.paths, conv), tc, |e| {
-            e["state"] = json!("dismissed");
-        })
-        .map_err(|e| ApiError::new(500, redact_secrets(&e)))?;
-        self.emit(
-            conv,
-            "",
-            json!({"type": "settings.dismissed", "conv": conv, "tc": tc}),
-        );
         Ok(json!({"tc": tc, "dismissed": true}))
     }
 }
@@ -1078,24 +1191,92 @@ mod tests {
         assert_eq!(offer_state(&read(), "tc_abcd"), OfferState::Missing);
         edit_offer(&path, "tc_abcd", |e| {
             *e = json!({"ts": "2026-12-22T10:00:00Z", "state": "open",
-                "changes": [{"setting": "daily_limit", "value": 3_000_000}]});
+                "resets_at": "2026-12-23T00:00:00Z",
+                "changes": [{"setting": "extra_today", "value": 3_000_000},
+                            {"setting": "your_name", "value": "Todd"}]});
         })
         .unwrap();
         assert_eq!(
             offer_state(&read(), "tc_abcd"),
             OfferState::Open {
-                changes: vec![(Setting::DailyLimit, json!(3_000_000))],
-                ts: "2026-12-22T10:00:00Z".into()
+                changes: vec![
+                    (Setting::ExtraToday, json!(3_000_000)),
+                    (Setting::YourName, json!("Todd"))
+                ],
+                ts: "2026-12-22T10:00:00Z".into(),
+                done: vec![],
+                resets_at: Some("2026-12-23T00:00:00Z".into()),
             }
         );
-        edit_offer(&path, "tc_abcd", |e| e["state"] = json!("applied")).unwrap();
+        // A tap marks it busy before anything changes; a second tap can't take it.
+        assert!(move_offer(&path, "tc_abcd", &["open"], "applying", json!({})).unwrap());
+        assert_eq!(offer_state(&read(), "tc_abcd"), OfferState::Busy);
+        assert!(!move_offer(&path, "tc_abcd", &["open"], "applying", json!({})).unwrap());
+        // Part landed: it opens again, remembering what changed so Try Again skips it.
+        assert!(move_offer(
+            &path,
+            "tc_abcd",
+            &["applying"],
+            "open",
+            json!({"done": ["extra_today"]})
+        )
+        .unwrap());
+        match offer_state(&read(), "tc_abcd") {
+            OfferState::Open { done, .. } => assert_eq!(done, vec![Setting::ExtraToday]),
+            other => panic!("{other:?}"),
+        }
+        assert!(move_offer(&path, "tc_abcd", &["open"], "applying", json!({})).unwrap());
+        assert!(move_offer(&path, "tc_abcd", &["applying"], "applied", json!({})).unwrap());
         assert_eq!(offer_state(&read(), "tc_abcd"), OfferState::Applied);
-        edit_offer(&path, "tc_other", |e| *e = json!({"state": "dismissed"})).unwrap();
-        assert_eq!(offer_state(&read(), "tc_other"), OfferState::Dismissed);
+        // Not Now after Change changes nothing.
+        assert!(!move_offer(&path, "tc_abcd", &["open"], "dismissed", json!({})).unwrap());
+        assert_eq!(offer_state(&read(), "tc_abcd"), OfferState::Applied);
+        // A missing offer is never created by a move.
+        assert!(!move_offer(&path, "tc_none", &["open"], "dismissed", json!({})).unwrap());
+        assert_eq!(offer_state(&read(), "tc_none"), OfferState::Missing);
+    }
+
+    #[test]
+    fn not_now_and_change_never_both_win() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings-offers.json");
+        let open = |tc: &str| {
+            edit_offer(&path, tc, |e| {
+                *e = json!({"ts": "2026-12-22T10:00:00Z", "state": "open",
+                    "changes": [{"setting": "your_name", "value": "Todd"}]});
+            })
+            .unwrap()
+        };
+        open("tc_race");
+        // Change is applying (it holds the guard): Not Now is refused and the card stays.
+        let change = Applying::start("conv_race/tc_race".into()).unwrap();
+        let refused = dismiss_offer(&path, "conv_race/tc_race".into(), "tc_race").unwrap_err();
+        assert_eq!(refused.0, 409);
+        assert!(matches!(
+            offer_state(&read_offers(&path), "tc_race"),
+            OfferState::Open { .. }
+        ));
+        drop(change);
+        // Change finished first: Not Now can't overwrite it.
+        assert!(move_offer(&path, "tc_race", &["open"], "applied", json!({})).unwrap());
         assert_eq!(
-            offer_state(&read(), "tc_abcd"),
-            OfferState::Applied,
-            "others are kept"
+            dismiss_offer(&path, "conv_race/tc_race".into(), "tc_race")
+                .unwrap_err()
+                .1,
+            "These settings were changed already."
+        );
+        assert_eq!(
+            offer_state(&read_offers(&path), "tc_race"),
+            OfferState::Applied
+        );
+        // Not Now first: Change finds it put away; a second Not Now is a no-op.
+        open("tc_later");
+        assert!(dismiss_offer(&path, "conv_race/tc_later".into(), "tc_later").unwrap());
+        assert!(!dismiss_offer(&path, "conv_race/tc_later".into(), "tc_later").unwrap());
+        assert!(!move_offer(&path, "tc_later", &["open"], "applying", json!({})).unwrap());
+        assert_eq!(
+            offer_state(&read_offers(&path), "tc_later"),
+            OfferState::Dismissed
         );
     }
 
