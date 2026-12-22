@@ -28,9 +28,9 @@ use crate::paths::Paths;
 use crate::plan::{self, PlanDoc};
 use crate::steps;
 use crate::tools::{
-    agent_display_name, check_exeat_args, choose_exeat_agent, redact_value, AgentChoice, Toolbox,
-    DEFAULT_EXEAT_AGENT, EXEAT_RUN, KIP_GUIDE, KIP_SWITCH_MODEL, PLAN_UPDATE, USER_ASK,
-    USER_NOTIFY, USER_SEND,
+    agent_display_name, check_exeat_args, choose_exeat_agent_with_addons, redact_value,
+    AgentChoice, Toolbox, DEFAULT_EXEAT_AGENT, EXEAT_RUN, KIP_GUIDE, KIP_SWITCH_MODEL, PLAN_UPDATE,
+    USER_ASK, USER_NOTIFY, USER_SEND,
 };
 use crate::trace::TraceFile;
 use crate::util::{fnv_hex, new_id, now_ts, one_line, squash};
@@ -460,6 +460,8 @@ struct CachedHealthEgress {
 struct CachedSubAgents {
     socket_path: Option<PathBuf>,
     agents: Vec<exeat::SubscriptionAgentInfo>,
+    /// The subscription agents a person may use that aren't ready, and why.
+    gaps: Vec<(String, exeat::SubscriptionGap)>,
     #[allow(dead_code)]
     agy_disabled_by_setup: bool,
     fetched_at: Instant,
@@ -1521,13 +1523,14 @@ impl Engine {
                 cache.sub_agents = Some(CachedSubAgents {
                     socket_path: sock,
                     agents: Vec::new(),
+                    gaps: Vec::new(),
                     agy_disabled_by_setup: false,
                     fetched_at: Instant::now(),
                 });
             }
             return Vec::new();
         };
-        let (agents, agy_disabled_by_setup, probe_ok) =
+        let (agents, gaps, agy_disabled_by_setup, probe_ok) =
             client.subscription_agents_probe_uncached().await;
         let mut cache = lock(&self.exeat_cache);
         if cache.generation == generation {
@@ -1536,6 +1539,7 @@ impl Engine {
                 cache.sub_agents = Some(CachedSubAgents {
                     socket_path: sock,
                     agents: agents.clone(),
+                    gaps,
                     agy_disabled_by_setup,
                     fetched_at: Instant::now(),
                 });
@@ -1646,6 +1650,7 @@ impl Engine {
             return Some(CachedSubAgents {
                 socket_path: sock,
                 agents: Vec::new(),
+                gaps: Vec::new(),
                 agy_disabled_by_setup: false,
                 fetched_at: Instant::now(),
             });
@@ -1807,6 +1812,18 @@ impl Engine {
     /// host `agy` binary on `PATH` is never consulted (#101).
     pub(crate) async fn subscription_agents(&self) -> Vec<exeat::SubscriptionAgentInfo> {
         self.refresh_sub_agents_live().await
+    }
+
+    /// The subscription agents a person may use that aren't ready, and why, from the last
+    /// `subscription_agents()` probe. Empty when exeat isn't reachable: then nothing is known.
+    pub(crate) fn subscription_gaps(&self) -> Vec<(String, exeat::SubscriptionGap)> {
+        let sock = exeat::socket_path();
+        lock(&self.exeat_cache)
+            .sub_agents
+            .as_ref()
+            .filter(|e| e.socket_path == sock)
+            .map(|e| e.gaps.clone())
+            .unwrap_or_default()
     }
 
     /// Fetch raw upstream model IDs for every active egress provider in parallel.
@@ -1979,6 +1996,46 @@ impl Engine {
                 "description": sa.description,
                 "available": true,
                 "models": models_json,
+            }));
+        }
+
+        // Every subscription a person may use is listed, ready or not (planloop#127): one that
+        // isn't signed in, or isn't added on this Mac, is a single unavailable row with the
+        // reason in plain words, so an app can offer Sign In instead of hiding it.
+        for (agent, gap) in self.subscription_gaps() {
+            let id = format!("agent/{agent}");
+            let label = config::subscription_provider_label(&agent);
+            let (why, needs) = config::subscription_gap_words(&agent, gap);
+            if !seen_aliases.contains(&id) && default != id {
+                aliases.push(json!({
+                    "alias": id,
+                    "model": agent,
+                    "default": false,
+                    "name": label,
+                    "provider_name": label,
+                    "group": label,
+                    "via": "exeat-agent",
+                    "provider": agent,
+                    "agent": agent,
+                    "available": false,
+                    "why": why,
+                    "needs": needs,
+                    "source": "subscription",
+                    "kind": "subscription",
+                    "agent_default": true,
+                }));
+                seen_aliases.insert(id.clone());
+            }
+            subscription_agents_json.push(json!({
+                "alias": id,
+                "agent": agent,
+                "name": label,
+                "group": label,
+                "provider_name": label,
+                "available": false,
+                "why": why,
+                "needs": needs,
+                "models": [],
             }));
         }
 
@@ -2447,6 +2504,22 @@ impl Engine {
             400,
             format!("{id} is not an approval id (tc_… for Planloop tools, ap_… for exeat)"),
         ))
+    }
+
+    /// `GET /v1/connections/apple`: Apple Contacts, Notes and Reminders on this Mac: whether
+    /// Kip's helper is here, and each one's on/off and what macOS allows (`apple::view`).
+    pub async fn apple_connections(&self) -> Result<Value, ApiError> {
+        Ok(crate::apple::status(&self.paths).await)
+    }
+
+    /// `PUT /v1/connections/apple/{id}` `{"enabled": bool}`: turns one on or off for the next
+    /// run. Any paired device may; macOS access itself is given on the Mac.
+    pub async fn set_apple_connection(&self, id: &str, enabled: bool) -> Result<Value, ApiError> {
+        if !crate::apple::is_connection(id) {
+            return Err(ApiError::new(404, format!("there is no connection `{id}`")));
+        }
+        crate::apple::set_enabled(&self.paths, id, enabled).map_err(|e| ApiError::new(500, e))?;
+        self.apple_connections().await
     }
 
     /// `GET /v1/sites`: the sites the person chose "Always Allow" for, from exeat
@@ -9329,9 +9402,10 @@ impl Engine {
             let started = match client.request("POST", "/v1/sessions", Some(&body)).await {
                 Ok(r) if r.ok() => r.json(),
                 Ok(r) => {
+                    // Plain words, never the container engine's own error (planloop#124).
                     return Err(ModelError::Status(
                         r.status,
-                        format!("exeat refused the run: {}", redact_secrets(&r.error())),
+                        crate::tools::plain_start_refusal(agent, &redact_secrets(&r.error())),
                     ));
                 }
                 Err(e) => return Err(ModelError::Connect(redact_secrets(&e))),
@@ -9596,6 +9670,10 @@ impl Engine {
                 )))
             } else if exit_code == Some(0) {
                 Ok(final_output)
+            } else if exit_code.is_some() && crate::tools::looks_like_sign_in_failure(&final_output) {
+                // An expired or missing subscription login: ask for a new sign-in (Kip shows
+                // its Sign In card for these words) instead of passing on the CLI's own text.
+                Err(ModelError::Stream(crate::tools::subscription_sign_in_words(agent)))
             } else {
                 let last = final_output
                     .lines()
@@ -9775,10 +9853,24 @@ impl Engine {
         // The agent: the one the call names, a local model when it names only a model, else
         // the default (Grok Build), or the first agent exeat has set up when that one isn't.
         let choice = match (&a.agent, &a.model) {
-            (Some(agent), _) => AgentChoice {
-                agent: agent.clone(),
-                note: None,
-            },
+            (Some(agent), _) => {
+                // A named agent runs as named, unless its image isn't on this Mac: then say so
+                // in plain words instead of starting a run that fails in the container engine.
+                let addons = match client.request("GET", "/v1/addons", None).await {
+                    Ok(r) if r.ok() => Some(r.json()),
+                    _ => None,
+                };
+                if crate::tools::agent_image_missing(addons.as_ref(), agent) {
+                    return fail(format!(
+                        "{}. Leave the agent out to use one that is ready.",
+                        crate::tools::agent_not_added_words(agent)
+                    ));
+                }
+                AgentChoice {
+                    agent: agent.clone(),
+                    note: None,
+                }
+            }
             (None, Some(_)) => AgentChoice {
                 agent: "ollama".into(),
                 note: None,
@@ -9787,11 +9879,19 @@ impl Engine {
                 let preferred = cfg
                     .map(|c| c.exeat.default_agent())
                     .unwrap_or(DEFAULT_EXEAT_AGENT);
-                let setup = match client.request("GET", "/v1/setup", None).await {
+                let (setup, addons) = tokio::join!(
+                    client.request("GET", "/v1/setup", None),
+                    client.request("GET", "/v1/addons", None)
+                );
+                let setup = match setup {
                     Ok(r) if r.ok() => Some(r.json()),
                     _ => None,
                 };
-                match choose_exeat_agent(preferred, setup.as_ref()) {
+                let addons = match addons {
+                    Ok(r) if r.ok() => Some(r.json()),
+                    _ => None,
+                };
+                match choose_exeat_agent_with_addons(preferred, setup.as_ref(), addons.as_ref()) {
                     Ok(c) => c,
                     Err(e) => return fail(e),
                 }
