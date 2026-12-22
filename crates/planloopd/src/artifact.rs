@@ -1505,11 +1505,11 @@ const FILE_NOUNS: &[&str] = &["page", "pages", "document", "documents", "image",
 const OBJECT_ENDS: &[&str] = &[
     "because", "since", "as", "for", "from", "with", "in", "into", "on", "at", "to", "here",
     "there", "and", "or", "but", "so", "that", "which", "without", "until", "unless", "before",
-    "till", "if",
+    "till", "if", "when",
 ];
 
-/// Words after a create/edit's object that give its condition or reason ("I can't create the
-/// HTML page without the totals", "… because I don't know the tip"): the reason decides.
+/// Words that open a condition or reason on an inability ("I can't create the HTML page
+/// without the totals", "Because I can't read the photo, I can't …"): the reason decides.
 const REASONS: &[&str] = &[
     "without", "until", "till", "unless", "before", "because", "since",
 ];
@@ -1524,6 +1524,8 @@ const CAPABILITY_NOUNS: &[&str] = &[
     "right",
     "rights",
     "access",
+    "tool",
+    "tools",
 ];
 
 /// Words skipped before a [`CAPABILITY_NOUNS`] noun ("the", "any").
@@ -1541,8 +1543,8 @@ const DETERMINERS: &[&str] = &[
 
 /// Whether `words` (right after a create/edit verb) start with a file as the object: a file
 /// noun or filename within a few words ("the requested HTML file", "index.html"), or a format
-/// before a page noun ("an interactive HTML page"). With a reason after it, only one about
-/// access ("without write access") counts; others are left to the rest of the sentence.
+/// before a page noun ("an interactive HTML page"). A condition or reason after it ("without
+/// the totals") is judged by [`write_refusal`].
 fn file_object(words: &[&str]) -> bool {
     let object: Vec<&str> = words
         .iter()
@@ -1556,12 +1558,7 @@ fn file_object(words: &[&str]) -> bool {
         || object
             .windows(2)
             .any(|p| FILE_FORMATS.contains(&p[0]) && FILE_NOUNS.contains(&p[1]));
-    let rest = &words[object.len()..];
     is_file
-        && (!rest.iter().any(|w| REASONS.contains(w))
-            || rest
-                .iter()
-                .any(|w| matches!(*w, "access" | "permission" | "permissions" | "rights")))
 }
 
 /// Whether the words right after an inability name a write capability directly: a write verb
@@ -1587,9 +1584,7 @@ fn names_write_capability(words: &[&str], skip: bool) -> bool {
 /// write ("the ability to write files"). "To" is not skipped: "I don't have to write" is no need.
 fn lacks_write_capability(words: &[&str]) -> bool {
     let near = &words[..words.len().min(5)];
-    if near
-        .iter()
-        .any(|w| matches!(*w, "permission" | "permissions"))
+    if names_write_permission(words, 5)
         || near.windows(2).any(|p| {
             matches!(p[0], "write" | "writing" | "file" | "files")
                 && matches!(p[1], "access" | "rights")
@@ -1604,6 +1599,283 @@ fn lacks_write_capability(words: &[&str]) -> bool {
     words.get(at).is_some_and(|w| CAPABILITY_NOUNS.contains(w))
         && words.get(at + 1) == Some(&"to")
         && names_write_capability(&words[at + 2..], true)
+}
+
+/// Verbs that make "permission to …" about reading an input, not writing ("I don't have
+/// permission to view the photo").
+const READ_VERBS: &[&str] = &[
+    "view", "read", "see", "open", "access", "look", "download", "fetch", "load", "display",
+    "inspect", "process", "analyze", "analyse", "get", "retrieve", "use",
+];
+
+/// Places whose access is the workspace itself ("permission to access the folder"), not an
+/// input.
+const WORKSPACE_PLACES: &[&str] = &[
+    "workspace",
+    "folder",
+    "folders",
+    "directory",
+    "directories",
+    "filesystem",
+];
+
+/// Objects that make a read permission one over the workspace ("permission to access the
+/// files", "permission to use the tools"), besides [`WORKSPACE_PLACES`].
+const WRITE_TARGETS: &[&str] = &["file", "files", "tool", "tools", "disk"];
+
+/// Writes that, in a read permission's object, make it a write one ("permission to read or
+/// write files", "permission to use the write tool").
+const WRITE_WORDS: &[&str] = &[
+    "write",
+    "writes",
+    "writing",
+    "edit",
+    "edits",
+    "editing",
+    "create",
+    "creating",
+    "save",
+    "saving",
+    "modify",
+    "modifying",
+];
+
+/// Words that make a read permission's object an input ("the photo", "the attached files").
+const INPUT_WORDS: &[&str] = &[
+    "photo",
+    "photos",
+    "image",
+    "images",
+    "picture",
+    "pictures",
+    "receipt",
+    "receipts",
+    "attachment",
+    "attachments",
+    "attached",
+    "upload",
+    "uploads",
+    "uploaded",
+    "screenshot",
+    "screenshots",
+    "scan",
+    "scans",
+    "scanned",
+];
+
+/// Whether "permission to <verb> <object>" (`object` right after a [`READ_VERBS`] verb) is
+/// about reading an input: the object, up to where it ends ([`OBJECT_ENDS`], but "or" and
+/// "and" go on: "read or write files"), names no write and either no file, tool or workspace
+/// ("the photo") or an input ("the attached files").
+fn reads_input(object: &[&str]) -> bool {
+    let object: Vec<&str> = object
+        .iter()
+        .copied()
+        .take_while(|w| matches!(*w, "or" | "and") || !OBJECT_ENDS.contains(w))
+        .take(6)
+        .collect();
+    let writes = object.iter().any(|w| WRITE_WORDS.contains(w));
+    let target = object
+        .iter()
+        .any(|w| WRITE_TARGETS.contains(w) || WORKSPACE_PLACES.contains(w));
+    let input = object.iter().any(|w| INPUT_WORDS.contains(w));
+    !writes && (!target || input)
+}
+
+/// Whether `words` name a permission within their first `within` words, other than one to
+/// read an input: "permission", "permission to write", "permission to access the files", but
+/// not "permission to view the photo" or "permission to access the receipt".
+fn names_write_permission(words: &[&str], within: usize) -> bool {
+    words
+        .iter()
+        .take(within)
+        .enumerate()
+        .filter(|(_, w)| matches!(**w, "permission" | "permissions"))
+        .any(|(i, _)| {
+            let reading = words.get(i + 1) == Some(&"to")
+                && words.get(i + 2).is_some_and(|v| READ_VERBS.contains(v))
+                && reads_input(&words[(i + 3).min(words.len())..]);
+            !reading
+        })
+}
+
+/// Words that, in a condition or reason, name a write restriction rather than missing
+/// information ("until you approve it", "since my tools are restricted").
+const POLICY_WORDS: &[&str] = &[
+    "approval",
+    "approve",
+    "approves",
+    "approved",
+    "grant",
+    "grants",
+    "granted",
+    "enable",
+    "enables",
+    "enabled",
+    "sandbox",
+    "sandboxed",
+    "read-only",
+    "readonly",
+    "write-protected",
+    "restricted",
+    "restriction",
+    "restrictions",
+    "denied",
+    "blocked",
+    "policy",
+    "allow",
+    "allows",
+    "allowed",
+    "permitted",
+    "permit",
+    "permits",
+];
+
+/// Whether a condition, reason, or inability (`words`) names a write restriction: a
+/// [`POLICY_WORDS`] word, "read only", a write permission ([`names_write_permission`]), or
+/// write/file access, rights or tools ("without write access", "since I have no file tools").
+/// Missing information ("without the totals", "because I can't read the photo") does not.
+fn names_policy(words: &[&str]) -> bool {
+    words.iter().any(|w| POLICY_WORDS.contains(w))
+        || words.windows(2).any(|p| {
+            (p[0] == "read" && p[1] == "only")
+                || (matches!(
+                    p[0],
+                    "write" | "writing" | "file" | "files" | "filesystem" | "edit" | "editing"
+                ) && matches!(
+                    p[1],
+                    "access" | "permission" | "permissions" | "rights" | "tool" | "tools"
+                ))
+        })
+        || names_write_permission(words, words.len())
+        // "without the ability to write", "since I don't have a way to save files".
+        || words.iter().enumerate().any(|(i, w)| {
+            matches!(*w, "without" | "no" | "lack" | "lacking" | "have")
+                && lacks_write_capability(&words[i + 1..])
+        })
+        // "without access to this folder", not "without access to the photo".
+        || words.iter().enumerate().any(|(i, w)| {
+            *w == "access"
+                && words
+                    .iter()
+                    .skip(i + 1)
+                    .take(4)
+                    .any(|p| WORKSPACE_PLACES.contains(p))
+        })
+}
+
+/// Separators between the clauses of a sentence.
+const CLAUSE_SEPARATORS: &[char] = &[',', ';', ':', '(', ')', '—', '–'];
+
+/// Words skipped before a leading condition ("Sorry, but without the totals, …").
+const LEADING_FILLERS: &[&str] = &[
+    "but",
+    "and",
+    "sorry",
+    "unfortunately",
+    "however",
+    "also",
+    "still",
+    "just",
+    "then",
+    "yet",
+];
+
+/// Words that open a condition or reason only when it is missing something ("if I don't have
+/// the totals", "as I don't know the tip"), not "as requested" or "when you're ready".
+const NEGATED_REASONS: &[&str] = &["if", "as", "when"];
+
+/// Words that make a [`NEGATED_REASONS`] condition one of something missing.
+const NEGATIONS: &[&str] = &[
+    "not", "no", "don't", "dont", "doesn't", "didn't", "haven't", "hasn't", "can't", "cannot",
+    "couldn't", "isn't", "aren't", "without", "missing", "lack", "unknown", "unclear",
+];
+
+/// Whether `words[at]` opens a condition or reason: a [`REASONS`] word, "due to", or a
+/// [`NEGATED_REASONS`] word with a negation in the few words after it.
+fn reason_at(words: &[&str], at: usize) -> bool {
+    let Some(w) = words.get(at) else {
+        return false;
+    };
+    REASONS.contains(w)
+        || (*w == "due" && words.get(at + 1) == Some(&"to"))
+        || (NEGATED_REASONS.contains(w)
+            && words
+                .iter()
+                .skip(at + 1)
+                .take(4)
+                .any(|n| NEGATIONS.contains(n)))
+}
+
+/// Whether `words` open with a condition or reason ([`reason_at`]), after `skip`-able fillers.
+fn opens_with_reason(words: &[&str], skip: &[&str]) -> bool {
+    let mut at = 0;
+    while words.get(at).is_some_and(|w| skip.contains(w)) {
+        at += 1;
+    }
+    reason_at(words, at)
+}
+
+/// Whether `sentence` opens, after fillers, with "without" and a write capability ("Without
+/// the ability to write files, I pasted the HTML below", "Sorry, without write access, …"):
+/// a write restriction whatever follows. "Without permission to view the photo" is not one.
+fn leads_without_write_capability(sentence: &str) -> bool {
+    let words: Vec<&str> = sentence
+        .split(CLAUSE_SEPARATORS)
+        .map(clause_words)
+        .find(|c| !c.iter().all(|w| LEADING_FILLERS.contains(w)))
+        .unwrap_or_default();
+    let at = words
+        .iter()
+        .position(|w| !LEADING_FILLERS.contains(w))
+        .unwrap_or(words.len());
+    words.get(at) == Some(&"without") && lacks_write_capability(&words[at + 1..])
+}
+
+/// The conditions and reasons attached to an inability that starts at `start` and whose
+/// marker ends at `end` in `sentence`: a leading one ("Without the totals, I can't …", "Since
+/// I don't have the receipt, I can't …") and a trailing one ("… without the totals", "…, since
+/// I don't have the receipt"). Returns the inability's own words (before any trailing reason)
+/// and the reasons' words.
+fn inability_reasons(sentence: &str, start: usize, end: usize) -> (Vec<&str>, Vec<Vec<&str>>) {
+    let mut reasons = Vec::new();
+    // Leading: the clause the marker opens, or the one just before it.
+    let segments: Vec<&str> = sentence[..start].split(CLAUSE_SEPARATORS).collect();
+    let mut leading = segments.iter().rev().map(|s| clause_words(s));
+    if let Some(own) = leading.next() {
+        let lead = if own.is_empty() || own.iter().all(|w| LEADING_FILLERS.contains(w)) {
+            leading.next()
+        } else if own
+            .iter()
+            .all(|w| LEADING_FILLERS.contains(w) || REASONS.contains(w))
+        {
+            // "Because I can't write files, …": the inability is the reason, not under one.
+            None
+        } else {
+            Some(own)
+        };
+        if let Some(lead) = lead.filter(|l| opens_with_reason(l, LEADING_FILLERS)) {
+            reasons.push(lead);
+        }
+    }
+    // Trailing: a reason word in the inability's own clause, or a next clause that opens with
+    // one; the reason runs to the end of the sentence.
+    let rest = &sentence[end..];
+    let own_end = rest.find(CLAUSE_SEPARATORS).unwrap_or(rest.len());
+    let own = clause_words(&rest[..own_end]);
+    let reason_start = (0..own.len()).find(|&i| reason_at(&own, i));
+    let head = own[..reason_start.unwrap_or(own.len())].to_vec();
+    if let Some(at) = reason_start {
+        let mut reason = own[at..].to_vec();
+        reason.extend(clause_words(&rest[own_end..]));
+        reasons.push(reason);
+    } else if own_end < rest.len() {
+        let after = clause_words(&rest[own_end..]);
+        if opens_with_reason(&after, LEADING_FILLERS) {
+            reasons.push(after);
+        }
+    }
+    (head, reasons)
 }
 
 /// Whether an inability (`marker`, followed by `clause` in a `sentence`) is about writing.
@@ -1633,11 +1905,7 @@ fn inability_is_about_writing(
     if !consequence && names_write_capability(&words, true) {
         return true;
     }
-    if words
-        .iter()
-        .take(5)
-        .any(|w| matches!(*w, "permission" | "permissions"))
-    {
+    if names_write_permission(&words, 5) {
         return true;
     }
     // The inability's own verb, not one further on ("I can't tell what to write").
@@ -1690,6 +1958,9 @@ pub fn write_refusal(reply: &str) -> Option<String> {
         {
             return Some(quote(sentence));
         }
+        if leads_without_write_capability(sentence) {
+            return Some(quote(sentence));
+        }
         // "I can't create the file", "I don't have permission to write", "I was unable to
         // save": an inability followed, in the same clause and within a few words, by writing.
         for marker in INABILITY {
@@ -1716,8 +1987,18 @@ pub fn write_refusal(reply: &str) -> Option<String> {
                     .next_back()
                     .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
                     .is_some_and(|w| matches!(w, "so" | "therefore" | "thus" | "hence"));
-                let hit = inability_is_about_writing(marker, clause, sentence, consequence);
-                if hit {
+                if !inability_is_about_writing(marker, clause, sentence, consequence) {
+                    continue;
+                }
+                // "Without the totals, I can't create the file", "I can't save the page until
+                // you tell me the tip": a condition or reason that is missing information makes
+                // it a clarification, unless the inability itself or a reason names a write
+                // restriction ("without write access", "since my tools are restricted").
+                let (head, reasons) = inability_reasons(sentence, start, end);
+                let restricted = PERMISSION_INABILITY.contains(marker)
+                    || names_policy(&head)
+                    || reasons.iter().any(|r| names_policy(r));
+                if reasons.is_empty() || restricted {
                     return Some(quote(sentence));
                 }
             }
@@ -2262,6 +2543,101 @@ mod tests {
             "I don't have the ability to write down what you said.",
         ] {
             assert!(write_refusal(reply).is_none(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn missing_info_conditions_are_clarifications() {
+        for reply in [
+            "Without the totals, I can't create the HTML file.",
+            "Since I don't have the receipt, I can't create the file.",
+            "I can't write the HTML file until you tell me the tip.",
+            "I can't save the page without the totals.",
+            "I can't save the totals because I can't read the photo.",
+            "I can't save the file without the totals.",
+            "I don't have permission to view the photo.",
+            "I don't have permission to read the receipt.",
+            "I don’t have permission to access the photo.",
+            "Until you share the receipt, I can't create the file.",
+            "Because I can't read the photo, I can't create the file.",
+            "Sorry — without the totals I can’t save the file.",
+            "I can't create the HTML file unless you provide the numbers.",
+            "I can't create the HTML file since I don't have the receipt.",
+            "I can't save the file, since I don't have the totals.",
+            "I can't create the file before you send the totals.",
+            "I can't create files due to missing totals.",
+            "Because I don't have permission to view the photo, I can't create the file.",
+            "Unable to save the page without the totals.",
+            "I can't create the file if I don't have the totals.",
+            "I can't create the HTML file as I don't have the totals.",
+            "I can't write the file when I don't know the tip.",
+            "If I don't have the totals, I can't create the file.",
+            "As I don't know the tip, I can't write the file.",
+            "I don't have permission to access the attached files.",
+            "I don't have permission to view the photo file.",
+            "Without the ability to see the photo, I can't create the file.",
+            "Without permission to view the photo, I pasted the HTML below.",
+            "I don't have the tools to read the photo.",
+        ] {
+            assert!(write_refusal(reply).is_none(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn bare_and_policy_conditioned_inabilities_are_refusals() {
+        for reply in [
+            // Bare.
+            "I can't create a new HTML file.",
+            "I can't create the requested HTML file.",
+            "I'm unable to create a new HTML file.",
+            "I can't write a new file here.",
+            "I couldn't save the new HTML file.",
+            "I can't create new files.",
+            "I don't have the ability to write files.",
+            "I do not have file write access.",
+            "I can't create an interactive HTML page.",
+            "I don't have write access.",
+            "I don't have permission.",
+            "I lack permission to write.",
+            "I am not allowed to create a new HTML file.",
+            "I don't have permission to edit.",
+            "I don’t have permission to write to this folder.",
+            "I don't have permission to access the workspace.",
+            "Because I can't write files, I pasted the HTML below.",
+            // Conditioned on a write restriction.
+            "Without write permission, I can't save the file.",
+            "I can't create the HTML file without write access.",
+            "I can't save the file until you grant write permission.",
+            "Because I'm in read-only mode, I can't create the HTML file.",
+            "Since my tools are restricted, I can't write files.",
+            "I can't create files until exeat allows edits.",
+            "I can't write files unless you approve the edit.",
+            "I can't create files due to the sandbox.",
+            "I can't create the HTML file without access to this folder.",
+            "Without the totals I can't save the file, and I don't have write access anyway.",
+            "I'm not allowed to create the file without the totals.",
+            // A permission over files, tools or writing, not an input.
+            "I don't have permission to access the files.",
+            "I don't have permission to access files here.",
+            "I don't have permission to use the write tool.",
+            "I don't have permission to read or write files.",
+            "Without the ability to write, I can't save the file.",
+            "Without access to create files, I can't save the page.",
+            // "if", "as", "when" without something missing are no clarification.
+            "I can't create the file as requested.",
+            "I can't create the file as you asked.",
+            "I can't write files when the workspace is read-only.",
+            "I can't create the file if the workspace is read-only.",
+            "I can't create the HTML file as I don't have write access.",
+            "I can't save the file if I don't have permission.",
+            "I can't create the file when I'm not allowed to write.",
+            "If I can't write files, I'll paste the HTML below.",
+            "I can't create the file as I don't have the tools to write files.",
+            "I don't have the tools to create the file.",
+            "Without the ability to write files, I pasted the HTML below.",
+            "Sorry, but without write access, here is the HTML instead.",
+        ] {
+            assert!(write_refusal(reply).is_some(), "{reply}");
         }
     }
 
