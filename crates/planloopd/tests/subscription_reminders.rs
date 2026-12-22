@@ -51,12 +51,19 @@ impl MockExeat {
     }
 }
 
+static BRIDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 async fn health() -> Response {
+    let caps = if BRIDGE.load(std::sync::atomic::Ordering::SeqCst) {
+        json!(["approvals", "egress.v1", "mcp_bridge"])
+    } else {
+        json!(["approvals", "egress.v1"])
+    };
     axum::Json(json!({
         "ok": true,
         "name": "exeat",
         "session": "ses_rem",
-        "capabilities": ["approvals", "egress.v1"],
+        "capabilities": caps,
         "egress": {"providers": []}
     }))
     .into_response()
@@ -762,6 +769,59 @@ async fn subscription_directive_with_closing_brackets_in_text_never_leaks_live()
     let items = schedule_items(&sock).await;
     assert_eq!(items.len(), 1, "{items:?}");
     assert_eq!(items[0]["text"], "check [[foo]] later");
+
+    let _ = stop.send(());
+    std::env::remove_var("EXEAT_SOCKET");
+}
+
+/// A plain subscription chat with no other tools now offers web.search, which turns on the MCP
+/// bridge when exeat advertises it. The bridge turns off the `[[planloop:schedule.*]]`
+/// directives, so the schedule tools must be offered over MCP or reminders stop working.
+#[tokio::test]
+async fn subscription_plain_chat_with_mcp_bridge_still_offers_schedule_tools() {
+    let _g = ENV_LOCK.lock().await;
+    let ex = ExeatHarness::start(vec![vec!["Hello.\n".to_string()]]).await;
+    std::env::set_var("EXEAT_SOCKET", &ex.sock);
+    BRIDGE.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "schema: 1\nmodels:\n  default: agent/claude/claude-sonnet-5-5\n  aliases:\n    local/stub: { base_url: \"http://127.0.0.1:1/v1\", model: stub }\n",
+    )
+    .unwrap();
+    let (sock, stop) = start_daemon(home.path()).await;
+
+    let c1 = Client::new(sock.clone());
+    let r1 = tokio::task::spawn_blocking(move || {
+        c1.chat(
+            None,
+            Some("agent/claude"),
+            "Remind me in an hour to stretch",
+            |_| {},
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    BRIDGE.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r1.state, "success");
+
+    let reqs = ex.state.run_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        !reqs[0]["mcp_bridge_socket"].is_null(),
+        "expected the MCP bridge: {}",
+        reqs[0]
+    );
+    let prompt = reqs[0]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("web__search"), "{prompt}");
+    for tool in ["schedule__add", "schedule__list", "schedule__cancel"] {
+        assert!(
+            prompt.contains(tool),
+            "{tool} missing from prompt: {prompt}"
+        );
+    }
 
     let _ = stop.send(());
     std::env::remove_var("EXEAT_SOCKET");

@@ -256,7 +256,10 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
                 "preview.check",
             ][..],
         ),
-        ("web", &["exeat.web_fetch", "exeat.web_screenshot"][..]),
+        (
+            "web",
+            &["web.search", "exeat.web_fetch", "exeat.web_screenshot"][..],
+        ),
         ("exec", &["exeat.exec", "exeat.install"][..]),
         ("delegate", &["exeat.run"][..]),
         ("memory", &["musterbook.*"][..]),
@@ -308,6 +311,8 @@ fn parse_policy(s: &str) -> Option<Policy> {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Tools {
+    #[serde(default)]
+    pub web_search: crate::web_search::Settings,
     /// MCP servers by name. The name is the server part of `server.tool` (for example
     /// `musterbook` in `musterbook.memory.search`). This is the only way planloopd finds Musterbook.
     #[serde(default)]
@@ -983,7 +988,12 @@ mod tests {
         let mut t = Tools::default();
         assert_eq!(
             t.toolset_patterns(&["web".into(), "ask".into()]).unwrap(),
-            ["exeat.web_fetch", "exeat.web_screenshot", "user.ask"]
+            [
+                "web.search",
+                "exeat.web_fetch",
+                "exeat.web_screenshot",
+                "user.ask"
+            ]
         );
         t.toolsets.insert(
             "web".into(),
