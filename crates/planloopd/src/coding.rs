@@ -1224,20 +1224,48 @@ fn verify_cwd(ctx: &WorkflowCtx) -> Option<&str> {
 /// (`PLANLOOP_HOME/workspaces/<conv>`, see `Paths::conv_workspace`): strictly below
 /// `workspaces`, with only plain path components, so `workspaces/../projects/x` or the
 /// `workspaces` folder itself do not count.
+///
+/// The check is also made on the real file system, failing closed: `workspaces` and the
+/// conversation folder directly below it must be plain directories (not symlinks), and the
+/// canonical `project_dir` must be strictly below the canonical `workspaces`. So a
+/// `workspaces/<conv>` symlink to a shared project, or a project folder that does not exist,
+/// is not isolated.
 fn is_isolated_workspace(project_dir: &Path, workspaces: &Path) -> bool {
-    project_dir.strip_prefix(workspaces).is_ok_and(|rest| {
-        let mut parts = rest.components().peekable();
-        parts.peek().is_some() && parts.all(|c| matches!(c, std::path::Component::Normal(_)))
-    })
+    let Ok(rest) = project_dir.strip_prefix(workspaces) else {
+        return false;
+    };
+    let mut parts = rest.components().peekable();
+    let Some(std::path::Component::Normal(conv)) = parts.peek().copied() else {
+        return false;
+    };
+    if !parts.all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return false;
+    }
+    let plain_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+    if !plain_dir(workspaces) || !plain_dir(&workspaces.join(conv)) {
+        return false;
+    }
+    match (
+        std::fs::canonicalize(workspaces),
+        std::fs::canonicalize(project_dir),
+    ) {
+        (Ok(ws), Ok(dir)) => dir
+            .strip_prefix(&ws)
+            .is_ok_and(|r| r.components().next().is_some()),
+        _ => false,
+    }
 }
 
 /// A verify `cwd` that keeps relative paths inside the workspace: none, or a relative path
-/// without `..`.
+/// without `..` and without a segment that `cd` reads as an option or `$OLDPWD` (`-`, `-P`,
+/// `-L`: `cd -P` alone goes to `$HOME`).
 fn verify_cwd_stays_in_project(cwd: Option<&str>) -> bool {
     cwd.map(str::trim)
         .filter(|d| !d.is_empty())
         .is_none_or(|d| {
-            !d.starts_with('/') && !d.starts_with('~') && !d.split('/').any(|seg| seg == "..")
+            !d.starts_with('/')
+                && !d.starts_with('~')
+                && !d.split('/').any(|seg| seg == ".." || seg.starts_with('-'))
         })
 }
 
@@ -6572,24 +6600,30 @@ mod project_git_scope_tests {
 
     #[test]
     fn isolated_workspace_detection() {
-        let ws = Path::new("/home/u/.planloop/workspaces");
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".planloop");
+        let ws = home.join("workspaces");
+        for d in [
+            ws.join("conv_1/app"),
+            home.join("workspaces2/c"),
+            home.join("projects/x"),
+            home.join("shared"),
+            tmp.path().join("code/project"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let ws = ws.as_path();
         assert!(is_isolated_workspace(&ws.join("conv_1"), ws));
         assert!(is_isolated_workspace(&ws.join("conv_1/app"), ws));
         assert!(!is_isolated_workspace(ws, ws));
         assert!(!is_isolated_workspace(&ws.join("../projects/x"), ws));
         assert!(!is_isolated_workspace(&ws.join("conv_1/../../x"), ws));
-        assert!(!is_isolated_workspace(
-            Path::new("/home/u/.planloop/workspaces2/c"),
-            ws
-        ));
-        assert!(!is_isolated_workspace(
-            Path::new("/home/u/code/project"),
-            ws
-        ));
-        assert!(!is_isolated_workspace(
-            Path::new("/home/u/.planloop/shared"),
-            ws
-        ));
+        assert!(!is_isolated_workspace(&home.join("workspaces2/c"), ws));
+        assert!(!is_isolated_workspace(&tmp.path().join("code/project"), ws));
+        assert!(!is_isolated_workspace(&home.join("shared"), ws));
+        // A folder that does not exist cannot be checked, so it is not isolated.
+        assert!(!is_isolated_workspace(&ws.join("conv_missing"), ws));
+        assert!(!is_isolated_workspace(&ws.join("conv_1/missing"), ws));
 
         assert!(verify_cwd_stays_in_project(None));
         assert!(verify_cwd_stays_in_project(Some("")));
@@ -6598,6 +6632,54 @@ mod project_git_scope_tests {
         assert!(!verify_cwd_stays_in_project(Some("..")));
         assert!(!verify_cwd_stays_in_project(Some("a/../..")));
         assert!(!verify_cwd_stays_in_project(Some("~")));
+    }
+
+    #[test]
+    fn isolated_workspace_detection_rejects_symlinks_out() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".planloop");
+        let ws = home.join("workspaces");
+        let outside = tmp.path().join("code/project");
+        std::fs::create_dir_all(ws.join("conv_ok/app")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // `workspaces/<conv>` is a symlink to a shared project.
+        symlink(&outside, ws.join("conv_link")).unwrap();
+        assert!(!is_isolated_workspace(&ws.join("conv_link"), &ws));
+        // A symlink deeper down that leaves the workspaces folder.
+        symlink(&outside, ws.join("conv_ok/out")).unwrap();
+        assert!(!is_isolated_workspace(&ws.join("conv_ok/out"), &ws));
+        // A symlink deeper down that stays inside is still isolated.
+        symlink(ws.join("conv_ok/app"), ws.join("conv_ok/alias")).unwrap();
+        assert!(is_isolated_workspace(&ws.join("conv_ok/alias"), &ws));
+        assert!(is_isolated_workspace(&ws.join("conv_ok/app"), &ws));
+
+        // The workspaces folder itself is a symlink: nothing below it counts.
+        let real_ws = tmp.path().join("real_ws");
+        std::fs::create_dir_all(real_ws.join("conv_1")).unwrap();
+        let link_ws = home.join("ws_link");
+        symlink(&real_ws, &link_ws).unwrap();
+        assert!(!is_isolated_workspace(&link_ws.join("conv_1"), &link_ws));
+
+        // A symlinked ancestor above `workspaces` is fine: both sides are canonicalized.
+        let alias_home = tmp.path().join("alias_home");
+        symlink(&home, &alias_home).unwrap();
+        let alias_ws = alias_home.join("workspaces");
+        assert!(is_isolated_workspace(
+            &alias_ws.join("conv_ok/app"),
+            &alias_ws
+        ));
+    }
+
+    #[test]
+    fn verify_cwd_rejects_oldpwd_and_cd_options() {
+        for d in ["-", " - ", "-P", "-L", "a/-", "a/-P", "-/a"] {
+            assert!(!verify_cwd_stays_in_project(Some(d)), "{d:?}");
+        }
+        for d in ["a-b", "split/x-y", "app"] {
+            assert!(verify_cwd_stays_in_project(Some(d)), "{d:?}");
+        }
     }
 
     #[test]

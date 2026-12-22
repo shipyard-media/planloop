@@ -279,9 +279,50 @@ pub fn create_isolated(paths: &Paths, conv: &str) -> io::Result<PathBuf> {
 
 /// Makes sure the workspace exists before a run uses it: an isolated folder that went missing
 /// is made again (empty). Projects and the shared folder are never made.
+///
+/// An isolated folder, or the `workspaces` folder above it, that exists as anything but a
+/// plain directory (a symlink, even one to a directory, or a file) is an error: symlinks are
+/// never followed out of `workspaces`. The isolated folder must also be the conversation's
+/// own `workspaces/<conv>`.
 pub fn ensure(paths: &Paths, conv: &str, ws: &Workspace) -> io::Result<()> {
-    if ws.is_isolated() && !ws.root().is_dir() {
+    if !ws.is_isolated() {
+        return Ok(());
+    }
+    if !valid_conv(conv) || ws.root() != paths.conv_workspace(conv) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not this conversation's folder", ws.root().display()),
+        ));
+    }
+    let workspaces = paths.workspaces();
+    for d in [workspaces.as_path(), ws.root()] {
+        if let Ok(m) = std::fs::symlink_metadata(d) {
+            if !m.file_type().is_dir() {
+                return Err(io::Error::other(format!(
+                    "{} is not a plain folder",
+                    d.display()
+                )));
+            }
+        }
+    }
+    if std::fs::symlink_metadata(ws.root()).is_err() {
         create_isolated(paths, conv)?;
+    }
+    let (Ok(real_ws), Ok(real_root)) = (
+        std::fs::canonicalize(&workspaces),
+        std::fs::canonicalize(ws.root()),
+    ) else {
+        return Err(io::Error::other(format!(
+            "{} could not be resolved",
+            ws.root().display()
+        )));
+    };
+    if real_root.parent() != Some(real_ws.as_path()) {
+        return Err(io::Error::other(format!(
+            "{} is outside {}",
+            ws.root().display(),
+            workspaces.display()
+        )));
     }
     Ok(())
 }
@@ -683,6 +724,44 @@ mod tests {
         let missing = home.path().join("not-made");
         ensure(&paths, "conv_NEW1", &Workspace::Legacy(missing.clone())).unwrap();
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn ensure_never_follows_a_symlink_out_of_workspaces() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let outside = tempfile::tempdir().unwrap();
+
+        // The conversation's folder is a symlink to a directory elsewhere.
+        std::fs::create_dir_all(paths.workspaces()).unwrap();
+        let link = paths.conv_workspace("conv_LINK1");
+        symlink(outside.path(), &link).unwrap();
+        let ws = Workspace::Isolated(link.clone());
+        assert!(ensure(&paths, "conv_LINK1", &ws).is_err());
+        // A dangling symlink is refused too, not created through.
+        let dangling = paths.conv_workspace("conv_DANG1");
+        symlink(outside.path().join("nope"), &dangling).unwrap();
+        assert!(ensure(&paths, "conv_DANG1", &Workspace::Isolated(dangling)).is_err());
+        assert!(!outside.path().join("nope").exists());
+
+        // A workspace that is not this conversation's own folder.
+        let other = Workspace::Isolated(outside.path().to_path_buf());
+        assert!(ensure(&paths, "conv_LINK1", &other).is_err());
+
+        // The workspaces folder itself is a symlink.
+        let home2 = tempfile::tempdir().unwrap();
+        let paths2 = Paths::under(home2.path());
+        symlink(outside.path(), paths2.workspaces()).unwrap();
+        let ws2 = Workspace::Isolated(paths2.conv_workspace("conv_LINK2"));
+        assert!(ensure(&paths2, "conv_LINK2", &ws2).is_err());
+        assert!(!outside.path().join("conv_LINK2").exists());
+
+        // A plain folder is fine, existing or not.
+        let ok = Workspace::Isolated(paths.conv_workspace("conv_PLAIN1"));
+        ensure(&paths, "conv_PLAIN1", &ok).unwrap();
+        ensure(&paths, "conv_PLAIN1", &ok).unwrap();
+        assert!(paths.conv_workspace("conv_PLAIN1").is_dir());
     }
 
     #[test]

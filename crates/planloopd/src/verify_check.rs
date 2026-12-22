@@ -86,6 +86,7 @@ fn split_simple_commands(cmd: &str) -> Option<Vec<Vec<Word>>> {
                 loop {
                     match chars.next() {
                         Some('\'') => break,
+                        Some(ch) if ch.is_control() && ch != '\t' => return None,
                         Some(ch) => cur.push(ch),
                         None => return None,
                     }
@@ -98,6 +99,7 @@ fn split_simple_commands(cmd: &str) -> Option<Vec<Vec<Word>>> {
                     match chars.next() {
                         Some('"') => break,
                         Some('$' | '`' | '\\') | None => return None,
+                        Some(ch) if ch.is_control() && ch != '\t' => return None,
                         Some(ch) => cur.push(ch),
                     }
                 }
@@ -419,11 +421,8 @@ fn simple_command_is_read_only(words: &[Word]) -> bool {
     };
     match program.text.as_str() {
         "true" => args.is_empty(),
-        // `test` only evaluates its expression. Operands must be project paths or plain
-        // strings; options are test operators such as `-s`, `-f`, `-n`.
-        "test" => args
-            .iter()
-            .all(|a| a.text.starts_with('-') || a.quoted || is_project_path(&a.text)),
+        // `test` only evaluates its expression; see [`test_args_ok`].
+        "test" => test_args_ok(args),
         "cat" => paths_only(&CAT, true),
         "head" | "tail" => paths_only(&HEAD_TAIL, true),
         "wc" => paths_only(&WC, true),
@@ -434,6 +433,104 @@ fn simple_command_is_read_only(words: &[Word]) -> bool {
         "grep" | "egrep" | "fgrep" => grep_args_ok(args),
         "node" => node_args_ok(args),
         _ => false,
+    }
+}
+
+/// `test` operators that look at a file: their operand must be a project path, quoted or not.
+const TEST_FILE_UNARY: &[&str] = &[
+    "-e", "-f", "-d", "-s", "-r", "-w", "-x", "-L", "-h", "-b", "-c", "-g", "-k", "-p", "-u", "-G",
+    "-N", "-O", "-S",
+];
+/// `test` operators that compare two files: both operands must be project paths.
+const TEST_FILE_BINARY: &[&str] = &["-nt", "-ot", "-ef"];
+/// `test` operators on one string.
+const TEST_STR_UNARY: &[&str] = &["-z", "-n"];
+/// `test` operators that compare two strings.
+const TEST_STR_BINARY: &[&str] = &["=", "==", "!="];
+/// `test` operators that compare two integers (operands: plain digits only).
+const TEST_NUM_BINARY: &[&str] = &["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
+
+/// A word `test` could read as an operator or grouping in some position: anything starting
+/// with `-`, `!`, `(`, `)` and the string comparison operators. Operands must never be one of
+/// these, so however the shell splits the expression (it decides by argument count for up to
+/// four arguments), every file operator is still applied to the operand next to it.
+fn test_operator_like(w: &str) -> bool {
+    w.starts_with('-') || matches!(w, "!" | "(" | ")" | "=" | "==" | "!=" | "<" | ">")
+}
+
+/// A `test` operand that may be any string (compared, never opened), as long as it cannot be
+/// read as an operator.
+fn test_string_ok(w: &str) -> bool {
+    !test_operator_like(w)
+}
+
+/// A `test` operand that names a file: a project path, whatever the quoting.
+fn test_path_ok(w: &str) -> bool {
+    !test_operator_like(w) && is_project_path(w)
+}
+
+/// `test EXPR` where EXPR is `PRIMARY ((-a|-o) PRIMARY)*`, each primary optionally preceded
+/// by `!` and one of: `FILEOP path`, `path FILEBINOP path`, `-z|-n string`,
+/// `string (=|==|!=) string`, `int (-eq|...) int`, or a bare string (non-empty check). File
+/// operands must be project paths regardless of quoting (`test -e '/etc/passwd'` asks);
+/// anything else this cannot classify asks.
+fn test_args_ok(args: &[Word]) -> bool {
+    let w: Vec<&str> = args.iter().map(|a| a.text.as_str()).collect();
+    let num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut i = 0;
+    loop {
+        let after_connective = i > 0;
+        while w.get(i) == Some(&"!") {
+            i += 1;
+        }
+        let Some(&first) = w.get(i) else {
+            return false;
+        };
+        // Bash also has a unary `-a FILE`: should any shell read the connective before this
+        // operand that way, the operand must still be a project path.
+        if after_connective && !test_operator_like(first) && !test_path_ok(first) {
+            return false;
+        }
+        let next = w.get(i + 1).copied();
+        let after = w.get(i + 2).copied();
+        if TEST_FILE_UNARY.contains(&first) {
+            if !next.is_some_and(test_path_ok) {
+                return false;
+            }
+            i += 2;
+        } else if TEST_STR_UNARY.contains(&first) {
+            if !next.is_some_and(test_string_ok) {
+                return false;
+            }
+            i += 2;
+        } else if test_operator_like(first) {
+            return false;
+        } else if let Some(op) = next.filter(|n| !matches!(*n, "-a" | "-o")) {
+            let Some(rhs) = after else {
+                return false;
+            };
+            let ok = if TEST_FILE_BINARY.contains(&op) {
+                test_path_ok(first) && test_path_ok(rhs)
+            } else if TEST_STR_BINARY.contains(&op) {
+                test_string_ok(first) && test_string_ok(rhs)
+            } else if TEST_NUM_BINARY.contains(&op) {
+                num(first) && num(rhs)
+            } else {
+                false
+            };
+            if !ok {
+                return false;
+            }
+            i += 3;
+        } else {
+            // A bare string: true when non-empty.
+            i += 1;
+        }
+        match w.get(i) {
+            None => return true,
+            Some(&"-a" | &"-o") => i += 1,
+            Some(_) => return false,
+        }
     }
 }
 
@@ -668,15 +765,15 @@ fn raw_text_escapes_sandbox(cmd: &str) -> bool {
             .map_or(0, |j| j + 1);
         let after_option = chars.get(run_start) == Some(&'-');
         if c == '/' && (after_option || !prev.is_some_and(is_name_char)) {
+            // Quotes do not end the path (`/work/.''./x` is `/work/../x` to the shell); they
+            // are dropped from it.
             let token: String = chars[i..]
                 .iter()
                 .take_while(|&&t| {
                     !t.is_ascii_whitespace()
                         && !matches!(
                             t,
-                            '\'' | '"'
-                                | '`'
-                                | ';'
+                            '`' | ';'
                                 | ','
                                 | '('
                                 | ')'
@@ -690,8 +787,10 @@ fn raw_text_escapes_sandbox(cmd: &str) -> bool {
                                 | '&'
                         )
                 })
+                .filter(|&&t| !matches!(t, '\'' | '"'))
                 .collect();
-            let inside = token == "/work" || token.starts_with("/work/") || token == "/dev/null";
+            let inside = (token == "/work" || token.starts_with("/work/") || token == "/dev/null")
+                && !token.split('/').any(|seg| seg == "..");
             if !inside {
                 return true;
             }
@@ -753,9 +852,12 @@ fn split_sandbox_commands(cmd: &str) -> Option<Vec<SimpleCmd>> {
             return None;
         }
         if *pending_redirect {
-            if glob
-                || !(text == "/dev/null" || is_project_path(&text) || text.starts_with("/work/"))
-            {
+            // The target after quote removal (`/work/.''./x` is `/work/../x`) must itself stay
+            // inside the workspace; it is never checked as a word later.
+            let inside = text == "/dev/null"
+                || is_project_path(&text)
+                || text.strip_prefix("/work/").is_some_and(is_project_path);
+            if glob || !inside || raw_text_escapes_sandbox(&text) {
                 return None;
             }
             *pending_redirect = false;
@@ -933,6 +1035,8 @@ fn simple_command_is_sandbox_local(cmd: &SimpleCmd) -> bool {
         // Not pnpm: a project `.npmrc` can set `verify-deps-before-run=install`, so even
         // `pnpm test` may install.
         "yarn" => no_glob && package_script_ok(&texts, &["test", "run"]),
+        // Not `--config`: it can set any cargo setting (`target.<triple>.runner`, aliases,
+        // registries) from the command line.
         "cargo" => {
             no_glob
                 && texts.first().is_some_and(|s| {
@@ -941,6 +1045,7 @@ fn simple_command_is_sandbox_local(cmd: &SimpleCmd) -> bool {
                         "test" | "build" | "check" | "clippy" | "fmt" | "run" | "bench" | "doc"
                     )
                 })
+                && texts.iter().all(|t| !is_long_flag(t, "config"))
         }
         "go" => {
             no_glob
@@ -987,16 +1092,19 @@ fn simple_command_is_sandbox_local(cmd: &SimpleCmd) -> bool {
 
 /// `node` runs project code here, so any script, `--test`, `-e` or `-p` is fine. It needs at
 /// least one argument (bare `node` is a REPL waiting on stdin). Debugger or inspector options
-/// (they open a listening port) and `--run` (runs a `package.json` script by name, which may
-/// be an install) ask.
+/// (they open a listening port), `--run` (runs a `package.json` script by name, which may
+/// be an install) and `-i`/`--interactive` (a REPL, also inside a bundle such as `-ie`) ask.
 fn node_sandbox_args_ok(args: &[&str]) -> bool {
     !args.is_empty()
         && args.iter().all(|a| {
             let flag = a.trim_start_matches('-');
+            let short_bundle = a.strip_prefix('-').filter(|b| !b.starts_with('-'));
             !(a.starts_with('-')
                 && (flag.starts_with("inspect")
                     || flag.starts_with("debug")
-                    || flag.starts_with("run")))
+                    || flag.starts_with("run")
+                    || flag.starts_with("interactive")
+                    || short_bundle.is_some_and(|b| b.contains('i'))))
         })
 }
 
@@ -1017,7 +1125,7 @@ fn python_sandbox_args_ok(args: &[&str]) -> bool {
         }
         let body = &a[1..];
         for (j, c) in body.char_indices() {
-            let rest = &body[j + 1..];
+            let rest = &body[j + c.len_utf8()..];
             match c {
                 'b' | 'B' | 'd' | 'E' | 'I' | 'O' | 'P' | 'q' | 's' | 'S' | 'u' | 'v' | 'R'
                 | 'x' => continue,
@@ -1059,7 +1167,16 @@ fn package_script_ok(args: &[&str], subcommands: &[&str]) -> bool {
             _ => return false,
         }
     }
-    rest.iter().all(|a| !looks_like_install(a))
+    // `--script-shell` picks the program that runs the script.
+    rest.iter()
+        .all(|a| !looks_like_install(a) && !is_long_flag(a, "script-shell"))
+}
+
+/// `--name` or `--name=value`.
+fn is_long_flag(arg: &str, name: &str) -> bool {
+    arg.strip_prefix("--")
+        .and_then(|r| r.strip_prefix(name))
+        .is_some_and(|r| r.is_empty() || r.starts_with('='))
 }
 
 #[cfg(test)]
@@ -1574,5 +1691,195 @@ mod tests {
         ] {
             assert!(is_sandbox_local_check(cmd), "{cmd}");
         }
+    }
+
+    #[test]
+    fn redirect_targets_are_checked_after_quote_removal() {
+        for cmd in [
+            // Review repros: `/work/.''./x` is `/work/../x` once the quotes go.
+            "echo pwned > /work/.''./tmp/pwned",
+            r#"node -e 'console.log(require("fs").readFileSync(0,"utf8"))' < /work/.''./etc/passwd"#,
+            r#"echo x > /work/."".''/etc/x"#,
+            "echo x > /work/.''.",
+            "echo x >> /work/'..'/x",
+            "echo x 2> /work/.''./x",
+            "echo x > .''./x",
+            "echo x > '..'/x",
+            "echo x > a/'..'/../x",
+            "echo x > /work/",
+            "echo x > /work",
+            "echo x > '/etc/x'",
+            "echo x > /dev/'null'x",
+            "echo x > /dev/tcp/1.2.3.4/80",
+            "echo x > /work/-x",
+            "cat < '/etc/passwd'",
+            // Globs, `&>`, `<&`, `>&` with a file, here-strings.
+            "echo x > /work/*.js",
+            "echo x > *.js",
+            "echo x &> out.txt",
+            "cat <&3",
+            "echo x >& out.txt",
+            "echo x >&2x",
+            "cat <<< x",
+            "echo x > ",
+            "echo x > && true",
+            "echo x > > y",
+        ] {
+            assert!(!is_sandbox_local_check(cmd), "must ask: {cmd:?}");
+        }
+        for cmd in [
+            "echo ok > out.txt",
+            "echo ok > /work/out.txt",
+            "echo ok > '/work/a b.txt'",
+            "node -e 'console.log(1)' < /work/in.txt",
+            "npm test 2> /dev/null",
+            "npm test 2>&1",
+            "echo x >> logs/out.txt",
+        ] {
+            assert!(is_sandbox_local_check(cmd), "runs: {cmd:?}");
+        }
+    }
+
+    #[test]
+    fn raw_absolute_paths_are_not_cut_short_by_quotes() {
+        for cmd in [
+            r#"node -e 'require("fs").readFileSync("/work/.''./etc/passwd")'"#,
+            "node -e '1' /work/.\"\"./etc/x",
+            "node t.js /work'/etc'",
+        ] {
+            assert!(!is_sandbox_local_check(cmd), "must ask: {cmd:?}");
+        }
+        assert!(is_sandbox_local_check(
+            r#"node -e 'require("fs").readFileSync("/work/data.txt")'"#
+        ));
+    }
+
+    #[test]
+    fn python_flags_with_non_ascii_do_not_panic() {
+        // Review repros: used to slice inside a multi-byte character.
+        for cmd in [
+            "python3 '-é'",
+            "python '-b😀'",
+            "python3 '-bé' x.py",
+            "python -Wé x.py",
+        ] {
+            assert!(!is_sandbox_local_check(cmd), "{cmd:?}");
+        }
+        assert!(!python_sandbox_args_ok(&["-é"]));
+        assert!(!python_sandbox_args_ok(&["-b😀"]));
+        assert!(python_sandbox_args_ok(&["-c", "print('é')"]));
+        assert!(python_sandbox_args_ok(&["-mpytest"]));
+    }
+
+    #[test]
+    fn test_file_operands_must_be_project_paths_even_when_quoted() {
+        for cmd in [
+            // Review repros.
+            "test -e '/etc/passwd'",
+            "test -f '../other-project/.env'",
+            "test -s ''/etc/passwd",
+            "test -d \"/root\"",
+            "test -r 'a/../../x'",
+            "test -L '/etc/x'",
+            "test -h '/etc/x'",
+            "test -x '-x'",
+            "test -e",
+            "test '!' -e '/etc/passwd'",
+            "test -f a -a -e '/etc/passwd'",
+            "test -f a -o -e '/etc/passwd'",
+            "test x -a '/etc/passwd'",
+            "test -n x -o '/etc/passwd' = y",
+            "test a -nt '/etc/passwd'",
+            "test '/etc/passwd' -ot a",
+            "test a -ef '../x'",
+            // Unknown operators or shapes ask.
+            "test -t 1",
+            "test -v HOME",
+            "test -o noclobber",
+            "test -a /etc/passwd",
+            "test -a x",
+            "test x -a",
+            "test x -a -a y",
+            "test '(' -e '/etc/passwd' ')'",
+            "test x = '-e'",
+            "test -n -e '/etc/passwd'",
+            "test -n '-e' '/etc/passwd'",
+            "test -z '!'",
+            "test a b",
+            "test a = ",
+            "test 1 -eq -1",
+            "test 1 -eq x",
+            "test",
+            "test -e a b",
+            "test '!'",
+            "test '!' '!'",
+        ] {
+            assert!(!is_read_only_check(cmd), "must ask: {cmd:?}");
+        }
+        for cmd in [
+            "test -e index.html",
+            "test -s 'split check.html'",
+            "test '!' -f build/out.js",
+            "test -f a -a -d b",
+            "test -f a -o '!' -d b",
+            "test a -nt b",
+            "test -n 'some text'",
+            "test -z ''x",
+            "test -n '/etc/passwd'",
+            "test 'a b' = 'a b'",
+            "test x '!=' '/etc/passwd'",
+            "test 3 -ge 2",
+            "test nonempty",
+            "test '/etc/passwd'",
+            "test -e index.html -a -n ok",
+        ] {
+            assert!(is_read_only_check(cmd), "runs: {cmd:?}");
+        }
+    }
+
+    #[test]
+    fn node_interactive_cargo_config_and_script_shell_ask() {
+        for cmd in [
+            "node -i",
+            "node --interactive",
+            "node -ie '1'",
+            "node -pi '1'",
+            "node -i -e '1'",
+            "node --interactive -e '1'",
+            "cargo test --config 'target.x.runner=\"sh\"'",
+            "cargo build --config=build.rustc-wrapper=x",
+            "cargo test -- --config",
+            "npm test --script-shell=bash",
+            "npm run build --script-shell bash",
+            "yarn test --script-shell=sh",
+            "yarn run lint --script-shell",
+        ] {
+            assert!(!is_sandbox_local_check(cmd), "must ask: {cmd:?}");
+        }
+        for cmd in [
+            "node -e '1'",
+            "node --test tests/x.test.js",
+            "cargo test --release",
+            "cargo build --configx-not-a-flag",
+            "npm test -- --watch=false",
+            "yarn run build",
+        ] {
+            assert!(is_sandbox_local_check(cmd), "runs: {cmd:?}");
+        }
+    }
+
+    #[test]
+    fn control_characters_inside_quotes_ask_in_both_splitters() {
+        for cmd in [
+            "grep -q 'a\nb' f",
+            "grep -q \"a\nb\" f",
+            "grep -q 'a\rb' f",
+            "grep -q 'a\x1bb' f",
+            "test -n \"\x07\"",
+        ] {
+            assert!(!is_read_only_check(cmd), "must ask: {cmd:?}");
+            assert!(!is_sandbox_local_check(cmd), "must ask: {cmd:?}");
+        }
+        assert!(is_read_only_check("grep -q 'a\tb' f"));
     }
 }
