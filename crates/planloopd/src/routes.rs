@@ -220,27 +220,49 @@ pub async fn decide_among(
     cancel: &CancellationToken,
 ) -> Option<Decision> {
     let started = Instant::now();
-    let instructions = instructions(routes);
-    let q = question(content, made_page, in_project);
+    let (route, by) = ask(
+        helper,
+        http,
+        target,
+        &instructions(routes),
+        &question(content, made_page, in_project),
+        &names(routes),
+        |answer| parse_answer(answer, routes),
+        cancel,
+    )
+    .await?;
+    Some(Decision {
+        route: route.name,
+        by,
+        ms: started.elapsed().as_millis(),
+    })
+}
+
+/// The one place a small model is asked to choose: Apple's on-device model first, limited to
+/// `names`, else the conversation's own API model. `parse` reads an answer, or None when it is
+/// unclear and the next one is asked.
+#[allow(clippy::too_many_arguments)]
+pub async fn ask<T>(
+    helper: Option<&Path>,
+    http: &reqwest::Client,
+    target: Option<&Resolved>,
+    instructions: &str,
+    question: &str,
+    names: &[&str],
+    parse: impl Fn(&str) -> Option<T>,
+    cancel: &CancellationToken,
+) -> Option<(T, DecidedBy)> {
     if let Some(helper) = helper {
-        if let Some(answer) = ask_apple(helper, &instructions, &q, &names(routes)).await {
-            if let Some(r) = parse_answer(&answer, routes) {
-                return Some(Decision {
-                    route: r.name,
-                    by: DecidedBy::Apple,
-                    ms: started.elapsed().as_millis(),
-                });
+        if let Some(answer) = ask_apple(helper, instructions, question, names).await {
+            if let Some(t) = parse(&answer) {
+                return Some((t, DecidedBy::Apple));
             }
         }
     }
     if let Some(target) = target {
-        if let Some(answer) = ask_model(http, target, &instructions, &q, cancel).await {
-            if let Some(r) = parse_answer(&answer, routes) {
-                return Some(Decision {
-                    route: r.name,
-                    by: DecidedBy::ChatModel,
-                    ms: started.elapsed().as_millis(),
-                });
+        if let Some(answer) = ask_model(http, target, instructions, question, cancel).await {
+            if let Some(t) = parse(&answer) {
+                return Some((t, DecidedBy::ChatModel));
             }
         }
     }

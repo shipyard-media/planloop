@@ -100,6 +100,12 @@ pub fn plain_start_refusal(agent: &str, raw: &str) -> String {
     let who = agent_display_name(agent);
     let lower = raw.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    // Before the image check: this one can say that a firewall part is "not installed".
+    if has(&["apple container refused", "setup-firewall"]) {
+        return format!(
+            "{who} couldn't start because Kip's workspace isn't fully set up on this Mac. Open Doctor in Kip on the Mac to finish."
+        );
+    }
     if has(&[
         "no such image",
         "unable to find image",
@@ -1585,6 +1591,12 @@ mod tests {
             "{m}"
         );
         assert!(!m.to_ascii_lowercase().contains("docker"), "{m}");
+        let m = plain_start_refusal(
+            "claude",
+            "apple container refused: the pf anchor is not installed; run `sudo exeat setup-firewall`",
+        );
+        assert!(m.contains("Open Doctor in Kip"), "{m}");
+        assert!(!m.contains("exeat"), "{m}");
         let m = plain_start_refusal("agy", "agy: not signed in");
         assert!(
             m.starts_with("subscription agent `agent/agy` is not signed in"),
