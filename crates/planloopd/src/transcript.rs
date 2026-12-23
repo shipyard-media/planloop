@@ -67,8 +67,10 @@ pub fn truncate_bytes_utf8(s: &str, max_bytes: usize) -> &str {
 /// Load chronological user and assistant message turns from the raw trace.
 pub fn load_turns(paths: &Paths, conv: &str) -> Vec<TranscriptTurn> {
     let mut out = Vec::new();
+    let mut ticks = crate::ticks::Overlay::new(paths, conv);
     for ev in read_trace(paths, conv) {
-        if ev["type"].as_str() != Some("message") {
+        // A coder's asides are steps, for the person to open; no model reads them again.
+        if ev["type"].as_str() != Some("message") || ev["note"] == true {
             continue;
         }
         let Some(role) = ev["role"].as_str() else {
@@ -78,7 +80,10 @@ pub fn load_turns(paths: &Paths, conv: &str) -> Vec<TranscriptTurn> {
             continue;
         }
         let seq = ev["seq"].as_u64().unwrap_or(0);
-        let content = ev["content"].as_str().unwrap_or("").to_string();
+        let mut content = ev["content"].as_str().unwrap_or("").to_string();
+        if role == "assistant" {
+            content = ticks.text(ev["run"].as_str().unwrap_or(""), &content);
+        }
         let atts = ev["attachments"]
             .as_array()
             .cloned()

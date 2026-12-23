@@ -1400,3 +1400,131 @@ async fn bosun_review_delete_after_attaching_a_project_removes_the_isolated_fold
     );
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_ticks_a_list_and_what_was_made_is_in_one_place() {
+    let _agy = AGY_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+    {
+        let mut t = d.script.turns.lock().unwrap();
+        t.push_back(json!({"text": "Here's your list:\n\n- [ ] Headlamp\n- [ ] Rain shell"}));
+        t.push_back(json!({"text": "The rain shell."}));
+        t.push_back(json!({"call": "user__show", "args": {"path": "demo/index.html"}}));
+        t.push_back(json!({"text": "Ready."}));
+        t.push_back(json!({"call": "user__show", "args": {"path": "demo/index.html"}}));
+        t.push_back(json!({"text": "Changed."}));
+        t.push_back(json!({"call": "user__show", "args": {"path": "big.mp4"}}));
+        t.push_back(json!({"text": "And a film."}));
+    }
+    let get = |path: String| {
+        let r = d.req(&d.phone, Method::GET, &path);
+        async move { r.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let say = |conv: String, text: &'static str| {
+        let d = &d;
+        async move {
+            let run = d
+                .req(
+                    &d.phone,
+                    Method::POST,
+                    &format!("/v1/conversations/{conv}/messages"),
+                )
+                .json(&json!({"content": text, "client": "kip"}))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()["run"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            for _ in 0..400 {
+                let r = d.req(&d.phone, Method::GET, &format!("/v1/runs/{run}"));
+                if r.send().await.unwrap().json::<Value>().await.unwrap()["state"] != "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            run
+        }
+    };
+    let new = || async {
+        d.req(&d.phone, Method::POST, "/v1/conversations")
+            .json(&json!({"project": d.project}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(get("/v1/looked".into()).await["at"].is_null());
+    let looked = d.req(&d.mac, Method::PUT, "/v1/looked").send().await;
+    let at = looked.unwrap().json::<Value>().await.unwrap()["at"].clone();
+    assert!(at.is_string());
+    assert_eq!(get("/v1/looked".into()).await["at"], at, "on every device");
+
+    let packing = new().await;
+    let run = say(packing.clone(), "Make a packing list").await;
+    let tick = |item: u64| {
+        d.req(
+            &d.phone,
+            Method::PUT,
+            &format!("/v1/conversations/{packing}/ticks"),
+        )
+        .json(&json!({"run": run, "item": item, "done": true}))
+        .send()
+    };
+    assert_eq!(tick(0).await.unwrap().status(), 200);
+    assert_eq!(tick(2).await.unwrap().status(), 404);
+    let history = get(format!("/v1/conversations/{packing}/messages")).await;
+    assert_eq!(
+        history["ticks"],
+        json!([{"run": run, "item": 0, "done": true}])
+    );
+    // The reply stays as it was written, and the model gets it with the tick.
+    assert!(history.to_string().contains("- [ ] Headlamp"));
+    say(packing.clone(), "What's left?").await;
+    let sent = d
+        .script
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(sent.contains("- [x] Headlamp\\n- [ ] Rain shell"), "{sent}");
+    let rows = get("/v1/conversations".into()).await;
+    let row = rows["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == packing.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(row["last_state"], "success", "{row}");
+
+    let page = new().await;
+    say(page.clone(), "Show me").await;
+    let changed = say(page.clone(), "Make it green").await;
+    let film = new().await;
+    say(film.clone(), "And the film").await;
+    let all = get("/v1/made".into()).await;
+    let items = all["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "the page is there once: {all}");
+    assert_eq!(items[0]["conv"], film.as_str());
+    assert_eq!(items[0]["preview"]["path"], "big.mp4");
+    assert_eq!(items[1]["run"], changed.as_str());
+    assert_eq!(items[1]["title"], "Show me");
+    assert!(all["next"].is_null());
+    let first = get("/v1/made?limit=1".into()).await;
+    let next = first["next"].as_str().unwrap().replace('|', "%7C");
+    let second = get(format!("/v1/made?limit=1&before={next}")).await;
+    assert_eq!(second["items"][0]["preview"]["path"], "demo/index.html");
+    d.stop().await;
+}

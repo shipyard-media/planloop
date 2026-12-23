@@ -2,7 +2,8 @@
 //!
 //! The agent sets them with `schedule.add` (one time or repeating, in the person's time
 //! zone), lists them with `schedule.list` and cancels them with `schedule.cancel`; the apps
-//! list and cancel them with `GET /v1/schedule` and `DELETE /v1/schedule/{id}`. They are kept
+//! list and cancel them with `GET /v1/schedule` and `DELETE /v1/schedule/{id}`, and answer one
+//! that went off with `POST /v1/schedule/{id}/done` or `/later` (`{"minutes": 10}`). They are kept
 //! in `<home>/schedule.json` and fired by planloopd itself, so they go off whether or not an
 //! app is open:
 //!
@@ -118,6 +119,12 @@ pub struct Item {
     /// occurrence is this instant, not the earlier of the two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instant: Option<String>,
+    /// A reminder that went off and that nobody has marked as done or moved yet: since when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rang: Option<String>,
+    /// When the person marked its last ring as done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<String>,
 }
 
 impl Item {
@@ -224,6 +231,12 @@ impl Item {
         }
         if let Some(l) = &self.last_fired {
             v["last_fired"] = json!(l);
+        }
+        if let Some(r) = &self.rang {
+            v["rang"] = json!(r);
+        }
+        if let Some(c) = &self.checked {
+            v["checked"] = json!(c);
         }
         v
     }
@@ -732,6 +745,8 @@ impl Schedule {
             fired: 0,
             last_fired: None,
             hold_until: None,
+            rang: None,
+            checked: None,
             instant: req
                 .instant
                 .map(|t| rfc3339(&t.to_zoned(zone(tz).unwrap_or_else(TimeZone::system)))),
@@ -763,7 +778,45 @@ impl Schedule {
         let i = items.iter_mut().find(|i| i.id == id && i.is_active())?;
         i.state = "cancelled".into();
         i.next = None;
+        i.rang = None;
         i.ended = Some(now_ts());
+        let out = i.clone();
+        self.save(&mut items);
+        drop(items);
+        self.wake.notify_one();
+        Some(out)
+    }
+
+    /// The person marks a reminder that went off as done. None: no such one, or it isn't
+    /// waiting for that (it hasn't gone off, or another device was first).
+    pub fn check_off(&self, id: &str) -> Option<Item> {
+        let mut items = lock(&self.items);
+        let i = items.iter_mut().find(|i| i.id == id && i.rang.is_some())?;
+        i.rang = None;
+        i.checked = Some(now_ts());
+        let out = i.clone();
+        self.save(&mut items);
+        Some(out)
+    }
+
+    /// A reminder that went off goes off again `minutes` from `now`. A repeating one keeps its
+    /// own times too, so one that is sooner anyway stays the next.
+    pub fn later(&self, id: &str, now: Timestamp, minutes: i64) -> Option<Item> {
+        let mut items = lock(&self.items);
+        let i = items.iter_mut().find(|i| i.id == id && i.rang.is_some())?;
+        let again = Timestamp::from_second(now.as_second() + minutes * 60).ok()?;
+        let own = i
+            .next
+            .as_deref()
+            .and_then(|t| t.parse::<Timestamp>().ok())
+            .filter(|t| i.is_active() && *t <= again);
+        if own.is_none() {
+            i.next = Some(rfc3339(&again.to_zoned(i.tz())));
+        }
+        i.state = "active".into();
+        i.ended = None;
+        i.rang = None;
+        i.checked = None;
         let out = i.clone();
         self.save(&mut items);
         drop(items);
@@ -851,6 +904,10 @@ impl Schedule {
         if fired {
             i.fired += 1;
             i.last_fired = Some(now_ts());
+            if i.kind == Kind::Reminder {
+                i.rang = i.last_fired.clone();
+                i.checked = None;
+            }
         }
         i.hold_until = None;
         match i.next_after(now) {
@@ -945,7 +1002,7 @@ const MAX_INLINE_ACTIVE_ITEMS: usize = 15;
 const MAX_ITEM_PREVIEW_CHARS: usize = 100;
 /// The whole preamble stays within this many bytes, so the conversation (and always the
 /// latest user message) keeps most of exeat's `MAX_TASK_BYTES` prompt budget.
-pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 2400;
+pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 3400;
 
 /// Format `now` in `tz_name` as an unambiguous local timestamp for prompts, e.g.
 /// `Saturday, Dec 19, 2026, 7:38 PM PST (America/Los_Angeles, UTC-08:00)`.
@@ -1089,6 +1146,8 @@ Always interpret, compute, and report all dates and times in {tz_name}, NEVER UT
     if chat {
         out.push_str(READ_ONLY_CHAT_INSTRUCTION);
         out.push_str(FILE_LINK_CHAT_INSTRUCTION);
+        out.push('\n');
+        out.push_str(crate::voice::REPLY_SHAPES);
     }
     out.push_str("\n[/Session context]");
     if show_active_slot(&out) {
@@ -1139,6 +1198,8 @@ Planloop MCP tools (server `planloop`):\n\
     if chat {
         out.push_str(READ_ONLY_CHAT_INSTRUCTION);
         out.push_str(FILE_LINK_CHAT_INSTRUCTION);
+        out.push('\n');
+        out.push_str(crate::voice::REPLY_SHAPES);
     }
     const CLOSE: &str = "\n[/Session context]";
     for (server, text) in instructions {
@@ -1845,6 +1906,62 @@ mod tests {
     }
 
     #[test]
+    fn a_reminder_that_went_off_waits_for_done_or_ten_more_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Schedule::open(dir.path().join("schedule.json"));
+        let now = Zoned::now().with_time_zone(la());
+        let add = |args: Value| {
+            let req = parse_request(&args, &now).unwrap();
+            s.add("conv_AAAA1111", req, "America/Los_Angeles", None)
+                .unwrap()
+        };
+        let secs = |t: &str| t.parse::<Timestamp>().unwrap().as_second();
+
+        // Nothing to answer before it goes off.
+        let once = add(json!({"kind": "reminder", "text": "stretch", "in_minutes": 10}));
+        assert!(s.check_off(&once.id).is_none());
+        assert!(s.later(&once.id, Timestamp::now(), 10).is_none());
+
+        // It went off, and waits. Ten more minutes: it's on the clock again.
+        let t = Timestamp::from_second(Timestamp::now().as_second() + 601).unwrap();
+        let rang = s.advance(&once.id, t, true).unwrap();
+        assert_eq!(rang.state, "done");
+        assert!(rang.view()["rang"].is_string());
+        let moved = s.later(&once.id, t, 10).unwrap();
+        assert!(moved.is_active() && moved.rang.is_none());
+        assert_eq!(secs(moved.next.as_deref().unwrap()), t.as_second() + 600);
+        assert!(s.later(&once.id, t, 10).is_none(), "one tap, one move");
+
+        // The second time, done: for every device, and once.
+        let t2 = Timestamp::from_second(t.as_second() + 601).unwrap();
+        assert!(s.due(t2).iter().any(|i| i.id == once.id));
+        assert_eq!(s.advance(&once.id, t2, true).unwrap().fired, 2);
+        let done = s.check_off(&once.id).unwrap();
+        assert!(done.view()["checked"].is_string() && done.view()["rang"].is_null());
+        assert!(s.check_off(&once.id).is_none());
+
+        // A repeating one rings again in ten minutes, then keeps its own times.
+        let daily = add(
+            json!({"kind": "reminder", "text": "water the plants", "at": "08:00",
+                               "repeat": {"every": "day"}}),
+        );
+        let first = secs(daily.next.as_deref().unwrap());
+        let ring = Timestamp::from_second(first + 1).unwrap();
+        let after = s.advance(&daily.id, ring, true).unwrap();
+        let own = after.next.clone().unwrap();
+        let moved = s.later(&daily.id, ring, 10).unwrap();
+        assert_eq!(secs(moved.next.as_deref().unwrap()), first + 601);
+        assert_eq!(moved.upcoming(2)[1].timestamp().as_second(), secs(&own));
+        let again = Timestamp::from_second(first + 602).unwrap();
+        assert_eq!(s.advance(&daily.id, again, true).unwrap().next, Some(own));
+
+        // A task is Kip's to do, so there's nothing to mark.
+        let task = add(json!({"kind": "task", "text": "check the mail", "in_minutes": 5}));
+        s.advance(&task.id, t, true).unwrap();
+        assert!(s.check_off(&task.id).is_none());
+    }
+
+    #[test]
     fn a_busy_task_is_held_and_deleting_a_conversation_cancels_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let s = Schedule::open(dir.path().join("schedule.json"));
@@ -1924,6 +2041,8 @@ mod tests {
             fired: 0,
             last_fired: None,
             hold_until: None,
+            rang: None,
+            checked: None,
             instant: instant.map(str::to_string),
         }
     }
