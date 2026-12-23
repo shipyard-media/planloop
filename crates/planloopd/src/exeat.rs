@@ -369,6 +369,15 @@ impl Client {
     }
 }
 
+/// The person this planloopd works for, when it is a family member's space (`spaces`): sent to
+/// exeat with every request as `X-Exeat-Person`, so exeat keeps their sandboxes, approvals,
+/// allowed sites and usage apart. The owner's requests carry none, as before.
+pub fn person_header() -> Option<String> {
+    std::env::var(crate::spaces::EXEAT_PERSON_ENV)
+        .ok()
+        .filter(|p| p != crate::people::OWNER && crate::people::valid_id(p))
+}
+
 pub struct Client {
     pub socket: PathBuf,
 }
@@ -600,6 +609,9 @@ impl Client {
         let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nAccept: {accept}\r\n"
         );
+        if let Some(p) = person_header() {
+            req.push_str(&format!("X-Exeat-Person: {p}\r\n"));
+        }
         if body.is_some() || method == "POST" {
             req.push_str(&format!(
                 "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -878,6 +890,9 @@ impl Client {
             let mut req = format!(
                 "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nAuthorization: Bearer {GITHUB_EGRESS_PLACEHOLDER}\r\nx-exeat-client: {CLIENT}\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nUser-Agent: {ua}\r\n"
             );
+            if let Some(p) = person_header() {
+                req.push_str(&format!("X-Exeat-Person: {p}\r\n"));
+            }
             if let Some(p) = &payload {
                 req.push_str(&format!(
                     "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -1014,6 +1029,9 @@ impl Client {
             "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nContent-Length: {}\r\n",
             body.len()
         );
+        if let Some(p) = person_header() {
+            req.push_str(&format!("X-Exeat-Person: {p}\r\n"));
+        }
         for (k, v) in headers {
             if v.contains(['\r', '\n']) {
                 return Err(format!("header {k} holds a line break"));

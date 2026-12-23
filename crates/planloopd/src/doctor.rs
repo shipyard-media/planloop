@@ -209,12 +209,14 @@ mod tests {
         assert!(require_mac(None).is_ok());
         assert!(require_mac(Some(&Caller {
             id: "dev_mac".into(),
-            admin: true
+            admin: true,
+            person: crate::people::OWNER.into(),
         }))
         .is_ok());
         let phone = Caller {
             id: "dev_phone".into(),
             admin: false,
+            person: crate::people::OWNER.into(),
         };
         assert_eq!(require_mac(Some(&phone)).unwrap_err().0, 403);
     }
