@@ -378,6 +378,7 @@ pub fn person_header() -> Option<String> {
         .filter(|p| p != crate::people::OWNER && crate::people::valid_id(p))
 }
 
+#[derive(Clone)]
 pub struct Client {
     pub socket: PathBuf,
 }
@@ -1127,6 +1128,23 @@ impl Client {
         } else {
             Err(r.error())
         }
+    }
+}
+
+/// Removes a finished run's log (`DELETE /v1/sessions/{id}/log`, exeat#77). A stopped sandbox
+/// can take a moment to end and answers 409 until then, so this asks again for a while. An
+/// exeat without the route keeps the log, as before.
+pub async fn forget_log(client: Client, id: String) {
+    for _ in 0..60 {
+        match client
+            .request("DELETE", &format!("/v1/sessions/{id}/log"), None)
+            .await
+        {
+            Ok(r) if r.status == 409 => {}
+            Ok(_) => return,
+            Err(_) => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 

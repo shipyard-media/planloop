@@ -551,6 +551,7 @@ impl Toolbox {
                         let dotted = format!("{name}.{tool}");
                         let func = function_name(&dotted);
                         if func == "web__search"
+                            || crate::apple::is_internal(&dotted)
                             || !valid_dotted(&dotted)
                             || func.len() > 64
                             || tb.names.contains_key(&func)

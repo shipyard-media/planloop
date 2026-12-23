@@ -10,6 +10,14 @@ added when it is tagged.
 
 ### Added
 
+- Texts in Apple's Messages app through Kip's Mac helper (shipyard-media/kip#73): a fourth Apple
+  connection, `messages`, off until it's turned on. `messages.chats`, `messages.read` and
+  `messages.search` only read. `messages.send` always asks, whatever the config says, and planloopd
+  has the helper work out who gets the text before anyone is asked (`messages.prepare`): a name
+  that fits two people goes back to the model as a question for the person. The approval's `args`
+  are the exact words with each name and address, and after a yes exactly that goes to
+  `messages.deliver`. Neither helper step is offered to a model. The trace and the apps' step list
+  keep no text from anyone's messages.
 - Signing in to a connector on the service's own page (shipyard-media/kip#178). Paired devices can call `POST /v1/connections/mcp/{name}/sign-in`, `POST …/sign-in/finish`, `DELETE …/sign-in` and `DELETE /v1/connections/mcp/{name}`, passed through to exeat, which keeps the tokens and only takes names from its own list or servers the Mac added. The connector list carries `services`, `title`, `signed_in` and `needs_sign_in`. A remote server that is signed out or can't be reached is a note for the model, in planloopd's own words, instead of a system line in every run.
 - A starter set of six skills for Kip runs, built into planloopd (shipyard-media/kip#36): split the
   check, plan dinners, plan my week, read this for me, write a reply and compare before buying. The
@@ -36,6 +44,10 @@ added when it is tagged.
 
 ### Changed
 
+- Claude Code turns start with `--no-session-persistence`, so a chat on a Claude plan no longer
+  leaves a second copy of what it read (mail, notes, texts) in Claude Code's own folder (#160).
+- After a turn that ran in exeat with Kip's tools, planloopd has exeat remove that run's log, which
+  held what the tools read (shipyard-media/exeat#77). An older exeat keeps it, as before.
 - Kip's own tools work in a chat on a Claude subscription: Claude Code is now allowed to call the
   `planloop` MCP server, in chat, coding and single-file turns alike. It refused every one of
   them, reminders included. planloopd still checks each call against its approvals and asks the

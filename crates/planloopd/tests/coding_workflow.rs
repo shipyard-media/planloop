@@ -3553,6 +3553,7 @@ workflows:
             "stream-json",
             "--verbose",
             "--include-partial-messages",
+            "--no-session-persistence",
             "--permission-mode",
             "acceptEdits",
             "--allowedTools",
@@ -4298,6 +4299,7 @@ workflows:
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        "--no-session-persistence",
         "--permission-mode",
         "acceptEdits",
         "--allowedTools",
@@ -4312,6 +4314,7 @@ workflows:
             "stream-json",
             "--verbose",
             "--include-partial-messages",
+            "--no-session-persistence",
             "--disallowedTools",
             "Bash,Edit,Write,NotebookEdit"
         ]),

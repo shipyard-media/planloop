@@ -712,6 +712,7 @@ models:
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
+                "--no-session-persistence",
                 "--disallowedTools",
                 "Bash,Edit,Write,NotebookEdit"
             ]),
