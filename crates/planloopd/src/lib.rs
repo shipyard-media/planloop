@@ -32,6 +32,7 @@ pub mod plan;
 pub mod preview;
 mod profile;
 pub mod remote;
+pub mod routes;
 pub mod schedule;
 pub mod server;
 pub mod settings;

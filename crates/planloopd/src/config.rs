@@ -223,6 +223,11 @@ pub struct Conversations {
     /// wins and is never replaced.
     #[serde(default)]
     pub auto_title: Option<bool>,
+    /// Before a message in a conversation's own folder starts, ask Apple's on-device model (or
+    /// else the conversation's own API model) which route it takes ([`crate::routes`]).
+    /// Unset, it follows `auto_title`: both are small calls the person never sees.
+    #[serde(default)]
+    pub route_decider: Option<bool>,
     /// Where a new conversation's files live. `isolated` (the default): a folder of its own,
     /// `PLANLOOP_HOME/workspaces/<conv>`, that starts empty. `shared`: the folder
     /// `exeat.tools.project` (else the first of `exeat.projects`) for every conversation, as
@@ -246,6 +251,10 @@ pub enum WorkspaceMode {
 impl Conversations {
     pub fn auto_title(&self) -> bool {
         self.auto_title.unwrap_or(true)
+    }
+
+    pub fn route_decider(&self) -> bool {
+        self.route_decider.unwrap_or_else(|| self.auto_title())
     }
 
     pub fn workspace(&self) -> WorkspaceMode {
