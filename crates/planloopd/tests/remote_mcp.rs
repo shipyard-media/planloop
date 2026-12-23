@@ -554,6 +554,10 @@ async fn a_run_asks_before_each_remote_tool_call() {
     };
     let asked = approver.join().unwrap();
     assert!(asked.to_string().contains("shop.search"), "{asked}");
+    assert!(
+        asked.to_string().contains("Use Shop: search (mugs)"),
+        "the card names the service: {asked}"
+    );
     assert_eq!(state["state"], "success", "{state}");
     let reqs = model.requests.lock().unwrap().clone();
     let last = reqs.last().unwrap().to_string();
