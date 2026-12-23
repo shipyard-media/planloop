@@ -57,6 +57,9 @@ pub const CAPABILITIES: &[&str] = &[
     "steps",
     "schedule",
     "schedule_later",
+    "ticks",
+    "made",
+    "looked",
     "context_compaction",
     "transcript_search",
     "fast_submit",
@@ -1241,6 +1244,109 @@ impl Engine {
             _ => Vec::new(),
         };
         Ok(json!({"conversation_id": conv, "media_and_files": files, "links": links}))
+    }
+
+    /// `PUT /v1/conversations/{id}/ticks` `{run, item, done}`: the person ticks an item of a list
+    /// in one of the replies, or takes the tick off.
+    pub fn tick(&self, conv: &str, run: &str, item: usize, done: bool) -> Result<Value, ApiError> {
+        self.known_conversation(conv)?;
+        let items: usize = read_trace(&self.paths, conv)
+            .iter()
+            .filter(|e| {
+                e["type"] == "message"
+                    && e["role"] == "assistant"
+                    && e["run"] == run
+                    && e["note"] != true
+            })
+            .map(|e| crate::ticks::count(e["content"].as_str().unwrap_or("")))
+            .sum();
+        if item >= items {
+            return Err(ApiError::new(404, "there is no such item in that reply"));
+        }
+        {
+            let _g = lock(&self.lists);
+            let mut ticks = crate::ticks::read(&self.paths, conv);
+            ticks.entry(run.to_string()).or_default().insert(item, done);
+            crate::ticks::write(&self.paths, conv, &ticks)
+                .map_err(|e| ApiError::new(500, e.to_string()))?;
+        }
+        self.emit(
+            conv,
+            run,
+            json!({"type": "tick", "conv": conv, "run": run, "item": item, "done": done}),
+        );
+        Ok(json!({"run": run, "item": item, "done": done}))
+    }
+
+    /// `GET /v1/looked`: when the person last looked at an app, on any device; null before the
+    /// first time. `PUT` says it was just now.
+    pub fn looked(&self) -> Value {
+        let at = fs::read(self.paths.sessions().join("looked.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .map(|v| v["at"].clone());
+        json!({"at": at})
+    }
+
+    pub fn look(&self) -> Result<Value, ApiError> {
+        let v = json!({"at": now_ts()});
+        crate::util::atomic_write(
+            &self.paths.sessions().join("looked.json"),
+            v.to_string().as_bytes(),
+        )
+        .map_err(|e| ApiError::new(500, e.to_string()))?;
+        Ok(v)
+    }
+
+    /// `GET /v1/made?limit=&before=`: what the agent made in every conversation, newest first,
+    /// a page at a time. Each is `{conv, title, run, ts}` with a `preview` (as in a
+    /// conversation's history) or an `attachment`. `next` goes in `before` for the page after.
+    pub fn made(&self, before: Option<&str>, limit: usize) -> Result<Value, ApiError> {
+        let limit = limit.clamp(1, 200);
+        let bad = || ApiError::new(400, "`before` must be the `next` of an earlier answer");
+        let cursor = match before {
+            Some(b) => {
+                let mut p = b.splitn(3, '|');
+                let (ts, conv, seq) = (p.next(), p.next(), p.next());
+                match (ts, conv, seq.and_then(|s| s.parse::<i64>().ok())) {
+                    (Some(t), Some(c), Some(s)) => Some((t, c, s)),
+                    _ => return Err(bad()),
+                }
+            }
+            None => None,
+        };
+        let rows = lock(&self.index)
+            .made(cursor, limit)
+            .map_err(|e| ApiError::new(500, e.to_string()))?;
+        let next = (rows.len() == limit)
+            .then(|| rows.last().map(|(c, s, t, _)| format!("{t}|{c}|{s}")))
+            .flatten();
+        let mut titles: HashMap<String, Value> = HashMap::new();
+        let mut items = Vec::new();
+        for (conv, _, ts, ev) in rows {
+            let title = titles
+                .entry(conv.clone())
+                .or_insert_with(|| self.conversation_row(&conv)["title"].clone());
+            let base = json!({"conv": conv, "title": title, "run": ev["run"], "ts": ts});
+            if ev["type"] == "preview" {
+                for p in crate::preview::history(std::slice::from_ref(&ev)) {
+                    let mut item = base.clone();
+                    item["preview"] = p;
+                    items.push(item);
+                }
+            } else {
+                for a in ev["attachments"].as_array().into_iter().flatten() {
+                    let mut item = base.clone();
+                    item["attachment"] = a.clone();
+                    items.push(item);
+                }
+            }
+        }
+        let mut out = json!({"items": items});
+        if let Some(n) = next {
+            out["next"] = json!(n);
+        }
+        Ok(out)
     }
 
     /// Send the apps the conversation's checklist: `{"type": "plan", conv, run, plan}`, where
@@ -3591,6 +3697,10 @@ impl Engine {
         }
         if !ended.is_empty() {
             out["runs"] = json!(ended);
+        }
+        let ticks = crate::ticks::view(&crate::ticks::read(&self.paths, conv));
+        if !ticks.is_empty() {
+            out["ticks"] = json!(ticks);
         }
         if let Some(active) = self.running_active(conv) {
             out["active_run"] = json!(active);
@@ -7067,6 +7177,14 @@ impl Engine {
         let raw = read_trace(&self.paths, conv);
         let index_by_seq: HashMap<u64, usize> =
             turns.iter().map(|t| (t.seq, t.turn_index)).collect();
+        // With what the person ticked since laid over it, as the turns have it.
+        let content = |e: &Value| match turns
+            .iter()
+            .find(|t| e["role"] == "assistant" && Some(t.seq) == e["seq"].as_u64())
+        {
+            Some(t) => json!(t.content),
+            None => e["content"].clone(),
+        };
         let mut promoted_run_of: HashMap<String, String> = HashMap::new();
         for e in &raw {
             if e["type"] == "steer.rejected" {
@@ -7126,7 +7244,7 @@ impl Engine {
                         atts,
                     )
                 }
-                _ => json!({"role": e["role"], "content": e["content"]}),
+                _ => json!({"role": e["role"], "content": content(e)}),
             })
             .collect()
     }

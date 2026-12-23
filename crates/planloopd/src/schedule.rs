@@ -1002,7 +1002,7 @@ const MAX_INLINE_ACTIVE_ITEMS: usize = 15;
 const MAX_ITEM_PREVIEW_CHARS: usize = 100;
 /// The whole preamble stays within this many bytes, so the conversation (and always the
 /// latest user message) keeps most of exeat's `MAX_TASK_BYTES` prompt budget.
-pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 2400;
+pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 3400;
 
 /// Format `now` in `tz_name` as an unambiguous local timestamp for prompts, e.g.
 /// `Saturday, Dec 19, 2026, 7:38 PM PST (America/Los_Angeles, UTC-08:00)`.
@@ -1146,6 +1146,8 @@ Always interpret, compute, and report all dates and times in {tz_name}, NEVER UT
     if chat {
         out.push_str(READ_ONLY_CHAT_INSTRUCTION);
         out.push_str(FILE_LINK_CHAT_INSTRUCTION);
+        out.push('\n');
+        out.push_str(crate::voice::REPLY_SHAPES);
     }
     out.push_str("\n[/Session context]");
     if show_active_slot(&out) {
@@ -1196,6 +1198,8 @@ Planloop MCP tools (server `planloop`):\n\
     if chat {
         out.push_str(READ_ONLY_CHAT_INSTRUCTION);
         out.push_str(FILE_LINK_CHAT_INSTRUCTION);
+        out.push('\n');
+        out.push_str(crate::voice::REPLY_SHAPES);
     }
     const CLOSE: &str = "\n[/Session context]";
     for (server, text) in instructions {

@@ -450,6 +450,35 @@ async fn conversation_assets(
     ok(e.conversation_assets(&conv, kind.as_deref(), needle.as_deref())?)
 }
 
+/// `PUT /v1/conversations/{id}/ticks`: `{"run": "run_…", "item": 0, "done": true}`.
+async fn tick(State(e): State<Arc<Engine>>, Path(conv): Path<String>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    match (v["run"].as_str(), v["item"].as_u64(), v["done"].as_bool()) {
+        (Some(run), Some(item), Some(done)) => ok(e.tick(&conv, run, item as usize, done)?),
+        _ => Err(ApiError::new(400, "send `run`, `item` and `done`")),
+    }
+}
+
+/// `GET /v1/made?limit=&before=`: what the agent made, across conversations.
+async fn made(State(e): State<Arc<Engine>>, RawQuery(raw): RawQuery) -> Api {
+    let q = query(raw);
+    let before = q
+        .get("before")
+        .map(|v| percent_decode(v))
+        .filter(|v| !v.is_empty());
+    let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(60);
+    ok(e.made(before.as_deref(), limit)?)
+}
+
+/// `GET` and `PUT /v1/looked`: when the person last looked, for "while you were away".
+async fn looked(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.looked())
+}
+
+async fn look(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.look()?)
+}
+
 async fn post_message(State(e): State<Arc<Engine>>, Path(conv): Path<String>, body: Bytes) -> Api {
     let v = parse_body(&body)?;
     let m = parse_message_input(&v)?;
@@ -971,6 +1000,9 @@ pub fn router(engine: Arc<Engine>) -> Router {
             get(conversation_messages).post(post_message),
         )
         .route("/v1/conversations/{id}/assets", get(conversation_assets))
+        .route("/v1/conversations/{id}/ticks", axum::routing::put(tick))
+        .route("/v1/made", get(made))
+        .route("/v1/looked", get(looked).put(look))
         .route(
             "/v1/conversations/{id}/attachments",
             post(upload_attachment).layer(axum::extract::DefaultBodyLimit::max(

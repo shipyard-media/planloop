@@ -251,6 +251,9 @@ curl --unix-socket "$S" -X POST http://planloop/v1/runs/run_…/cancel
 curl --unix-socket "$S" http://planloop/v1/runs/run_…/steps                              # what it did, with its notes and thoughts
 curl --unix-socket "$S" http://planloop/v1/conversations
 curl --unix-socket "$S" http://planloop/v1/conversations/conv_…/messages                  # what you and the agent said
+curl --unix-socket "$S" -X PUT -H 'content-type: application/json' \
+     -d '{"run":"run_…","item":0,"done":true}' http://planloop/v1/conversations/conv_…/ticks  # tick the first item of a list in a reply
+curl --unix-socket "$S" "http://planloop/v1/made?limit=60"                               # what the agent made, in every conversation
 curl --unix-socket "$S" -X PATCH -H 'content-type: application/json' \
      -d '{"title":"Dog demo"}' http://planloop/v1/conversations/conv_…                   # rename; null clears
 curl --unix-socket "$S" -X PUT -H 'content-type: application/json' \
@@ -287,6 +290,16 @@ with `kind` one of `stage` (then `stage` is plan, code, verify, review, revise o
 - While a run goes, `GET /v1/events` sends a `step` event with the whole row each time one starts or changes, and `run.time` (`{run, state, ms, waited_ms}`, where `waited_ms` is the time it waited for a person) once it ends.
 - `GET /v1/conversations/{id}/messages` has the same rows as `steps`, and the same times as `runs`. `work` stays for older apps.
 - Text from a stage of a coding job never streams as the reply, and notes and thoughts are never sent back to a model. The trace keeps up to 16 KB for each and 256 KB for a run (`step.text`).
+
+### Ticks, and what was made
+
+A reply can hold a list to tick off: Markdown task items (`- [ ] Headlamp`), counted from 0 over all of a run's replies, leaving out code blocks. `PUT /v1/conversations/{id}/ticks` ticks one or takes the tick off, sends every app a `tick` event (`{conv, run, item, done}`), and later turns give the model the reply with those ticks. `GET /v1/conversations/{id}/messages` has them as `ticks`, `[{run, item, done}]`, and the reply's own text stays as it was written.
+
+`GET /v1/made` lists the pages and files the agent showed or sent in every conversation, newest first, as `{conv, title, run, ts}` with a `preview` or an `attachment`. A page shown again is there once. `next` in the answer goes in `?before=` for the ones after.
+
+`PUT /v1/looked` notes that the person just looked at an app, and `GET` gives when that last was, on any device (`{"at": "…"}`), so what they read on one isn't news on another.
+
+A conversation in `GET /v1/conversations` has `last_state`, how its last run went: `success`, `error`, `cancelled` or `running`.
 
 ## Reaching planloopd from your phone
 

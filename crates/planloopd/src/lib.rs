@@ -39,6 +39,7 @@ pub mod settings;
 pub mod steer;
 pub mod steps;
 pub mod tailscale;
+pub mod ticks;
 pub mod tools;
 pub mod trace;
 pub mod transcript;
