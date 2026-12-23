@@ -61,7 +61,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Stories
 
-- Ask for a story, such as a bedtime story, and it comes as a book. Read opens it one page at a time in large type: swipe, or use the arrow keys. Listen reads it aloud in the device's own voice and turns the pages, and on iPhone goes on with the screen locked. It works without a connection.
+- Ask for a story, such as a bedtime story, and it comes as a book. Read opens it one page at a time in large type: swipe, or use the arrow keys. It works without a connection.
 
 ## While you were away
 
