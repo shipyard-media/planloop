@@ -2513,14 +2513,14 @@ mod tests {
         let mut instr = std::collections::BTreeMap::new();
         instr.insert("GitHub".into(), "x".repeat(4000));
         instr.insert("memory".into(), "READ freely".into());
-        let p = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, true);
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, None, true);
         assert!(p.contains("Call memory__search before you say you don't know"));
         assert!(p.contains("find the note and call memory__delete."), "{p}");
         assert!(p.contains(READ_ONLY_CHAT_INSTRUCTION));
         assert!(p.contains(crate::voice::REPLY_SHAPES));
         assert!(p.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES, "{}", p.len());
         // No memory, no promise of one.
-        let p = subscription_mcp_preamble_for("UTC", &now, &tools[5..], &instr, true);
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools[5..], &instr, None, true);
         assert!(!p.contains("remember, in any conversation"), "{p}");
     }
 
