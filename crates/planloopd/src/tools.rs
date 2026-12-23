@@ -365,6 +365,8 @@ pub struct Toolbox {
     /// The connected GitHub fetched once for this turn, if any.
     pub(crate) github: Option<crate::github::Connection>,
     pub(crate) google: Option<crate::google::Connection>,
+    /// The person's skills as this run found them (Kip runs only).
+    pub(crate) shelf: Option<crate::skills::Shelf>,
     /// Servers in this run that are remote MCP servers (reached through exeat). Their tools are
     /// `ask` unless the config names them, and their hints are not trusted.
     remote: std::collections::HashSet<String>,
@@ -385,6 +387,7 @@ pub const RESERVED_SERVER_NAMES: &[&str] = &[
     "preview",
     "web",
     "schedule",
+    "skill",
     "github",
     "google",
     "contacts",
@@ -475,6 +478,7 @@ impl Toolbox {
             kip_models: vec![],
             github: None,
             google: None,
+            shelf: None,
             remote: Default::default(),
         }
     }

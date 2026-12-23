@@ -266,6 +266,7 @@ curl --unix-socket "$S" -X POST http://planloop/v1/approvals/tc_…/approve     
 curl --unix-socket "$S" -X POST -d '{"always":true}' http://planloop/v1/approvals/ap_…/approve  # Always Allow a site
 curl --unix-socket "$S" http://planloop/v1/sites                                         # sites the person always allows
 curl --unix-socket "$S" -X DELETE http://planloop/v1/sites/example.com                   # stop allowing one
+curl --unix-socket "$S" http://planloop/v1/skills                                        # the skills Kip has, on or off
 curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
      -d '{"text":"Goldenwest"}' http://planloop/v1/approvals/tc_…/answer                # answer a user.ask question
 curl --unix-socket "$S" "http://planloop/v1/memory/search?q=surf"                        # Musterbook's memory.search

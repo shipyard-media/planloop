@@ -839,6 +839,22 @@ async fn remove_install(State(e): State<Arc<Engine>>, Path(kind): Path<String>) 
     ok(e.remove_install(&kind).await?)
 }
 
+async fn skills(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.list_skills().await?)
+}
+
+/// `PUT /v1/skills/{name}` `{"on": true}`: turns a skill on or off, from the next message on.
+async fn set_skill(State(e): State<Arc<Engine>>, Path(name): Path<String>, body: Bytes) -> Api {
+    let Some(on) = parse_body(&body)?["on"].as_bool() else {
+        return Err(ApiError(400, "`on` must be true or false".into()));
+    };
+    ok(e.set_skill(&name, on).await?)
+}
+
+async fn remove_skill(State(e): State<Arc<Engine>>, Path(name): Path<String>) -> Api {
+    ok(e.remove_skill(&name).await?)
+}
+
 /// `GET /v1/schedule[?conv=…][&finished=1]`: the reminders and scheduled tasks waiting (and
 /// with `finished`, those that went off or were cancelled this week), soonest first.
 async fn schedule(State(e): State<Arc<Engine>>, RawQuery(raw): RawQuery) -> Api {
@@ -1065,6 +1081,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/sites/{site}", axum::routing::delete(remove_site))
         .route("/v1/installs", get(installs))
         .route("/v1/installs/{kind}", axum::routing::delete(remove_install))
+        .route("/v1/skills", get(skills))
+        .route("/v1/skills/{name}", put(set_skill).delete(remove_skill))
         .route("/v1/schedule", get(schedule))
         .route("/v1/schedule/{id}", axum::routing::delete(cancel_scheduled))
         .route("/v1/schedule/{id}/done", post(check_off_scheduled))
