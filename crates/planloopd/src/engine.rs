@@ -9757,7 +9757,7 @@ impl Engine {
                                     if let Some((big, big_trunc)) =
                                         client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
                                     {
-                                        let delta = recon.log_snapshot(&big, big_trunc, &mut sanitizer);
+                                        let delta = recon.log_snapshot_last_resort(&big, big_trunc, &mut sanitizer);
                                         emit_delta(&delta);
                                     }
                                 }
@@ -9830,7 +9830,7 @@ impl Engine {
                     if truncated && recon.has_gap() {
                         if let Some((big, big_trunc)) = client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
                         {
-                            let delta = recon.log_snapshot(&big, big_trunc, &mut sanitizer);
+                            let delta = recon.log_snapshot_last_resort(&big, big_trunc, &mut sanitizer);
                             emit_delta(&delta);
                         }
                     }
@@ -9872,7 +9872,7 @@ impl Engine {
             let final_output = sanitizer.emitted().to_string();
 
             let exit_code = session.as_ref().and_then(|s| s.exit_code);
-            if exit_code == Some(0) && recon.has_gap() {
+            if exit_code == Some(0) && (recon.has_gap() || sanitizer.lost_lines()) {
                 // Part of the log could not be lined up with what was delivered, so the reply may
                 // be missing text. Never report that as a complete, successful reply.
                 Err(ModelError::Stream(format!(
@@ -12325,6 +12325,10 @@ pub(crate) struct ClaudeStreamJson {
     text: String,
     pending_break: bool,
     result: Option<(bool, String)>,
+    /// A `result` line said the turn succeeded.
+    succeeded: bool,
+    /// Some lines were lost in a gap in the log (planloop#146): the `result` text fills in.
+    lost: bool,
     /// `Some(true)` once the output proved to be JSON lines, `Some(false)` once it proved to be
     /// plain text (a Claude Code that ignored the flags, or a stand-in): then it passes through
     /// untouched, still streaming. Until then the CLI's own notices are skipped.
@@ -12332,6 +12336,16 @@ pub(crate) struct ClaudeStreamJson {
 }
 
 impl ClaudeStreamJson {
+    /// Lines were lost before the next chunk, which starts at a whole line (planloop#146).
+    /// The partial line before the gap goes, and the next text starts a new paragraph.
+    pub(crate) fn resync(&mut self) {
+        self.line.clear();
+        self.lost = true;
+        if !self.text.trim().is_empty() {
+            self.pending_break = true;
+        }
+    }
+
     /// Decode the complete lines in `chunk` (a partial last line waits for the next chunk).
     pub(crate) fn push(&mut self, chunk: &str) -> String {
         if self.json == Some(false) {
@@ -12391,6 +12405,20 @@ impl ClaudeStreamJson {
                 out.push_str(text.trim());
             }
             Some((false, text)) if self.text.trim().is_empty() => out.push_str(&text),
+            // Lines were lost: the final message fills in, unless it's all there already.
+            Some((false, text))
+                if self.lost && !text.trim().is_empty() && !self.text.contains(text.trim()) =>
+            {
+                let sep = if self.text.ends_with("\n\n") {
+                    ""
+                } else if self.text.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                out.push_str(sep);
+                out.push_str(text.trim());
+            }
             _ => {}
         }
         self.text.push_str(&out);
@@ -12445,6 +12473,7 @@ impl ClaudeStreamJson {
                 let is_error = v["is_error"].as_bool().unwrap_or(false)
                     || v["subtype"].as_str().is_some_and(|s| s != "success");
                 let text = v["result"].as_str().unwrap_or("").to_string();
+                self.succeeded = !is_error;
                 self.result = Some((is_error, text));
             }
             _ => {}
@@ -12499,6 +12528,24 @@ impl StreamSanitizer {
 
     pub fn emitted(&self) -> &str {
         &self.emitted
+    }
+
+    /// The output is JSON lines, each standing alone, so after a gap in the log it can start
+    /// again at the next whole line (planloop#146).
+    pub fn is_line_based(&self) -> bool {
+        self.json.as_ref().is_some_and(|j| j.json != Some(false))
+    }
+
+    /// Lines were lost; the next chunk starts at a whole line.
+    pub fn resync(&mut self) {
+        if let Some(json) = self.json.as_mut() {
+            json.resync();
+        }
+    }
+
+    /// Lines were lost in a gap and nothing has filled them in (yet).
+    pub fn lost_lines(&self) -> bool {
+        self.json.as_ref().is_some_and(|j| j.lost && !j.succeeded)
     }
 
     /// Append a raw chunk and return any newly confirmed safe (ANSI-stripped, secret-redacted)
@@ -12670,6 +12717,12 @@ pub(crate) struct RawStreamReconciler {
     /// A truncated snapshot could not be lined up with what was fed, so log text between the
     /// two may be missing. Cleared once a snapshot holding the whole log lines up.
     gap: bool,
+    /// The output is line-based and a gap was skipped by starting again at a whole line: from
+    /// then on the log alone is the source, since SSE text no longer lines up (planloop#146).
+    resynced: bool,
+    /// The window being read is the largest there is, so a gap can't be bridged by reading
+    /// more: line-based output may start again at a whole line.
+    last_resort: bool,
 }
 
 /// Shortest overlap trusted to align a truncated log window with already-fed text.
@@ -12704,7 +12757,7 @@ impl RawStreamReconciler {
 
     /// An incremental SSE output chunk (also used for chunks drained after the loop).
     pub fn sse_chunk(&mut self, chunk: &str, sanitizer: &mut StreamSanitizer) -> String {
-        if chunk.is_empty() {
+        if chunk.is_empty() || self.resynced {
             return String::new();
         }
         self.sse_raw.push_str(chunk);
@@ -12766,10 +12819,12 @@ impl RawStreamReconciler {
                 out = self.feed(&rest, sanitizer);
                 self.gap = false;
             }
-        } else if self.fed.is_empty() {
+        } else if self.fed.is_empty() && !(self.last_resort && sanitizer.is_line_based()) {
             // First snapshot is already truncated: its start may sit inside a private-key
             // body whose BEGIN marker was cut off. Withhold until we have full context.
             self.gap = true;
+        } else if self.fed.is_empty() {
+            out = self.resync_at_line(tail, sanitizer);
         } else if self.fed.contains(tail) {
             // Already covered (including a lagging or identical truncated slice): ignore
             // without clearing any existing gap.
@@ -12785,6 +12840,11 @@ impl RawStreamReconciler {
             if Self::truncated_append_is_safe(&self.fed, k, &rest) {
                 out = self.feed(&rest, sanitizer);
                 self.gap = false;
+            } else if self.last_resort && sanitizer.is_line_based() {
+                // More arrived between two reads than the window holds (four large photos
+                // read by Claude are about 5 MB of JSON lines). Each line stands alone, so go
+                // on from the first whole line in the window.
+                out = self.resync_at_line(tail, sanitizer);
             } else {
                 // Overlap is missing, too short/ambiguous, or introduces an orphaned PEM END.
                 self.gap = true;
@@ -12792,6 +12852,34 @@ impl RawStreamReconciler {
         }
         self.learn_sse_from_fed();
         out
+    }
+
+    /// A snapshot from the largest window exeat serves, after a smaller one left a gap.
+    pub fn log_snapshot_last_resort(
+        &mut self,
+        tail: &str,
+        truncated: bool,
+        sanitizer: &mut StreamSanitizer,
+    ) -> String {
+        self.last_resort = true;
+        let out = self.log_snapshot(tail, truncated, sanitizer);
+        self.last_resort = false;
+        out
+    }
+
+    /// Feeds [tail] from its first whole line on, after lines were lost before it.
+    fn resync_at_line(&mut self, tail: &str, sanitizer: &mut StreamSanitizer) -> String {
+        let Some(nl) = tail.find('\n') else {
+            // Not even one whole line yet: wait for the next window.
+            return String::new();
+        };
+        self.resynced = true;
+        self.gap = false;
+        sanitizer.resync();
+        // `fed` goes on from the window, so later windows line up with its end.
+        self.fed.push_str(&tail[..=nl]);
+        let rest = tail[nl + 1..].to_string();
+        self.feed(&rest, sanitizer)
     }
 
     /// Whether the new part [rest] of a truncated window may be appended to [fed] on an
@@ -14314,6 +14402,105 @@ mod claude_stream_json_tests {
     fn result(is_error: bool, text: &str) -> String {
         json!({"type": "result", "subtype": if is_error { "error_during_execution" } else { "success" },
                "is_error": is_error, "result": text}).to_string() + "\n"
+    }
+
+    /// A line the size of one large photo Claude read: its base64 twice (planloop#146).
+    fn photo_line(n: usize) -> String {
+        let b64 = "A".repeat(620 * 1024);
+        json!({"type": "user", "parent_tool_use_id": null, "n": n,
+               "message": {"content": [{"type": "image", "data": b64}]},
+               "tool_use_result": {"data": b64}})
+        .to_string()
+            + "\n"
+    }
+
+    /// The end of [log], as exeat's log_tail serves it: at most [window] bytes, cut at a char.
+    fn window(log: &str, window: usize) -> (String, bool) {
+        if log.len() <= window {
+            return (log.to_string(), false);
+        }
+        let mut start = log.len() - window;
+        while !log.is_char_boundary(start) {
+            start += 1;
+        }
+        (log[start..].to_string(), true)
+    }
+
+    /// One poll the way the turn does it: the small window, then the largest if it left a gap.
+    fn poll(log: &str, r: &mut RawStreamReconciler, s: &mut StreamSanitizer) {
+        let (tail, cut) = window(log, CLAUDE_STREAM_LOG_TAIL);
+        r.log_snapshot(&tail, cut, s);
+        if cut && r.has_gap() {
+            let (big, big_cut) = window(log, exeat::MAX_LOG_TAIL);
+            r.log_snapshot_last_resort(&big, big_cut, s);
+        }
+    }
+
+    #[test]
+    fn four_large_photos_between_two_reads_still_give_the_whole_reply() {
+        let mut log = json!({"type": "system", "subtype": "init"}).to_string() + "\n";
+        log += &block_start();
+        log += &delta("Let me look at your photos.");
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::claude_stream_json();
+        poll(&log, &mut r, &mut s);
+        // The last word waits until it's sure no secret is cut in half.
+        assert!(
+            s.emitted().starts_with("Let me look at your"),
+            "{}",
+            s.emitted()
+        );
+        // Four photos, about 5 MB, all between two reads.
+        for n in 0..4 {
+            log += &photo_line(n);
+        }
+        log += &block_start();
+        log += &delta("Four photos: a dog, ");
+        log += &delta("a boat, a beach and a hat.");
+        log += &result(false, "Four photos: a dog, a boat, a beach and a hat.");
+        assert!(log.len() > exeat::MAX_LOG_TAIL);
+        poll(&log, &mut r, &mut s);
+        poll(&log, &mut r, &mut s);
+        s.finish();
+        assert!(!r.has_gap());
+        assert!(!s.lost_lines(), "the result line arrived");
+        assert_eq!(
+            s.emitted(),
+            "Let me look at your photos.\n\nFour photos: a dog, a boat, a beach and a hat."
+        );
+    }
+
+    #[test]
+    fn lines_lost_without_a_result_still_read_as_incomplete() {
+        let mut log = block_start() + &delta("Looking.");
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::claude_stream_json();
+        poll(&log, &mut r, &mut s);
+        for n in 0..8 {
+            log += &photo_line(n);
+        }
+        log += &delta(" More text.");
+        poll(&log, &mut r, &mut s);
+        s.finish();
+        assert!(s.lost_lines());
+    }
+
+    #[test]
+    fn text_from_lost_lines_is_filled_in_by_the_result() {
+        let mut log = block_start() + &delta("Looking.");
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::claude_stream_json();
+        poll(&log, &mut r, &mut s);
+        log += &block_start();
+        log += &delta("The answer is 42.");
+        for n in 0..8 {
+            log += &photo_line(n);
+        }
+        log += &result(false, "The answer is 42.");
+        poll(&log, &mut r, &mut s);
+        s.finish();
+        assert!(!s.lost_lines());
+        assert_eq!(s.emitted(), "Looking.\n\nThe answer is 42.");
     }
 
     #[test]
