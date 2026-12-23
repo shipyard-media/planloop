@@ -60,6 +60,7 @@ pub const CAPABILITIES: &[&str] = &[
     "ticks",
     "made",
     "looked",
+    "skills",
     "context_compaction",
     "transcript_search",
     "fast_submit",
@@ -6033,11 +6034,25 @@ impl Engine {
         } else {
             crate::routes::Start::Usual
         };
+        // A photo and "split this bill" is a skill's work (`crate::skills`): nothing is left to
+        // decide, and it never needs the coding workflow.
+        let skill = crate::skills::plainly_asks_for(&msg.content, &atts).filter(|name| {
+            msg.voice.is_product()
+                && msg.workflow == crate::workflow::WorkflowOverride::Auto
+                && own_folder
+                && !crate::artifact::names_bigger_work(&msg.content)
+                && crate::skills::is_on(&self.paths, name)
+        });
+        let rules = match (skill, rules) {
+            (Some(_), crate::routes::Start::Usual) => crate::routes::Start::Chat,
+            (_, rules) => rules,
+        };
         // The decision step (`crate::routes`): in a fresh chat's own folder, Apple's model or
         // else the chat's own API model picks the starting route; the fixed rules stand when
         // neither answers in time.
         let decided = if msg.workflow == crate::workflow::WorkflowOverride::Auto
             && own_folder
+            && skill.is_none()
             && !made_something
             && has_git_project
             && toolsets_allow_coding
@@ -6358,6 +6373,7 @@ impl Engine {
             msg.voice,
             msg.cancel,
             artifact_turn,
+            skill,
         )
         .await;
     }
@@ -6697,6 +6713,7 @@ impl Engine {
         voice: Voice,
         cancel: CancellationToken,
         artifact: bool,
+        skill: Option<&'static str>,
     ) {
         let t0 = Instant::now();
         // config.yaml was valid a moment ago (post_message loaded it); a failure here only
@@ -6791,6 +6808,7 @@ impl Engine {
                 if let (Voice::Kip, Some(c)) = (voice, &cfg) {
                     let models = self.model_choices(c).await;
                     toolbox.add_kip_tools(c, &models, &chain[0].alias);
+                    crate::skills::add_tools(&mut toolbox, c, &self.paths).await;
                 }
 
                 for p in toolbox.problems.clone() {
@@ -6852,7 +6870,16 @@ impl Engine {
                     };
                 }
                 let sub_mode = artifact_subscription_mode(artifact, artifact_before.is_some());
-                if sub_mode == SubscriptionAgentMode::ArtifactWrite {
+                // A request that plainly asks for a skill is pointed to it. The skill makes
+                // the page, so the turn isn't told to write one itself.
+                let writes = sub_mode == SubscriptionAgentMode::ArtifactWrite;
+                let skill_tool = toolbox.function_for(crate::skills::SKILL_OPEN);
+                if let (Some(name), Some(open)) = (skill, skill_tool) {
+                    crate::artifact::add_note(
+                        &mut history,
+                        &crate::skills::pointer(name, &open, writes),
+                    );
+                } else if writes {
                     crate::artifact::add_instruction(&mut history);
                 }
 
@@ -8975,6 +9002,18 @@ impl Engine {
             finish(true, "looked up", json!({"topic": topic}));
             return (crate::tools::kip_guide(topic), true);
         }
+        if tool == crate::skills::SKILL_OPEN {
+            let (ok, summary, text) = crate::skills::open(toolbox, &args).await;
+            finish(ok, &summary, json!({}));
+            return (text, ok);
+        }
+        if tool == crate::skills::SKILL_PAGE {
+            let (ok, summary, text) = self
+                .skill_page(conv, run, tc, toolbox, &args, cfg, cancel)
+                .await;
+            finish(ok, &summary, json!({}));
+            return (text, ok);
+        }
         if tool == KIP_SWITCH_MODEL {
             let asked = args["alias"].as_str().unwrap_or("");
             let Some(m) = Toolbox::kip_model(&toolbox.kip_models, asked).cloned() else {
@@ -9190,7 +9229,7 @@ impl Engine {
     /// "project"}` with the path relative to the project folder. `root` tells these apart from
     /// planloopd's own plan files, whose paths are relative to the planloop home. This is the
     /// record of what the conversation wrote in the shared folder (`crate::assets`).
-    async fn note_project_write(
+    pub(crate) async fn note_project_write(
         &self,
         conv: &str,
         run: &str,
@@ -9633,7 +9672,8 @@ impl Engine {
         };
         // The preamble is capped so the latest user message always fits after it.
         let latest_len = turns[turns.len() - 1].1.len();
-        let preamble_cap = crate::schedule::MAX_SUBSCRIPTION_PREAMBLE_BYTES
+        let preamble_cap = (crate::schedule::MAX_SUBSCRIPTION_PREAMBLE_BYTES
+            + crate::skills::MAX_PROMPT_BYTES)
             .min(max_bytes.saturating_sub(latest_len.min(max_bytes) + "User: ".len() + 2));
         let preamble_prefix = match preamble.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => format!(
@@ -9761,6 +9801,7 @@ impl Engine {
                 &now,
                 &toolbox.tool_names(),
                 &toolbox.instructions,
+                crate::skills::prompt(toolbox).as_deref(),
                 mode == SubscriptionAgentMode::Default,
             )
         } else {
@@ -11069,6 +11110,10 @@ fn tool_notes(tools: &Toolbox, voice: Voice) -> String {
     }
     p.push_str(&server_notes(tools, voice, false));
     p.push_str(&skill_notes(tools));
+    if let Some(list) = crate::skills::prompt(tools) {
+        p.push_str("\n\n");
+        p.push_str(&list);
+    }
     p
 }
 
@@ -11255,6 +11300,10 @@ fn system_prompt(plan_rel: &str, tools: &Toolbox, voice: Voice) -> String {
         p.push_str(PLAIN_WORDS);
         p.push_str(&server_notes(tools, voice, true));
         p.push_str(&skill_notes(tools));
+        if let Some(list) = crate::skills::prompt(tools) {
+            p.push_str("\n\n");
+            p.push_str(&list);
+        }
     }
     p
 }
@@ -12021,6 +12070,8 @@ pub(crate) fn tool_target(tool: &str, args: &Value) -> Option<String> {
         } else {
             "transcript".to_string()
         }
+    } else if tool == crate::skills::SKILL_OPEN || tool == crate::skills::SKILL_PAGE {
+        crate::skills::title(get(&["name", "skill"])?)
     } else if tool == "exeat.install" {
         // What is installed, not the folder it's for.
         let packages: Vec<&str> = args["packages"]

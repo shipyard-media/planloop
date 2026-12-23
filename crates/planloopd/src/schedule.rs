@@ -1168,15 +1168,18 @@ pub fn subscription_mcp_preamble(
     tool_names: &[String],
     instructions: &std::collections::BTreeMap<String, String>,
 ) -> String {
-    subscription_mcp_preamble_for(tz_name, now, tool_names, instructions, false)
+    subscription_mcp_preamble_for(tz_name, now, tool_names, instructions, None, false)
 }
 
-/// Like [subscription_mcp_preamble]; `chat` adds the chat-only instruction about file:// links.
+/// Like [subscription_mcp_preamble]; `chat` adds the chat-only instruction about file:// links,
+/// and `skills` is the list of what the agent knows how to do (`crate::skills`), which gets
+/// room of its own.
 pub fn subscription_mcp_preamble_for(
     tz_name: &str,
     now: &Zoned,
     tool_names: &[String],
     instructions: &std::collections::BTreeMap<String, String>,
+    skills: Option<&str>,
     chat: bool,
 ) -> String {
     let clock = format_local_clock(tz_name, now);
@@ -1201,14 +1204,18 @@ Planloop MCP tools (server `planloop`):\n\
         out.push('\n');
         out.push_str(crate::voice::REPLY_SHAPES);
     }
+    let mut max = MAX_SUBSCRIPTION_PREAMBLE_BYTES;
+    if let Some(skills) = skills {
+        out.push_str(&format!("\n\n{skills}\n"));
+        max += skills.len().min(crate::skills::MAX_PROMPT_BYTES);
+    }
     const CLOSE: &str = "\n[/Session context]";
     for (server, text) in instructions {
         let note = format!("\n- {server}: {}", text.trim());
-        if out.len() + note.len() + CLOSE.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES {
+        if out.len() + note.len() + CLOSE.len() <= max {
             out.push_str(&note);
         } else {
-            let room = MAX_SUBSCRIPTION_PREAMBLE_BYTES
-                .saturating_sub(out.len() + CLOSE.len() + server.len() + 6);
+            let room = max.saturating_sub(out.len() + CLOSE.len() + server.len() + 6);
             if room >= 32 {
                 let clipped = clip_chars(text.trim(), room);
                 out.push_str(&format!("\n- {server}: {clipped}"));
@@ -1217,7 +1224,7 @@ Planloop MCP tools (server `planloop`):\n\
         }
     }
     out.push_str(CLOSE);
-    cap_preamble(out)
+    cap_preamble_at(out, max)
 }
 
 fn show_active_slot(out: &str) -> bool {
@@ -1291,11 +1298,15 @@ fn clip_chars(s: &str, max: usize) -> String {
 /// Keep the preamble within MAX_SUBSCRIPTION_PREAMBLE_BYTES, cutting on a char boundary
 /// and keeping the closing tag.
 fn cap_preamble(out: String) -> String {
-    if out.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES {
+    cap_preamble_at(out, MAX_SUBSCRIPTION_PREAMBLE_BYTES)
+}
+
+fn cap_preamble_at(out: String, max: usize) -> String {
+    if out.len() <= max {
         return out;
     }
     let close = "\n[/Session context]";
-    let mut end = MAX_SUBSCRIPTION_PREAMBLE_BYTES - close.len();
+    let mut end = max - close.len();
     while !out.is_char_boundary(end) {
         end -= 1;
     }
@@ -2462,7 +2473,7 @@ mod tests {
         let mut instr = std::collections::BTreeMap::new();
         instr.insert("exeat".into(), "x".repeat(4000));
         let tools = vec!["exeat__read".to_string()];
-        let mcp = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, true);
+        let mcp = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, None, true);
         assert!(mcp.contains(line), "{mcp}");
         assert!(mcp.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES);
         let plain =

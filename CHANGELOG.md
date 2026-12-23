@@ -10,6 +10,18 @@ added when it is tagged.
 
 ### Added
 
+- A starter set of six skills for Kip runs, built into planloopd (shipyard-media/kip#36): split the
+  check, plan dinners, plan my week, read this for me, write a reply and compare before buying. The
+  model sees one line for each skill that's on and reads the rest with `skill.open`. A skill the
+  person saved in Musterbook under the same name wins over the built-in one, so an update never
+  touches a skill they changed. `GET /v1/skills` lists them, `PUT /v1/skills/{name}` `{"on": false}`
+  turns one off (`skills_off` in `settings.json`), and `DELETE /v1/skills/{name}` removes the
+  person's own. In a Kip run `skill.open` takes the place of Musterbook's `skills.list`.
+- `skill.page` makes the page a skill comes with (shipyard-media/kip#167). For a receipt the model
+  hands over what it read; planloopd checks the sums, counts in cents and fills in one fixed page.
+  Sums that are off are sent back, never made to fit. A receipt photo with "split this bill" goes
+  straight to the skill, without the decision step and never to the coding workflow. With the skill
+  off, the request takes the same path as before.
 - Remote MCP servers over the Streamable HTTP transport (#95). A `tools.mcp_servers` entry with `trust: remote` and `remote: <name>` names a server that exeat keeps, with its address and token; servers added in exeat (`GET /v1/connections/mcp`) are found for each run without a config entry. planloopd speaks to them through exeat's socket at `/v1/egress/mcp/<name>` with a placeholder, so the token never reaches planloopd, the model or the sandbox. JSON and Server-Sent Events answers, `Mcp-Session-Id`, `MCP-Protocol-Version`, a mid-stream `ping` and the closing `DELETE` are handled. A remote server's tools are `ask` unless `approvals` names them (a bare `*: allow` does not reach them), its `readOnlyHint` and `idempotentHint` are not trusted, and its `instructions` are not passed to the model. `GET /v1/connections/mcp` passes exeat's list to paired devices with each address cut to its host; adding or removing a server goes from the Mac straight to exeat, so a token never passes through planloopd. A remote server offers the model at most 64 tools with input schemas of at most 16 KiB, remote servers start side by side, a failed start ends the remote session, and a remote tool's result never triggers memory events.
 - Gmail and Google Calendar tools (`google.*`) when Google is connected in exeat and exeat advertises
   `google_egress`: search and read mail, write drafts, send, trash, and list, add, change or

@@ -885,6 +885,214 @@ async fn real_musterbook_saves_a_skill_that_skills_list_returns() {
     d.stop().await;
 }
 
+/// A mock Musterbook holding two skills: a changed `plan-dinners` and the person's own
+/// `water-the-plants`. `skills.delete` really takes one away.
+fn mock_skill_store(root: &Path) -> (PathBuf, Vec<String>) {
+    let script = root.join("mock-skill-store.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+gone="$1"
+mkdir -p "$gone"
+text() { printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}],"structuredContent":%s,"isError":false}}\n' "$1" "$2"; }
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"0"},"instructions":"check skills.list before inventing a procedure. Confirm with skills.list. Never store secrets."}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"skills.list","inputSchema":{"type":"object"}},{"name":"skills.read","inputSchema":{"type":"object"}},{"name":"skills.write","inputSchema":{"type":"object"}},{"name":"skills.delete","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *'"name":"skills.list"'*)
+      d='{"name":"plan-dinners","description":"Vegetarian dinners for four","path":"skills/plan-dinners/SKILL.md"},'
+      [ -e "$gone/plan-dinners" ] && d=''
+      text "$id" "{\"count\":2,\"skills\":[$d{\"name\":\"water-the-plants\",\"description\":\"Which plants need water today\",\"path\":\"skills/water-the-plants/SKILL.md\"}]}" ;;
+    *'"name":"skills.read"'*water-the-plants*) text "$id" '{"path":"skills/water-the-plants/SKILL.md","body":"The fern every day, the cactus never.","hash":"abc123"}' ;;
+    *'"name":"skills.read"'*) text "$id" '{"path":"skills/plan-dinners/SKILL.md","body":"No meat.","hash":"def456"}' ;;
+    *'"name":"skills.delete"'*plan-dinners*) : > "$gone/plan-dinners"; text "$id" '{"deleted":true}' ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script, vec![root.join("gone").display().to_string()])
+}
+
+/// The same two skills in a real Musterbook, when there is one to run (MUSTERBOOK_BIN).
+fn real_skill_store(root: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let bin = std::env::var_os("MUSTERBOOK_BIN").map(PathBuf::from)?;
+    let store = root.join("musterbook");
+    let out = std::process::Command::new(&bin)
+        .arg("--root")
+        .arg(&store)
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    for (name, about, body) in [
+        ("plan-dinners", "Vegetarian dinners for four", "No meat."),
+        (
+            "water-the-plants",
+            "Which plants need water today",
+            "The fern every day, the cactus never.",
+        ),
+    ] {
+        let dir = store.join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {about}\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+    Some((
+        bin,
+        vec!["--root".into(), store.display().to_string(), "mcp".into()],
+    ))
+}
+
+async fn skills_of_a_person(root: PathBuf, command: PathBuf, args: Vec<String>) {
+    let model = start_model().await;
+    write_config(
+        &root,
+        &model,
+        &format!(
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: {}, trust: host }}\n",
+        command.display(), json!(args)
+    ),
+    );
+    let d = Daemon::start(&root).await;
+    let ask = |method: &'static str, path: &'static str, body: Option<Value>| {
+        let c = d.client();
+        blocking(move || {
+            c.call(method, path, body.as_ref())
+                .map_err(|e| e.to_string())
+        })
+    };
+    let source = |v: &Value, name: &str| {
+        v["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let all = ask("GET", "/v1/skills", None).await.unwrap();
+    assert_eq!(all["skills"].as_array().unwrap().len(), 7, "{all}");
+    assert!(all["problem"].is_null(), "{all}");
+    assert_eq!(source(&all, "split-the-check")["source"], "built_in");
+    assert_eq!(source(&all, "plan-dinners")["source"], "changed");
+    assert_eq!(
+        source(&all, "water-the-plants"),
+        json!({"name": "water-the-plants", "title": "Water the plants",
+            "summary": "Which plants need water today", "source": "yours", "on": true})
+    );
+
+    // Kip is told of all of them and reads the person's own text.
+    model.push(call("skill__open", json!({"name": "Water the plants"})));
+    model.push(call("skill__open", json!({"name": "plan-dinners"})));
+    model.push(call("skill__open", json!({"name": "no-such-thing"})));
+    model.push(Turn::Text("Water the fern."));
+    let c = d.client();
+    let r = blocking(move || {
+        let conv = c.create_conversation().unwrap();
+        kip_chat(&c, &conv, "which plants need water?")
+    })
+    .await;
+    assert_eq!(r["state"], "success", "{r}");
+    let reqs = model.requests();
+    let sys = reqs[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        sys.contains("- water-the-plants: Which plants need water today"),
+        "{sys}"
+    );
+    assert!(
+        sys.contains("- plan-dinners: Vegetarian dinners for four"),
+        "{sys}"
+    );
+    assert!(sys.contains("- write-a-reply: "), "{sys}");
+    assert!(!sys.contains("skills.list"), "{sys}");
+    assert!(leaks(sys).is_empty(), "{:?} in {sys}", leaks(sys));
+    let offered = reqs[0]["tools"].to_string();
+    assert!(offered.contains("skill__open") && offered.contains("memory__skills__write"));
+    assert!(
+        !offered.contains("skills__list"),
+        "it knows nothing of the built-in ones"
+    );
+    let said = |i: usize| {
+        reqs[i]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(
+        said(1).starts_with("The fern every day, the cactus never."),
+        "{}",
+        said(1)
+    );
+    assert!(said(1).contains("expected_hash"), "{}", said(1));
+    assert!(said(2).starts_with("No meat."), "{}", said(2));
+    assert!(
+        said(3).contains("there is no skill named `no-such-thing`"),
+        "{}",
+        said(3)
+    );
+
+    // Off: gone from the next message on, and still in the list.
+    let v = ask(
+        "PUT",
+        "/v1/skills/water-the-plants",
+        Some(json!({"on": false})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(source(&v, "water-the-plants")["on"], false);
+    model.push(Turn::Text("ok"));
+    let c = d.client();
+    blocking(move || {
+        let conv = c.create_conversation().unwrap();
+        kip_chat(&c, &conv, "hi")
+    })
+    .await;
+    let sys = model.requests().last().unwrap()["messages"][0]["content"].to_string();
+    assert!(!sys.contains("water-the-plants"), "{sys}");
+
+    // Taking the person's version away brings the built-in one back; that one stays.
+    let v = ask("DELETE", "/v1/skills/plan-dinners", None)
+        .await
+        .unwrap();
+    assert_eq!(source(&v, "plan-dinners")["source"], "built_in", "{v}");
+    let e = ask("DELETE", "/v1/skills/plan-dinners", None)
+        .await
+        .unwrap_err();
+    assert!(e.contains("Turn it off instead"), "{e}");
+    for (method, body) in [("DELETE", None), ("PUT", Some(json!({"on": false})))] {
+        let e = ask(method, "/v1/skills/no-such-thing", body)
+            .await
+            .unwrap_err();
+        assert!(e.contains("no such skill"), "{e}");
+    }
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_skills_join_the_built_in_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let (command, args) = mock_skill_store(&root);
+    skills_of_a_person(root, command, args).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_skills_come_from_a_real_musterbook() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let Some((command, args)) = real_skill_store(&root) else {
+        eprintln!("skipping: no musterbook binary (set MUSTERBOOK_BIN)");
+        return;
+    };
+    skills_of_a_person(root, command, args).await;
+}
+
 // ---------- M3: mock exeat ----------
 
 #[derive(Clone)]
