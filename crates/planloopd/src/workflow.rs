@@ -5608,6 +5608,42 @@ Change the letters to green.
         }
     }
 
+    /// The receipt page's plan from a real run (17:42, Dec 22): sub-bullets describing what
+    /// the test covers were taken as six missing test files, so verify could never pass.
+    #[test]
+    fn the_receipt_plans_test_descriptions_are_not_files() {
+        let md = r#"
+## Deliverables
+- `index.html`: the page, with inline CSS, the receipt data and the UI wiring. It is mobile-first, so the sliders are easy to use on a phone.
+- `split.js`: pure logic in a UMD wrapper, usable from both the browser (`<script src="split.js">`) and Node (`module.exports`). It exports:
+  - `expandItems(rawItems)`
+  - `lineShareCents(priceCents, pct)`
+  - `computeShare(lines, selections, taxCents, subtotalCents, tipPct)`
+
+## Required tests
+- `tests/split.test.js` (uses `node:test` and `node:assert`). It covers:
+  - expanding quantity items into individual lines (qty 2 becomes 2 lines at the unit price, and the 16 lines sum to 24000 cents);
+  - a 50% share of a 12.00 appetizer being 600 cents;
+  - 0% and 100% edge cases;
+  - proportional tax (for example a 40.00 share gives 40/240 × 18.60 = 3.10);
+  - tip calculated on the user's share of the subtotal;
+  - the sum of all shares at 100% with tax equalling the 258.60 total, with no cent drift.
+
+## Verify
+```sh
+node --test tests/split.test.js
+node -e "const s=require('./split.js'); if(typeof s.computeShare!=='function') process.exit(1)"
+grep -c 'type="range"' index.html
+grep -q 'split.js' index.html
+```
+
+"#;
+        let parsed = parse_plan_sections(md);
+        assert_eq!(parsed.deliverables, vec!["index.html", "split.js"]);
+        assert_eq!(parsed.required_tests, vec!["tests/split.test.js"]);
+        assert_eq!(parsed.verify_commands.len(), 4);
+    }
+
     #[test]
     fn parse_plan_sections_extracts_all_headings() {
         let md = r#"

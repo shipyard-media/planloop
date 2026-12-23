@@ -287,6 +287,10 @@ struct WorkflowCtx {
     last_verify_summary: String,
     /// What the coder said when it last finished a pass: the start of Kip's reply (#150).
     last_coder_reply: String,
+    /// The last verify ran commands and every one passed, whatever else it found missing.
+    last_checks_passed: bool,
+    /// Planned test files the last verify didn't find in the change.
+    last_missing_tests: Vec<String>,
     last_verify_failures: Option<String>,
     last_blockers: Vec<Blocker>,
     last_verdict: Option<ReviewVerdict>,
@@ -3551,6 +3555,8 @@ impl Engine {
             last_review_diff_stat: String::new(),
             last_verify_summary: String::new(),
             last_coder_reply: String::new(),
+            last_checks_passed: false,
+            last_missing_tests: Vec::new(),
             last_verify_failures: None,
             last_blockers: Vec::new(),
             last_verdict: None,
@@ -4867,6 +4873,8 @@ Do not modify any files in the repository during planning; output only the markd
         }
 
         let verify_ok = all_cmds_ok && missing_tests.is_empty();
+        ctx.last_checks_passed = all_cmds_ok && !results.is_empty();
+        ctx.last_missing_tests = missing_tests.clone();
         let results_json: Vec<Value> = results
             .iter()
             .map(|r| {
@@ -5388,6 +5396,12 @@ Do not modify any files in the repository during review; return only the JSON ve
             return Ok(Some(WorkflowStatus::Cancelled));
         }
         if !answered {
+            // Nobody answered. Work that exists and whose checks all passed is never turned
+            // into "stopped": it ends for the person to look at, and says what isn't
+            // confirmed (receipt test, Dec 22).
+            if ctx.last_checks_passed && !ctx.last_review_diff_stat.trim().is_empty() {
+                return Ok(Some(WorkflowStatus::Escalated));
+            }
             return Ok(Some(WorkflowStatus::Stopped));
         }
         match escalation_choice(&answer, switch.as_deref()) {
@@ -5466,6 +5480,8 @@ fn build_final_assistant_summary(ctx: &WorkflowCtx, status: WorkflowStatus) -> S
             &ctx.last_coder_reply,
             &ctx.last_review_diff_stat,
             ctx.last_verdict.as_ref(),
+            ctx.last_checks_passed,
+            &ctx.last_missing_tests,
         );
     }
     let mut out = String::new();
@@ -5511,12 +5527,15 @@ fn kip_final_reply(
     coder_reply: &str,
     diff_stat: &str,
     verdict: Option<&ReviewVerdict>,
+    checks_passed: bool,
+    missing_tests: &[String],
 ) -> String {
     let files = changed_files(diff_stat);
     let named = match files.len() {
         0 => None,
         1 => Some(format!("`{}`", files[0])),
         2 => Some(format!("`{}` and `{}`", files[0], files[1])),
+        3 => Some(format!("`{}`, `{}` and 1 more file", files[0], files[1])),
         n => Some(format!(
             "`{}`, `{}` and {} more files",
             files[0],
@@ -5532,6 +5551,34 @@ fn kip_final_reply(
             (true, Some(n)) => format!("Done. I changed {n}."),
             (true, None) => "Done. Nothing needed to change.".to_string(),
         },
+        // The work is there and every check passed: it's ready, with what isn't confirmed in
+        // one sentence. Never hidden behind "stopped".
+        WorkflowStatus::Escalated if checks_passed && named.is_some() => {
+            let n = named.clone().unwrap_or_default();
+            let mut t = if said.is_empty() {
+                format!("It's ready: I made {n}, and every check passed.")
+            } else {
+                format!("{said}\n\nIt's ready in {n}, and every check passed.")
+            };
+            let open = verdict
+                .and_then(|v| v.blockers.first().map(|b| b.issue.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (!missing_tests.is_empty()).then(|| {
+                        format!(
+                            "the test file the plan named ({}) isn't in the change",
+                            missing_tests.join(", ")
+                        )
+                    })
+                });
+            if let Some(open) = open {
+                t.push_str(&format!(
+                    " One thing I couldn't confirm: {}.",
+                    open.trim_end_matches('.')
+                ));
+            }
+            t
+        }
         WorkflowStatus::Escalated => {
             let why = verdict
                 .and_then(|v| v.blockers.first().map(|b| b.issue.trim().to_string()))
@@ -5700,10 +5747,12 @@ mod coding_security_tests {
             "<think>colors</think>The letters on the page are green now.",
             stat,
             None,
+            false,
+            &[],
         );
         assert_eq!(done, "The letters on the page are green now.");
         assert_eq!(
-            kip_final_reply(WorkflowStatus::Approved, "", stat, None),
+            kip_final_reply(WorkflowStatus::Approved, "", stat, None, false, &[]),
             "Done. I changed `index.html`."
         );
         for status in [
@@ -5712,16 +5761,16 @@ mod coding_security_tests {
             WorkflowStatus::Stopped,
             WorkflowStatus::Failed,
         ] {
-            let r = kip_final_reply(status, "", stat, None);
+            let r = kip_final_reply(status, "", stat, None, false, &[]);
             for word in ["Coding workflow", "verdict", "exit code", "Verification"] {
                 assert!(!r.contains(word), "{status:?}: {r}");
             }
         }
         assert_eq!(
-            kip_final_reply(WorkflowStatus::Stopped, "", stat, None),
+            kip_final_reply(WorkflowStatus::Stopped, "", stat, None, false, &[]),
             "I stopped here. What I changed so far is in `index.html`."
         );
-        let escalated = kip_final_reply(WorkflowStatus::Escalated, "", stat, None);
+        let escalated = kip_final_reply(WorkflowStatus::Escalated, "", stat, None, false, &[]);
         assert!(
             escalated.starts_with("I changed `index.html`, but it isn't finished yet"),
             "{escalated}"
@@ -5730,6 +5779,29 @@ mod coding_security_tests {
         assert_eq!(
             changed_files(" a.rs | 1 +\n b/c.rs | 2 +-\n 2 files changed"),
             ["a.rs", "b/c.rs"]
+        );
+        // The receipt run: the page was made and every check passed, but nobody answered the
+        // question. It reads as ready, with what isn't confirmed in one sentence.
+        let receipt = " index.html | 210 ++++\n split.js | 60 ++\n tests/split.test.js | 120 +++\n";
+        let ready = kip_final_reply(
+            WorkflowStatus::Escalated,
+            "",
+            receipt,
+            None,
+            true,
+            &["tests/other.test.js".into()],
+        );
+        assert!(
+            ready.starts_with("It's ready: I made `index.html`, `split.js` and 1 more file, and every check passed."),
+            "{ready}"
+        );
+        assert!(
+            ready.contains("One thing I couldn't confirm: the test file the plan named (tests/other.test.js) isn't in the change."),
+            "{ready}"
+        );
+        assert!(
+            !ready.contains("stopped") && !ready.contains("Coding workflow"),
+            "{ready}"
         );
     }
 
