@@ -8011,7 +8011,26 @@ async fn kip_sets_reminders_and_tasks_and_the_clock_fires_them() {
     let evs = trace(&root, &conv);
     assert_eq!(of_type(&evs, "reminder").len(), 1);
 
-    // A plain Planloop chat stays plain: no scheduling tools.
+    // A plain Planloop chat stays plain: no scheduling tools. Wait for the task's own run to
+    // end first, or under load "hello" joins that run, which is Kip's and has them.
+    let c = d.client();
+    let idle_conv = conv.clone();
+    blocking(move || {
+        for _ in 0..400 {
+            let v = c.call("GET", "/v1/conversations", None).unwrap();
+            let busy = v["conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["id"] == json!(idle_conv) && x["active_run"].is_string());
+            if !busy {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("the task's run never ended");
+    })
+    .await;
     model.push(Turn::Text("Hi."));
     let c = d.client();
     let r = blocking(move || c.chat(Some(&conv), None, "hello", |_| {}).unwrap()).await;
