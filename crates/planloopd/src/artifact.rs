@@ -174,9 +174,18 @@ pub fn takes_one_turn(
 /// In a conversation's own folder, a message the word lists take for coding but that names
 /// no page, app, site or file, no tests or bigger work and no source file is answered in the
 /// chat ("Fix the grammar in this sentence: …"), never by the coding workflow.
-pub fn keeps_to_chat(workflow: WorkflowOverride, own_folder: bool, content: &str) -> bool {
+///
+/// Once the chat has made something (a page, or an earlier coding run), a follow-up may be a
+/// change to it ("It should include tax and tip"): then the usual follow-up routing decides.
+pub fn keeps_to_chat(
+    workflow: WorkflowOverride,
+    own_folder: bool,
+    content: &str,
+    made_something: bool,
+) -> bool {
     workflow == WorkflowOverride::Auto
         && own_folder
+        && !made_something
         && !names_bigger_work(content)
         && !names_source_file(content)
         && !names_made_thing(content)
@@ -312,8 +321,18 @@ fn names_bigger_work(content: &str) -> bool {
         .any(|w| BIGGER_WORK.contains(&w))
 }
 
+/// The chat's folder already holds files of the person's or Kip's (anything but hidden ones
+/// such as `.kip` and `.git`): a message about one keeps the usual routing.
+pub fn folder_has_files(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|e| !e.file_name().to_string_lossy().starts_with('.'))
+    })
+}
+
 /// Kip showed a page it made in this conversation (a `preview` of an HTML or SVG file).
-fn made_a_page(trace: &[Value]) -> bool {
+pub fn made_a_page(trace: &[Value]) -> bool {
     trace.iter().any(|e| {
         e["type"] == "preview"
             && e["path"].as_str().is_some_and(|p| {
@@ -3229,13 +3248,21 @@ mod tests {
             "make the letters green",
         ] {
             assert!(!one_turn(everyday), "{everyday}");
-            assert!(keeps_to_chat(WorkflowOverride::Auto, true, everyday), "{everyday}");
+            assert!(keeps_to_chat(WorkflowOverride::Auto, true, everyday, false), "{everyday}");
         }
         // Outside a chat's own folder the old routing stands.
         assert!(!keeps_to_chat(
             WorkflowOverride::Auto,
             false,
-            "Fix the grammar in this sentence: me and him goes to the store"
+            "Fix the grammar in this sentence: me and him goes to the store",
+            false
+        ));
+        // After the chat made something, a follow-up may change it: the usual routing decides.
+        assert!(!keeps_to_chat(
+            WorkflowOverride::Auto,
+            true,
+            "It should include tax and tip",
+            true
         ));
         // Things to say in the chat stay chat.
         for chat in [
@@ -3264,7 +3291,7 @@ mod tests {
         ] {
             assert!(!one_turn(build), "{build}");
             assert!(
-                !keeps_to_chat(WorkflowOverride::Auto, true, build),
+                !keeps_to_chat(WorkflowOverride::Auto, true, build, false),
                 "{build}"
             );
         }

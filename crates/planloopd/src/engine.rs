@@ -4368,6 +4368,11 @@ impl Engine {
                     workflow_override,
                     ws.as_ref().is_some_and(|w| w.is_isolated()),
                     content,
+                    prior_coding
+                        || crate::artifact::made_a_page(&read_trace(&self.paths, conv))
+                        || project_dir
+                            .as_deref()
+                            .is_some_and(crate::artifact::folder_has_files),
                 )
                 && matches!(
                     crate::workflow::decide_in_conversation(
@@ -5776,6 +5781,11 @@ impl Engine {
                 msg.workflow,
                 ws.as_ref().is_some_and(|w| w.is_isolated()),
                 &msg.content,
+                prior_coding
+                    || crate::artifact::made_a_page(&read_trace(&self.paths, &conv))
+                    || project_dir
+                        .as_deref()
+                        .is_some_and(crate::artifact::folder_has_files),
             )
         {
             // Code: clearly a coding request, or a follow-up to this conversation's coding run.
