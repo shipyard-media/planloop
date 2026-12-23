@@ -1207,6 +1207,14 @@ async fn connections_pass(
             "only the Mac that runs the agent can do that".into(),
         ));
     }
+    // Connectors are the Mac owner's. exeat refuses a family member's space too; this answer
+    // doesn't depend on it.
+    if is_connector_list(path) && crate::exeat::person_header().is_some() {
+        return Err(ApiError(
+            403,
+            "only the owner of this Mac can use or change connectors".into(),
+        ));
+    }
     let v = parse_body(&body)?;
     let c = crate::exeat::Client::from_env()
         .ok_or_else(|| ApiError(503, "cannot find exeat's socket".into()))?;
