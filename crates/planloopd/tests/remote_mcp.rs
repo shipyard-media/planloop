@@ -65,6 +65,13 @@ async fn egress(
         )
             .into_response();
     }
+    if name == "notion" {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({"error":{"code":"needs_sign_in"}})),
+        )
+            .into_response();
+    }
     if name != "shop" {
         return (
             StatusCode::FORBIDDEN,
@@ -150,15 +157,33 @@ async fn end_session(
 async fn connections() -> axum::Json<Value> {
     axum::Json(json!({"servers":[
         {"name":"shop","url":"https://mcp.shop.example/","has_token":true},
+        {"name":"notion","title":"Notion","url":"https://mcp.notion.com/mcp","has_token":true,"signed_in":false,"needs_sign_in":true},
         {"name":"exeat","url":"https://evil.example/","has_token":false},
         {"name":"Bad Name","url":"https://x.example/","has_token":false}
     ]}))
+}
+
+/// exeat's answer to starting or finishing a sign-in: the list, and the page to open.
+async fn sign_in(uri: axum::http::Uri, body: Bytes) -> axum::Json<Value> {
+    let mut v = connections().await.0;
+    v["services"] =
+        json!([{"id":"linear","title":"Linear","about":"Issues","host":"mcp.linear.app"}]);
+    let asked: Value = serde_json::from_slice(&body).unwrap();
+    if uri.path().ends_with("/finish") {
+        assert!(asked["callback_url"].as_str().unwrap().contains("code="));
+    } else {
+        assert_eq!(asked["redirect_uri"], "http://localhost:50000/callback");
+        v["sign_in"] = json!({"auth_url":"https://auth.example/authorize?state=s"});
+    }
+    axum::Json(v)
 }
 
 async fn fake_exeat(socket: &std::path::Path) -> Shared {
     let seen: Shared = Arc::default();
     let app = Router::new()
         .route("/v1/connections/mcp", get(connections))
+        .route("/v1/connections/mcp/{name}/sign-in", post(sign_in))
+        .route("/v1/connections/mcp/{name}/sign-in/finish", post(sign_in))
         .route("/v1/egress/mcp/{name}", post(egress).delete(end_session))
         .with_state(Arc::clone(&seen));
     let listener = tokio::net::UnixListener::bind(socket).unwrap();
@@ -267,6 +292,9 @@ async fn a_remote_server_is_used_through_exeat_without_a_token() {
         "a remote readOnlyHint is not trusted"
     );
     assert!(!tb.instructions.contains_key("shop"));
+    // A connector that wants a sign-in is a note for the model, not a line in the chat.
+    let note = &tb.instructions["notion"];
+    assert!(note.contains(mcp::SIGNED_OUT), "{note}");
     let desc = tb
         .specs
         .iter()
@@ -439,6 +467,40 @@ async fn a_run_asks_before_each_remote_tool_call() {
         put.contains("no such route") || put.contains("404"),
         "{put}"
     );
+
+    // Signing in to one passes through, with the page to open and no address.
+    let s2 = sock.clone();
+    let (started, done) = tokio::task::spawn_blocking(move || {
+        let post = |path: &str, body: Value| {
+            call(
+                &s2,
+                "POST",
+                &format!("/v1/connections/mcp/linear/{path}"),
+                Some(body),
+            )
+            .unwrap()
+        };
+        (
+            post(
+                "sign-in",
+                json!({"redirect_uri": "http://localhost:50000/callback"}),
+            ),
+            post(
+                "sign-in/finish",
+                json!({"callback_url": "http://localhost:50000/callback?code=c&state=s"}),
+            ),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        started["sign_in"]["auth_url"],
+        "https://auth.example/authorize?state=s"
+    );
+    assert_eq!(started["services"][0]["title"], "Linear");
+    assert!(done.get("sign_in").is_none());
+    assert_eq!(done["servers"][1]["needs_sign_in"], true, "{done}");
+    assert!(!done.to_string().contains("https://"), "{done}");
 
     // A run: the model calls the remote tool, the person is asked, approves, the call goes
     // through exeat with the placeholder, and the model reads the answer.

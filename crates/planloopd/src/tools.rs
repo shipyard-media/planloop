@@ -592,6 +592,20 @@ impl Toolbox {
                     }
                     tb.sessions.insert(name.clone(), s);
                 }
+                // A connector that is signed out or down is for the model to explain when the
+                // person asks for it, not a line in every conversation. Only planloopd's own
+                // words go in the note: the reason can hold the service's.
+                Err(e) if remote => {
+                    let why = if e == mcp::SIGNED_OUT {
+                        mcp::SIGNED_OUT
+                    } else {
+                        "the service can't be reached right now"
+                    };
+                    tb.instructions.insert(
+                        name.clone(),
+                        format!("The user added this online service, but its tools are missing now: {why}. If the user asks for something that needs it, tell them that."),
+                    );
+                }
                 Err(e) => tb.problems.push(format!(
                     "MCP server `{name}` did not start: {}",
                     redact_secrets(&e)

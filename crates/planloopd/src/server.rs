@@ -1097,7 +1097,8 @@ fn connections_router() -> Router {
         )
 }
 
-/// exeat's connector list with each address cut to its host.
+/// exeat's connector list with each address cut to its host, the services a person can pick
+/// from, and the sign-in page to open when one was just started.
 fn connector_list(v: &Value) -> Value {
     let servers: Vec<Value> = v["servers"]
         .as_array()
@@ -1112,19 +1113,34 @@ fn connector_list(v: &Value) -> Value {
             });
             json!({
                 "name": s["name"],
+                "title": s["title"],
                 "host": host,
                 "has_token": s["has_token"].as_bool().unwrap_or(false),
+                "signed_in": s["signed_in"].as_bool().unwrap_or(false),
+                "needs_sign_in": s["needs_sign_in"].as_bool().unwrap_or(false),
                 "added": s["added"],
             })
         })
         .collect();
-    json!({ "servers": servers })
+    let mut out = json!({ "servers": servers });
+    // An exeat from before the list has no services: leaving the key out tells Kip so.
+    if let Some(services) = v["services"].as_array() {
+        out["services"] = services
+            .iter()
+            .map(|s| json!({"id": s["id"], "title": s["title"], "about": s["about"], "host": s["host"]}))
+            .collect();
+    }
+    if let Some(page) = v["sign_in"]["auth_url"].as_str() {
+        out["sign_in"] = json!({ "auth_url": page });
+    }
+    out
 }
 
-/// Whether a path is the connector list, however its slashes are written: the routing and
-/// exeat both trim them, so the host-only cut must too.
+/// Whether a path answers with the connector list, however its slashes are written: the
+/// routing and exeat both trim them, so the host-only cut must too.
 fn is_connector_list(path: &str) -> bool {
-    path.trim_matches('/') == "v1/connections/mcp"
+    let path = path.trim_matches('/');
+    path == "v1/connections/mcp" || path.starts_with("v1/connections/mcp/")
 }
 
 /// The routes exeat serves under `/v1/connections`, and whether only the Mac may call them.
@@ -1160,9 +1176,17 @@ pub(crate) fn connection_route(method: &str, path: &str) -> Option<bool> {
         ("DELETE", ["v1", "connections", "google"]) => Some(true),
         ("DELETE", ["v1", "connections", "github"]) => Some(true),
         ("POST", ["v1", "connections", "github", "clone"]) => Some(true),
-        // Remote MCP servers (connectors): any paired device may see the list. Adding or
-        // removing one goes from the Mac straight to exeat, so a token never passes here.
+        // Remote MCP servers (connectors): any paired device may see the list, sign in to a
+        // service on exeat's own list or one the Mac already added, and remove one. The device
+        // hands over the address the service sent it back to, and exeat trades the code with
+        // the verifier only it holds. Adding one by address goes from the Mac straight to
+        // exeat, so a token never passes here.
         ("GET", ["v1", "connections", "mcp"]) => Some(false),
+        ("DELETE", ["v1", "connections", "mcp", n]) if name_ok(n) => Some(false),
+        ("POST" | "DELETE", ["v1", "connections", "mcp", n, "sign-in"]) if name_ok(n) => {
+            Some(false)
+        }
+        ("POST", ["v1", "connections", "mcp", n, "sign-in", "finish"]) if name_ok(n) => Some(false),
         _ => None,
     }
 }
@@ -1834,9 +1858,37 @@ mod connection_route_tests {
         assert!(super::is_connector_list("/v1/connections/mcp/"));
         assert!(super::is_connector_list("//v1/connections/mcp"));
         assert!(!super::is_connector_list("/v1/connections/github"));
-        for method in ["PUT", "DELETE", "POST"] {
+        assert!(super::is_connector_list("/v1/connections/mcp/shop/sign-in"));
+        assert!(!super::is_connector_list("/v1/connections/mcpx"));
+        for method in ["PUT", "POST"] {
             assert_eq!(connection_route(method, "/v1/connections/mcp/shop"), None);
         }
+        for (method, path) in [
+            ("DELETE", "/v1/connections/mcp/notion"),
+            ("POST", "/v1/connections/mcp/notion/sign-in"),
+            ("DELETE", "/v1/connections/mcp/notion/sign-in"),
+            ("POST", "/v1/connections/mcp/notion/sign-in/finish"),
+        ] {
+            assert_eq!(connection_route(method, path), Some(false), "{path}");
+        }
+        for path in [
+            "/v1/connections/mcp/../github/sign-in/finish",
+            "/v1/connections/mcp/a%2Fb/sign-in",
+            "/v1/connections/mcp/notion/sign-in/finish/x",
+        ] {
+            assert_eq!(connection_route("POST", path), None, "{path}");
+        }
+        let page = super::connector_list(&serde_json::json!({
+            "servers": [{"name": "notion", "title": "Notion", "url": "https://mcp.notion.com/mcp", "signed_in": true}],
+            "services": [{"id": "linear", "title": "Linear", "about": "Issues", "host": "mcp.linear.app", "url": "https://x.example/?k=1"}],
+            "sign_in": {"auth_url": "https://auth.example/?state=s", "verifier": "never"},
+        }));
+        assert_eq!(page["servers"][0]["signed_in"], true);
+        assert_eq!(page["servers"][0]["title"], "Notion");
+        assert_eq!(page["services"][0]["id"], "linear");
+        assert!(page["services"][0].get("url").is_none());
+        assert_eq!(page["sign_in"]["auth_url"], "https://auth.example/?state=s");
+        assert!(!page.to_string().contains("never"));
         let listed = super::connector_list(&serde_json::json!({"servers": [
             {"name": "shop", "url": "https://mcp.shop.example/mcp?key=abc", "host": "mcp.shop.example", "has_token": true, "added": "2026-12-22"},
             {"name": "old", "url": "https://old.example/k/secret"}
@@ -1844,6 +1896,7 @@ mod connection_route_tests {
         assert!(!listed.to_string().contains("abc") && !listed.to_string().contains("secret"));
         assert_eq!(listed["servers"][0]["host"], "mcp.shop.example");
         assert_eq!(listed["servers"][1]["host"], "old.example");
+        assert!(listed.get("services").is_none() && listed.get("sign_in").is_none());
         assert_eq!(
             connection_route("PUT", "/v1/connections/github/pulls/o/r/1/merge"),
             None
