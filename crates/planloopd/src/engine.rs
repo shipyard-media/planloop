@@ -85,6 +85,9 @@ const HISTORY: usize = 40;
 const MAX_TOOL_TEXT: usize = 16 * 1024;
 const EXEAT_POLL: std::time::Duration = std::time::Duration::from_millis(1000);
 const EXEAT_LOG_TAIL: usize = 8 * 1024;
+/// The log window read each tick for Claude Code's stream-json output (planloop#145). One second
+/// of partial messages is tens of KB of JSON, so 8 KiB would fall behind and leave a gap.
+const CLAUDE_STREAM_LOG_TAIL: usize = 512 * 1024;
 /// How long to wait for exeat to report a stopped sandbox as exited.
 const EXEAT_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -9626,7 +9629,15 @@ impl Engine {
             let mut events_open = true;
             let mut poll = tokio::time::interval(EXEAT_POLL);
             let mut missing = 0u32;
-            let mut sanitizer = StreamSanitizer::default();
+            // Claude Code writes stream-json (planloop#145): decode it, and read a larger log
+            // window each tick, since the JSON is much longer than the text it carries.
+            let stream_json = agent == "claude";
+            let mut sanitizer = if stream_json {
+                StreamSanitizer::claude_stream_json()
+            } else {
+                StreamSanitizer::default()
+            };
+            let log_window = if stream_json { CLAUDE_STREAM_LOG_TAIL } else { EXEAT_LOG_TAIL };
             let mut recon = RawStreamReconciler::default();
             let mut directive_filter = effective_caps
                 .any()
@@ -9730,7 +9741,7 @@ impl Engine {
                         // anything, and it takes over again if the SSE stream closes or errors
                         // mid-run. The reconciler drops whatever SSE already delivered.
                         if !stopping {
-                            if let Some((tail, truncated)) = client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+                            if let Some((tail, truncated)) = client.log_tail(&sbx, log_window).await {
                                 let delta = recon.log_snapshot(&tail, truncated, &mut sanitizer);
                                 emit_delta(&delta);
                                 // The 8 KiB window moved past what was fed (or starts without
@@ -9805,7 +9816,7 @@ impl Engine {
             // Always reconcile the final log against what was already fed, so a tail that only
             // reached the log (for example after the SSE stream dropped) is still delivered. A
             // final log that does not line up with the streamed text is ignored.
-            match client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+            match client.log_tail(&sbx, log_window).await {
                 Some((t, truncated)) => {
                     let delta = recon.log_snapshot(&t, truncated, &mut sanitizer);
                     emit_delta(&delta);
@@ -11136,6 +11147,10 @@ pub(crate) fn subscription_agent_command_args(
         // the host's exeat claude policy (`~/.exeat/policies/claude.yaml`) is stale and does
         // not add it; a repeated flag with the same value is harmless.
         ("claude", SubscriptionAgentMode::CodingWrite) => vec![
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+            "--include-partial-messages".to_string(),
             "--permission-mode".to_string(),
             CLAUDE_CODING_PERMISSION_MODE.to_string(),
             "--allowedTools".to_string(),
@@ -11145,6 +11160,10 @@ pub(crate) fn subscription_agent_command_args(
         // auto-approved, and `Bash` / `NotebookEdit` are denied outright (deny rules win over
         // `acceptEdits`, so a permissive host policy cannot re-enable them).
         ("claude", SubscriptionAgentMode::ArtifactWrite) => vec![
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+            "--include-partial-messages".to_string(),
             "--permission-mode".to_string(),
             "acceptEdits".to_string(),
             "--allowedTools".to_string(),
@@ -11180,6 +11199,10 @@ pub(crate) fn subscription_agent_command_args(
         // over the permission mode (verified live with claude 2.1.337), so chat and
         // plan/review turns disallow every writing tool.
         ("claude", SubscriptionAgentMode::Default | SubscriptionAgentMode::PlanOrReview) => vec![
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+            "--include-partial-messages".to_string(),
             "--disallowedTools".to_string(),
             crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
         ],
@@ -12260,6 +12283,151 @@ mod work_tests {
 pub(crate) struct StreamSanitizer {
     raw: String,
     emitted: String,
+    /// Set for Claude Code run with `--output-format stream-json`: its output is JSON lines,
+    /// decoded to the reply's text before anything else here sees it (planloop#145).
+    json: Option<ClaudeStreamJson>,
+}
+
+/// Claude Code's `stream-json` output (`--verbose --include-partial-messages`), turned back
+/// into the reply's text as it is written (planloop#145).
+///
+/// - Only `text_delta` pieces of the main conversation become text; text from subagents
+///   (`parent_tool_use_id`) and every other event are left out.
+/// - Separate pieces of text keep a paragraph break between them.
+/// - Lines that are not JSON are the CLI's own notices (planloop#138): they stay in the log.
+/// - The `result` line ends the turn. Its text stands in when no piece streamed, and an error
+///   in it is always passed on, so a sign-in failure still reads as one.
+#[derive(Default)]
+pub(crate) struct ClaudeStreamJson {
+    line: String,
+    text: String,
+    pending_break: bool,
+    result: Option<(bool, String)>,
+    /// `Some(true)` once the output proved to be JSON lines, `Some(false)` once it proved to be
+    /// plain text (a Claude Code that ignored the flags, or a stand-in): then it passes through
+    /// untouched, still streaming. Until then the CLI's own notices are skipped.
+    json: Option<bool>,
+}
+
+impl ClaudeStreamJson {
+    /// Decode the complete lines in `chunk` (a partial last line waits for the next chunk).
+    pub(crate) fn push(&mut self, chunk: &str) -> String {
+        if self.json == Some(false) {
+            self.text.push_str(chunk);
+            return chunk.to_string();
+        }
+        self.line.push_str(chunk);
+        let mut out = String::new();
+        while let Some(i) = self.line.find('\n') {
+            let line: String = self.line.drain(..=i).collect();
+            if self.json.is_none() {
+                let t = line.trim();
+                if t.is_empty() || CLI_NOTICES.iter().any(|n| t.starts_with(n)) {
+                    continue;
+                }
+                if !t.starts_with('{') {
+                    // Plain text: everything from here on passes through as it is.
+                    self.json = Some(false);
+                    let rest = std::mem::take(&mut self.line);
+                    out.push_str(&line);
+                    out.push_str(&rest);
+                    self.text.push_str(&out);
+                    return out;
+                }
+                self.json = Some(true);
+            }
+            self.handle(&line, &mut out);
+        }
+        out
+    }
+
+    /// The rest at the end of the output.
+    pub(crate) fn finish(&mut self) -> String {
+        let mut out = String::new();
+        let rest = std::mem::take(&mut self.line);
+        if self.json != Some(true) {
+            // Never proved to be JSON: whatever is left is plain text.
+            if !rest.trim().is_empty() && !CLI_NOTICES.iter().any(|n| rest.trim().starts_with(n)) {
+                out.push_str(&rest);
+            }
+            self.text.push_str(&out);
+            return out;
+        }
+        if !rest.trim().is_empty() {
+            self.handle(&rest, &mut out);
+        }
+        match self.result.take() {
+            Some((true, text)) if !text.trim().is_empty() && !self.text.contains(text.trim()) => {
+                let sep = if self.text.is_empty() || self.text.ends_with("\n\n") {
+                    ""
+                } else if self.text.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                out.push_str(sep);
+                out.push_str(text.trim());
+            }
+            Some((false, text)) if self.text.trim().is_empty() => out.push_str(&text),
+            _ => {}
+        }
+        self.text.push_str(&out);
+        out
+    }
+
+    fn handle(&mut self, line: &str, out: &mut String) {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if !v["parent_tool_use_id"].is_null() {
+            return;
+        }
+        match v["type"].as_str() {
+            Some("stream_event") => {
+                let ev = &v["event"];
+                match ev["type"].as_str() {
+                    Some("content_block_start") if ev["content_block"]["type"] == "text" => {
+                        if !self.text.trim().is_empty() {
+                            self.pending_break = true;
+                        }
+                    }
+                    Some("content_block_delta") if ev["delta"]["type"] == "text_delta" => {
+                        let Some(piece) = ev["delta"]["text"].as_str() else {
+                            return;
+                        };
+                        if piece.is_empty() {
+                            return;
+                        }
+                        if std::mem::take(&mut self.pending_break) {
+                            let sep = if self.text.ends_with("\n\n") {
+                                ""
+                            } else if self.text.ends_with('\n') {
+                                "\n"
+                            } else {
+                                "\n\n"
+                            };
+                            out.push_str(sep);
+                            self.text.push_str(sep);
+                        }
+                        out.push_str(piece);
+                        self.text.push_str(piece);
+                    }
+                    _ => {}
+                }
+            }
+            Some("result") => {
+                let is_error = v["is_error"].as_bool().unwrap_or(false)
+                    || v["subtype"].as_str().is_some_and(|s| s != "success");
+                let text = v["result"].as_str().unwrap_or("").to_string();
+                self.result = Some((is_error, text));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// How a coding agent's CLI opens the notices it prints about its own command line, before the
@@ -12299,6 +12467,14 @@ fn without_cli_notices(text: &str, done: bool) -> Option<&str> {
 }
 
 impl StreamSanitizer {
+    /// For Claude Code's `stream-json` output (planloop#145).
+    pub fn claude_stream_json() -> Self {
+        Self {
+            json: Some(ClaudeStreamJson::default()),
+            ..Self::default()
+        }
+    }
+
     pub fn emitted(&self) -> &str {
         &self.emitted
     }
@@ -12309,6 +12485,17 @@ impl StreamSanitizer {
         if chunk.is_empty() {
             return String::new();
         }
+        let decoded;
+        let chunk = match self.json.as_mut() {
+            Some(json) => {
+                decoded = json.push(chunk);
+                if decoded.is_empty() {
+                    return String::new();
+                }
+                decoded.as_str()
+            }
+            None => chunk,
+        };
         self.raw.push_str(chunk);
         let ansi_end = Self::ansi_complete_prefix_end(&self.raw);
         let stripped = exeat::strip_ansi(&self.raw[..ansi_end]);
@@ -12323,6 +12510,10 @@ impl StreamSanitizer {
 
     /// Flush all remaining buffered bytes at EOF and return the final delta.
     pub fn finish(&mut self) -> String {
+        if let Some(json) = self.json.as_mut() {
+            let rest = json.finish();
+            self.raw.push_str(&rest);
+        }
         let stripped = exeat::strip_ansi(&self.raw);
         let redacted = redact_secrets(without_cli_notices(&stripped, true).unwrap_or(""));
         self.advance(&redacted)
@@ -13304,6 +13495,10 @@ mod subscription_agent_command_args_tests {
         assert_eq!(
             coding,
             vec![
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
@@ -13344,6 +13539,10 @@ mod subscription_agent_command_args_tests {
             assert_eq!(
                 args,
                 vec![
+                    "--output-format".to_string(),
+                    "stream-json".to_string(),
+                    "--verbose".to_string(),
+                    "--include-partial-messages".to_string(),
                     "--disallowedTools".to_string(),
                     crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
                 ],
@@ -13401,6 +13600,10 @@ mod subscription_agent_command_args_tests {
         assert_eq!(
             args,
             vec![
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
@@ -13429,6 +13632,10 @@ mod subscription_agent_command_args_tests {
         assert_eq!(
             subscription_agent_command_args("claude", SubscriptionAgentMode::Default),
             vec![
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--include-partial-messages".to_string(),
                 "--disallowedTools".to_string(),
                 crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
             ]
@@ -14025,5 +14232,110 @@ mod promoted_steer_compaction_context_tests {
             1
         );
         assert!(!got.iter().any(|c| c == "SECOND-LATE-STEER"));
+    }
+}
+
+#[cfg(test)]
+mod claude_stream_json_tests {
+    use super::*;
+
+    fn delta(text: &str) -> String {
+        json!({"type": "stream_event", "parent_tool_use_id": null,
+               "event": {"type": "content_block_delta", "index": 0,
+                         "delta": {"type": "text_delta", "text": text}}})
+        .to_string()
+            + "\n"
+    }
+    fn block_start() -> String {
+        json!({"type": "stream_event", "parent_tool_use_id": null,
+               "event": {"type": "content_block_start", "index": 0,
+                         "content_block": {"type": "text", "text": ""}}})
+        .to_string()
+            + "\n"
+    }
+    fn result(is_error: bool, text: &str) -> String {
+        json!({"type": "result", "subtype": if is_error { "error_during_execution" } else { "success" },
+               "is_error": is_error, "result": text}).to_string() + "\n"
+    }
+
+    #[test]
+    fn text_streams_as_it_is_written() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        let init = json!({"type": "system", "subtype": "init"}).to_string() + "\n";
+        assert_eq!(s.push(&init), "");
+        s.push(&block_start());
+        let first = s.push(&delta("Hello there, "));
+        let second = s.push(&delta("world.\n"));
+        assert_eq!(format!("{first}{second}"), "Hello there, world.\n");
+        s.push(&result(false, "Hello there, world."));
+        s.finish();
+        assert_eq!(s.emitted(), "Hello there, world.\n");
+    }
+
+    #[test]
+    fn a_line_split_across_chunks_waits_for_its_end() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        let line = delta("one two three ");
+        let (a, b) = line.split_at(20);
+        assert_eq!(s.push(a), "");
+        assert_eq!(s.push(b), "one two three ");
+    }
+
+    #[test]
+    fn separate_pieces_keep_a_paragraph_break() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        s.push(&block_start());
+        s.push(&delta("First part."));
+        s.push(&block_start());
+        s.push(&delta("Second part. "));
+        s.finish();
+        assert_eq!(s.emitted(), "First part.\n\nSecond part. ");
+    }
+
+    #[test]
+    fn subagent_text_and_cli_notices_stay_out() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        s.push("Permission deny rule \"MultiEdit\" matches no known tool\n");
+        let mut sub = serde_json::from_str::<Value>(delta("from a subagent").trim()).unwrap();
+        sub["parent_tool_use_id"] = json!("toolu_1");
+        s.push(&(sub.to_string() + "\n"));
+        s.push(&delta("Only this. "));
+        s.push("a stray warning line\n");
+        s.finish();
+        assert_eq!(s.emitted(), "Only this. ");
+    }
+
+    #[test]
+    fn the_result_stands_in_when_nothing_streamed() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        s.push(&result(false, "The whole reply."));
+        s.finish();
+        assert_eq!(s.emitted(), "The whole reply.");
+    }
+
+    #[test]
+    fn an_error_result_is_passed_on_so_a_sign_in_failure_reads_as_one() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        s.push(&result(true, "Invalid API key · Please run /login"));
+        s.finish();
+        assert!(
+            crate::tools::looks_like_sign_in_failure(s.emitted()),
+            "{}",
+            s.emitted()
+        );
+    }
+
+    #[test]
+    fn plain_text_output_still_streams_unchanged() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        assert_eq!(
+            s.push("Permission deny rule \"MultiEdit\" matches no known tool\n"),
+            ""
+        );
+        let out = s.push("Just text from an older CLI.\nMore ");
+        assert!(out.starts_with("Just text from an older CLI."), "{out}");
+        s.push("words.");
+        s.finish();
+        assert_eq!(s.emitted(), "Just text from an older CLI.\nMore words.");
     }
 }

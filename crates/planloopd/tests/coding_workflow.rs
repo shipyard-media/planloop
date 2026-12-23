@@ -3327,6 +3327,10 @@ workflows:
     assert_eq!(
         sub_reqs[0]["command"],
         json!([
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
             "--permission-mode",
             "acceptEdits",
             "--allowedTools",
@@ -3923,6 +3927,10 @@ workflows:
         "expected plan, code, and revise runs via exeat: {sub_reqs:?}"
     );
     let expected_flags = json!([
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
         "--permission-mode",
         "acceptEdits",
         "--allowedTools",
@@ -3932,7 +3940,14 @@ workflows:
     assert_eq!(sub_reqs[0]["agent"], "claude");
     assert_eq!(
         sub_reqs[0]["command"],
-        json!(["--disallowedTools", "Bash,Edit,Write,NotebookEdit"]),
+        json!([
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--disallowedTools",
+            "Bash,Edit,Write,NotebookEdit"
+        ]),
         "read-only plan stage must deny writing tools, got: {}",
         sub_reqs[0]
     );

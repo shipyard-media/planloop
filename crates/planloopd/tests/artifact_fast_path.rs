@@ -980,6 +980,10 @@ async fn subscription_agent_single_artifact_writes_with_accept_edits() {
     assert_eq!(
         reqs[0]["command"],
         json!([
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
             "--permission-mode",
             "acceptEdits",
             "--allowedTools",

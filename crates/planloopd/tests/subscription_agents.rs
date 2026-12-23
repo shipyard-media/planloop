@@ -707,7 +707,14 @@ models:
         );
         assert_eq!(
             reqs[0]["command"],
-            serde_json::json!(["--disallowedTools", "Bash,Edit,Write,NotebookEdit"]),
+            serde_json::json!([
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--disallowedTools",
+                "Bash,Edit,Write,NotebookEdit"
+            ]),
             "main-chat agent/claude turn must deny writing tools (exeat appends acceptEdits): {}",
             reqs[0]
         );
