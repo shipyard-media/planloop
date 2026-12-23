@@ -62,7 +62,7 @@ fn mark(line: &str) -> Option<usize> {
         return None;
     }
     let gap = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-    let b = rest[gap..].as_bytes();
+    let b = &rest.as_bytes()[gap..];
     let ok = b.len() > 4
         && b[0] == b'['
         && matches!(b[1], b' ' | b'x' | b'X')
