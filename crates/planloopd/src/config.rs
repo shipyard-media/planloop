@@ -389,6 +389,7 @@ pub fn builtin_ask(tool: &str) -> bool {
         t,
         "memory.write"
             | "memory.append"
+            | "memory.delete"
             | "skills.write"
             | "skills.delete"
             | "export_html"
@@ -1127,6 +1128,7 @@ mod tests {
         assert_eq!(t.policy("musterbook.memory.search"), Policy::Allow);
         assert_eq!(t.policy("musterbook.memory.write"), Policy::Ask);
         assert_eq!(t.policy("musterbook.memory.append"), Policy::Ask);
+        assert_eq!(t.policy("musterbook.memory.delete"), Policy::Ask);
         assert_eq!(t.policy("musterbook.skills.write"), Policy::Ask);
         assert_eq!(t.policy("musterbook.skills.delete"), Policy::Ask);
         assert_eq!(t.policy("musterbook.skills.list"), Policy::Allow);

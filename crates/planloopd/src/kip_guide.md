@@ -87,6 +87,14 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - By default each device turns speech into text by itself.
 - On iPhone and iPad, Settings › Dictation › Use Your Mac for Dictation uses the Mac's larger, more accurate speech model instead. On the Mac, Settings › Dictation › Use This Mac for Dictation downloads that model once.
 
+## Memory
+
+- Kip remembers what the user asks it to, like "remember that I'm allergic to nuts" or "remember our Wi-Fi is the one called Harbor". It shows a card with what it will save, and saves it when they tap Allow.
+- What it saved is there in every conversation and on every paired device. They can just ask, such as "what did I tell you about the boat?".
+- To change or forget something, ask: "forget my old address". Kip shows a card first for that too, and what's forgotten is gone for good.
+- Kip never saves passwords or keys, and doesn't save anything on its own.
+- What it saved stays on the Mac.
+
 ## Websites and permissions
 
 - Ask Kip to look something up on the web. When search is set up, it can find pages and give you links.

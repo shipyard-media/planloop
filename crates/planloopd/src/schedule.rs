@@ -1002,7 +1002,7 @@ const MAX_INLINE_ACTIVE_ITEMS: usize = 15;
 const MAX_ITEM_PREVIEW_CHARS: usize = 100;
 /// The whole preamble stays within this many bytes, so the conversation (and always the
 /// latest user message) keeps most of exeat's `MAX_TASK_BYTES` prompt budget.
-pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 3400;
+pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 3800;
 
 /// Format `now` in `tz_name` as an unambiguous local timestamp for prompts, e.g.
 /// `Saturday, Dec 19, 2026, 7:38 PM PST (America/Los_Angeles, UTC-08:00)`.
@@ -1198,6 +1198,18 @@ Planloop MCP tools (server `planloop`):\n\
         out.push_str(&format!("\n- Available `planloop` MCP tools: {list}"));
     }
     // Before the servers' own notes, so a long note never crowds these out of the budget.
+    let tool = |end: &str| tool_names.iter().find(|n| n.ends_with(end));
+    if let (Some(search), Some(write)) = (tool("memory__search"), tool("memory__write")) {
+        out.push_str(&format!(
+            "\n- What the user asked you to remember, in any conversation, is in memory. Call {search} before you say you don't know something about them, and whenever an answer depends on their preferences, people or plans. Save with {write} only when they ask"
+        ));
+        match tool("memory__delete") {
+            Some(delete) => out.push_str(&format!(
+                "; when they ask you to forget something, find the note and call {delete}."
+            )),
+            None => out.push('.'),
+        }
+    }
     if chat {
         out.push_str(READ_ONLY_CHAT_INSTRUCTION);
         out.push_str(FILE_LINK_CHAT_INSTRUCTION);
@@ -2463,6 +2475,34 @@ mod tests {
         assert!(p.contains("Use memory tools carefully."), "{p}");
         assert!(p.contains("do NOT output `[[planloop:...]]`"), "{p}");
         assert!(p.ends_with("[/Session context]"), "{p}");
+    }
+
+    #[test]
+    fn the_preamble_says_what_memory_is_for_even_when_the_notes_are_long() {
+        let now = at("2026-12-19T19:38:00");
+        // Everything Kip offers with every connection on, and a note that would fill the rest.
+        let mut tools: Vec<String> = [
+            "memory__search",
+            "memory__read",
+            "memory__write",
+            "memory__append",
+            "memory__delete",
+        ]
+        .map(String::from)
+        .to_vec();
+        tools.extend((0..45).map(|i| format!("reminders__tool_{i:02}")));
+        let mut instr = std::collections::BTreeMap::new();
+        instr.insert("GitHub".into(), "x".repeat(4000));
+        instr.insert("memory".into(), "READ freely".into());
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, true);
+        assert!(p.contains("Call memory__search before you say you don't know"));
+        assert!(p.contains("find the note and call memory__delete."), "{p}");
+        assert!(p.contains(READ_ONLY_CHAT_INSTRUCTION));
+        assert!(p.contains(crate::voice::REPLY_SHAPES));
+        assert!(p.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES, "{}", p.len());
+        // No memory, no promise of one.
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools[5..], &instr, true);
+        assert!(!p.contains("remember, in any conversation"), "{p}");
     }
 
     #[test]
