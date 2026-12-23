@@ -7789,6 +7789,16 @@ fn kips_guide_names_no_building_blocks() {
     );
 }
 
+/// The guide names the coding agent that is really the default, so Kip never tells people the
+/// wrong thing about its own settings (#140).
+#[test]
+fn the_guide_names_the_real_default_coding_agent() {
+    assert_eq!(planloopd::tools::DEFAULT_EXEAT_AGENT, "claude");
+    let text = planloopd::tools::KIP_GUIDE_TEXT;
+    assert!(text.contains("Claude Code is used unless"), "guide");
+    assert!(!text.contains("Grok Build is used"), "guide");
+}
+
 /// Never the real exeat on this computer: unless a test has already pointed `EXEAT_SOCKET` at
 /// its own mock, it points at a socket that doesn't exist, so no test here can reach a running
 /// exeat daemon (and hand it a test key) through `~/.exeat/exeat.sock`.
@@ -8001,7 +8011,26 @@ async fn kip_sets_reminders_and_tasks_and_the_clock_fires_them() {
     let evs = trace(&root, &conv);
     assert_eq!(of_type(&evs, "reminder").len(), 1);
 
-    // A plain Planloop chat stays plain: no scheduling tools.
+    // A plain Planloop chat stays plain: no scheduling tools. Wait for the task's own run to
+    // end first, or under load "hello" joins that run, which is Kip's and has them.
+    let c = d.client();
+    let idle_conv = conv.clone();
+    blocking(move || {
+        for _ in 0..400 {
+            let v = c.call("GET", "/v1/conversations", None).unwrap();
+            let busy = v["conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["id"] == json!(idle_conv) && x["active_run"].is_string());
+            if !busy {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("the task's run never ended");
+    })
+    .await;
     model.push(Turn::Text("Hi."));
     let c = d.client();
     let r = blocking(move || c.chat(Some(&conv), None, "hello", |_| {}).unwrap()).await;

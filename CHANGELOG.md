@@ -19,6 +19,33 @@ added when it is tagged.
 
 ### Changed
 
+- Kip's own tools work in a chat on a Claude subscription: Claude Code is now allowed to call the
+  `planloop` MCP server, in chat, coding and single-file turns alike. It refused every one of
+  them, reminders included. planloopd still checks each call against its approvals and asks the
+  person where they say so (#141).
+- A coding job in a chat on a Claude subscription is planned and reviewed on that subscription
+  too, unless `config.yaml` or the app sets other roles (#142). A provider that refuses its key
+  is named in the error, with where to replace the key.
+- One word no longer makes a message a coding job: "test" or "build" alone isn't both what to do
+  and what to do it to, everyday tests ("my blood test") aren't code, and a request for a
+  reminder stays in chat (#143).
+- A message refused before its run did anything (not signed in, for one) counts as unsent.
+  Sending it again with the same `client_message_id` starts a new run and may carry the same
+  attachments; until now it got the refused run's receipt back and was never answered. Its
+  `run.end` has `refused: true`, and the conversation lists the message once
+  (shipyard-media/kip#142).
+- Only a missing or refused sign-in is reported as one. An agent that isn't added, is still
+  being added, or couldn't be checked says that instead. When exeat is slow to answer, as right
+  after it builds an image, planloopd goes by what it knew, and waits up to 10 seconds before it
+  refuses a message (#139).
+- An agent whose image exeat marks `outdated` is rebuilt once per start of planloopd, when the
+  person is signed in to it. Until that is done its turns run without the MCP bridge, so the
+  model never meets a tool server its image can't reach (shipyard-media/exeat#67).
+- Claude Code's notices about its own command line stay out of the reply, and planloopd no
+  longer names `MultiEdit`, a tool Claude Code doesn't have (#138).
+- A saved default whose subscription isn't ready gives the same plain `why` and `needs` in
+  `GET /v1/models` as the agent's own row, and `GET /v1/coding-agents` passes
+  `subscription_signed_in` on, so an API key alone no longer reads as signed in (#136).
 - Kip offers and runs exactly the agent and subscription chosen (planloop#127, fixes #124).
   `GET /v1/models` lists every subscription a person may use (Claude Code, Codex, Grok Build,
   Antigravity), signed in or not: one that isn't ready is a single `available: false` row

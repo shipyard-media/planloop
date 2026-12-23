@@ -649,6 +649,19 @@ pub fn claim(
     Ok(out)
 }
 
+/// Undoes `claim` for a message whose run was refused before the agent saw it, so sending the
+/// same message again can carry them.
+pub fn unclaim(paths: &Paths, conv: &str, ids: &[String], project: Option<&Path>) {
+    for id in ids {
+        if let Some(mut m) = load(paths, conv, id).filter(|m| m.sent) {
+            release_reserved_copies(std::slice::from_ref(&m), project);
+            m.sent = false;
+            m.path = None;
+            let _ = write_meta(&dir(paths, conv).join(&m.id), &m);
+        }
+    }
+}
+
 /// Copies claimed attachments' bytes into their reserved paths under `<project>/.kip/uploads/`,
 /// redacting secrets from text files. Intended to run off the HTTP request thread via
 /// `spawn_blocking`.

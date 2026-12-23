@@ -693,11 +693,30 @@ pub fn subscription_gap_words(
             ),
             "add",
         ),
+        crate::exeat::SubscriptionGap::Adding => (
+            format!("{name} is still being added on your Mac. Try again when it's done."),
+            "add",
+        ),
     }
 }
 
-/// Error returned when a subscription agent alias is requested but not currently signed in or
-/// available in exeat.
+/// Why a message can't go to a subscription agent right now. Only a missing sign-in may read
+/// as one: Kip answers `subscription_agent_error` with its Sign In card, and that card is a
+/// dead end for an agent that is signed in but not ready (planloop#139). `gap` is `None` when
+/// this Mac's agents didn't answer, so nothing is known.
+pub fn subscription_refusal(agent: &str, gap: Option<crate::exeat::SubscriptionGap>) -> String {
+    match gap {
+        Some(crate::exeat::SubscriptionGap::NotSignedIn) => subscription_agent_error(agent),
+        Some(gap) => subscription_gap_words(agent, gap).0,
+        None => format!(
+            "Kip couldn't check {} on your Mac just now. Try again in a moment.",
+            subscription_provider_label(agent)
+        ),
+    }
+}
+
+/// Error returned when a subscription agent alias is requested but not signed in. Kip shows its
+/// Sign In card for these words, so other reasons use `subscription_refusal`.
 pub fn subscription_agent_error(agent: &str) -> String {
     format!(
         "subscription agent `agent/{agent}` is not signed in or available in exeat right now. Sign in on the Mac (`exeat login {agent}`) and make sure exeat's policy enables {agent}."

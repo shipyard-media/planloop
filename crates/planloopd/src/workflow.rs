@@ -695,6 +695,47 @@ const QUESTION_ONLY_PREFIXES: &[&str] = &[
     "show me how",
 ];
 
+/// Asking to be reminded of something is never a coding job, whatever the something is.
+const REMINDER_PHRASES: &[&str] = &["remind me", "set a reminder", "set an alarm", "set a timer"];
+
+/// Words before "test" that make it an everyday one ("my blood test", "a math test").
+const EVERYDAY_TESTS: &[&str] = &[
+    "allergy",
+    "biology",
+    "blood",
+    "chemistry",
+    "covid",
+    "driver's",
+    "drivers",
+    "driving",
+    "dna",
+    "drug",
+    "english",
+    "entrance",
+    "eye",
+    "french",
+    "hearing",
+    "history",
+    "lab",
+    "language",
+    "math",
+    "maths",
+    "medical",
+    "physics",
+    "practice",
+    "pregnancy",
+    "road",
+    "science",
+    "skin",
+    "spanish",
+    "spelling",
+    "stress",
+    "swim",
+    "taste",
+    "vision",
+    "vocabulary",
+];
+
 const CODE_VERBS: &[&str] = &[
     "implement",
     "add",
@@ -1599,6 +1640,21 @@ impl Scan {
             self.awaiting_write_object = true;
         }
         self.word_texts.push(word.to_string());
+        if matches!(word, "test" | "tests")
+            && self
+                .prev_word
+                .as_deref()
+                .is_some_and(|p| EVERYDAY_TESTS.contains(&p))
+        {
+            self.words.push(WordTok {
+                clause: self.clause,
+                negated,
+                is_verb: false,
+                is_noun: false,
+                is_artifact: false,
+            });
+            return;
+        }
         if CODE_VERBS.contains(&word) && !negated {
             self.verbs.push((idx, self.clause, word == "write"));
         }
@@ -1659,7 +1715,20 @@ impl Scan {
             .any(|(i, (w, ok))| *ok && (!w.negated || ext_fix[i]))
             || self.refs.iter().any(|r| !r.1);
         if unneg_noun {
-            return !self.verbs.is_empty() || self.words.iter().any(|w| w.is_verb && !w.negated);
+            // "test" and "build" are in both lists. One word is not both what to do and what to
+            // do it to: "Kip test: why is the sky blue?" asks for no code (planloop#143).
+            let verbs: Vec<usize> = (0..self.words.len())
+                .filter(|&i| self.words[i].is_verb && !self.words[i].negated)
+                .collect();
+            return self.refs.iter().any(|r| !r.1)
+                || self
+                    .words
+                    .iter()
+                    .zip(&noun_ok)
+                    .enumerate()
+                    .any(|(i, (w, ok))| {
+                        *ok && (!w.negated || ext_fix[i]) && verbs.iter().any(|&v| v != i)
+                    });
         }
         if self.suppressed.is_empty() {
             return false;
@@ -1746,6 +1815,15 @@ pub fn looks_like_coding(content: &str) -> bool {
         return false;
     }
     let normalized = lower.replace('\u{2019}', "'");
+    if REMINDER_PHRASES.iter().any(|p| {
+        normalized.find(p).is_some_and(|at| {
+            !normalized[..at]
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| CODE_VERBS.contains(&w))
+        })
+    }) {
+        return false;
+    }
     let mut scan = Scan::new();
     {
         let mut it = normalized.split_whitespace();
@@ -2355,6 +2433,12 @@ fn agy_stage_alias(model: &str) -> String {
     config::subscription_model_alias("agy", model)
 }
 
+/// Whether a subscription agent can review code: planloop's own arguments keep it from writing
+/// (`subscription_agent_command_args`, `PlanOrReview`). Codex and Grok Build have none.
+pub fn can_review(agent: &str) -> bool {
+    matches!(agent, "agy" | "claude")
+}
+
 /// Config to select coding workflow roles from when the conversation's selected model is an
 /// `agent/agy` alias (#85).
 ///
@@ -2385,6 +2469,31 @@ pub fn config_for_selected_model(
                 out.exeat.default_agent = Some(agent.to_string());
             }
         }
+    }
+    // Claude plans and reviews on the subscription too (planloop#142): otherwise the first API
+    // provider with a key plans, which charges for it, or fails the job when that key is bad.
+    let selected = selected.trim();
+    if !cfg.models.aliases.contains_key(selected)
+        && matches!(
+            config::parse_subscription_model_alias(selected),
+            Some(("claude", _))
+        )
+        && is_candidate_available(cfg, "agent/claude", &[], available_agents)
+    {
+        let require_cross = cfg.workflows.coding.cross_family == config::CrossFamily::Require;
+        let roles = &mut out.workflows.coding.roles;
+        if roles.planner.is_empty() {
+            roles.planner = vec![selected.to_string()];
+        }
+        if !require_cross {
+            if roles.reviewer.is_empty() {
+                roles.reviewer = vec![selected.to_string()];
+            }
+            if roles.rereviewer.is_empty() {
+                roles.rereviewer = vec![selected.to_string()];
+            }
+        }
+        return out;
     }
     if !is_agy_selection(cfg, selected)
         || !is_candidate_available(cfg, "agent/agy", &[], available_agents)
@@ -2437,14 +2546,12 @@ fn select_reviewer_with_availability(
     let coder_family = family_for_alias(cfg, coder);
 
     // Reviewer (respecting cross_family).
-    // Subscription coding agents with write access (claude/codex/grok) are never eligible as
-    // reviewers or re-reviewers. Unmodified `agent/agy` can run strictly read-only (no
-    // `--mode accept-edits`), so it is eligible when configured or when no API/local reviewer exists.
+    // Subscription coding agents planloop can't keep from writing (codex, grok) are never
+    // eligible as reviewers or re-reviewers. The others are when configured, when the
+    // conversation runs on them, or when no API/local reviewer exists.
     let is_review_eligible = |c: &str| {
-        let allowed = matches!(
-            config::parse_subscription_model_alias(c),
-            None | Some(("agy", _))
-        );
+        let allowed =
+            config::parse_subscription_model_alias(c).is_none_or(|(agent, _)| can_review(agent));
         allowed && avail.is_available(cfg, c)
     };
     let reviewer_pool: Vec<String> = if !wf.roles.reviewer.is_empty() {
@@ -3322,6 +3429,84 @@ fn clean_plan_token(raw: &str) -> String {
     head.trim().trim_matches('`').to_string()
 }
 
+/// A Deliverables or Required tests bullet as a relative file path, or nothing when it isn't
+/// one (#148). The planner sometimes writes sentences there ("The old blue #1e63e9 no longer
+/// appears"), or "None.", and no file will ever have those names: they must never be required.
+/// A backticked token is the path when it looks like one; otherwise the bullet's first word,
+/// before any description, has to.
+fn plan_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bare = trimmed
+        .trim_matches(|c: char| c.is_ascii_punctuation() && c != '/')
+        .to_ascii_lowercase();
+    if matches!(
+        bare.as_str(),
+        "" | "none" | "n/a" | "na" | "nothing" | "not applicable"
+    ) || bare.starts_with("none ")
+        || bare.starts_with("no ")
+    {
+        return None;
+    }
+    // A path in backticks anywhere in the bullet: "Update `index.html` for the colors".
+    let mut rest = trimmed;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else { break };
+        let token = after[..end].trim();
+        if looks_like_relative_path(token) {
+            return Some(token.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    let head = clean_plan_token(trimmed);
+    looks_like_relative_path(&head).then_some(head)
+}
+
+/// One relative path with no spaces, no `..` and not absolute, naming a file with an extension
+/// (`tests/a.test.js`), a folder (`tests/`), or a well-known file without one (`Makefile`).
+fn looks_like_relative_path(token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty()
+        || t.chars().any(char::is_whitespace)
+        || t.starts_with('/')
+        || t.starts_with('~')
+        || t.contains("://")
+        || t.split('/').any(|part| part == "..")
+        || !t
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-/+@".contains(c))
+    {
+        return false;
+    }
+    if t.ends_with('/') {
+        return t.len() > 1;
+    }
+    let name = t.rsplit('/').next().unwrap_or(t);
+    const KNOWN: &[&str] = &[
+        "Makefile",
+        "Dockerfile",
+        "Justfile",
+        "Rakefile",
+        "Gemfile",
+        "Procfile",
+        "LICENSE",
+        "README",
+    ];
+    if KNOWN.contains(&name) {
+        return true;
+    }
+    match name.rsplit_once('.') {
+        // A dotfile such as `.eslintrc`.
+        Some(("", ext)) => !ext.is_empty(),
+        Some((_, ext)) => {
+            (1..=10).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && ext.chars().any(|c| c.is_ascii_alphabetic())
+        }
+        None => false,
+    }
+}
+
 fn is_shell_fence_lang(lang: &str) -> bool {
     matches!(
         lang.trim().to_ascii_lowercase().as_str(),
@@ -3466,19 +3651,13 @@ pub fn parse_plan_sections(markdown: &str) -> ParsedPlan {
         match section {
             Section::None => {}
             Section::Deliverables => {
-                if let Some(item) = strip_list_marker(raw_line) {
-                    let path = clean_plan_token(item);
-                    if !path.is_empty() && !path.eq_ignore_ascii_case("none") {
-                        out.deliverables.push(path);
-                    }
+                if let Some(path) = strip_list_marker(raw_line).and_then(plan_path) {
+                    out.deliverables.push(path);
                 }
             }
             Section::RequiredTests => {
-                if let Some(item) = strip_list_marker(raw_line) {
-                    let path = clean_plan_token(item);
-                    if !path.is_empty() && !path.eq_ignore_ascii_case("none") {
-                        out.required_tests.push(path);
-                    }
+                if let Some(path) = strip_list_marker(raw_line).and_then(plan_path) {
+                    out.required_tests.push(path);
                 }
             }
             Section::Verify => {
@@ -3523,7 +3702,7 @@ Short goal and non-goals.\n\
 ## Deliverables\n\
 - Exact relative file paths to create or modify.\n\
 ## Required tests\n\
-- Exact relative test file paths that must be created or modified.\n\
+- Exact relative test file paths that must be created or modified, one per line, nothing else on the line. If no test files are needed, write `- none`.\n\
 ## Verify\n\
 - Exact, executable shell commands only (in backticks or a ```sh block). Never include manual browser checks or prose instructions here. For Node.js tests, pass explicit test files or globs (for example `node --test tests/*.test.js`), not a bare directory.\n\
 ## Steps\n\
@@ -5372,6 +5551,99 @@ Here is the real verdict:
         assert!(!packaged.contains("### src/lib.rs [truncated]"));
     }
 
+    /// #148: the plan from a page change that failed although its checks passed.
+    #[test]
+    fn sentences_and_nones_in_a_plan_are_never_required_files() {
+        let md = r#"
+## Goal
+Change the letters to green.
+
+## Deliverables
+- `index.html` — set the h1 and body text to green
+- No other files.
+
+## Required tests
+- The h1 rule contains `color: green`.
+- The old blue #1e63e9 no longer appears.
+- grep confirms the page still has its title
+- None.
+- N/A
+- No test files are needed.
+- tests/colors.test.js - checks the colors
+- `tests/page.test.js`
+- Check that `index.html` stays one file
+
+## Verify
+- `grep -q green index.html`
+"#;
+        let parsed = parse_plan_sections(md);
+        assert_eq!(parsed.deliverables, vec!["index.html"]);
+        assert_eq!(
+            parsed.required_tests,
+            vec!["tests/colors.test.js", "tests/page.test.js", "index.html"]
+        );
+        let only_sentences = parse_plan_sections(
+            "## Required tests\n- The h1 rule contains `color: green`.\n- The old blue #1e63e9 no longer appears.\n- none\n",
+        );
+        assert!(only_sentences.required_tests.is_empty());
+        for not_a_path in [
+            "/etc/passwd",
+            "../x.js",
+            "~/a.js",
+            "e.g.",
+            "1.5",
+            "a file.js",
+            "https://x.io/a.js",
+        ] {
+            assert!(!looks_like_relative_path(not_a_path), "{not_a_path}");
+        }
+        for path in [
+            "tests/",
+            "src/a.rs",
+            ".eslintrc",
+            "Makefile",
+            "web/app.test.tsx",
+        ] {
+            assert!(looks_like_relative_path(path), "{path}");
+        }
+    }
+
+    /// The receipt page's plan from a real run (17:42, Dec 22): sub-bullets describing what
+    /// the test covers were taken as six missing test files, so verify could never pass.
+    #[test]
+    fn the_receipt_plans_test_descriptions_are_not_files() {
+        let md = r#"
+## Deliverables
+- `index.html`: the page, with inline CSS, the receipt data and the UI wiring. It is mobile-first, so the sliders are easy to use on a phone.
+- `split.js`: pure logic in a UMD wrapper, usable from both the browser (`<script src="split.js">`) and Node (`module.exports`). It exports:
+  - `expandItems(rawItems)`
+  - `lineShareCents(priceCents, pct)`
+  - `computeShare(lines, selections, taxCents, subtotalCents, tipPct)`
+
+## Required tests
+- `tests/split.test.js` (uses `node:test` and `node:assert`). It covers:
+  - expanding quantity items into individual lines (qty 2 becomes 2 lines at the unit price, and the 16 lines sum to 24000 cents);
+  - a 50% share of a 12.00 appetizer being 600 cents;
+  - 0% and 100% edge cases;
+  - proportional tax (for example a 40.00 share gives 40/240 × 18.60 = 3.10);
+  - tip calculated on the user's share of the subtotal;
+  - the sum of all shares at 100% with tax equalling the 258.60 total, with no cent drift.
+
+## Verify
+```sh
+node --test tests/split.test.js
+node -e "const s=require('./split.js'); if(typeof s.computeShare!=='function') process.exit(1)"
+grep -c 'type="range"' index.html
+grep -q 'split.js' index.html
+```
+
+"#;
+        let parsed = parse_plan_sections(md);
+        assert_eq!(parsed.deliverables, vec!["index.html", "split.js"]);
+        assert_eq!(parsed.required_tests, vec!["tests/split.test.js"]);
+        assert_eq!(parsed.verify_commands.len(), 4);
+    }
+
     #[test]
     fn parse_plan_sections_extracts_all_headings() {
         let md = r#"
@@ -5574,7 +5846,7 @@ workflows:
     roles:
       planner: [agent/claude]
       coder: [local/m]
-      reviewer: [agent/claude, agent/codex]
+      reviewer: [agent/grok, agent/codex]
 "#,
         )
         .unwrap();
@@ -5782,12 +6054,7 @@ workflows:
 
         // A conversation that selected something other than agy keeps the defaults.
         let cfg = parse_cfg(AGY_LIVE_CFG);
-        for selected in [
-            "agent/claude",
-            "frontier/haiku",
-            "xai/grok-4",
-            "agent/codex",
-        ] {
+        for selected in ["frontier/haiku", "xai/grok-4", "agent/codex"] {
             let role_cfg = config_for_selected_model(&cfg, selected, &agents);
             assert_eq!(
                 select_roles(&role_cfg, &egress, &agents).unwrap(),
@@ -5803,6 +6070,71 @@ workflows:
             select_roles(&role_cfg, &egress, &no_agy).unwrap(),
             select_roles(&cfg, &egress, &no_agy).unwrap()
         );
+    }
+
+    /// planloop#142: an xAI key that no longer works must not plan a Claude subscription's job.
+    #[test]
+    fn a_claude_subscription_chat_plans_codes_and_reviews_on_claude() {
+        let cfg = parse_cfg(
+            "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: { base_url: \"http://127.0.0.1:11434/v1\", model: m }\n",
+        );
+        let egress = vec!["xai".to_string(), "xai/grok-4".to_string()];
+        let agents = vec!["claude".to_string(), "codex".to_string()];
+        assert_eq!(
+            select_roles(&cfg, &egress, &agents).unwrap().planner,
+            "xai/grok-4"
+        );
+
+        let chat = "agent/claude/claude-sonnet-5-5";
+        let role_cfg = config_for_selected_model(&cfg, chat, &agents);
+        let roles = select_roles(&role_cfg, &egress, &agents).unwrap();
+        assert_eq!(roles.planner, chat);
+        assert_eq!(roles.coder, "agent/claude");
+        assert_eq!(roles.reviewer, chat);
+        assert_eq!(roles.rereviewer, chat);
+        assert!(roles.reviewer_fallbacks.is_empty());
+
+        // Roles the person set stay, and a signed-out Claude changes nothing.
+        let mut set = cfg.clone();
+        set.workflows.coding.roles.planner = vec!["xai/grok-4".into()];
+        let set = config_for_selected_model(&set, chat, &agents);
+        assert_eq!(
+            select_roles(&set, &egress, &agents).unwrap().planner,
+            "xai/grok-4"
+        );
+        let codex = vec!["codex".to_string()];
+        let out = config_for_selected_model(&cfg, chat, &codex);
+        assert!(out.workflows.coding.roles.planner.is_empty());
+    }
+
+    /// planloop#143.
+    #[test]
+    fn everyday_tests_and_reminders_stay_in_chat() {
+        for chat in [
+            "In one sentence, why is the sky blue?",
+            "Kip test: in one sentence, why is the sky blue?",
+            "When is my blood test?",
+            "My driving test is on Friday, any tips?",
+            "Remind me tomorrow to study for my math test",
+            "Add my blood test to the calendar",
+            "This is just a test",
+            "Remind me to fix the config file tomorrow",
+            "Please remind me at 5 to update the server",
+            "Set a reminder to review the build",
+        ] {
+            assert!(!looks_like_coding(chat), "{chat}");
+        }
+        for code in [
+            "Add unit tests for the config parser",
+            "Fix the failing test",
+            "Fix the build",
+            "Test the parser",
+            "Build a web page",
+            "Test src/config.rs",
+            "Add a function that will remind me to stretch",
+        ] {
+            assert!(looks_like_coding(code), "{code}");
+        }
     }
 
     #[test]

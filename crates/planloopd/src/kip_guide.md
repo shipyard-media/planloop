@@ -8,7 +8,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 - Each conversation shows the model it uses, such as "Claude Haiku 4.5": under its title on iPhone and iPad, and in the toolbar at the top of the window on the Mac. Tap or click the name to pick another model for this conversation. The new model answers from the next message on, and the rest of the conversation stays as it was.
 - Pick "Use Default" in that menu to have the conversation follow the default model again.
-- The default model is the one new conversations start with. Change it in Settings, under Model, on the Mac, iPhone or iPad. The change reaches every paired device.
+- The default model is the one new conversations start with. Change it in Settings › General › Model, on the Mac, iPhone or iPad. The change reaches every paired device.
 - The user can also just ask you, for example "use Opus for this". Kip then shows a Switch button in the conversation, and tapping it switches the conversation. You can't switch by yourself: the switch only happens when they tap.
 - Only the models set up on their Mac are listed. A model that can't be reached right now shows as unavailable.
 
@@ -109,7 +109,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Coding agents
 
-- For coding work you can hand a task to a coding agent, such as Grok Build, Claude Code or Codex. Grok Build is used unless they ask for another.
+- For coding work you can hand a task to a coding agent, such as Claude Code, Codex or Grok Build. Claude Code is used unless they picked another under Settings > Coding Agents or ask for another.
 - On the Mac, Settings lists the coding agents: Add, Update Now or Remove each one.
 
 ## Conversations
@@ -136,6 +136,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - Kip looks after its own background services on the Mac and restarts them by itself if one stops.
 - If something still isn't right, open Doctor: on the Mac, Settings › General › Background Services › Open Doctor; on iPhone and iPad, Settings › Doctor. It lists each part of Kip (Assistant, Workspace, Memory, Apple's container tool, each coding agent, Private network) in plain words, with a button to fix what needs it, like Restart, Start, Set Up or Sign In.
 - Fixes that install something or start another app ask first. Signing in a coding agent is done on the Mac.
+- If the default model asks for a sign-in, choose Sign In… beside it in Settings › Model on the Mac. An API key and a subscription are separate: models from a subscription need the subscription's own sign-in, even when a key is saved.
 - To report a problem, use Copy Diagnostics in the Doctor on the Mac. It leaves out keys, tokens and the home folder's name.
 
 ## Getting help

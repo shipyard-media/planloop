@@ -245,6 +245,35 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("valid pattern"))
 }
 
+/// The sentence for a model provider that turned the saved key down, or `None`. Sending the
+/// message again can't fix that, so it says what can.
+fn refused_key(text: &str) -> Option<String> {
+    let t = text.to_ascii_lowercase();
+    let refused = [
+        "incorrect api key provided",
+        "invalid x-api-key",
+        "invalid api key provided",
+        "api key not valid",
+        "no auth credentials found",
+    ];
+    if !refused.iter().any(|r| t.contains(r)) {
+        return None;
+    }
+    let who = [
+        ("x.ai", "xAI "),
+        ("openai.com", "OpenAI "),
+        ("x-api-key", "Anthropic "),
+        ("api key not valid", "Google "),
+        ("no auth credentials", "OpenRouter "),
+    ]
+    .iter()
+    .find(|(mark, _)| t.contains(mark))
+    .map_or("", |(_, name)| name);
+    Some(format!(
+        "The {who}key saved on your Mac was refused. Replace it in Kip's settings on the Mac, or pick another model."
+    ))
+}
+
 /// Error and status text in plain words: no building-block names, tool ids, internal ids,
 /// sandbox or policy wording, config file names or HTTP status codes. Used only on text the
 /// engine or a tool wrote about a failure, never on a tool's successful output.
@@ -270,6 +299,9 @@ pub fn plain(text: &str) -> String {
     static TUNNEL: OnceLock<Regex> = OnceLock::new();
     static BEFORE: OnceLock<Regex> = OnceLock::new();
 
+    if let Some(words) = refused_key(text) {
+        return words;
+    }
     let mut t = text.to_string();
     // Internal ids say nothing to a person.
     t = re(&IDS, r"\b(?:sbx|ap|tc|run|conv)_[0-9A-Za-z]{6,}\b")
@@ -510,6 +542,11 @@ mod tests {
 
     #[test]
     fn error_text_comes_out_in_plain_words() {
+        let refused = plain("model server answered 400: {\"code\":\"invalid-argument\",\"error\":\"Incorrect API key provided. You can obtain an API key from https://console.x.ai.\"}");
+        assert!(
+            refused.starts_with("The xAI key saved on your Mac was refused."),
+            "{refused}"
+        );
         for (raw, want) in [
             (
                 "Error from exeat.web_fetch: fetch failed: CONNECT tunnel failed, response 403\nThe exeat policy may not allow this host.",

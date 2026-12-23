@@ -1011,6 +1011,9 @@ impl SubscriptionScheduleCaps {
 /// so ask the model not to produce them. Coding workflow stages are not rewritten.
 /// Main chat turns are read-only (#104). Without this, a CLI asked for an edit tried to write,
 /// was refused, and told the person to grant it file permissions, which no app can do.
+/// For a turn whose agent can't reach Kip's tools because its image is being rebuilt.
+pub const TOOLS_UPDATING_NOTE: &str = "[Kip is updating the part of itself that connects its tools here. Answer normally. If the user asks for something only those tools can do, say in plain words that Kip is finishing an update and to ask again in a few minutes. Never mention servers, MCP, containers or commands.]";
+
 const READ_ONLY_CHAT_INSTRUCTION: &str = "\nThis turn is read-only. If the user asks for file changes, describe what you would change; planloop will switch to coding mode to apply edits. Never ask the user to grant file or /work permissions.";
 
 const FILE_LINK_CHAT_INSTRUCTION: &str = "\nNever write file:// URLs or local file links (such as file:///Users/...) in replies; they do not open on the user's other devices. Refer to files by name or project-relative path in plain text or backticks.";
@@ -1125,7 +1128,8 @@ User timezone: {tz_name}\n\
 Always interpret, compute, and report all dates and times in {tz_name}, NEVER UTC. Ignore any container UTC clock.\n\n\
 Planloop MCP tools (server `planloop`):\n\
 - NEVER use built-in ephemeral or session-only timers/cron tools (such as CronCreate, ScheduleWakeup, sleep, or shell cron/at). They die when this headless turn exits and will never fire.\n\
-- Use the `planloop` MCP tools directly (do NOT output `[[planloop:...]]` text directives)."
+- Use the `planloop` MCP tools directly (do NOT output `[[planloop:...]]` text directives).\n\
+- If they can't be reached, tell the user in plain words that Kip's tools aren't answering right now. Never mention servers, MCP, commands or error codes."
     );
     if !tool_names.is_empty() {
         let list = tool_names.join(", ");

@@ -1,0 +1,721 @@
+//! A chat on a Claude subscription, end to end against a stand-in exeat: messages refused for a
+//! missing sign-in and sent again after it, what a busy Mac or an outdated image must not turn
+//! into, Kip's own tools and their approvals, and which model does a coding job
+//! (shipyard-media/kip#142, shipyard-media/exeat#67, planloop#138, #139, #141, #142).
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use planloop_client::Client;
+use planloopd::paths::Paths;
+use planloopd::{serve, ServeOptions};
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Clone)]
+struct Fake {
+    signed_in: bool,
+    installed: bool,
+    outdated: bool,
+    slow: Duration,
+    exit_code: i64,
+    log: String,
+    /// A `tools/call` the agent makes through the bridge, and what came back.
+    call: Option<Value>,
+    result: Option<Value>,
+    /// Providers with a key saved.
+    providers: Vec<&'static str>,
+    runs: Vec<Value>,
+    updates: Vec<String>,
+}
+
+type Shared = Arc<Mutex<Fake>>;
+
+fn fake() -> Shared {
+    Arc::new(Mutex::new(Fake {
+        signed_in: true,
+        installed: true,
+        outdated: false,
+        slow: Duration::ZERO,
+        exit_code: 0,
+        log: "It works.\n".into(),
+        call: None,
+        result: None,
+        providers: vec![],
+        runs: vec![],
+        updates: vec![],
+    }))
+}
+
+/// What headless Claude Code does with an MCP tool: without an allow rule for the server the
+/// call never leaves it (checked with 2.1.356).
+fn cli_allows(body: &Value) -> bool {
+    let args: Vec<&str> = body["command"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    args.windows(2)
+        .any(|w| w[0] == "--allowedTools" && w[1].split(',').any(|t| t == "mcp__planloop"))
+}
+
+async fn call_tool(st: Shared, body: Value, call: Value) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let result = if !cli_allows(&body) {
+        json!("Claude requested permissions to use this tool, but you haven't granted it yet.")
+    } else {
+        let sock = body["mcp_bridge_socket"].as_str().unwrap();
+        let stream = tokio::net::UnixStream::connect(sock).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call});
+        write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let answer = BufReader::new(read).lines().next_line().await.unwrap();
+        serde_json::from_str(&answer.unwrap()).unwrap()
+    };
+    st.lock().unwrap().result = Some(result);
+}
+
+async fn answer(st: &Shared, make: impl Fn(&Fake) -> Value) -> Response {
+    let slow = st.lock().unwrap().slow;
+    tokio::time::sleep(slow).await;
+    let body = make(&st.lock().unwrap());
+    axum::Json(body).into_response()
+}
+
+async fn start_exeat(sock: &Path, st: Shared) {
+    let app =
+        Router::new()
+            .route(
+                "/v1/health",
+                get(|State(st): State<Shared>| async move {
+                    axum::Json(json!({"ok": true, "name": "exeat", "session": "ses_1",
+                    "capabilities": ["approvals", "egress.v1", "mcp_bridge"],
+                    "egress": {"providers": st.lock().unwrap().providers}}))
+                }),
+            )
+            .route(
+                "/v1/setup",
+                get(|State(st): State<Shared>| async move {
+                    answer(&st, |f| {
+                        json!({"ready": true, "mcp_bridge": true, "agents": [
+                        {"name": "claude", "available": true, "auth": "none",
+                         "subscription_signed_in": f.signed_in}]})
+                    })
+                    .await
+                }),
+            )
+            .route(
+                "/v1/addons",
+                get(|State(st): State<Shared>| async move {
+                    answer(&st, |f| {
+                        json!({"addons": [], "agents": [
+                        {"name": "claude", "title": "Claude Code", "installed": f.installed,
+                         "signed_in": false, "subscription_signed_in": f.signed_in,
+                         "outdated": f.outdated}]})
+                    })
+                    .await
+                }),
+            )
+            .route(
+                "/v1/addons/claude/update",
+                post(|State(st): State<Shared>| async move {
+                    st.lock().unwrap().updates.push("claude".into());
+                    axum::Json(json!({"building": true}))
+                }),
+            )
+            .route(
+                "/v1/events",
+                get(|| async {
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(futures_util::stream::pending::<
+                            Result<axum::body::Bytes, std::convert::Infallible>,
+                        >()))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/v1/sessions",
+                get(|State(st): State<Shared>| async move {
+                    let f = st.lock().unwrap();
+                    let status = if f.call.is_some() && f.result.is_none() {
+                        "running"
+                    } else {
+                        "exited"
+                    };
+                    let rows: Vec<Value> = (1..=f.runs.len())
+                        .map(|n| {
+                            json!({"id": format!("sbx_test{n:04}"), "status": status,
+                               "agent": "claude", "exit_code": f.exit_code})
+                        })
+                        .collect();
+                    axum::Json(json!({"sessions": rows}))
+                })
+                .post(
+                    |State(st): State<Shared>, axum::Json(body): axum::Json<Value>| async move {
+                        let mut f = st.lock().unwrap();
+                        f.runs.push(body.clone());
+                        if let Some(call) = f.call.clone() {
+                            tokio::spawn(call_tool(Arc::clone(&st), body, call));
+                        }
+                        axum::Json(json!({"id": format!("sbx_test{:04}", f.runs.len()),
+                                      "status": "running"}))
+                    },
+                ),
+            )
+            .route(
+                "/v1/sessions/{id}/log",
+                get(
+                    |State(st): State<Shared>,
+                     axum::extract::Path(id): axum::extract::Path<String>| async move {
+                        let f = st.lock().unwrap();
+                        let n: usize = id.trim_start_matches("sbx_test").parse().unwrap();
+                        // The one that reviews a coding job is asked for a verdict.
+                        let review = f.runs[n - 1]["prompt"]
+                            .as_str()
+                            .is_some_and(|p| p.contains("\"verdict\""));
+                        let log = if review {
+                            r#"{"verdict":"approve","summary":"Green.","blockers":[]}"#.to_string()
+                        } else {
+                            f.log.clone()
+                        };
+                        ([("content-type", "text/plain")], log)
+                    },
+                ),
+            )
+            .with_state(st);
+    let l = tokio::net::UnixListener::bind(sock).unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+}
+
+struct Daemon {
+    socket: std::path::PathBuf,
+    stop: oneshot::Sender<()>,
+    handle: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl Daemon {
+    async fn start(root: &Path) -> Daemon {
+        let paths = Paths::under(root);
+        let socket = paths.socket.clone();
+        let (stop, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(serve(ServeOptions { paths, home: None }, async move {
+            let _ = rx.await;
+        }));
+        for _ in 0..800 {
+            if std::os::unix::net::UnixStream::connect(&socket).is_ok() || handle.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Daemon {
+            socket,
+            stop,
+            handle,
+        }
+    }
+
+    async fn call(&self, method: &'static str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let (sock, path) = (self.socket.clone(), path.to_string());
+        tokio::task::spawn_blocking(move || {
+            Client::new(sock)
+                .request(method, &path, body.as_ref())
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Sends a message the way Kip does and waits for its run to end.
+    async fn send(&self, conv: &str, body: Value) -> Value {
+        let (status, receipt) = self
+            .call(
+                "POST",
+                &format!("/v1/conversations/{conv}/messages"),
+                Some(body),
+            )
+            .await;
+        assert_eq!(status, 202, "{receipt}");
+        let run = receipt["run"].as_str().unwrap().to_string();
+        for _ in 0..600 {
+            let (_, r) = self.call("GET", &format!("/v1/runs/{run}"), None).await;
+            if !matches!(r["state"].as_str(), Some("running" | "queued")) {
+                let mut r = r;
+                r["id"] = json!(run);
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let (_, asks) = self.call("GET", "/v1/approvals", None).await;
+        panic!("run {run} did not finish: {asks}");
+    }
+
+    async fn conversation(&self) -> String {
+        let (_, c) = self
+            .call(
+                "POST",
+                "/v1/conversations",
+                Some(json!({"alias": "agent/claude/claude-sonnet-5-5"})),
+            )
+            .await;
+        c["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{c}"))
+            .to_string()
+    }
+
+    async fn messages(&self, conv: &str) -> Vec<Value> {
+        let (_, m) = self
+            .call("GET", &format!("/v1/conversations/{conv}/messages"), None)
+            .await;
+        m["messages"].as_array().unwrap().clone()
+    }
+
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), self.handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+async fn home(st: &Shared) -> tempfile::TempDir {
+    home_with(st, "").await
+}
+
+async fn home_with(st: &Shared, more: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("exeat.sock");
+    start_exeat(&sock, st.clone()).await;
+    // SAFETY: every test here holds ENV_LOCK for its whole life.
+    unsafe { std::env::set_var("EXEAT_SOCKET", &sock) };
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!("schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: {{ base_url: \"http://127.0.0.1:9/v1\", model: m }}\nconversations:\n  auto_title: false\n{more}"),
+    )
+    .unwrap();
+    dir
+}
+
+fn error_of(run: &Value) -> &str {
+    run["error"].as_str().unwrap_or_default()
+}
+
+fn says(messages: &[Value], role: &str) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|m| m["role"] == role && m["kind"].is_null())
+        .map(|m| m["content"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// The login only stops working once the run has started, so the message is accepted (202),
+/// then its run fails. That is what Kip sees, and it sends the same message again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_refused_for_sign_in_runs_when_sent_again() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    let dir = home(&st).await;
+    let d = Daemon::start(dir.path()).await;
+    let conv = d.conversation().await;
+    {
+        let mut f = st.lock().unwrap();
+        f.exit_code = 1;
+        f.log = "Invalid API key \u{b7} Please run /login\n".into();
+    }
+    let hello = json!({"content": "Hello", "client_message_id": "msg-1"});
+    let refused = d.send(&conv, hello.clone()).await;
+    assert_eq!(refused["state"], "error", "{refused}");
+    assert!(error_of(&refused).contains("is not signed in"), "{refused}");
+
+    {
+        let mut f = st.lock().unwrap();
+        f.exit_code = 0;
+        f.log = "It works.\n".into();
+    }
+    let sent = d.send(&conv, hello.clone()).await;
+    assert_ne!(
+        sent["id"], refused["id"],
+        "the retry got the refused run back"
+    );
+    assert_eq!(sent["state"], "success", "{sent}");
+    let messages = d.messages(&conv).await;
+    assert_eq!(says(&messages, "user"), ["Hello"], "{messages:?}");
+    assert!(
+        says(&messages, "assistant")
+            .last()
+            .unwrap()
+            .contains("It works."),
+        "{messages:?}"
+    );
+
+    // Once it ran, the same id is the same message again: no second answer.
+    let again = d.send(&conv, hello).await;
+    assert_eq!(again["id"], sent["id"]);
+    assert_eq!(st.lock().unwrap().runs.len(), 2);
+    d.stop().await;
+}
+
+/// Refused before anything started, with a photo on the message and a restart in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_message_keeps_its_attachment_across_a_restart() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    let dir = home(&st).await;
+    let d = Daemon::start(dir.path()).await;
+    let conv = d.conversation().await;
+    let att = {
+        let (sock, conv) = (d.socket.clone(), conv.clone());
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+            let bytes = b"subtotal 240.00";
+            write!(s, "POST /v1/conversations/{conv}/attachments?name=receipt.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n", bytes.len()).unwrap();
+            s.write_all(bytes).unwrap();
+            let mut text = String::new();
+            s.read_to_string(&mut text).unwrap();
+            let body: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+            body["id"].as_str().unwrap().to_string()
+        })
+        .await
+        .unwrap()
+    };
+    // The list planloopd holds still says signed in, so it accepts the message; the look it
+    // takes before running it says otherwise.
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    st.lock().unwrap().signed_in = false;
+    let body = json!({"content": "Split this", "attachments": [att], "client_message_id": "msg-2"});
+    let refused = d.send(&conv, body.clone()).await;
+    assert!(error_of(&refused).contains("not signed in"), "{refused}");
+    assert!(st.lock().unwrap().runs.is_empty());
+    d.stop().await;
+
+    st.lock().unwrap().signed_in = true;
+    let d = Daemon::start(dir.path()).await;
+    let sent = d.send(&conv, body).await;
+    assert_ne!(sent["id"], refused["id"]);
+    assert_eq!(sent["state"], "success", "{sent}");
+    let messages = d.messages(&conv).await;
+    let user: Vec<&Value> = messages.iter().filter(|m| m["role"] == "user").collect();
+    assert_eq!(user.len(), 1, "{messages:?}");
+    assert_eq!(
+        user[0]["attachments"][0]["name"], "receipt.txt",
+        "{messages:?}"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_answer_or_a_missing_agent_is_never_a_missing_sign_in() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    let dir = home(&st).await;
+    // A Mac that just built an image: right after an update, nothing is known yet and
+    // exeat takes longer than a list would wait.
+    st.lock().unwrap().slow = Duration::from_secs(3);
+    let d = Daemon::start(dir.path()).await;
+    let conv = d.conversation().await;
+    let run = d.send(&conv, json!({"content": "Hello"})).await;
+    assert_eq!(run["state"], "success", "{run}");
+    d.stop().await;
+
+    {
+        let mut f = st.lock().unwrap();
+        f.slow = Duration::ZERO;
+        f.installed = false;
+    }
+    let d = Daemon::start(dir.path()).await;
+    let (status, refusal) = d
+        .call(
+            "POST",
+            &format!("/v1/conversations/{conv}/messages"),
+            Some(json!({"content": "Hello again"})),
+        )
+        .await;
+    let words = if status == 202 {
+        let run = refusal["run"].as_str().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (_, r) = d.call("GET", &format!("/v1/runs/{run}"), None).await;
+        error_of(&r).to_string()
+    } else {
+        refusal["error"].as_str().unwrap_or_default().to_string()
+    };
+    assert!(words.contains("isn't added"), "{words}");
+    assert!(!words.contains("not signed in"), "{words}");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_clis_own_notices_stay_out_of_the_reply() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    st.lock().unwrap().log = "Permission deny rule \"SomethingOld\" matches no known tool \u{2014} check for typos.\n\nHello! Yes, I'm here.\n".into();
+    let dir = home(&st).await;
+    let d = Daemon::start(dir.path()).await;
+    let conv = d.conversation().await;
+    let run = d.send(&conv, json!({"content": "Hello"})).await;
+    assert_eq!(run["state"], "success", "{run}");
+    let messages = d.messages(&conv).await;
+    assert_eq!(
+        says(&messages, "assistant"),
+        ["Hello! Yes, I'm here."],
+        "{messages:?}"
+    );
+    // And planloopd no longer names a tool the CLI doesn't have.
+    let args = st.lock().unwrap().runs[0]["command"].to_string();
+    assert!(!args.contains("MultiEdit"), "{args}");
+    d.stop().await;
+}
+
+/// A chat answered by a Claude subscription gets a short name after its first reply, made
+/// without another model call: the CLI ran once, and no paid model was asked (#144).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_chat_gets_a_short_title_without_another_model_call() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    st.lock().unwrap().log = "Here is a plan for the trip.\n".into();
+    let dir = home(&st).await;
+    let config = dir.path().join("config.yaml");
+    let yaml = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        yaml.replace("auto_title: false", "auto_title: true"),
+    )
+    .unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let conv = d.conversation().await;
+    let run = d
+        .send(
+            &conv,
+            json!({"content": "Hey Kip, can you plan a weekend trip to Big Sur for two? We like hiking."}),
+        )
+        .await;
+    assert_eq!(run["state"], "success", "{run}");
+    let paths = Paths::under(dir.path());
+    let mut title = None;
+    for _ in 0..50 {
+        title = planloopd::conversations::read_meta(&paths, &conv).auto_title;
+        if title.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(title.as_deref(), Some("Plan a weekend trip to Big Sur"));
+    assert_eq!(st.lock().unwrap().runs.len(), 1, "no extra agent turn");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outdated_agent_is_updated_once_and_answers_without_a_broken_tool_server() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    st.lock().unwrap().outdated = true;
+    let dir = home(&st).await;
+    let d = Daemon::start(dir.path()).await;
+    let conv = d.conversation().await;
+    for _ in 0..2 {
+        let run = d.send(&conv, json!({"content": "Hello"})).await;
+        assert_eq!(run["state"], "success", "{run}");
+        let _ = d.call("GET", "/v1/models", None).await;
+    }
+    {
+        let f = st.lock().unwrap();
+        assert_eq!(f.updates, ["claude"]);
+        let body = &f.runs[0];
+        assert!(body["mcp_bridge_socket"].is_null(), "{body}");
+        assert!(
+            !body["command"].to_string().contains("mcp-config"),
+            "{body}"
+        );
+        assert!(
+            body["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("Kip is finishing an update"),
+            "{body}"
+        );
+    }
+
+    st.lock().unwrap().outdated = false;
+    let _ = d.call("GET", "/v1/models", None).await;
+    let run = d.send(&conv, json!({"content": "Hello"})).await;
+    assert_eq!(run["state"], "success", "{run}");
+    let last = st.lock().unwrap().runs.last().unwrap().clone();
+    assert!(last["mcp_bridge_socket"].is_string(), "{last}");
+    assert!(!last["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("finishing an update"));
+    d.stop().await;
+}
+
+fn reminder() -> Value {
+    json!({"name": "schedule__add", "arguments": {"kind": "reminder", "text": "stretch", "at": "2030-01-01T09:00"}})
+}
+
+/// planloop#141: every one of Kip's tools was refused by the CLI before planloopd saw the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reminder_asked_for_in_a_claude_chat_is_set() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    st.lock().unwrap().call = Some(reminder());
+    let dir = home(&st).await;
+    let d = Daemon::start(dir.path()).await;
+    let conv = d.conversation().await;
+    let run = d
+        .send(
+            &conv,
+            json!({"content": "Remind me in 3 minutes to stretch", "client": "kip"}),
+        )
+        .await;
+    assert_eq!(run["state"], "success", "{run}");
+    let result = st.lock().unwrap().result.clone().unwrap();
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let (_, items) = d.call("GET", "/v1/schedule", None).await;
+    assert!(items.to_string().contains("stretch"), "{items}");
+    d.stop().await;
+}
+
+/// Letting the CLI call Kip's tools approves none of them: the person is still asked, and
+/// Don't Allow still stops the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_that_needs_a_yes_still_asks_in_a_claude_chat() {
+    let _g = ENV_LOCK.lock().await;
+    for allow in [false, true] {
+        let st = fake();
+        st.lock().unwrap().call = Some(reminder());
+        let dir = home_with(&st, "tools:\n  approvals:\n    schedule.add: ask\n").await;
+        let d = Daemon::start(dir.path()).await;
+        let conv = d.conversation().await;
+        let sending = d.send(
+            &conv,
+            json!({"content": "Remind me to stretch", "client": "kip"}),
+        );
+        let deciding = async {
+            for _ in 0..200 {
+                let (_, list) = d.call("GET", "/v1/approvals", None).await;
+                let pending = list["approvals"].as_array().or(list.as_array()).cloned();
+                if let Some(a) = pending.as_ref().and_then(|l| l.first()) {
+                    assert!(st.lock().unwrap().result.is_none(), "ran before the answer");
+                    let (_, items) = d.call("GET", "/v1/schedule", None).await;
+                    assert!(!items.to_string().contains("stretch"), "{items}");
+                    let verb = if allow { "approve" } else { "deny" };
+                    let path = format!("/v1/approvals/{}/{verb}", a["id"].as_str().unwrap());
+                    let (status, r) = d.call("POST", &path, Some(json!({}))).await;
+                    assert!(status < 300, "{r}");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            panic!("nobody was asked");
+        };
+        let (run, ()) = tokio::join!(sending, deciding);
+        assert_eq!(run["state"], "success", "{run}");
+        let result = st.lock().unwrap().result.clone().unwrap();
+        assert_eq!(result["result"]["isError"], !allow, "{result}");
+        let (_, items) = d.call("GET", "/v1/schedule", None).await;
+        assert_eq!(items.to_string().contains("stretch"), allow, "{items}");
+        d.stop().await;
+    }
+}
+
+/// Enough of `exeat mcp` for a coding job: read, write and run a command in the project folder.
+const EXEAT_MCP: &str = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+args = sys.argv[1:]
+root = args[args.index("--project") + 1] if "--project" in args else os.getcwd()
+def tool(name, *props):
+    return {"name": name, "description": name, "inputSchema": {"type": "object",
+            "properties": {p: {"type": "string"} for p in props}, "required": list(props)}}
+def call(name, a):
+    if name == "exec":
+        p = subprocess.run(["sh", "-c", a["command"]], cwd=root, capture_output=True, text=True)
+        out = p.stdout if not p.stdout or p.stdout.endswith("\n") else p.stdout + "\n"
+        err = "[stderr]\n" + p.stderr if p.stderr.strip() else ""
+        return f"exit code {p.returncode}\n{out}{err}", p.returncode != 0
+    path = os.path.join(root, a["path"].lstrip("/"))
+    try:
+        if name == "write":
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w").write(a["content"])
+            return "wrote", False
+        return open(path).read(), False
+    except OSError as e:
+        return f"error: {e}", True
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "initialize":
+        r = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+             "serverInfo": {"name": "exeat", "version": "0"}}
+    elif m.get("method") == "tools/list":
+        r = {"tools": [tool("read", "path"), tool("write", "path", "content"), tool("exec", "command")]}
+    elif m.get("method") == "tools/call":
+        text, bad = call(m["params"]["name"], m["params"].get("arguments", {}))
+        r = {"content": [{"type": "text", "text": text}], "isError": bad}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+
+/// planloop#142: changing something Kip just made is a coding job. With an xAI key saved, xAI
+/// planned it, and a key that no longer works broke the chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changing_a_page_in_a_claude_chat_stays_on_claude() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    st.lock().unwrap().providers = vec!["xai"];
+    st.lock().unwrap().log =
+        "## Goal\nGreen letters.\n\n## Deliverables\n- `index.html`\n\n## Steps\n- [ ] Change the color\n"
+            .into();
+    let bin = tempfile::tempdir().unwrap();
+    let mcp = bin.path().join("exeat-mcp.py");
+    std::fs::write(&mcp, EXEAT_MCP).unwrap();
+    std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let more = format!(
+        "exeat:\n  tools:\n    project: \"{}\"\n    command: \"{}\"\n",
+        bin.path().display(),
+        mcp.display()
+    );
+    let dir = home_with(&st, &more).await;
+    let d = Daemon::start(dir.path()).await;
+    let conv = d.conversation().await;
+    let page = dir.path().join("workspaces").join(&conv).join("index.html");
+    std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+    std::fs::write(&page, "<h1>Hello</h1>").unwrap();
+
+    let ask = "Change the letters to green. Then tell me the full path of the file you changed and the first heading in it.";
+    let run = d
+        .send(
+            &conv,
+            json!({"content": ask, "client": "kip", "workflow": "auto"}),
+        )
+        .await;
+
+    assert_eq!(run["state"], "success", "{run}");
+    // Done on the Claude subscription, never by a provider with a key. In the chat's own
+    // folder a change is one turn, not plan, code and review (receipt test, Dec 22).
+    let agents: Vec<Value> = st
+        .lock()
+        .unwrap()
+        .runs
+        .iter()
+        .map(|r| r["agent"].clone())
+        .collect();
+    assert_eq!(agents, ["claude"], "{run}");
+    d.stop().await;
+}
