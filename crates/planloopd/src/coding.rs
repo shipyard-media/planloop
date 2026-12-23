@@ -285,6 +285,12 @@ struct WorkflowCtx {
     last_diff_hash: String,
     last_review_diff_stat: String,
     last_verify_summary: String,
+    /// What the coder said when it last finished a pass: the start of Kip's reply (#150).
+    last_coder_reply: String,
+    /// The last verify ran commands and every one passed, whatever else it found missing.
+    last_checks_passed: bool,
+    /// Planned test files the last verify didn't find in the change.
+    last_missing_tests: Vec<String>,
     last_verify_failures: Option<String>,
     last_blockers: Vec<Blocker>,
     last_verdict: Option<ReviewVerdict>,
@@ -1636,7 +1642,7 @@ fn is_standalone_web_request(texts: &[&str], scope_dir: &Path) -> bool {
 const STANDALONE_WEB_PLANNER_NOTE: &str = "\nStandalone web page default: the user wants a web page or interactive tool they can open directly. \
 Unless they asked for a framework or build setup, plan ONE self-contained static file (for example `index.html`) with its CSS inline in a <style> tag and its JavaScript inline in a classic <script> tag. \
 Do not use <script type=\"module\">, ES module import/export, separate .js files loaded with <script src>, package.json, npm, a bundler, or a dev server: module imports and local script files fail when the page is opened over file:// or inside an embedded web view. \
-Put any tests inside that page or check it with POSIX shell commands; in ## Verify do not use node, npm, or npx for a dependency-free static page (for example use `test -s index.html`). If there are no automated checks, write `- none` under ## Verify.";
+Put any tests inside that page or check it with POSIX shell commands; in ## Verify do not use node, npm, or npx for a dependency-free static page (for example use `test -s index.html`). If there are no automated checks, write `- none` under ## Verify. If no test files are needed, write `- none` under ## Required tests: never sentences about what to check.";
 
 const STANDALONE_WEB_CODER_NOTE: &str = "\nStandalone web page default: deliver one self-contained static .html file with inline CSS (<style>) and inline classic JavaScript (<script>). \
 Do not use <script type=\"module\">, ES module import/export, separate local script files, package.json, npm, or a bundler, so the page opens correctly over file:// and inside an embedded web view.";
@@ -3548,6 +3554,9 @@ impl Engine {
             last_diff_hash: String::new(),
             last_review_diff_stat: String::new(),
             last_verify_summary: String::new(),
+            last_coder_reply: String::new(),
+            last_checks_passed: false,
+            last_missing_tests: Vec::new(),
             last_verify_failures: None,
             last_blockers: Vec::new(),
             last_verdict: None,
@@ -3760,9 +3769,7 @@ impl Engine {
                     &ctx.bare_egress,
                     &ctx.avail_agents,
                 ) {
-                    if chain[0].subscription_agent.is_none() {
-                        self.maybe_auto_title(&ctx.conv, &chain, &ctx.roles.planner, &reply);
-                    }
+                    self.maybe_auto_title(&ctx.conv, &chain, &ctx.roles.planner, &reply);
                 }
             }
         }
@@ -4431,6 +4438,9 @@ Do not modify any files in the repository during planning; output only the markd
         .await
         .map_err(|e| map_git_err(e, &ctx.cancel))?;
         ctx.last_diff_hash = after_snap.sha256.clone();
+        if !coder_reply.trim().is_empty() {
+            ctx.last_coder_reply = coder_reply.clone();
+        }
 
         if after_snap.sha256 == before_hash {
             if let Some(phrase) = detect_write_permission_refusal(&coder_reply) {
@@ -4863,6 +4873,8 @@ Do not modify any files in the repository during planning; output only the markd
         }
 
         let verify_ok = all_cmds_ok && missing_tests.is_empty();
+        ctx.last_checks_passed = all_cmds_ok && !results.is_empty();
+        ctx.last_missing_tests = missing_tests.clone();
         let results_json: Vec<Value> = results
             .iter()
             .map(|r| {
@@ -5058,7 +5070,7 @@ Do not modify any files in the repository during planning; output only the markd
                 continue;
             };
             if let Some(sub_agent) = chain[0].subscription_agent.as_deref() {
-                if sub_agent != "agy" {
+                if !workflow::can_review(sub_agent) {
                     ctx.finish_stage(self, false, None);
                     last_err = format!(
                         "reviewer alias `{cand_alias}` is a subscription coding agent with write access and cannot run as reviewer"
@@ -5340,24 +5352,34 @@ Do not modify any files in the repository during review; return only the JSON ve
         retry_stage: Stage,
         candidate: Option<String>,
     ) -> Result<Option<WorkflowStatus>, ModelError> {
+        // In everyday words, with the choices in it, so a typed answer works too (an app
+        // that knows `options` shows them as buttons, kip#154; planloop#150).
         let why = match reason {
-            EscalationReason::MaxVerifyFixes => "verification still fails after max fix attempts",
-            EscalationReason::VerifyNoProgress => {
-                "verification failed twice with no code changes between attempts"
+            EscalationReason::MaxVerifyFixes | EscalationReason::VerifyNoProgress => {
+                "I made the change, but my check still fails."
             }
-            EscalationReason::MaxRevisions => "review still requests changes after max revisions",
-            EscalationReason::ReviewNoProgress => "revision made no code changes twice in a row",
-            EscalationReason::Structural => "review flagged a structural or out-of-scope change",
-            EscalationReason::QuotaExhausted => "all configured coding models hit quota limits",
+            EscalationReason::MaxRevisions | EscalationReason::ReviewNoProgress => {
+                "The review still asks for changes I haven't managed to make."
+            }
+            EscalationReason::Structural => {
+                "The review thinks this change goes further than you asked."
+            }
+            EscalationReason::QuotaExhausted => {
+                "Every coding model I can use has reached its limit for now."
+            }
         };
-        let mut options = vec!["Keep trying".to_string(), "Stop here".to_string()];
-        if let Some(c) = &candidate {
-            options.push(format!("Switch model to {c}"));
-        }
-        let question = format!(
-            "Coding workflow paused ({why}). Choose an option: {}",
-            options.join(" | ")
-        );
+        let mut options = vec![KEEP_TRYING.to_string(), STOP_HERE.to_string()];
+        let switch = candidate.as_ref().map(|c| format!("Switch to {c}"));
+        let question = match &switch {
+            Some(sw) => {
+                options.push(sw.clone());
+                format!(
+                    "{why} Should I keep trying, stop here, or switch to {}?",
+                    &sw["Switch to ".len()..]
+                )
+            }
+            None => format!("{why} Should I keep trying, or stop here?"),
+        };
         let tc = new_id("tc_");
         let (answered, answer) = self
             .ask_user(
@@ -5365,6 +5387,7 @@ Do not modify any files in the repository during review; return only the JSON ve
                 &ctx.run,
                 &tc,
                 &question,
+                &options,
                 ctx.cfg.tools.approval_timeout(),
                 &ctx.cancel,
             )
@@ -5373,38 +5396,42 @@ Do not modify any files in the repository during review; return only the JSON ve
             return Ok(Some(WorkflowStatus::Cancelled));
         }
         if !answered {
+            // Nobody answered. Work that exists and whose checks all passed is never turned
+            // into "stopped": it ends for the person to look at, and says what isn't
+            // confirmed (receipt test, Dec 22).
+            if ctx.last_checks_passed && !ctx.last_review_diff_stat.trim().is_empty() {
+                return Ok(Some(WorkflowStatus::Escalated));
+            }
             return Ok(Some(WorkflowStatus::Stopped));
         }
-        let lower = answer.to_ascii_lowercase();
-        if lower.contains("stop") {
-            return Ok(Some(WorkflowStatus::Stopped));
-        }
-        if lower.contains("switch") {
-            if let Some(cand) = candidate {
-                if let Ok(rev) = workflow::select_reviewer_for_coder(
-                    &ctx.cfg,
-                    &cand,
-                    &ctx.roles.planner,
-                    &ctx.avail_egress,
-                    &ctx.avail_agents,
-                ) {
-                    ctx.roles.coder = cand;
-                    ctx.roles.reviewer = rev.reviewer;
-                    ctx.roles.rereviewer = rev.rereviewer;
-                    ctx.roles.reviewer_fallbacks = rev.reviewer_fallbacks;
-                    ctx.roles.cross_family_satisfied = rev.cross_family_satisfied;
-                    ctx.state.revisions = 0;
-                    ctx.state.verify_fixes = 0;
-                    ctx.consecutive_no_progress = 0;
-                    ctx.state.stage = retry_stage;
-                    ctx.next_stage_reason = Some("escalated");
-                    return Ok(None);
+        match escalation_choice(&answer, switch.as_deref()) {
+            EscalationChoice::Stop => return Ok(Some(WorkflowStatus::Stopped)),
+            EscalationChoice::Switch => {
+                if let Some(cand) = candidate {
+                    if let Ok(rev) = workflow::select_reviewer_for_coder(
+                        &ctx.cfg,
+                        &cand,
+                        &ctx.roles.planner,
+                        &ctx.avail_egress,
+                        &ctx.avail_agents,
+                    ) {
+                        ctx.roles.coder = cand;
+                        ctx.roles.reviewer = rev.reviewer;
+                        ctx.roles.rereviewer = rev.rereviewer;
+                        ctx.roles.reviewer_fallbacks = rev.reviewer_fallbacks;
+                        ctx.roles.cross_family_satisfied = rev.cross_family_satisfied;
+                        ctx.state.revisions = 0;
+                        ctx.state.verify_fixes = 0;
+                        ctx.consecutive_no_progress = 0;
+                        ctx.state.stage = retry_stage;
+                        ctx.next_stage_reason = Some("escalated");
+                        return Ok(None);
+                    }
                 }
             }
-        }
-        // Keep trying (or custom user instructions).
-        if !lower.contains("keep trying") {
-            ctx.user_guidance = Some(answer);
+            EscalationChoice::KeepTrying => {}
+            // Anything else is a hint for the next try ("don't stop, try a smaller change").
+            EscalationChoice::Guidance => ctx.user_guidance = Some(answer),
         }
         ctx.state.max_revisions = ctx.state.max_revisions.saturating_add(1);
         ctx.state.max_verify_fixes = ctx.state.max_verify_fixes.saturating_add(1);
@@ -5414,7 +5441,49 @@ Do not modify any files in the repository during review; return only the JSON ve
     }
 }
 
+const KEEP_TRYING: &str = "Keep trying";
+const STOP_HERE: &str = "Stop here";
+
+#[derive(Debug, PartialEq, Eq)]
+enum EscalationChoice {
+    KeepTrying,
+    Stop,
+    Switch,
+    Guidance,
+}
+
+/// What an answer to the stuck question chose, matched by the choice itself (kip#154): any
+/// answer that merely contained "stop" used to stop the job, so "don't stop, try a smaller
+/// change" did. Short typed forms of a choice count; anything else is a hint for the next try.
+fn escalation_choice(answer: &str, switch: Option<&str>) -> EscalationChoice {
+    let a = answer
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .to_lowercase();
+    let is = |choices: &[&str]| choices.contains(&a.as_str());
+    if is(&["stop here", "stop", "stop it", "no", "no thanks", "cancel"]) {
+        EscalationChoice::Stop
+    } else if is(&["keep trying", "keep going", "try again", "yes", "continue"]) {
+        EscalationChoice::KeepTrying
+    } else if switch.is_some_and(|sw| a == sw.to_lowercase() || a == "switch") {
+        EscalationChoice::Switch
+    } else {
+        EscalationChoice::Guidance
+    }
+}
+
 fn build_final_assistant_summary(ctx: &WorkflowCtx, status: WorkflowStatus) -> String {
+    if ctx.voice == Voice::Kip {
+        return kip_final_reply(
+            status,
+            &ctx.last_coder_reply,
+            &ctx.last_review_diff_stat,
+            ctx.last_verdict.as_ref(),
+            ctx.last_checks_passed,
+            &ctx.last_missing_tests,
+        );
+    }
     let mut out = String::new();
     match status {
         WorkflowStatus::Approved => out.push_str("Coding workflow completed and approved.\n"),
@@ -5448,6 +5517,115 @@ fn build_final_assistant_summary(ctx: &WorkflowCtx, status: WorkflowStatus) -> S
         ));
     }
     redact_secrets(out.trim())
+}
+
+/// A coding job's last message in Kip, like a chat reply (#150): what was made or changed and
+/// where, in everyday words; if it isn't finished, what the person can do next. The stages,
+/// verdict, commands and exit codes stay in the trace and the steps under the work line.
+fn kip_final_reply(
+    status: WorkflowStatus,
+    coder_reply: &str,
+    diff_stat: &str,
+    verdict: Option<&ReviewVerdict>,
+    checks_passed: bool,
+    missing_tests: &[String],
+) -> String {
+    let files = changed_files(diff_stat);
+    let named = match files.len() {
+        0 => None,
+        1 => Some(format!("`{}`", files[0])),
+        2 => Some(format!("`{}` and `{}`", files[0], files[1])),
+        3 => Some(format!("`{}`, `{}` and 1 more file", files[0], files[1])),
+        n => Some(format!(
+            "`{}`, `{}` and {} more files",
+            files[0],
+            files[1],
+            n - 2
+        )),
+    };
+    let said = strip_think(coder_reply);
+    let said = said.trim();
+    let out = match status {
+        WorkflowStatus::Approved => match (said.is_empty(), &named) {
+            (false, _) => said.to_string(),
+            (true, Some(n)) => format!("Done. I changed {n}."),
+            (true, None) => "Done. Nothing needed to change.".to_string(),
+        },
+        // The work is there and every check passed: it's ready, with what isn't confirmed in
+        // one sentence. Never hidden behind "stopped".
+        WorkflowStatus::Escalated if checks_passed && named.is_some() => {
+            let n = named.clone().unwrap_or_default();
+            let mut t = if said.is_empty() {
+                format!("It's ready: I made {n}, and every check passed.")
+            } else {
+                format!("{said}\n\nIt's ready in {n}, and every check passed.")
+            };
+            let open = verdict
+                .and_then(|v| v.blockers.first().map(|b| b.issue.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (!missing_tests.is_empty()).then(|| {
+                        format!(
+                            "the test file the plan named ({}) isn't in the change",
+                            missing_tests.join(", ")
+                        )
+                    })
+                });
+            if let Some(open) = open {
+                t.push_str(&format!(
+                    " One thing I couldn't confirm: {}.",
+                    open.trim_end_matches('.')
+                ));
+            }
+            t
+        }
+        WorkflowStatus::Escalated => {
+            let why = verdict
+                .and_then(|v| v.blockers.first().map(|b| b.issue.trim().to_string()))
+                .filter(|s| !s.is_empty());
+            let mut t = match &named {
+                Some(n) => format!("I changed {n}, but it isn't finished yet"),
+                None => "I couldn't finish this yet".to_string(),
+            };
+            match why {
+                Some(w) => t.push_str(&format!(": {}", w.trim_end_matches('.'))),
+                None => t.push_str(": my check still doesn't pass"),
+            }
+            t.push_str(". You can ask me to keep going, or tell me what to change.");
+            t
+        }
+        WorkflowStatus::Stopped => match &named {
+            Some(n) => format!("I stopped here. What I changed so far is in {n}."),
+            None => "I stopped here, and nothing was changed.".to_string(),
+        },
+        WorkflowStatus::Failed => match &named {
+            Some(n) => format!("I couldn't finish this. What I changed so far is in {n}."),
+            None => "I couldn't finish this, and nothing was changed.".to_string(),
+        },
+        WorkflowStatus::Cancelled => "Stopped.".to_string(),
+    };
+    redact_secrets(&out)
+}
+
+/// The files in a `git diff --stat` ("index.html | 3 ++-"), leaving out its total line.
+fn changed_files(diff_stat: &str) -> Vec<String> {
+    diff_stat
+        .lines()
+        .filter_map(|l| l.split_once('|').map(|(name, _)| name.trim().to_string()))
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// A model's `<think>…</think>` is never part of the reply.
+fn strip_think(text: &str) -> String {
+    let mut t = text.to_string();
+    while let Some(start) = t.find("<think>") {
+        match t[start..].find("</think>") {
+            Some(end) => t.replace_range(start..start + end + "</think>".len(), ""),
+            None => t.truncate(start),
+        }
+    }
+    t
 }
 
 fn role_source(raw_cfg: &Config, overrides: &CodingWorkflowOverrides, role: &str) -> &'static str {
@@ -5559,6 +5737,101 @@ pub(crate) fn conversation_has_workflow(paths: &crate::paths::Paths, conv: &str)
 #[cfg(test)]
 mod coding_security_tests {
     use super::*;
+
+    #[test]
+    fn a_coding_reply_in_kip_reads_like_a_chat_reply() {
+        let stat = " index.html | 3 ++-\n 1 file changed, 2 insertions(+), 1 deletion(-)\n";
+        // Finished: the coder's own words, never the report.
+        let done = kip_final_reply(
+            WorkflowStatus::Approved,
+            "<think>colors</think>The letters on the page are green now.",
+            stat,
+            None,
+            false,
+            &[],
+        );
+        assert_eq!(done, "The letters on the page are green now.");
+        assert_eq!(
+            kip_final_reply(WorkflowStatus::Approved, "", stat, None, false, &[]),
+            "Done. I changed `index.html`."
+        );
+        for status in [
+            WorkflowStatus::Approved,
+            WorkflowStatus::Escalated,
+            WorkflowStatus::Stopped,
+            WorkflowStatus::Failed,
+        ] {
+            let r = kip_final_reply(status, "", stat, None, false, &[]);
+            for word in ["Coding workflow", "verdict", "exit code", "Verification"] {
+                assert!(!r.contains(word), "{status:?}: {r}");
+            }
+        }
+        assert_eq!(
+            kip_final_reply(WorkflowStatus::Stopped, "", stat, None, false, &[]),
+            "I stopped here. What I changed so far is in `index.html`."
+        );
+        let escalated = kip_final_reply(WorkflowStatus::Escalated, "", stat, None, false, &[]);
+        assert!(
+            escalated.starts_with("I changed `index.html`, but it isn't finished yet"),
+            "{escalated}"
+        );
+        assert!(escalated.ends_with("You can ask me to keep going, or tell me what to change."));
+        assert_eq!(
+            changed_files(" a.rs | 1 +\n b/c.rs | 2 +-\n 2 files changed"),
+            ["a.rs", "b/c.rs"]
+        );
+        // The receipt run: the page was made and every check passed, but nobody answered the
+        // question. It reads as ready, with what isn't confirmed in one sentence.
+        let receipt = " index.html | 210 ++++\n split.js | 60 ++\n tests/split.test.js | 120 +++\n";
+        let ready = kip_final_reply(
+            WorkflowStatus::Escalated,
+            "",
+            receipt,
+            None,
+            true,
+            &["tests/other.test.js".into()],
+        );
+        assert!(
+            ready.starts_with("It's ready: I made `index.html`, `split.js` and 1 more file, and every check passed."),
+            "{ready}"
+        );
+        assert!(
+            ready.contains("One thing I couldn't confirm: the test file the plan named (tests/other.test.js) isn't in the change."),
+            "{ready}"
+        );
+        assert!(
+            !ready.contains("stopped") && !ready.contains("Coding workflow"),
+            "{ready}"
+        );
+    }
+
+    #[test]
+    fn an_answer_to_the_stuck_question_is_matched_by_its_choice() {
+        let sw = Some("Switch to agent/codex");
+        assert_eq!(escalation_choice("Stop here", sw), EscalationChoice::Stop);
+        assert_eq!(escalation_choice(" stop. ", None), EscalationChoice::Stop);
+        assert_eq!(
+            escalation_choice("Keep trying", sw),
+            EscalationChoice::KeepTrying
+        );
+        assert_eq!(
+            escalation_choice("Switch to agent/codex", sw),
+            EscalationChoice::Switch
+        );
+        assert_eq!(
+            escalation_choice("switch", None),
+            EscalationChoice::Guidance
+        );
+        // A hint is never taken for a choice because it contains its words (kip#154).
+        assert_eq!(
+            escalation_choice("Don't stop, try a smaller change", sw),
+            EscalationChoice::Guidance
+        );
+        assert_eq!(
+            escalation_choice("keep trying but use flexbox", sw),
+            EscalationChoice::Guidance
+        );
+    }
 
     #[test]
     fn safe_git_command_disables_hooks_fsmonitor_and_ext_diff() {

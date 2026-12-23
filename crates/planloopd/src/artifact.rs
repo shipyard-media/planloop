@@ -36,6 +36,7 @@ pub fn system_instruction() -> String {
     format!(
         "[Single-file request]\n{SINGLE_ARTIFACT_INSTRUCTION}\n\
 Save exactly one file in the current workspace folder with your file-writing tool (for example `index.html`, `diagram.svg` or `notes.md`) unless the request names another filename or folder. \
+When the request changes a file you already made in this conversation, change that file in place instead of making a new one. \
 Use any attached images (such as a receipt photo) as input. \
 Refer to the file by its name or workspace-relative path, never a file:// link.\n\
 [/Single-file request]"
@@ -81,6 +82,264 @@ pub fn takes_fast_path(
         && has_git_project
         && toolsets_allow_coding
         && looks_like_single_turn_artifact(content)
+}
+
+/// Whether a message is a small, clear change to a page Kip made in this conversation's own
+/// folder, which takes the same one-turn path as making it did (planloop#149): "Change the
+/// letters to green." doesn't need a plan, a review, or a question first. Only in the
+/// conversation's own (isolated) folder, only after a page was shown there, and only for a
+/// short request that is clearly an edit. Shared and attached projects keep the full workflow
+/// and keep asking.
+pub fn edits_own_page(
+    cfg: &Config,
+    workflow: WorkflowOverride,
+    own_folder: bool,
+    has_git_project: bool,
+    toolsets_allow_coding: bool,
+    content: &str,
+    trace: &[Value],
+) -> bool {
+    workflow == WorkflowOverride::Auto
+        && cfg.workflows.coding.enabled != WorkflowEnabled::Never
+        && cfg.workflows.coding.single_turn_artifacts()
+        && own_folder
+        && has_git_project
+        && toolsets_allow_coding
+        && content.chars().count() <= MAX_PAGE_EDIT_CHARS
+        && crate::workflow::asks_to_edit(content)
+        && !names_bigger_work(content)
+        && made_a_page(trace)
+}
+
+/// The starting route for a message (receipt test, Dec 22): in a conversation's own folder,
+/// with no existing project, a request to make or change something is one ordinary turn that
+/// may write files there, never the four-stage coding workflow because of a word list ("Make
+/// me a quick page …" and "Make me a quick age to mail page …" went to it). The workflow still
+/// starts when the person asks for it (`workflow: code`) or the conversation works in an
+/// existing project. This is the default until a decision step picks the route.
+#[allow(clippy::too_many_arguments)]
+pub fn takes_one_turn(
+    cfg: &Config,
+    workflow: WorkflowOverride,
+    own_folder: bool,
+    has_git_project: bool,
+    toolsets_allow_coding: bool,
+    content: &str,
+    trace: &[Value],
+    prior_coding: bool,
+) -> bool {
+    if takes_fast_path(
+        cfg,
+        workflow,
+        has_git_project,
+        toolsets_allow_coding,
+        content,
+    ) || edits_own_page(
+        cfg,
+        workflow,
+        own_folder,
+        has_git_project,
+        toolsets_allow_coding,
+        content,
+        trace,
+    ) {
+        return true;
+    }
+    workflow == WorkflowOverride::Auto
+        && cfg.workflows.coding.enabled != WorkflowEnabled::Never
+        && cfg.workflows.coding.single_turn_artifacts()
+        && own_folder
+        && has_git_project
+        && toolsets_allow_coding
+        // Asked for tests, a server, packages, or work on a source file: a software build.
+        && !names_bigger_work(content)
+        && !names_source_file(content)
+        // A page, app, site or file is named: anything else is answered in the chat, which
+        // writes a file only when plainly asked ("Make me a grocery list" is words).
+        && names_made_thing(content)
+        && (matches!(
+            crate::workflow::decide_in_conversation(
+                cfg,
+                content,
+                workflow,
+                has_git_project,
+                toolsets_allow_coding,
+                prior_coding,
+            ),
+            Ok(crate::workflow::Decision::Code)
+        ) || crate::workflow::asks_to_edit(content)
+            || asks_to_make_something_small(content))
+}
+
+/// In a conversation's own folder, a message the word lists take for coding but that names
+/// no page, app, site or file, no tests or bigger work and no source file is answered in the
+/// chat ("Fix the grammar in this sentence: …"), never by the coding workflow.
+///
+/// Once the chat has made something (a page, or an earlier coding run), a follow-up may be a
+/// change to it ("It should include tax and tip"): then the usual follow-up routing decides.
+pub fn keeps_to_chat(
+    workflow: WorkflowOverride,
+    own_folder: bool,
+    content: &str,
+    made_something: bool,
+) -> bool {
+    workflow == WorkflowOverride::Auto
+        && own_folder
+        && !made_something
+        && !names_bigger_work(content)
+        && !names_source_file(content)
+        && !names_made_thing(content)
+}
+
+/// Things a person names when they want a page or file made, not words in the chat.
+const MADE_THINGS: &[&str] = &[
+    "page", "pages", "webpage", "web-page", "html", "app", "apps", "site", "website", "file",
+    "files",
+];
+
+/// The message names a page, app, site or file to make ("… a quick age to mail page …").
+fn names_made_thing(content: &str) -> bool {
+    content
+        .to_lowercase()
+        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+        .any(|w| MADE_THINGS.contains(&w))
+}
+
+/// A source file by name ("src/parser.rs", "split.js"): work on code, not a one-off.
+fn names_source_file(content: &str) -> bool {
+    content
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '`' | '"' | '\''))
+        .map(|w| w.trim_end_matches(['.', ':', '!', '?']))
+        .any(|w| {
+            w.starts_with("src/")
+                || w.rsplit_once('.').is_some_and(|(stem, ext)| {
+                    !stem.is_empty() && CODE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+                })
+        })
+}
+
+/// Small things a person asks to have made, which a page in one file can be.
+const SMALL_THINGS: &[&str] = &[
+    "app",
+    "tool",
+    "calculator",
+    "site",
+    "website",
+    "game",
+    "tracker",
+    "widget",
+    "form",
+    "dashboard",
+    "timer",
+    "quiz",
+    "generator",
+    "splitter",
+    "converter",
+    "planner",
+    "list",
+    "checklist",
+];
+
+/// "Make me a quick app to split this bill": a creation verb near the start and something
+/// small to make. Only used in a conversation's own folder.
+fn asks_to_make_something_small(content: &str) -> bool {
+    let lower = content.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let verb_at = words
+        .iter()
+        .take(4)
+        .position(|w| CREATION_VERBS.contains(w));
+    let Some(at) = verb_at else {
+        return false;
+    };
+    let after = &words[at + 1..];
+    // Something small to make, or what it's for: "… to split this bill", "… that lets me pick".
+    after.iter().take(8).any(|w| SMALL_THINGS.contains(w))
+        || after.windows(2).any(|p| {
+            (p[0] == "to" && PURPOSES.contains(&p[1]))
+                || matches!(
+                    (p[0], p[1]),
+                    ("lets", "me") | ("let", "me") | ("lets", "us") | ("i", "can") | ("we", "can")
+                )
+        })
+}
+
+/// What a small thing someone asks for is for: "a quick page to split this bill".
+const PURPOSES: &[&str] = &[
+    "split",
+    "track",
+    "calculate",
+    "convert",
+    "plan",
+    "compare",
+    "count",
+    "sort",
+    "pick",
+    "choose",
+    "share",
+    "check",
+    "tally",
+    "total",
+    "divide",
+    "log",
+    "record",
+    "schedule",
+];
+
+/// Longer change requests are specifications, and keep the full coding workflow.
+const MAX_PAGE_EDIT_CHARS: usize = 280;
+
+/// Words that turn a page change into a project: these keep the full workflow.
+const BIGGER_WORK: &[&str] = &[
+    "test",
+    "tests",
+    "backend",
+    "server",
+    "database",
+    "api",
+    "framework",
+    "package",
+    "packages",
+    "deploy",
+    "refactor",
+    "repo",
+    "repository",
+    "npm",
+    "install",
+    "typescript",
+    "react",
+    "build",
+];
+
+fn names_bigger_work(content: &str) -> bool {
+    content
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| BIGGER_WORK.contains(&w))
+}
+
+/// The chat's folder already holds files of the person's or Kip's (anything but hidden ones
+/// such as `.kip` and `.git`): a message about one keeps the usual routing.
+pub fn folder_has_files(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|e| !e.file_name().to_string_lossy().starts_with('.'))
+    })
+}
+
+/// Kip showed a page it made in this conversation (a `preview` of an HTML or SVG file).
+pub fn made_a_page(trace: &[Value]) -> bool {
+    trace.iter().any(|e| {
+        e["type"] == "preview"
+            && e["path"].as_str().is_some_and(|p| {
+                let p = p.to_ascii_lowercase();
+                p.ends_with(".html") || p.ends_with(".htm") || p.ends_with(".svg")
+            })
+    })
 }
 
 // ---------- classifier ----------
@@ -2900,6 +3159,164 @@ mod tests {
             "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: {{ base_url: \"http://127.0.0.1:11434/v1\", model: m }}\n{extra}"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_small_change_to_a_page_made_here_takes_one_turn() {
+        let on = cfg("");
+        let made = [json!({"type": "preview", "path": "index.html", "kind": "page"})];
+        let ask = |content: &str, own: bool, trace: &[Value]| {
+            edits_own_page(&on, WorkflowOverride::Auto, own, true, true, content, trace)
+        };
+        assert!(ask("Change the letters to green.", true, &made));
+        assert!(ask("Make the title bigger", true, &made));
+        // Not a page Kip made here, not its own folder, not clearly an edit, or bigger work.
+        assert!(!ask("Change the letters to green.", true, &[]));
+        assert!(!ask("Change the letters to green.", false, &made));
+        assert!(!ask("What color are the letters?", true, &made));
+        assert!(!ask(
+            "Add a backend API with tests for the form",
+            true,
+            &made
+        ));
+        assert!(!ask(
+            &"Change the letters to green. ".repeat(20),
+            true,
+            &made
+        ));
+        // An explicit choice of workflow is kept.
+        assert!(!edits_own_page(
+            &on,
+            WorkflowOverride::Code,
+            true,
+            true,
+            true,
+            "Change the letters to green.",
+            &made
+        ));
+    }
+
+    /// Receipt test, Dec 22: in a conversation's own folder, every one of these is one turn
+    /// that can write the page, never the four-stage workflow. In an existing project, a
+    /// coding request still runs the workflow.
+    #[test]
+    fn one_off_pages_in_a_chats_own_folder_are_one_turn() {
+        let on = cfg("");
+        let one_turn = |content: &str| {
+            takes_one_turn(
+                &on,
+                WorkflowOverride::Auto,
+                true,
+                true,
+                true,
+                content,
+                &[],
+                false,
+            )
+        };
+        for request in [
+            "Make me a quick page to split this bill",
+            "Make me a quick html page to split this bill",
+            "I need a page to split this bill",
+            "Make me a quick app to split this bill",
+            "Make a web page that splits this bill up and lets me check of which items I'm paying for. If you see multiple qty of something then split into individual line items. For each item give me a slider to pick the % I owe so I can pay for a percentage of an appetizer if I want to",
+            "Make me a quick age to mail page that lets me split this check up and pick the items that I am responsible to pay for if you see multiple quantity breakdown out in individual lines so I can check them individually and make it so each one has a slider from 0 to 100% so I can decide to pay for maybe half of an appetizer or whatever",
+        ] {
+            assert!(one_turn(request), "{request}");
+        }
+        // A change to the page Kip made in this chat.
+        let made = [json!({"type": "preview", "path": "index.html", "kind": "page"})];
+        assert!(takes_one_turn(
+            &on,
+            WorkflowOverride::Auto,
+            true,
+            true,
+            true,
+            "make the letters green",
+            &made,
+            false
+        ));
+        // Everyday asks are answered in the chat: no file is ordered, and the word lists can't
+        // send them to the coding workflow either (bug bash review, Dec 22).
+        for everyday in [
+            "Make me a grocery list for tacos",
+            "Make a list of three dinner ideas",
+            "Fix the grammar in this sentence: me and him goes to the store",
+            "Our team met on Tuesday to talk about the plan for the next quarter.\n\nCan you make this shorter?",
+            "Create a reminder to check the oven in 20 minutes",
+            "Make me a quick age to split this bill",
+            "make the letters green",
+        ] {
+            assert!(!one_turn(everyday), "{everyday}");
+            assert!(keeps_to_chat(WorkflowOverride::Auto, true, everyday, false), "{everyday}");
+        }
+        // Outside a chat's own folder the old routing stands.
+        assert!(!keeps_to_chat(
+            WorkflowOverride::Auto,
+            false,
+            "Fix the grammar in this sentence: me and him goes to the store",
+            false
+        ));
+        // After the chat made something, a follow-up may change it: the usual routing decides.
+        assert!(!keeps_to_chat(
+            WorkflowOverride::Auto,
+            true,
+            "It should include tax and tip",
+            true
+        ));
+        // Things to say in the chat stay chat.
+        for chat in [
+            "Write me a poem about the sea",
+            "What's a good tip on $240?",
+            "Tell me a story",
+        ] {
+            assert!(!one_turn(chat), "{chat}");
+        }
+        // Even after an earlier coding run here, a change is one turn.
+        assert!(takes_one_turn(
+            &on,
+            WorkflowOverride::Auto,
+            true,
+            true,
+            true,
+            "Make the sliders bigger",
+            &made,
+            true
+        ));
+        // Asked for tests or work on a source file: a software build, even in its own folder.
+        for build in [
+            "do not break existing tests, fix the bug in src/parser.rs",
+            "Fix the bug in split.js",
+            "Make me a page to split this bill, with tests",
+        ] {
+            assert!(!one_turn(build), "{build}");
+            assert!(
+                !keeps_to_chat(WorkflowOverride::Auto, true, build, false),
+                "{build}"
+            );
+        }
+        // An existing project keeps the workflow for a coding request.
+        assert!(!takes_one_turn(
+            &on,
+            WorkflowOverride::Auto,
+            false,
+            true,
+            true,
+            "Fix the bug in src/parser.rs and add a test",
+            &[],
+            false
+        ));
+        // Asked for by name, the workflow runs.
+        assert!(!takes_one_turn(
+            &on,
+            WorkflowOverride::Code,
+            true,
+            true,
+            true,
+            "Make me a quick page to split this bill",
+            &[],
+            false
+        ));
     }
 
     #[test]

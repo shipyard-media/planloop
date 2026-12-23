@@ -816,6 +816,226 @@ async fn expect_coding_workflow(daemon: &Daemon, conv: &str, run_id: &str) -> Ve
 
 // ---------- tests ----------
 
+/// Bug bash review, Dec 22: everyday asks in a new chat are answered in the chat. The model
+/// is never told to save a file, no workflow runs and nothing is written; a reminder is set
+/// with the reminder tool, not saved as a file.
+#[tokio::test]
+async fn everyday_asks_are_answered_in_the_chat_without_a_file() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    write_cfg(&root, &artifact_yaml(&model.base_url, &proj, &mcp, ""));
+    let daemon = Daemon::start(&root).await;
+    let asks = [
+        "Make me a grocery list for tacos",
+        "Make a list of three dinner ideas",
+        "Fix the grammar in this sentence: me and him goes to the store",
+        "Our team met on Tuesday to talk about the plan for the next quarter, and we decided to meet again next week.\n\nCan you make this shorter?",
+    ];
+    for ask in asks {
+        model
+            .script
+            .push(MockReply::text("Here you go: an answer in the chat."));
+        let before = model.script.requests().len();
+        let c = daemon.client();
+        let conv = blocking(move || c.create_conversation().unwrap()).await;
+        let posted = post_message(&daemon, &conv, json!({"content": ask, "client": "kip"})).await;
+        let run_id = posted["run"].as_str().unwrap().to_string();
+        let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+        assert_eq!(run["state"], "success", "{ask}: {run}");
+        assert!(run["workflow"].is_null(), "{ask}: {run}");
+        let reqs = model.script.requests();
+        assert_eq!(reqs.len(), before + 1, "{ask}: one model turn");
+        let last_user = reqs[before]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .unwrap()
+            .clone();
+        assert!(
+            !user_text(&last_user).contains(planloopd::artifact::SINGLE_ARTIFACT_INSTRUCTION),
+            "{ask}: told to save a file"
+        );
+        let evs = validate_and_read_trace(&root, &conv);
+        assert_no_workflow(&evs, &run_id);
+        assert!(of_run(&evs, &run_id, "preview").is_empty(), "{ask}");
+        let ws = root.join("workspaces").join(&conv);
+        let made: Vec<String> = std::fs::read_dir(&ws)
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| !n.starts_with('.'))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(made.is_empty(), "{ask}: made {made:?}");
+    }
+
+    // The reminder is set with the reminder tool, in this test copy only.
+    model.script.push(MockReply::tool(
+        "schedule__add",
+        json!({"kind": "reminder", "text": "Check the oven", "in_minutes": 20}),
+    ));
+    model
+        .script
+        .push(MockReply::text("I'll remind you in 20 minutes."));
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Create a reminder to check the oven in 20 minutes", "client": "kip", "time_zone": "America/Los_Angeles"}),
+    )
+    .await;
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(run["workflow"].is_null(), "{run}");
+    let c = daemon.client();
+    let items = blocking(move || c.call("GET", "/v1/schedule", None).unwrap()).await;
+    let list = items["items"].as_array().unwrap();
+    assert!(
+        list.iter().any(|i| i["text"] == "Check the oven"),
+        "{items}"
+    );
+    let ws = root.join("workspaces").join(&conv);
+    let made: Vec<String> = std::fs::read_dir(&ws)
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(made.is_empty(), "reminder made {made:?}");
+    daemon.stop().await;
+}
+
+/// Receipt test, Dec 22: the dictated request that went into the four-stage workflow is one
+/// turn that writes the page, with the photo, and no plan, tests or review.
+#[tokio::test]
+async fn the_dictated_receipt_request_is_one_turn_with_a_page() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    model.script.push(MockReply::tool(
+        "files__write",
+        json!({"path": "index.html", "content": PAGE}),
+    ));
+    model.script.push(MockReply::text("I made `index.html`."));
+    write_cfg(&root, &artifact_yaml(&model.base_url, &proj, &mcp, ""));
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let att = upload_receipt(daemon.socket.clone(), conv.clone()).await;
+    // From Kip, as it was sent: Kip's turns write with files__write.
+    let dictated = "Make me a quick age to mail page that lets me split this check up and pick the items that I am responsible to pay for if you see multiple quantity breakdown out in individual lines so I can check them individually and make it so each one has a slider from 0 to 100% so I can decide to pay for maybe half of an appetizer or whatever";
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": dictated, "attachments": [att], "client": "kip"}),
+    )
+    .await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert_eq!(model.script.requests().len(), 2, "one turn");
+    let evs = validate_and_read_trace(&root, &conv);
+    assert_no_workflow(&evs, &run_id);
+    let types: Vec<String> = evs
+        .iter()
+        .map(|e| format!("{}:{}", e["type"], e["path"]))
+        .collect();
+    assert_eq!(of_run(&evs, &run_id, "preview").len(), 1, "{types:?}");
+    let ws = root.join("workspaces").join(&conv);
+    assert!(ws.join("index.html").exists());
+    assert!(
+        !ws.join("tests").exists(),
+        "no test files for a one-off page"
+    );
+    daemon.stop().await;
+}
+
+/// planloop#149: after Kip made a page in this conversation's own folder, "Change the letters
+/// to green." is one ordinary turn too: no coding workflow and no question first.
+#[tokio::test]
+async fn a_small_change_to_the_page_made_here_is_one_turn_without_asking() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "index.html", "content": PAGE}),
+    ));
+    model
+        .script
+        .push(MockReply::text("I made `index.html`, a check splitter."));
+    let green = PAGE.replace("font:16px sans-serif", "font:16px sans-serif;color:green");
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "index.html", "content": green}),
+    ));
+    model.script.push(MockReply::text(
+        "The letters in `index.html` are green now.",
+    ));
+    write_cfg(&root, &artifact_yaml(&model.base_url, &proj, &mcp, ""));
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let first = post_message(&daemon, &conv, json!({"content": RECEIPT_REQUEST})).await;
+    let first_run = first["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), first_run).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Change the letters to green."}),
+    )
+    .await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(run["workflow"].is_null(), "{run}");
+    assert_eq!(model.script.requests().len(), 4, "two turns, nothing more");
+    let ws = root.join("workspaces").join(&conv);
+    assert_eq!(
+        std::fs::read_to_string(ws.join("index.html")).unwrap(),
+        green
+    );
+    let evs = validate_and_read_trace(&root, &conv);
+    assert_no_workflow(&evs, &run_id);
+    assert_eq!(
+        of_run(&evs, &run_id, "preview").len(),
+        1,
+        "the page is checked again"
+    );
+    daemon.stop().await;
+}
+
 /// An HTTP model answers a receipt photo + "make me a quick html file" in ONE ordinary
 /// tool-enabled turn: the page is written in the conversation's own workspace, `file.change`
 /// (`root: "project"`) and `preview` are traced, and no coding-workflow event appears.
@@ -980,10 +1200,14 @@ async fn subscription_agent_single_artifact_writes_with_accept_edits() {
     assert_eq!(
         reqs[0]["command"],
         json!([
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
             "--permission-mode",
             "acceptEdits",
             "--allowedTools",
-            "Edit,Write,Read,Glob,Grep,MultiEdit",
+            "Edit,Write,Read,Glob,Grep",
             "--disallowedTools",
             "Bash,NotebookEdit"
         ]),

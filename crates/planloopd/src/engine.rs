@@ -68,6 +68,11 @@ const MAX_MESSAGE: usize = 64 * 1024;
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(15);
 const HEALTH_CACHE_STALE_MAX: Duration = Duration::from_secs(60);
 const SUB_AGENTS_CACHE_TTL: Duration = Duration::from_secs(30);
+/// How long a list waits for exeat when an older answer is at hand.
+const SUB_AGENTS_QUICK_PROBE: Duration = Duration::from_secs(2);
+/// How long to wait when refusing a message is the alternative. exeat allows its engine three
+/// seconds per look, and a Mac that just built an image is slow to answer (planloop#139).
+const SUB_AGENTS_PATIENT_PROBE: Duration = Duration::from_secs(10);
 const SUB_AGENTS_CACHE_STALE_MAX: Duration = Duration::from_secs(60);
 const MODEL_LIST_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_CONV_IDEM_ENTRIES: usize = 512;
@@ -80,6 +85,9 @@ const HISTORY: usize = 40;
 const MAX_TOOL_TEXT: usize = 16 * 1024;
 const EXEAT_POLL: std::time::Duration = std::time::Duration::from_millis(1000);
 const EXEAT_LOG_TAIL: usize = 8 * 1024;
+/// The log window read each tick for Claude Code's stream-json output (planloop#145). One second
+/// of partial messages is tens of KB of JSON, so 8 KiB would fall behind and leave a gap.
+const CLAUDE_STREAM_LOG_TAIL: usize = 512 * 1024;
 /// How long to wait for exeat to report a stopped sandbox as exited.
 const EXEAT_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -463,6 +471,7 @@ struct CachedSubAgents {
     agents: Vec<exeat::SubscriptionAgentInfo>,
     /// The subscription agents a person may use that aren't ready, and why.
     gaps: Vec<(String, exeat::SubscriptionGap)>,
+    outdated: Vec<exeat::OutdatedAgent>,
     #[allow(dead_code)]
     agy_disabled_by_setup: bool,
     fetched_at: Instant,
@@ -486,6 +495,8 @@ struct ExeatProbeCache {
     sub_refreshing: bool,
     model_lists: HashMap<String, CachedModelList>,
     model_lists_refreshing: HashSet<String>,
+    /// Agents whose outdated image this planloopd already asked exeat to rebuild.
+    updates_started: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -493,6 +504,8 @@ struct IdemEntry {
     content: String,
     attachment_ids: BTreeSet<String>,
     receipt: Value,
+    /// Its run was refused before the agent did anything: the message counts as unsent.
+    refused: bool,
 }
 
 #[derive(Default)]
@@ -568,6 +581,9 @@ pub struct Engine {
     lists: Mutex<()>,
     /// Conversations whose name is being asked of the model right now.
     titling: Mutex<HashSet<String>>,
+    /// Per conversation, the run whose agent turns have already sent text: a later turn in the
+    /// same run (the next coding step) starts a new paragraph (#151).
+    spoke: Mutex<HashMap<String, String>>,
     pub shutdown: CancellationToken,
     /// What the agent made: files for the apps, share links, and checks by Kip on the Mac.
     pub previews: crate::preview::Previews,
@@ -864,6 +880,7 @@ impl Engine {
             exeat_lock: tokio::sync::Mutex::new(()),
             lists: Mutex::new(()),
             titling: Mutex::new(HashSet::new()),
+            spoke: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -882,8 +899,10 @@ impl Engine {
     pub(crate) fn invalidate_exeat_cache(&self) {
         let mut cache = lock(&self.exeat_cache);
         let generation = cache.generation.wrapping_add(1);
+        let updates_started = std::mem::take(&mut cache.updates_started);
         *cache = ExeatProbeCache {
             generation,
+            updates_started,
             ..Default::default()
         };
     }
@@ -910,6 +929,7 @@ impl Engine {
                         content: rec.content.clone(),
                         attachment_ids: rec.attachment_ids.iter().cloned().collect(),
                         receipt: rec.receipt.clone(),
+                        refused: rec.refused,
                     },
                 );
             }
@@ -1513,7 +1533,59 @@ impl Engine {
         providers
     }
 
+    /// Rebuilds a signed-in agent's image, once per start of planloopd, when it was built from
+    /// an older recipe than exeat ships now: nothing else would, and until then Kip's tools
+    /// can't be reached from inside it (exeat#67). The old image keeps answering meanwhile.
+    async fn update_outdated_agents(
+        &self,
+        client: &exeat::Client,
+        probe: &exeat::SubscriptionProbe,
+    ) {
+        for old in &probe.outdated {
+            if old.building
+                || !probe.agents.iter().any(|a| a.id == old.id)
+                || !lock(&self.exeat_cache)
+                    .updates_started
+                    .insert(old.id.clone())
+            {
+                continue;
+            }
+            let path = format!("/v1/addons/{}/update", old.id);
+            match client.request("POST", &path, Some(&json!({}))).await {
+                Ok(r) if r.ok() => eprintln!(
+                    "planloopd: updating {}, whose image is older than exeat's recipe for it",
+                    agent_display_name(&old.id)
+                ),
+                Ok(r) => eprintln!(
+                    "planloopd: update {}: {}",
+                    old.id,
+                    redact_secrets(&r.error())
+                ),
+                Err(e) => eprintln!("planloopd: update {}: {}", old.id, redact_secrets(&e)),
+            }
+        }
+    }
+
+    /// Whether `agent`'s image lacks what this exeat's recipe has, from the last probe.
+    fn agent_outdated(&self, agent: &str) -> bool {
+        let sock = exeat::socket_path();
+        lock(&self.exeat_cache)
+            .sub_agents
+            .as_ref()
+            .filter(|e| e.socket_path == sock)
+            .is_some_and(|e| e.outdated.iter().any(|o| o.id == agent))
+    }
+
     async fn refresh_sub_agents_live(&self) -> Vec<exeat::SubscriptionAgentInfo> {
+        self.refresh_sub_agents_within(false).await
+    }
+
+    /// `must_know`: a message is waiting on the answer, so give a busy exeat time rather than
+    /// go by an older answer.
+    async fn refresh_sub_agents_within(
+        &self,
+        must_know: bool,
+    ) -> Vec<exeat::SubscriptionAgentInfo> {
         let generation = lock(&self.exeat_cache).generation;
         let sock = exeat::socket_path();
         let Some(client) = sock
@@ -1528,26 +1600,54 @@ impl Engine {
                     socket_path: sock,
                     agents: Vec::new(),
                     gaps: Vec::new(),
+                    outdated: Vec::new(),
                     agy_disabled_by_setup: false,
                     fetched_at: Instant::now(),
                 });
             }
             return Vec::new();
         };
-        let (agents, gaps, agy_disabled_by_setup, probe_ok) =
-            client.subscription_agents_probe_uncached().await;
+        let known = lock(&self.exeat_cache)
+            .sub_agents
+            .as_ref()
+            .is_some_and(|e| e.socket_path == sock);
+        let limit = if known && !must_know {
+            SUB_AGENTS_QUICK_PROBE
+        } else {
+            SUB_AGENTS_PATIENT_PROBE
+        };
+        let probe = client.subscription_agents_probe_uncached(limit).await;
+        self.update_outdated_agents(&client, &probe).await;
+        let exeat::SubscriptionProbe {
+            agents,
+            gaps,
+            outdated,
+            agy_disabled_by_setup,
+            answered: probe_ok,
+        } = probe;
         let mut cache = lock(&self.exeat_cache);
         if cache.generation == generation {
             cache.sub_refreshing = false;
             if probe_ok {
                 cache.sub_agents = Some(CachedSubAgents {
-                    socket_path: sock,
+                    socket_path: sock.clone(),
                     agents: agents.clone(),
                     gaps,
+                    outdated,
                     agy_disabled_by_setup,
                     fetched_at: Instant::now(),
                 });
             }
+        }
+        if !probe_ok {
+            // No answer, as when the Mac is busy, says nothing about the sign-ins: keep what
+            // was known rather than report every agent as signed out (planloop#139).
+            return cache
+                .sub_agents
+                .as_ref()
+                .filter(|e| e.socket_path == sock)
+                .map(|e| e.agents.clone())
+                .unwrap_or_default();
         }
         agents
     }
@@ -1655,6 +1755,7 @@ impl Engine {
                 socket_path: sock,
                 agents: Vec::new(),
                 gaps: Vec::new(),
+                outdated: Vec::new(),
                 agy_disabled_by_setup: false,
                 fetched_at: Instant::now(),
             });
@@ -1828,6 +1929,20 @@ impl Engine {
             .filter(|e| e.socket_path == sock)
             .map(|e| e.gaps.clone())
             .unwrap_or_default()
+    }
+
+    /// Why `agent` can't take a message right now, from the last probe.
+    fn subscription_refusal(&self, agent: &str) -> String {
+        // With no exeat on this Mac at all, there is no sign-in either.
+        let gap = if exeat::socket_path().is_none_or(|p| !p.exists()) {
+            Some(exeat::SubscriptionGap::NotSignedIn)
+        } else {
+            self.subscription_gaps()
+                .into_iter()
+                .find(|(id, _)| id == agent)
+                .map(|(_, gap)| gap)
+        };
+        config::subscription_refusal(agent, gap)
     }
 
     /// Fetch raw upstream model IDs for every active egress provider in parallel.
@@ -2091,7 +2206,15 @@ impl Engine {
                     "agent_default": model_id.is_none(),
                 });
                 if !signed_in {
-                    v["why"] = json!(config::subscription_agent_error(agent));
+                    // The same words, and the same step that fixes it, as the agent's own row.
+                    let gap = self
+                        .subscription_gaps()
+                        .into_iter()
+                        .find(|(id, _)| id == agent)
+                        .map_or(exeat::SubscriptionGap::NotSignedIn, |(_, gap)| gap);
+                    let (why, needs) = config::subscription_gap_words(agent, gap);
+                    v["why"] = json!(why);
+                    v["needs"] = json!(needs);
                 }
                 aliases.push(v);
             }
@@ -2225,7 +2348,7 @@ impl Engine {
             if subs.iter().any(|a| a.id == agent) {
                 return Ok("subscription");
             }
-            return Err(ApiError::new(409, config::subscription_agent_error(agent)));
+            return Err(ApiError::new(409, self.subscription_refusal(agent)));
         }
         if let Some((provider, model_id)) = config::parse_discovered_alias(alias) {
             let active = egress.iter().any(|e| e == provider);
@@ -2666,7 +2789,7 @@ impl Engine {
         if let Some((agent, _)) = config::parse_subscription_model_alias(alias) {
             if let Some(subs) = self.cached_sub_agents_nonblocking() {
                 if !subs.agents.iter().any(|a| a.id == agent) {
-                    return Err(ApiError::new(409, config::subscription_agent_error(agent)));
+                    return Err(ApiError::new(409, self.subscription_refusal(agent)));
                 }
             }
             return Ok("subscription");
@@ -3198,16 +3321,23 @@ impl Engine {
             .clone();
         let (me, conv, reply) = (self.clone(), conv.to_string(), reply.to_string());
         tokio::spawn(async move {
-            let messages = conversations::auto_title_prompt(&first, &reply);
-            let cancel = me.shutdown.child_token();
-            let out = tokio::time::timeout(
-                AUTO_TITLE_WAIT,
-                model::stream_chat(&me.http, &target, &messages, &[], &cancel, |_| {}),
-            )
-            .await;
-            let title = match out {
-                Ok(Ok(o)) => conversations::clean_auto_title(&redact_secrets(&o.content)),
-                _ => None,
+            // A coding agent subscription answers through its CLI, not an HTTP server, and an
+            // extra turn would wait for the agent and hold up the next message. Its name is
+            // made here from the first message instead, and never by a paid model (#144).
+            let title = if target.subscription_agent.is_some() {
+                conversations::local_auto_title(&redact_secrets(&first))
+            } else {
+                let messages = conversations::auto_title_prompt(&first, &reply);
+                let cancel = me.shutdown.child_token();
+                let out = tokio::time::timeout(
+                    AUTO_TITLE_WAIT,
+                    model::stream_chat(&me.http, &target, &messages, &[], &cancel, |_| {}),
+                )
+                .await;
+                match out {
+                    Ok(Ok(o)) => conversations::clean_auto_title(&redact_secrets(&o.content)),
+                    _ => None,
+                }
             };
             let saved = title.filter(|t| {
                 let _g = lock(&me.lists);
@@ -3288,7 +3418,9 @@ impl Engine {
         };
         let trace = read_trace(&self.paths, conv);
         let previews = crate::preview::history(&trace);
-        let mut messages = transcript(&reorder_promoted_steers(trace.clone()));
+        let mut messages = transcript(&without_resent_refusals(reorder_promoted_steers(
+            trace.clone(),
+        )));
         // Hydrate attachment `path` from meta.json when background copy finished after trace write.
         for msg in &mut messages {
             if let Some(atts) = msg.get_mut("attachments").and_then(Value::as_array_mut) {
@@ -3963,8 +4095,22 @@ impl Engine {
                 content: redacted_content.to_string(),
                 attachment_ids: att_ids.clone(),
                 receipt: receipt.clone(),
+                refused: false,
             },
         );
+    }
+
+    /// The run was refused before the agent did anything (not signed in, for one). A retry
+    /// with the same `client_message_id` must start a new run: repeating the first receipt
+    /// would leave the message unanswered for good (shipyard-media/kip#142).
+    fn mark_refused(&self, conv: &str, run: &str) {
+        if let Some(st) = lock(&self.conv_states).get_mut(conv) {
+            for entry in st.idempotency.values_mut() {
+                if entry.receipt["run"] == run {
+                    entry.refused = true;
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4074,11 +4220,13 @@ impl Engine {
         // check idempotency BEFORE claiming attachments so exact retries never 409 on sent atts.
         self.ensure_conv_state(conv)
             .map_err(|e| ApiError::new(500, e))?;
+        let mut sent_before = false;
         if let Some(cid) = client_message_id {
             let found = lock(&self.conv_states)
                 .get(conv)
                 .and_then(|s| s.idempotency.get(cid).cloned());
-            if let Some(entry) = found {
+            sent_before = found.as_ref().is_some_and(|e| e.refused);
+            if let Some(entry) = found.filter(|e| !e.refused) {
                 if entry.content == redacted && entry.attachment_ids == att_id_set {
                     return Ok(entry.receipt);
                 }
@@ -4206,12 +4354,25 @@ impl Engine {
             if workflow_override == crate::workflow::WorkflowOverride::Auto
                 && has_git_project
                 && toolsets_allow_coding
-                && !crate::artifact::takes_fast_path(
+                && !crate::artifact::takes_one_turn(
                     &cfg,
                     workflow_override,
+                    ws.as_ref().is_some_and(|w| w.is_isolated()),
                     has_git_project,
                     toolsets_allow_coding,
                     content,
+                    &read_trace(&self.paths, conv),
+                    prior_coding,
+                )
+                && !crate::artifact::keeps_to_chat(
+                    workflow_override,
+                    ws.as_ref().is_some_and(|w| w.is_isolated()),
+                    content,
+                    prior_coding
+                        || crate::artifact::made_a_page(&read_trace(&self.paths, conv))
+                        || project_dir
+                            .as_deref()
+                            .is_some_and(crate::artifact::folder_has_files),
                 )
                 && matches!(
                     crate::workflow::decide_in_conversation(
@@ -4264,6 +4425,12 @@ impl Engine {
                 {
                     if let Some(subs) = &subs_snap {
                         let avail: Vec<String> = subs.agents.iter().map(|a| a.id.clone()).collect();
+                        if let Some((agent, _)) =
+                            config::parse_subscription_model_alias(explicit_or_selected)
+                                .filter(|(agent, _)| !avail.iter().any(|a| a == agent))
+                        {
+                            return Err(ApiError::new(409, self.subscription_refusal(agent)));
+                        }
                         cfg.resolve_with_agents(Some(explicit_or_selected), &[], &avail)
                             .map_err(|e| ApiError::new(409, e))?;
                     }
@@ -4312,6 +4479,9 @@ impl Engine {
             ));
         }
 
+        if sent_before {
+            attachments::unclaim(&self.paths, conv, &attachments, project_dir.as_deref());
+        }
         // Claim attachments synchronously without reading/copying attachment bytes.
         let atts = attachments::claim(&self.paths, conv, &attachments, project_dir.as_deref())
             .map_err(|(status, e)| ApiError::new(status, e))?;
@@ -5333,13 +5503,19 @@ impl Engine {
             let redacted_err = redact_secrets(&err_msg);
             let mut note = json!({"role": "system", "content": redacted_err});
             let ms = t0.elapsed().as_millis() as u64;
-            let mut end = json!({"status": "error", "totals": Totals::default().json(ms)});
+            // Nothing ran yet, so the same message may be sent again.
+            let mut end = json!({
+                "status": "error",
+                "refused": true,
+                "totals": Totals::default().json(ms),
+            });
             if let Some(r) = reason {
                 note["reason"] = json!(r);
                 end["reason"] = json!(r);
             }
             let _ = me.append(&conv, &run, "message", note);
             let _ = me.append_run_end(&conv, &run, end);
+            me.mark_refused(&conv, &run);
             let info = {
                 let mut runs = lock(&me.runs);
                 runs.get_mut(&run).map(|r| {
@@ -5561,12 +5737,15 @@ impl Engine {
         // A clearly standalone one-off file ("Make me a quick html file …") is one ordinary
         // turn that may write in the workspace, never the four-stage coding workflow. An
         // explicit `workflow: code` still runs the full workflow (`crate::artifact`).
-        let artifact_turn = crate::artifact::takes_fast_path(
+        let artifact_turn = crate::artifact::takes_one_turn(
             &cfg,
             msg.workflow,
+            ws.as_ref().is_some_and(|w| w.is_isolated()),
             has_git_project,
             toolsets_allow_coding,
             &msg.content,
+            &read_trace(&self.paths, &conv),
+            prior_coding,
         );
 
         // Edit-intent routing (#104): a message that only sounds like an edit asks the person
@@ -5598,6 +5777,16 @@ impl Engine {
             && has_git_project
             && toolsets_allow_coding
             && !artifact_turn
+            && !crate::artifact::keeps_to_chat(
+                msg.workflow,
+                ws.as_ref().is_some_and(|w| w.is_isolated()),
+                &msg.content,
+                prior_coding
+                    || crate::artifact::made_a_page(&read_trace(&self.paths, &conv))
+                    || project_dir
+                        .as_deref()
+                        .is_some_and(crate::artifact::folder_has_files),
+            )
         {
             // Code: clearly a coding request, or a follow-up to this conversation's coding run.
             // Otherwise a message that only sounds like an edit ("make it blue") asks the person
@@ -5765,12 +5954,17 @@ impl Engine {
         {
             let subs: Vec<String> = match self.cached_sub_agents_nonblocking() {
                 Some(s) if s.fetched_at.elapsed() <= SUB_AGENTS_CACHE_TTL => s.agents,
-                _ => self.subscription_agents().await,
+                _ => self.refresh_sub_agents_within(true).await,
             }
             .into_iter()
             .map(|a| a.id)
             .collect();
-            cfg.resolve_with_agents(Some(&alias), &egress, &subs)
+            match config::parse_subscription_model_alias(&alias) {
+                Some((agent, _)) if !subs.iter().any(|s| s == agent) => {
+                    Err(self.subscription_refusal(agent))
+                }
+                _ => cfg.resolve_with_agents(Some(&alias), &egress, &subs),
+            }
         } else {
             cfg.resolve(Some(&alias), &egress)
         };
@@ -6633,8 +6827,19 @@ impl Engine {
                     end["limit"] = hit.clone();
                     limit_hit = Some(hit);
                 }
+                // The CLI turned the saved login down before it did anything.
+                let refused = crate::tools::is_sign_in_refusal(&msg)
+                    && !read_trace(&self.paths, &conv)
+                        .iter()
+                        .any(|e| e["type"] == "tool.call" && e["run"] == run.as_str());
+                if refused {
+                    end["refused"] = json!(true);
+                }
                 let _ = self.append(&conv, &run, "message", note);
                 let _ = self.append_run_end(&conv, &run, end);
+                if refused {
+                    self.mark_refused(&conv, &run);
+                }
                 ("error", Some(msg))
             }
         };
@@ -8552,7 +8757,7 @@ impl Engine {
                         config::DEFAULT_APPROVAL_TIMEOUT_SECS,
                     ));
             let (answered, text) = self
-                .ask_user(conv, run, tc, &question, timeout, cancel)
+                .ask_user(conv, run, tc, &question, &[], timeout, cancel)
                 .await;
             if answered {
                 finish(true, "answered", json!({}));
@@ -8850,21 +9055,28 @@ impl Engine {
         (true, format!("Sent {}", meta.name))
     }
 
+    /// `options`: the choices, which a client shows as buttons (kip#154). An answer can
+    /// still be typed, and a client that doesn't know `options` only shows the question.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn ask_user(
         &self,
         conv: &str,
         run: &str,
         tc: &str,
         question: &str,
+        options: &[String],
         timeout: std::time::Duration,
         cancel: &CancellationToken,
     ) -> (bool, String) {
         let (tx, rx) = oneshot::channel();
-        let view = json!({
+        let mut view = json!({
             "id": tc, "kind": "question", "tool": USER_ASK, "label": question, "question": question,
             "conv": conv, "run": run, "created": now_ts(), "state": "pending",
             "timeout_secs": timeout.as_secs(),
         });
+        if !options.is_empty() {
+            view["options"] = json!(options);
+        }
         lock(&self.approvals).insert(
             tc.to_string(),
             Pending {
@@ -9200,9 +9412,13 @@ impl Engine {
             Ok(caps) => caps,
             Err(e) => return Err(ModelError::Connect(redact_secrets(&e))),
         };
+        // An image without the relay would show the model a broken tool server, which it then
+        // reports to the person in the CLI's own words (exeat#67).
+        let tools_updating = container_subscription && self.agent_outdated(agent);
         let can_mcp_bridge = !toolbox.is_empty()
             && (crate::mcp_bridge::CliMcpConfig::is_supported(agent) || container_subscription)
-            && exeat_caps.mcp_bridge;
+            && exeat_caps.mcp_bridge
+            && !tools_updating;
         if can_mcp_bridge {
             toolbox.remove_tool(EXEAT_RUN);
         }
@@ -9229,6 +9445,11 @@ impl Engine {
                 schedule_caps,
                 mode == SubscriptionAgentMode::Default,
             )
+        };
+        let preamble = if tools_updating {
+            format!("{preamble}\n\n{}", crate::schedule::TOOLS_UPDATING_NOTE)
+        } else {
+            preamble
         };
         let mut prompt = Self::format_subscription_prompt_with_context(
             history,
@@ -9452,7 +9673,15 @@ impl Engine {
             let mut events_open = true;
             let mut poll = tokio::time::interval(EXEAT_POLL);
             let mut missing = 0u32;
-            let mut sanitizer = StreamSanitizer::default();
+            // Claude Code writes stream-json (planloop#145): decode it, and read a larger log
+            // window each tick, since the JSON is much longer than the text it carries.
+            let stream_json = agent == "claude";
+            let mut sanitizer = if stream_json {
+                StreamSanitizer::claude_stream_json()
+            } else {
+                StreamSanitizer::default()
+            };
+            let log_window = if stream_json { CLAUDE_STREAM_LOG_TAIL } else { EXEAT_LOG_TAIL };
             let mut recon = RawStreamReconciler::default();
             let mut directive_filter = effective_caps
                 .any()
@@ -9461,6 +9690,7 @@ impl Engine {
             let rewrite_links = mode == SubscriptionAgentMode::Default;
             let mut link_filter = rewrite_links.then(crate::links::FileLinkStreamFilter::default);
 
+            let mut spoke_this_turn = false;
             let mut emit_delta = |delta: &str| {
                 if delta.is_empty() {
                     return;
@@ -9482,6 +9712,17 @@ impl Engine {
                 if to_send.is_empty() {
                     return;
                 }
+                // The first text of a later turn in the same run (the next step of a coding
+                // job) is a new paragraph, not more of the last sentence (#151).
+                let mut parted = String::new();
+                if !spoke_this_turn {
+                    spoke_this_turn = true;
+                    let earlier = lock(&self.spoke).insert(conv.to_string(), run.to_string());
+                    if earlier.as_deref() == Some(run) && !to_send.starts_with('\n') {
+                        parted = format!("\n\n{to_send}");
+                    }
+                }
+                let to_send = if parted.is_empty() { to_send } else { parted.as_str() };
                 self.emit(
                     conv,
                     run,
@@ -9556,7 +9797,7 @@ impl Engine {
                         // anything, and it takes over again if the SSE stream closes or errors
                         // mid-run. The reconciler drops whatever SSE already delivered.
                         if !stopping {
-                            if let Some((tail, truncated)) = client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+                            if let Some((tail, truncated)) = client.log_tail(&sbx, log_window).await {
                                 let delta = recon.log_snapshot(&tail, truncated, &mut sanitizer);
                                 emit_delta(&delta);
                                 // The 8 KiB window moved past what was fed (or starts without
@@ -9565,7 +9806,7 @@ impl Engine {
                                     if let Some((big, big_trunc)) =
                                         client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
                                     {
-                                        let delta = recon.log_snapshot(&big, big_trunc, &mut sanitizer);
+                                        let delta = recon.log_snapshot_last_resort(&big, big_trunc, &mut sanitizer);
                                         emit_delta(&delta);
                                     }
                                 }
@@ -9631,14 +9872,14 @@ impl Engine {
             // Always reconcile the final log against what was already fed, so a tail that only
             // reached the log (for example after the SSE stream dropped) is still delivered. A
             // final log that does not line up with the streamed text is ignored.
-            match client.log_tail(&sbx, EXEAT_LOG_TAIL).await {
+            match client.log_tail(&sbx, log_window).await {
                 Some((t, truncated)) => {
                     let delta = recon.log_snapshot(&t, truncated, &mut sanitizer);
                     emit_delta(&delta);
                     if truncated && recon.has_gap() {
                         if let Some((big, big_trunc)) = client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
                         {
-                            let delta = recon.log_snapshot(&big, big_trunc, &mut sanitizer);
+                            let delta = recon.log_snapshot_last_resort(&big, big_trunc, &mut sanitizer);
                             emit_delta(&delta);
                         }
                     }
@@ -9680,7 +9921,7 @@ impl Engine {
             let final_output = sanitizer.emitted().to_string();
 
             let exit_code = session.as_ref().and_then(|s| s.exit_code);
-            if exit_code == Some(0) && recon.has_gap() {
+            if exit_code == Some(0) && (recon.has_gap() || sanitizer.lost_lines()) {
                 // Part of the log could not be lined up with what was delivered, so the reply may
                 // be missing text. Never report that as a complete, successful reply.
                 Err(ModelError::Stream(format!(
@@ -10915,7 +11156,7 @@ pub(crate) fn artifact_subscription_mode(
 }
 
 /// Tools a single-artifact claude turn may use without prompting: file tools only, no shell.
-pub(crate) const CLAUDE_ARTIFACT_ALLOWED_TOOLS: &str = "Edit,Write,Read,Glob,Grep,MultiEdit";
+pub(crate) const CLAUDE_ARTIFACT_ALLOWED_TOOLS: &str = "Edit,Write,Read,Glob,Grep";
 
 /// Tools a single-artifact claude turn may never use (deny rules win over the permission mode).
 pub(crate) const CLAUDE_ARTIFACT_DISALLOWED_TOOLS: &str = "Bash,NotebookEdit";
@@ -10930,7 +11171,7 @@ pub(crate) const AGY_READ_ONLY_SETTINGS: &str =
 pub(crate) const CLAUDE_CODING_PERMISSION_MODE: &str = "acceptEdits";
 
 /// Tools a read-only claude turn (chat, plan, review) may not use.
-pub(crate) const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,MultiEdit,NotebookEdit";
+pub(crate) const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,NotebookEdit";
 
 /// Extra CLI arguments appended to exeat's `POST /v1/sessions` (`body.command`) for a
 /// subscription agent. `POST /v1/sessions` (the `exeat run` endpoint) is used instead of
@@ -10962,15 +11203,23 @@ pub(crate) fn subscription_agent_command_args(
         // the host's exeat claude policy (`~/.exeat/policies/claude.yaml`) is stale and does
         // not add it; a repeated flag with the same value is harmless.
         ("claude", SubscriptionAgentMode::CodingWrite) => vec![
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+            "--include-partial-messages".to_string(),
             "--permission-mode".to_string(),
             CLAUDE_CODING_PERMISSION_MODE.to_string(),
             "--allowedTools".to_string(),
-            "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit".to_string(),
+            "Bash,Edit,Write,Read,Glob,Grep,NotebookEdit".to_string(),
         ],
         // A single-artifact turn writes files but never runs shell commands: file tools are
         // auto-approved, and `Bash` / `NotebookEdit` are denied outright (deny rules win over
         // `acceptEdits`, so a permissive host policy cannot re-enable them).
         ("claude", SubscriptionAgentMode::ArtifactWrite) => vec![
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+            "--include-partial-messages".to_string(),
             "--permission-mode".to_string(),
             "acceptEdits".to_string(),
             "--allowedTools".to_string(),
@@ -11006,6 +11255,10 @@ pub(crate) fn subscription_agent_command_args(
         // over the permission mode (verified live with claude 2.1.337), so chat and
         // plan/review turns disallow every writing tool.
         ("claude", SubscriptionAgentMode::Default | SubscriptionAgentMode::PlanOrReview) => vec![
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+            "--include-partial-messages".to_string(),
             "--disallowedTools".to_string(),
             crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
         ],
@@ -11484,6 +11737,38 @@ pub(crate) fn work(events: &[Value]) -> Vec<Value> {
     rows
 }
 
+/// Drops a refused run's copy of a message that was sent again later, so the conversation
+/// shows it once, where it was answered.
+fn without_resent_refusals(mut events: Vec<Value>) -> Vec<Value> {
+    let refused: HashSet<String> = events
+        .iter()
+        .filter(|e| e["type"] == "run.end" && e["refused"] == true)
+        .filter_map(|e| e["run"].as_str().map(str::to_string))
+        .collect();
+    if refused.is_empty() {
+        return events;
+    }
+    let cid = |e: &Value| {
+        (e["type"] == "message" && e["role"] == "user")
+            .then(|| e["client_message_id"].as_str().map(str::to_string))
+            .flatten()
+    };
+    let mut last: HashMap<String, usize> = HashMap::new();
+    for (i, e) in events.iter().enumerate() {
+        if let Some(c) = cid(e) {
+            last.insert(c, i);
+        }
+    }
+    let mut i = 0;
+    events.retain(|e| {
+        let at = i;
+        i += 1;
+        !(e["run"].as_str().is_some_and(|r| refused.contains(r))
+            && cid(e).is_some_and(|c| last[&c] != at))
+    });
+    events
+}
+
 /// The rows of `GET /v1/conversations/{id}/messages`, oldest first: every user and assistant
 /// message, and the questions and approvals the person answered, so the apps keep them in the
 /// conversation after the card is gone. Every row has `seq, ts, run, role, content`; rows
@@ -11596,6 +11881,21 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
                 r["tool"] = tool;
                 r["label"] = label;
                 rows.push(r);
+            }
+            // A request you stopped says so where its reply ended, after a restart too
+            // (kip#149). Not for a run that showed nothing (a scheduled task cancelled before
+            // it ran), nor one a "stop" message of yours already marks.
+            Some("run.end") if e["status"] == "cancelled" => {
+                let run = &e["run"];
+                let shown = rows.iter().any(|r| &r["run"] == run);
+                let stopped_by_message = rows.iter().any(|r| {
+                    r["disposition"] == "stopped" && (&r["run"] == run || &r["target_run"] == run)
+                });
+                if shown && !stopped_by_message {
+                    let mut r = row("assistant", &json!(""));
+                    r["kind"] = json!("stopped");
+                    rows.push(r);
+                }
             }
             _ => {}
         }
@@ -12054,11 +12354,300 @@ mod work_tests {
 pub(crate) struct StreamSanitizer {
     raw: String,
     emitted: String,
+    /// Set for Claude Code run with `--output-format stream-json`: its output is JSON lines,
+    /// decoded to the reply's text before anything else here sees it (planloop#145).
+    json: Option<ClaudeStreamJson>,
+}
+
+/// Claude Code's `stream-json` output (`--verbose --include-partial-messages`), turned back
+/// into the reply's text as it is written (planloop#145).
+///
+/// - Only `text_delta` pieces of the main conversation become text; text from subagents
+///   (`parent_tool_use_id`) and every other event are left out.
+/// - Separate pieces of text keep a paragraph break between them.
+/// - Lines that are not JSON are the CLI's own notices (planloop#138): they stay in the log.
+/// - The `result` line ends the turn. Its text stands in when no piece streamed, and an error
+///   in it is always passed on, so a sign-in failure still reads as one.
+#[derive(Default)]
+pub(crate) struct ClaudeStreamJson {
+    line: String,
+    text: String,
+    pending_break: bool,
+    result: Option<(bool, String)>,
+    /// A `result` line said the turn succeeded.
+    succeeded: bool,
+    /// Some lines were lost in a gap in the log (planloop#146): the `result` text fills in.
+    lost: bool,
+    /// Lines before the first JSON line that aren't known notices: a warning from a newer
+    /// Claude Code, or the start of plain text. Held until the output shows which (#147).
+    held: String,
+    /// `Some(true)` once the output proved to be JSON lines, `Some(false)` once it proved to be
+    /// plain text (a Claude Code that ignored the flags, or a stand-in): then it passes through
+    /// untouched, still streaming. Until then the CLI's own notices are skipped.
+    json: Option<bool>,
+}
+
+impl ClaudeStreamJson {
+    /// Lines were lost before the next chunk, which starts at a whole line (planloop#146).
+    /// The partial line before the gap goes, and the next text starts a new paragraph.
+    pub(crate) fn resync(&mut self) {
+        self.line.clear();
+        self.lost = true;
+        if !self.text.trim().is_empty() {
+            self.pending_break = true;
+        }
+    }
+
+    /// Decode the complete lines in `chunk` (a partial last line waits for the next chunk).
+    pub(crate) fn push(&mut self, chunk: &str) -> String {
+        if self.json == Some(false) {
+            // Plain text, unless Claude Code's JSON lines start after all (a warning that
+            // looked like the start of plain text): the lines from there on are the reply.
+            if let Some(at) = Self::first_stream_json_line(chunk) {
+                let (plain, rest) = chunk.split_at(at);
+                let mut out = plain.to_string();
+                self.text.push_str(plain);
+                self.json = Some(true);
+                out.push_str(&self.push(rest));
+                return out;
+            }
+            self.text.push_str(chunk);
+            return chunk.to_string();
+        }
+        self.line.push_str(chunk);
+        let mut out = String::new();
+        while let Some(i) = self.line.find('\n') {
+            let line: String = self.line.drain(..=i).collect();
+            if self.json.is_none() {
+                let t = line.trim();
+                if t.is_empty() || CLI_NOTICES.iter().any(|n| t.starts_with(n)) {
+                    continue;
+                }
+                if Self::is_stream_json_line(t) {
+                    // Whatever was held was the CLI talking about itself: it stays in the log.
+                    self.held.clear();
+                    self.json = Some(true);
+                } else if t.starts_with('{') && self.held.is_empty() {
+                    self.json = Some(true);
+                } else {
+                    self.held.push_str(&line);
+                    // A few lines with no JSON after them: this is plain text after all.
+                    if self.held.lines().count() >= HELD_PLAIN_LINES
+                        || self.held.len() >= HELD_PLAIN_BYTES
+                    {
+                        self.json = Some(false);
+                        out.push_str(&std::mem::take(&mut self.held));
+                        out.push_str(&std::mem::take(&mut self.line));
+                        self.text.push_str(&out);
+                        return out;
+                    }
+                    continue;
+                }
+            }
+            self.handle(&line, &mut out);
+        }
+        out
+    }
+
+    /// A line of Claude Code's stream-json output: an object with one of its event types.
+    fn is_stream_json_line(line: &str) -> bool {
+        let t = line.trim();
+        t.starts_with('{')
+            && serde_json::from_str::<Value>(t).is_ok_and(|v| {
+                matches!(
+                    v["type"].as_str(),
+                    Some("system" | "stream_event" | "assistant" | "user" | "result")
+                )
+            })
+    }
+
+    /// Where the first whole stream-json line in [chunk] starts, if one does.
+    fn first_stream_json_line(chunk: &str) -> Option<usize> {
+        let mut at = 0;
+        for line in chunk.split_inclusive('\n') {
+            if line.ends_with('\n') && Self::is_stream_json_line(line) {
+                return Some(at);
+            }
+            at += line.len();
+        }
+        None
+    }
+
+    /// The rest at the end of the output.
+    pub(crate) fn finish(&mut self) -> String {
+        let mut out = String::new();
+        let rest = std::mem::take(&mut self.line);
+        if self.json != Some(true) {
+            // Never proved to be JSON: whatever is left is plain text.
+            out.push_str(&std::mem::take(&mut self.held));
+            if !rest.trim().is_empty() && !CLI_NOTICES.iter().any(|n| rest.trim().starts_with(n)) {
+                out.push_str(&rest);
+            }
+            self.text.push_str(&out);
+            return out;
+        }
+        if !rest.trim().is_empty() {
+            self.handle(&rest, &mut out);
+        }
+        match self.result.take() {
+            Some((true, text)) if !text.trim().is_empty() && !self.text.contains(text.trim()) => {
+                let sep = if self.text.is_empty() || self.text.ends_with("\n\n") {
+                    ""
+                } else if self.text.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                out.push_str(sep);
+                out.push_str(text.trim());
+            }
+            Some((false, text)) if self.text.trim().is_empty() => out.push_str(&text),
+            // Lines were lost: the final message fills in, unless it's all there already.
+            Some((false, text))
+                if self.lost && !text.trim().is_empty() && !self.text.contains(text.trim()) =>
+            {
+                let sep = if self.text.ends_with("\n\n") {
+                    ""
+                } else if self.text.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                out.push_str(sep);
+                out.push_str(text.trim());
+            }
+            _ => {}
+        }
+        self.text.push_str(&out);
+        out
+    }
+
+    fn handle(&mut self, line: &str, out: &mut String) {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if !v["parent_tool_use_id"].is_null() {
+            return;
+        }
+        match v["type"].as_str() {
+            Some("stream_event") => {
+                let ev = &v["event"];
+                match ev["type"].as_str() {
+                    Some("content_block_start") if ev["content_block"]["type"] == "text" => {
+                        if !self.text.trim().is_empty() {
+                            self.pending_break = true;
+                        }
+                    }
+                    Some("content_block_delta") if ev["delta"]["type"] == "text_delta" => {
+                        let Some(piece) = ev["delta"]["text"].as_str() else {
+                            return;
+                        };
+                        if piece.is_empty() {
+                            return;
+                        }
+                        if std::mem::take(&mut self.pending_break) {
+                            let sep = if self.text.ends_with("\n\n") {
+                                ""
+                            } else if self.text.ends_with('\n') {
+                                "\n"
+                            } else {
+                                "\n\n"
+                            };
+                            out.push_str(sep);
+                            self.text.push_str(sep);
+                        }
+                        out.push_str(piece);
+                        self.text.push_str(piece);
+                    }
+                    _ => {}
+                }
+            }
+            Some("result") => {
+                let is_error = v["is_error"].as_bool().unwrap_or(false)
+                    || v["subtype"].as_str().is_some_and(|s| s != "success");
+                let text = v["result"].as_str().unwrap_or("").to_string();
+                self.succeeded = !is_error;
+                self.result = Some((is_error, text));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// How many lines, or bytes, with no JSON line after them make Claude Code's output plain text
+/// (a version that ignores `--output-format`), not a warning before its JSON (#147).
+const HELD_PLAIN_LINES: usize = 4;
+const HELD_PLAIN_BYTES: usize = 2048;
+
+/// How a coding agent's CLI opens the notices it prints about its own command line, before the
+/// reply. They go to stderr, which the run's log holds together with the reply, and mean
+/// nothing to the person (planloop#138).
+const CLI_NOTICES: &[&str] = &[
+    "Permission allow rule \"",
+    "Permission ask rule \"",
+    "Permission deny rule \"",
+    "Warning: no stdin data received in ",
+];
+
+/// `text` after the CLI's own notices at its start. `None` while the last line so far could
+/// still turn out to be one, unless the output is `done`. Only leading lines are dropped, so
+/// a reply that quotes a notice keeps it.
+fn without_cli_notices(text: &str, done: bool) -> Option<&str> {
+    let mut rest = text;
+    let mut dropped = false;
+    loop {
+        let (line, after) = match rest.split_once('\n') {
+            Some((line, after)) => (line, Some(after)),
+            None => (rest, None),
+        };
+        let notice = CLI_NOTICES.iter().any(|n| line.starts_with(n));
+        match after {
+            // The blank line after a notice goes with it.
+            Some(after) if notice || (dropped && line.trim().is_empty()) => {
+                dropped = true;
+                rest = after;
+            }
+            Some(_) => return Some(rest),
+            None if notice => return done.then_some(""),
+            None if !done && CLI_NOTICES.iter().any(|n| n.starts_with(line)) => return None,
+            None => return Some(rest),
+        }
+    }
 }
 
 impl StreamSanitizer {
+    /// For Claude Code's `stream-json` output (planloop#145).
+    pub fn claude_stream_json() -> Self {
+        Self {
+            json: Some(ClaudeStreamJson::default()),
+            ..Self::default()
+        }
+    }
+
     pub fn emitted(&self) -> &str {
         &self.emitted
+    }
+
+    /// The output is JSON lines, each standing alone, so after a gap in the log it can start
+    /// again at the next whole line (planloop#146).
+    pub fn is_line_based(&self) -> bool {
+        self.json.as_ref().is_some_and(|j| j.json != Some(false))
+    }
+
+    /// Lines were lost; the next chunk starts at a whole line.
+    pub fn resync(&mut self) {
+        if let Some(json) = self.json.as_mut() {
+            json.resync();
+        }
+    }
+
+    /// Lines were lost in a gap and nothing has filled them in (yet).
+    pub fn lost_lines(&self) -> bool {
+        self.json.as_ref().is_some_and(|j| j.lost && !j.succeeded)
     }
 
     /// Append a raw chunk and return any newly confirmed safe (ANSI-stripped, secret-redacted)
@@ -12067,10 +12656,24 @@ impl StreamSanitizer {
         if chunk.is_empty() {
             return String::new();
         }
+        let decoded;
+        let chunk = match self.json.as_mut() {
+            Some(json) => {
+                decoded = json.push(chunk);
+                if decoded.is_empty() {
+                    return String::new();
+                }
+                decoded.as_str()
+            }
+            None => chunk,
+        };
         self.raw.push_str(chunk);
         let ansi_end = Self::ansi_complete_prefix_end(&self.raw);
         let stripped = exeat::strip_ansi(&self.raw[..ansi_end]);
-        let pem_end = planloop_contract::pem_complete_prefix_end(&stripped);
+        let Some(stripped) = without_cli_notices(&stripped, false) else {
+            return String::new();
+        };
+        let pem_end = planloop_contract::pem_complete_prefix_end(stripped);
         let safe_end = Self::safe_secret_boundary(&stripped[..pem_end]);
         let redacted_safe = redact_secrets(&stripped[..safe_end]);
         self.advance(&redacted_safe)
@@ -12078,8 +12681,12 @@ impl StreamSanitizer {
 
     /// Flush all remaining buffered bytes at EOF and return the final delta.
     pub fn finish(&mut self) -> String {
+        if let Some(json) = self.json.as_mut() {
+            let rest = json.finish();
+            self.raw.push_str(&rest);
+        }
         let stripped = exeat::strip_ansi(&self.raw);
-        let redacted = redact_secrets(&stripped);
+        let redacted = redact_secrets(without_cli_notices(&stripped, true).unwrap_or(""));
         self.advance(&redacted)
     }
 
@@ -12212,6 +12819,12 @@ pub(crate) struct RawStreamReconciler {
     /// A truncated snapshot could not be lined up with what was fed, so log text between the
     /// two may be missing. Cleared once a snapshot holding the whole log lines up.
     gap: bool,
+    /// The output is line-based and a gap was skipped by starting again at a whole line: from
+    /// then on the log alone is the source, since SSE text no longer lines up (planloop#146).
+    resynced: bool,
+    /// The window being read is the largest there is, so a gap can't be bridged by reading
+    /// more: line-based output may start again at a whole line.
+    last_resort: bool,
 }
 
 /// Shortest overlap trusted to align a truncated log window with already-fed text.
@@ -12246,7 +12859,7 @@ impl RawStreamReconciler {
 
     /// An incremental SSE output chunk (also used for chunks drained after the loop).
     pub fn sse_chunk(&mut self, chunk: &str, sanitizer: &mut StreamSanitizer) -> String {
-        if chunk.is_empty() {
+        if chunk.is_empty() || self.resynced {
             return String::new();
         }
         self.sse_raw.push_str(chunk);
@@ -12308,10 +12921,12 @@ impl RawStreamReconciler {
                 out = self.feed(&rest, sanitizer);
                 self.gap = false;
             }
-        } else if self.fed.is_empty() {
+        } else if self.fed.is_empty() && !(self.last_resort && sanitizer.is_line_based()) {
             // First snapshot is already truncated: its start may sit inside a private-key
             // body whose BEGIN marker was cut off. Withhold until we have full context.
             self.gap = true;
+        } else if self.fed.is_empty() {
+            out = self.resync_at_line(tail, sanitizer);
         } else if self.fed.contains(tail) {
             // Already covered (including a lagging or identical truncated slice): ignore
             // without clearing any existing gap.
@@ -12327,6 +12942,11 @@ impl RawStreamReconciler {
             if Self::truncated_append_is_safe(&self.fed, k, &rest) {
                 out = self.feed(&rest, sanitizer);
                 self.gap = false;
+            } else if self.last_resort && sanitizer.is_line_based() {
+                // More arrived between two reads than the window holds (four large photos
+                // read by Claude are about 5 MB of JSON lines). Each line stands alone, so go
+                // on from the first whole line in the window.
+                out = self.resync_at_line(tail, sanitizer);
             } else {
                 // Overlap is missing, too short/ambiguous, or introduces an orphaned PEM END.
                 self.gap = true;
@@ -12334,6 +12954,34 @@ impl RawStreamReconciler {
         }
         self.learn_sse_from_fed();
         out
+    }
+
+    /// A snapshot from the largest window exeat serves, after a smaller one left a gap.
+    pub fn log_snapshot_last_resort(
+        &mut self,
+        tail: &str,
+        truncated: bool,
+        sanitizer: &mut StreamSanitizer,
+    ) -> String {
+        self.last_resort = true;
+        let out = self.log_snapshot(tail, truncated, sanitizer);
+        self.last_resort = false;
+        out
+    }
+
+    /// Feeds [tail] from its first whole line on, after lines were lost before it.
+    fn resync_at_line(&mut self, tail: &str, sanitizer: &mut StreamSanitizer) -> String {
+        let Some(nl) = tail.find('\n') else {
+            // Not even one whole line yet: wait for the next window.
+            return String::new();
+        };
+        self.resynced = true;
+        self.gap = false;
+        sanitizer.resync();
+        // `fed` goes on from the window, so later windows line up with its end.
+        self.fed.push_str(&tail[..=nl]);
+        let rest = tail[nl + 1..].to_string();
+        self.feed(&rest, sanitizer)
     }
 
     /// Whether the new part [rest] of a truncated window may be appended to [fed] on an
@@ -12406,6 +13054,42 @@ mod resend_tests {
 
     fn reply(seq: u64, run: &str, text: &str) -> Value {
         json!({"type": "message", "seq": seq, "run": run, "role": "assistant", "content": text})
+    }
+
+    #[test]
+    fn a_request_you_stopped_says_so_where_its_reply_ended() {
+        let end = |seq: u64, run: &str, status: &str| json!({"type": "run.end", "seq": seq, "run": run, "status": status});
+        let stopped = vec![
+            user(1, "run_a", "write a long story"),
+            reply(2, "run_a", "Once upon"),
+            end(3, "run_a", "cancelled"),
+        ];
+        let rows = transcript(&stopped);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[2]["kind"], "stopped");
+        assert_eq!(rows[2]["run"], "run_a");
+        assert_eq!(rows[2]["role"], "assistant");
+        // A finished request doesn't.
+        let done = vec![
+            user(1, "run_a", "hi"),
+            reply(2, "run_a", "Hello"),
+            end(3, "run_a", "success"),
+        ];
+        assert_eq!(transcript(&done).len(), 2);
+        // Nor a scheduled task cancelled before it showed anything.
+        assert!(transcript(&[end(1, "run_s", "cancelled")]).is_empty());
+        // Nor one your "stop" message already marks.
+        let mut stop = user(3, "run_a", "stop");
+        stop["disposition"] = json!("stopped");
+        let by_message = vec![
+            user(1, "run_a", "write a long story"),
+            reply(2, "run_a", "Once upon"),
+            stop,
+            end(4, "run_a", "cancelled"),
+        ];
+        assert!(transcript(&by_message)
+            .iter()
+            .all(|r| r["kind"] != "stopped"));
     }
 
     #[test]
@@ -13059,10 +13743,14 @@ mod subscription_agent_command_args_tests {
         assert_eq!(
             coding,
             vec![
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
-                "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit",
+                "Bash,Edit,Write,Read,Glob,Grep,NotebookEdit",
             ]
         );
         assert!(
@@ -13099,6 +13787,10 @@ mod subscription_agent_command_args_tests {
             assert_eq!(
                 args,
                 vec![
+                    "--output-format".to_string(),
+                    "stream-json".to_string(),
+                    "--verbose".to_string(),
+                    "--include-partial-messages".to_string(),
                     "--disallowedTools".to_string(),
                     crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
                 ],
@@ -13156,10 +13848,14 @@ mod subscription_agent_command_args_tests {
         assert_eq!(
             args,
             vec![
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
-                "Edit,Write,Read,Glob,Grep,MultiEdit",
+                "Edit,Write,Read,Glob,Grep",
                 "--disallowedTools",
                 "Bash,NotebookEdit",
             ]
@@ -13171,7 +13867,7 @@ mod subscription_agent_command_args_tests {
                 "{tool} must not be auto-approved: {args:?}"
             );
         }
-        for tool in ["Edit", "Write", "Read", "Glob", "Grep", "MultiEdit"] {
+        for tool in ["Edit", "Write", "Read", "Glob", "Grep"] {
             assert!(allowed.split(',').any(|t| t == tool), "{tool}: {args:?}");
         }
         assert!(
@@ -13184,6 +13880,10 @@ mod subscription_agent_command_args_tests {
         assert_eq!(
             subscription_agent_command_args("claude", SubscriptionAgentMode::Default),
             vec![
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--include-partial-messages".to_string(),
                 "--disallowedTools".to_string(),
                 crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
             ]
@@ -13780,5 +14480,248 @@ mod promoted_steer_compaction_context_tests {
             1
         );
         assert!(!got.iter().any(|c| c == "SECOND-LATE-STEER"));
+    }
+}
+
+#[cfg(test)]
+mod claude_stream_json_tests {
+    use super::*;
+
+    fn delta(text: &str) -> String {
+        json!({"type": "stream_event", "parent_tool_use_id": null,
+               "event": {"type": "content_block_delta", "index": 0,
+                         "delta": {"type": "text_delta", "text": text}}})
+        .to_string()
+            + "\n"
+    }
+    fn block_start() -> String {
+        json!({"type": "stream_event", "parent_tool_use_id": null,
+               "event": {"type": "content_block_start", "index": 0,
+                         "content_block": {"type": "text", "text": ""}}})
+        .to_string()
+            + "\n"
+    }
+    fn result(is_error: bool, text: &str) -> String {
+        json!({"type": "result", "subtype": if is_error { "error_during_execution" } else { "success" },
+               "is_error": is_error, "result": text}).to_string() + "\n"
+    }
+
+    /// A line the size of one large photo Claude read: its base64 twice (planloop#146).
+    fn photo_line(n: usize) -> String {
+        let b64 = "A".repeat(620 * 1024);
+        json!({"type": "user", "parent_tool_use_id": null, "n": n,
+               "message": {"content": [{"type": "image", "data": b64}]},
+               "tool_use_result": {"data": b64}})
+        .to_string()
+            + "\n"
+    }
+
+    /// The end of [log], as exeat's log_tail serves it: at most [window] bytes, cut at a char.
+    fn window(log: &str, window: usize) -> (String, bool) {
+        if log.len() <= window {
+            return (log.to_string(), false);
+        }
+        let mut start = log.len() - window;
+        while !log.is_char_boundary(start) {
+            start += 1;
+        }
+        (log[start..].to_string(), true)
+    }
+
+    /// One poll the way the turn does it: the small window, then the largest if it left a gap.
+    fn poll(log: &str, r: &mut RawStreamReconciler, s: &mut StreamSanitizer) {
+        let (tail, cut) = window(log, CLAUDE_STREAM_LOG_TAIL);
+        r.log_snapshot(&tail, cut, s);
+        if cut && r.has_gap() {
+            let (big, big_cut) = window(log, exeat::MAX_LOG_TAIL);
+            r.log_snapshot_last_resort(&big, big_cut, s);
+        }
+    }
+
+    #[test]
+    fn four_large_photos_between_two_reads_still_give_the_whole_reply() {
+        let mut log = json!({"type": "system", "subtype": "init"}).to_string() + "\n";
+        log += &block_start();
+        log += &delta("Let me look at your photos.");
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::claude_stream_json();
+        poll(&log, &mut r, &mut s);
+        // The last word waits until it's sure no secret is cut in half.
+        assert!(
+            s.emitted().starts_with("Let me look at your"),
+            "{}",
+            s.emitted()
+        );
+        // Four photos, about 5 MB, all between two reads.
+        for n in 0..4 {
+            log += &photo_line(n);
+        }
+        log += &block_start();
+        log += &delta("Four photos: a dog, ");
+        log += &delta("a boat, a beach and a hat.");
+        log += &result(false, "Four photos: a dog, a boat, a beach and a hat.");
+        assert!(log.len() > exeat::MAX_LOG_TAIL);
+        poll(&log, &mut r, &mut s);
+        poll(&log, &mut r, &mut s);
+        s.finish();
+        assert!(!r.has_gap());
+        assert!(!s.lost_lines(), "the result line arrived");
+        assert_eq!(
+            s.emitted(),
+            "Let me look at your photos.\n\nFour photos: a dog, a boat, a beach and a hat."
+        );
+    }
+
+    #[test]
+    fn lines_lost_without_a_result_still_read_as_incomplete() {
+        let mut log = block_start() + &delta("Looking.");
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::claude_stream_json();
+        poll(&log, &mut r, &mut s);
+        for n in 0..8 {
+            log += &photo_line(n);
+        }
+        log += &delta(" More text.");
+        poll(&log, &mut r, &mut s);
+        s.finish();
+        assert!(s.lost_lines());
+    }
+
+    #[test]
+    fn text_from_lost_lines_is_filled_in_by_the_result() {
+        let mut log = block_start() + &delta("Looking.");
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::claude_stream_json();
+        poll(&log, &mut r, &mut s);
+        log += &block_start();
+        log += &delta("The answer is 42.");
+        for n in 0..8 {
+            log += &photo_line(n);
+        }
+        log += &result(false, "The answer is 42.");
+        poll(&log, &mut r, &mut s);
+        s.finish();
+        assert!(!s.lost_lines());
+        assert_eq!(s.emitted(), "Looking.\n\nThe answer is 42.");
+    }
+
+    #[test]
+    fn text_streams_as_it_is_written() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        let init = json!({"type": "system", "subtype": "init"}).to_string() + "\n";
+        assert_eq!(s.push(&init), "");
+        s.push(&block_start());
+        let first = s.push(&delta("Hello there, "));
+        let second = s.push(&delta("world.\n"));
+        assert_eq!(format!("{first}{second}"), "Hello there, world.\n");
+        s.push(&result(false, "Hello there, world."));
+        s.finish();
+        assert_eq!(s.emitted(), "Hello there, world.\n");
+    }
+
+    #[test]
+    fn a_line_split_across_chunks_waits_for_its_end() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        let line = delta("one two three ");
+        let (a, b) = line.split_at(20);
+        assert_eq!(s.push(a), "");
+        assert_eq!(s.push(b), "one two three ");
+    }
+
+    #[test]
+    fn separate_pieces_keep_a_paragraph_break() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        s.push(&block_start());
+        s.push(&delta("First part."));
+        s.push(&block_start());
+        s.push(&delta("Second part. "));
+        s.finish();
+        assert_eq!(s.emitted(), "First part.\n\nSecond part. ");
+    }
+
+    #[test]
+    fn subagent_text_and_cli_notices_stay_out() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        s.push("Permission deny rule \"MultiEdit\" matches no known tool\n");
+        let mut sub = serde_json::from_str::<Value>(delta("from a subagent").trim()).unwrap();
+        sub["parent_tool_use_id"] = json!("toolu_1");
+        s.push(&(sub.to_string() + "\n"));
+        s.push(&delta("Only this. "));
+        s.push("a stray warning line\n");
+        s.finish();
+        assert_eq!(s.emitted(), "Only this. ");
+    }
+
+    #[test]
+    fn the_result_stands_in_when_nothing_streamed() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        s.push(&result(false, "The whole reply."));
+        s.finish();
+        assert_eq!(s.emitted(), "The whole reply.");
+    }
+
+    #[test]
+    fn an_error_result_is_passed_on_so_a_sign_in_failure_reads_as_one() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        s.push(&result(true, "Invalid API key · Please run /login"));
+        s.finish();
+        assert!(
+            crate::tools::looks_like_sign_in_failure(s.emitted()),
+            "{}",
+            s.emitted()
+        );
+    }
+
+    #[test]
+    fn plain_text_output_still_streams_unchanged() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        assert_eq!(
+            s.push("Permission deny rule \"MultiEdit\" matches no known tool\n"),
+            ""
+        );
+        // A few lines are held, in case they were a warning before JSON (#147); then it streams.
+        s.push("Just text from an older CLI.\n");
+        s.push("Line two.\nLine three.\n");
+        let out = s.push("Line four.\nMore ");
+        assert!(out.starts_with("Just text from an older CLI."), "{out}");
+        assert!(s.push("words ").contains("words"));
+        s.push("and more.");
+        s.finish();
+        assert_eq!(
+            s.emitted(),
+            "Just text from an older CLI.\nLine two.\nLine three.\nLine four.\nMore words and more."
+        );
+        // A short plain reply comes out whole at the end.
+        let mut short = StreamSanitizer::claude_stream_json();
+        short.push("Hi there.\n");
+        short.finish();
+        assert_eq!(short.emitted(), "Hi there.\n");
+    }
+
+    #[test]
+    fn an_unknown_warning_before_the_json_stays_out_of_the_reply() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        s.push("Warning: a setting Claude Code doesn't know yet is ignored.\n");
+        s.push("See the docs for details.\n");
+        s.push(&(json!({"type": "system", "subtype": "init"}).to_string() + "\n"));
+        s.push(&block_start());
+        s.push(&delta("Hello there."));
+        s.push(&result(false, "Hello there."));
+        s.finish();
+        assert_eq!(s.emitted(), "Hello there.");
+        // Also when the warning ran long enough to look like plain text.
+        let mut late = StreamSanitizer::claude_stream_json();
+        late.push("Note one.\nNote two.\nNote three.\nNote four.\n");
+        late.push(&(json!({"type": "system", "subtype": "init"}).to_string() + "\n"));
+        late.push(&block_start());
+        late.push(&delta("Hello."));
+        late.push(&result(false, "Hello."));
+        late.finish();
+        assert!(late.emitted().ends_with("Hello."), "{}", late.emitted());
+        assert!(
+            !late.emitted().contains("{\""),
+            "no raw JSON: {}",
+            late.emitted()
+        );
     }
 }

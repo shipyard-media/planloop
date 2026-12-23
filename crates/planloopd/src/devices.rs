@@ -33,6 +33,8 @@ pub const CODE_SECS: u64 = 10 * 60;
 const SECRET_BYTES: usize = 32;
 const CODE_BYTES: usize = 16;
 const NAME_MAX: usize = 64;
+/// How often a device's last connection is written down.
+const LAST_SEEN_EVERY_SECS: u64 = 5 * 60;
 
 /// One paired device, as the API shows it (never its token).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -42,6 +44,9 @@ pub struct Device {
     #[serde(default)]
     pub admin: bool,
     pub created: String,
+    /// When it last reached this Mac, to the nearest few minutes (kip#151).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<String>,
     #[serde(skip_serializing)]
     #[serde(default)]
     token_sha256: String,
@@ -72,6 +77,16 @@ struct StoredDevice {
     admin: bool,
     created: String,
     token_sha256: String,
+    /// When it last reached this Mac (kip#151).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_seen: Option<String>,
+    /// Unix seconds of `last_seen`, so it's written at most every few minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_seen_secs: Option<u64>,
+    /// An id the app made once for its own install. Pairing the same install again replaces
+    /// its old entry instead of adding one (kip#151). Never shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install: Option<String>,
 }
 
 impl From<&StoredDevice> for Device {
@@ -81,6 +96,7 @@ impl From<&StoredDevice> for Device {
             name: d.name.clone(),
             admin: d.admin,
             created: d.created.clone(),
+            last_seen: d.last_seen.clone(),
             token_sha256: d.token_sha256.clone(),
         }
     }
@@ -145,12 +161,26 @@ impl Devices {
         let hash = sha256_hex(token.as_bytes());
         // Look at every device, so the time taken doesn't say which one matched.
         let mut found = None;
-        for d in &c.store.devices {
+        let mut matched = None;
+        for (i, d) in c.store.devices.iter().enumerate() {
             if same(hash.as_bytes(), d.token_sha256.as_bytes()) {
                 found = Some(Caller {
                     id: d.id.clone(),
                     admin: d.admin,
                 });
+                matched = Some(i);
+            }
+        }
+        // When it last connected, written at most every few minutes (kip#151).
+        if let Some(i) = matched {
+            let now = unix_now();
+            let d = &mut c.store.devices[i];
+            if d.last_seen_secs
+                .is_none_or(|t| now.saturating_sub(t) >= LAST_SEEN_EVERY_SECS)
+            {
+                d.last_seen_secs = Some(now);
+                d.last_seen = Some(crate::util::now_ts());
+                let _ = self.save(&mut c);
             }
         }
         if let Some(legacy) = &c.legacy {
@@ -183,6 +213,7 @@ impl Devices {
                 name: "Paired earlier".into(),
                 admin: true,
                 created: String::new(),
+                last_seen: None,
                 token_sha256: String::new(),
             });
         }
@@ -245,6 +276,18 @@ impl Devices {
     /// Trades a pairing code for a new device and its token. The code works once.
     /// `None` when the code is wrong, used or out of date.
     pub fn redeem(&self, code: &str, name: &str) -> Result<Option<NewDevice>, String> {
+        self.redeem_for(code, name, None)
+    }
+
+    /// [redeem] for an app that names its install (`install`, an id it made once): the same
+    /// install pairing again replaces its old entry, so the list doesn't fill with copies
+    /// (kip#151). Never by name: two people can both have an "iPhone".
+    pub fn redeem_for(
+        &self,
+        code: &str,
+        name: &str,
+        install: Option<&str>,
+    ) -> Result<Option<NewDevice>, String> {
         let mut c = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         self.refresh(&mut c)?;
         let now = unix_now();
@@ -260,7 +303,14 @@ impl Devices {
         };
         c.store.codes.remove(i);
         c.store.codes.retain(|k| k.expires > now);
-        let new = new_device(name, false)?;
+        let mut new = new_device(name, false)?;
+        let install = install.filter(|id| is_install_id(id));
+        if let Some(id) = install {
+            c.store
+                .devices
+                .retain(|d| d.admin || d.install.as_deref() != Some(id));
+            new.1.install = Some(id.to_string());
+        }
         c.store.devices.push(new.1);
         self.save(&mut c)?;
         Ok(Some(new.0))
@@ -332,7 +382,16 @@ impl Devices {
 
 /// The JSON a device sees for itself or in the list.
 pub fn device_json(d: &Device) -> Value {
-    json!({"id": d.id, "name": d.name, "admin": d.admin, "created": d.created})
+    let mut v = json!({"id": d.id, "name": d.name, "admin": d.admin, "created": d.created});
+    if let Some(seen) = &d.last_seen {
+        v["last_seen"] = json!(seen);
+    }
+    v
+}
+
+/// An app's install id: 8 to 64 letters, digits and dashes (a UUID, say).
+fn is_install_id(id: &str) -> bool {
+    (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 fn new_device(name: &str, admin: bool) -> Result<(NewDevice, StoredDevice), String> {
@@ -343,6 +402,9 @@ fn new_device(name: &str, admin: bool) -> Result<(NewDevice, StoredDevice), Stri
         admin,
         created: crate::util::now_ts(),
         token_sha256: sha256_hex(token.as_bytes()),
+        last_seen: None,
+        last_seen_secs: None,
+        install: None,
     };
     let device = Device::from(&stored);
     Ok((NewDevice { device, token }, stored))
@@ -450,6 +512,60 @@ mod tests {
         );
         assert!(dev.redeem(&"0".repeat(32), "x").unwrap().is_none());
         assert!(dev.check(&"0".repeat(64)).is_none());
+    }
+
+    /// kip#151: the same install pairing again replaces its entry; the same name doesn't.
+    #[test]
+    fn pairing_the_same_install_again_replaces_its_entry() {
+        let (_d, dev) = devices();
+        let install = "6F0D2C1A-3B4E-4F5A-9C8D-1E2F3A4B5C6D";
+        let first = dev
+            .redeem_for(&dev.new_code().unwrap().code, "iPhone", Some(install))
+            .unwrap()
+            .unwrap();
+        let other = dev
+            .redeem_for(
+                &dev.new_code().unwrap().code,
+                "iPhone",
+                Some("another-install-1"),
+            )
+            .unwrap()
+            .unwrap();
+        let again = dev
+            .redeem_for(&dev.new_code().unwrap().code, "iPhone", Some(install))
+            .unwrap()
+            .unwrap();
+        let ids: Vec<String> = dev.list().unwrap().into_iter().map(|d| d.id).collect();
+        assert!(!ids.contains(&first.device.id), "the old entry went");
+        assert!(ids.contains(&other.device.id), "another iPhone stays");
+        assert!(ids.contains(&again.device.id));
+        assert!(dev.check(&first.token).is_none());
+        // A bad install id is ignored, never matched.
+        let odd = dev
+            .redeem_for(&dev.new_code().unwrap().code, "iPhone", Some("x"))
+            .unwrap()
+            .unwrap();
+        assert!(dev.list().unwrap().iter().any(|d| d.id == odd.device.id));
+        let text = std::fs::read_to_string(&dev.path).unwrap();
+        assert!(!device_json(&again.device).to_string().contains(install));
+        assert!(text.contains(install), "kept in the file, never shown");
+    }
+
+    #[test]
+    fn a_device_says_when_it_last_connected() {
+        let (_d, dev) = devices();
+        let new = dev
+            .redeem(&dev.new_code().unwrap().code, "iPad")
+            .unwrap()
+            .unwrap();
+        assert!(dev.list().unwrap()[0].last_seen.is_none());
+        dev.check(&new.token).unwrap();
+        let seen = dev.list().unwrap()[0].last_seen.clone();
+        assert!(seen.is_some());
+        assert_eq!(
+            device_json(&dev.list().unwrap()[0])["last_seen"],
+            json!(seen)
+        );
     }
 
     #[test]
