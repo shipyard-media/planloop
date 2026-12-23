@@ -581,6 +581,9 @@ pub struct Engine {
     lists: Mutex<()>,
     /// Conversations whose name is being asked of the model right now.
     titling: Mutex<HashSet<String>>,
+    /// Per conversation, the run whose agent turns have already sent text: a later turn in the
+    /// same run (the next coding step) starts a new paragraph (#151).
+    spoke: Mutex<HashMap<String, String>>,
     pub shutdown: CancellationToken,
     /// What the agent made: files for the apps, share links, and checks by Kip on the Mac.
     pub previews: crate::preview::Previews,
@@ -877,6 +880,7 @@ impl Engine {
             exeat_lock: tokio::sync::Mutex::new(()),
             lists: Mutex::new(()),
             titling: Mutex::new(HashSet::new()),
+            spoke: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -9653,6 +9657,7 @@ impl Engine {
             let rewrite_links = mode == SubscriptionAgentMode::Default;
             let mut link_filter = rewrite_links.then(crate::links::FileLinkStreamFilter::default);
 
+            let mut spoke_this_turn = false;
             let mut emit_delta = |delta: &str| {
                 if delta.is_empty() {
                     return;
@@ -9674,6 +9679,17 @@ impl Engine {
                 if to_send.is_empty() {
                     return;
                 }
+                // The first text of a later turn in the same run (the next step of a coding
+                // job) is a new paragraph, not more of the last sentence (#151).
+                let mut parted = String::new();
+                if !spoke_this_turn {
+                    spoke_this_turn = true;
+                    let earlier = lock(&self.spoke).insert(conv.to_string(), run.to_string());
+                    if earlier.as_deref() == Some(run) && !to_send.starts_with('\n') {
+                        parted = format!("\n\n{to_send}");
+                    }
+                }
+                let to_send = if parted.is_empty() { to_send } else { parted.as_str() };
                 self.emit(
                     conv,
                     run,

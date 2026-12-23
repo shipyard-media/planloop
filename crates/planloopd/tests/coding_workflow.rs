@@ -3931,6 +3931,95 @@ workflows:
     daemon.stop().await;
 }
 
+/// #151: the text of one step of a coding job on a subscription doesn't run into the next:
+/// a later agent turn in the same run starts a new paragraph, as a client joins the deltas.
+#[tokio::test]
+async fn text_from_consecutive_coding_steps_is_in_separate_paragraphs() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, exeat) =
+        start_mock_exeat_with_agents(tmp.path(), vec![], vec!["claude"]).await;
+    // Every turn (planner, then coder) answers with this, ending without a line break.
+    *exeat.sub_run_reply.lock().unwrap() = "## Goal\nReturn 42.\n\n## Deliverables\n- `src/lib.rs`\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write src/lib.rs".to_string();
+
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    roles:
+      planner: ["agent/claude"]
+      coder: ["agent/claude"]
+      reviewer: ["local/m"]
+      rereviewer: ["local/m"]
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let joined = blocking(move || {
+        let mut events = c2.events(&format!("conv={conv2}")).unwrap();
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap();
+        let mut joined = String::new();
+        for _ in 0..5000 {
+            let Some(Ok(e)) = events.next() else { break };
+            if e["type"] == "message" && e["role"] == "assistant" {
+                if let Some(d) = e["delta"].as_str() {
+                    joined.push_str(d);
+                }
+            }
+            if e["type"] == "run"
+                && !matches!(e["run"]["state"].as_str(), Some("running" | "queued"))
+            {
+                break;
+            }
+        }
+        joined
+    })
+    .await;
+    assert!(joined.matches("## Goal").count() >= 2, "{joined}");
+    assert!(!joined.contains("src/lib.rs## Goal"), "{joined}");
+    assert!(joined.contains("Write src/lib.rs\n\n## Goal"), "{joined}");
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn coding_workflow_passes_claude_write_flags_only_for_coder_stages() {
     let _guard = ENV_LOCK.lock().await;
