@@ -88,6 +88,9 @@ added when it is tagged.
   `{"admin": true}`, owner's Mac only) for Kip in that person's own Mac login, which pairs as
   an admin device in the owner's space. The people routes and `manages_people` in `GET /v1/me`
   now take any device of the owner's space, so their phone can add and remove people too.
+- A family member's space never reaches the owner's Apple Contacts, Notes or Reminders: a
+  space's own settings are applied before its config is narrowed to its own memory, so an Apple
+  connection turned on there never starts, and `/v1/connections/apple` answers 403 there.
 - Kip can change some of its own settings from a conversation (shipyard-media/kip#99). Kip runs
   get `kip__settings`, which reads the default model, daily limit, today's limit, default coding
   agent and the person's name, and `kip__change_settings`, which checks the requested changes and

@@ -335,6 +335,24 @@ mod tests {
     }
 
     #[test]
+    fn an_apple_connection_turned_on_in_a_space_never_starts() {
+        let mut c = cfg("models:\n  default: m\n  aliases:\n    m: { base_url: \"http://127.0.0.1:1/v1\", model: x }\n");
+        crate::apple::apply(
+            &mut c,
+            &["contacts".to_string()],
+            Some(Path::new(
+                "/Applications/Kip.app/Contents/Helpers/kip-connections",
+            )),
+        );
+        assert!(c.tools.mcp_servers.contains_key("contacts"));
+        let m = member_config(c, Path::new("/Users/todd/Planloop/people/p_abcd"));
+        assert!(
+            m.tools.mcp_servers.is_empty(),
+            "the owner's contacts stay theirs"
+        );
+    }
+
+    #[test]
     fn spaces_live_under_the_owners_home_with_their_own_socket() {
         let owner = Paths::under("/tmp/pl");
         let p = member_paths(&owner, "p_abcd");

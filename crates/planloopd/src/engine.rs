@@ -2621,15 +2621,17 @@ impl Engine {
                 }
             }
         }
+        // The space's own choices go in first, so nothing they add (an Apple connection, a
+        // server started on the owner's Mac) outlives `member_config`.
         let cfg = config::load(&cfg_path)
+            .map(|c| settings::apply(&self.paths, c))
             .map(|c| {
                 if member {
                     crate::spaces::member_config(c, &self.paths.home)
                 } else {
                     c
                 }
-            })
-            .map(|c| settings::apply(&self.paths, c))?;
+            })?;
         if cfg_stamp.0.is_some() {
             *lock(&self.config_cache) = Some(ConfigCacheEntry {
                 cfg_stamp,
@@ -2872,12 +2874,14 @@ impl Engine {
     /// `GET /v1/connections/apple`: Apple Contacts, Notes and Reminders on this Mac: whether
     /// Kip's helper is here, and each one's on/off and what macOS allows (`apple::view`).
     pub async fn apple_connections(&self) -> Result<Value, ApiError> {
+        refuse_in_member_space("use the Apple connections on this Mac")?;
         Ok(crate::apple::status(&self.paths).await)
     }
 
     /// `PUT /v1/connections/apple/{id}` `{"enabled": bool}`: turns one on or off for the next
     /// run. Any paired device may; macOS access itself is given on the Mac.
     pub async fn set_apple_connection(&self, id: &str, enabled: bool) -> Result<Value, ApiError> {
+        refuse_in_member_space("use the Apple connections on this Mac")?;
         if !crate::apple::is_connection(id) {
             return Err(ApiError::new(404, format!("there is no connection `{id}`")));
         }
@@ -15100,4 +15104,16 @@ mod claude_stream_json_tests {
             late.emitted()
         );
     }
+}
+
+/// Apple's Contacts, Notes and Reminders read the Mac login that runs planloopd, which is the
+/// owner's: a family member's space never reaches them.
+fn refuse_in_member_space(what: &str) -> Result<(), ApiError> {
+    if crate::spaces::this_person() == crate::people::OWNER {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        403,
+        format!("only the person who set up Kip can {what}"),
+    ))
 }
