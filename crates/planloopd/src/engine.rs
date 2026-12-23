@@ -4361,6 +4361,15 @@ impl Engine {
                     toolsets_allow_coding,
                     content,
                 )
+                && !crate::artifact::edits_own_page(
+                    &cfg,
+                    workflow_override,
+                    ws.as_ref().is_some_and(|w| w.is_isolated()),
+                    has_git_project,
+                    toolsets_allow_coding,
+                    content,
+                    &read_trace(&self.paths, conv),
+                )
                 && matches!(
                     crate::workflow::decide_in_conversation(
                         &cfg,
@@ -5730,6 +5739,14 @@ impl Engine {
             has_git_project,
             toolsets_allow_coding,
             &msg.content,
+        ) || crate::artifact::edits_own_page(
+            &cfg,
+            msg.workflow,
+            ws.as_ref().is_some_and(|w| w.is_isolated()),
+            has_git_project,
+            toolsets_allow_coding,
+            &msg.content,
+            &read_trace(&self.paths, &conv),
         );
 
         // Edit-intent routing (#104): a message that only sounds like an edit asks the person

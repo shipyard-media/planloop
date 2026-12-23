@@ -41,6 +41,7 @@
 
 /// Whether `cmd` only reads or checks files (see the module docs). `false` means "ask".
 pub fn is_read_only_check(cmd: &str) -> bool {
+    let cmd = without_leading_bang(cmd);
     let Some(segments) = split_simple_commands(cmd) else {
         return false;
     };
@@ -48,6 +49,19 @@ pub fn is_read_only_check(cmd: &str) -> bool {
         && segments
             .iter()
             .all(|words| !words.is_empty() && simple_command_is_read_only(words))
+}
+
+/// A check that something is absent (`! grep -q 1e63e9 index.html`) reads as much as the same
+/// check without the `!` (planloop#149). One `!` as its own word at the very start is dropped;
+/// a `!` anywhere else is still shell syntax this parser refuses.
+fn without_leading_bang(cmd: &str) -> &str {
+    let t = cmd.trim_start();
+    match t.strip_prefix('!') {
+        Some(rest) if rest.starts_with([' ', '\t']) && !rest.trim_start().starts_with('!') => {
+            rest.trim_start()
+        }
+        _ => cmd,
+    }
 }
 
 /// One shell word: its text after quote removal, and whether any part of it was quoted.
@@ -603,6 +617,7 @@ fn node_args_ok(args: &[Word]) -> bool {
 /// check runs can still do anything the exeat container and its egress policy allow, which
 /// is the boundary the owner chose to trust for isolated workspaces.
 pub fn is_sandbox_local_check(cmd: &str) -> bool {
+    let cmd = without_leading_bang(cmd);
     if raw_text_escapes_sandbox(cmd) {
         return false;
     }
@@ -1182,6 +1197,25 @@ fn is_long_flag(arg: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_leading_bang_before_a_read_only_check_never_asks() {
+        // planloop#149: the check from a page change, and the same without `!`.
+        assert!(is_read_only_check("grep -n 1e63e9 index.html"));
+        assert!(is_read_only_check("! grep -n 1e63e9 index.html"));
+        assert!(is_read_only_check(
+            "! grep -q 1e63e9 index.html && test -s index.html"
+        ));
+        assert!(is_sandbox_local_check("! grep -n 1e63e9 index.html"));
+        // Only one `!`, as its own word, at the start.
+        assert!(!is_read_only_check("!grep -n x index.html"));
+        assert!(!is_read_only_check("! ! grep -n x index.html"));
+        assert!(!is_read_only_check(
+            "grep -n x index.html && ! test -s index.html"
+        ));
+        assert!(!is_read_only_check("! rm -rf build"));
+        assert!(!is_read_only_check("!"));
+    }
 
     #[test]
     fn read_only_checks_from_issue_115_run_without_asking() {

@@ -36,6 +36,7 @@ pub fn system_instruction() -> String {
     format!(
         "[Single-file request]\n{SINGLE_ARTIFACT_INSTRUCTION}\n\
 Save exactly one file in the current workspace folder with your file-writing tool (for example `index.html`, `diagram.svg` or `notes.md`) unless the request names another filename or folder. \
+When the request changes a file you already made in this conversation, change that file in place instead of making a new one. \
 Use any attached images (such as a receipt photo) as input. \
 Refer to the file by its name or workspace-relative path, never a file:// link.\n\
 [/Single-file request]"
@@ -81,6 +82,76 @@ pub fn takes_fast_path(
         && has_git_project
         && toolsets_allow_coding
         && looks_like_single_turn_artifact(content)
+}
+
+/// Whether a message is a small, clear change to a page Kip made in this conversation's own
+/// folder, which takes the same one-turn path as making it did (planloop#149): "Change the
+/// letters to green." doesn't need a plan, a review, or a question first. Only in the
+/// conversation's own (isolated) folder, only after a page was shown there, and only for a
+/// short request that is clearly an edit. Shared and attached projects keep the full workflow
+/// and keep asking.
+pub fn edits_own_page(
+    cfg: &Config,
+    workflow: WorkflowOverride,
+    own_folder: bool,
+    has_git_project: bool,
+    toolsets_allow_coding: bool,
+    content: &str,
+    trace: &[Value],
+) -> bool {
+    workflow == WorkflowOverride::Auto
+        && cfg.workflows.coding.enabled != WorkflowEnabled::Never
+        && cfg.workflows.coding.single_turn_artifacts()
+        && own_folder
+        && has_git_project
+        && toolsets_allow_coding
+        && content.chars().count() <= MAX_PAGE_EDIT_CHARS
+        && crate::workflow::asks_to_edit(content)
+        && !names_bigger_work(content)
+        && made_a_page(trace)
+}
+
+/// Longer change requests are specifications, and keep the full coding workflow.
+const MAX_PAGE_EDIT_CHARS: usize = 280;
+
+/// Words that turn a page change into a project: these keep the full workflow.
+const BIGGER_WORK: &[&str] = &[
+    "test",
+    "tests",
+    "backend",
+    "server",
+    "database",
+    "api",
+    "framework",
+    "package",
+    "packages",
+    "deploy",
+    "refactor",
+    "repo",
+    "repository",
+    "npm",
+    "install",
+    "typescript",
+    "react",
+    "build",
+];
+
+fn names_bigger_work(content: &str) -> bool {
+    content
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| BIGGER_WORK.contains(&w))
+}
+
+/// Kip showed a page it made in this conversation (a `preview` of an HTML or SVG file).
+fn made_a_page(trace: &[Value]) -> bool {
+    trace.iter().any(|e| {
+        e["type"] == "preview"
+            && e["path"].as_str().is_some_and(|p| {
+                let p = p.to_ascii_lowercase();
+                p.ends_with(".html") || p.ends_with(".htm") || p.ends_with(".svg")
+            })
+    })
 }
 
 // ---------- classifier ----------
@@ -2900,6 +2971,41 @@ mod tests {
             "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: {{ base_url: \"http://127.0.0.1:11434/v1\", model: m }}\n{extra}"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_small_change_to_a_page_made_here_takes_one_turn() {
+        let on = cfg("");
+        let made = [json!({"type": "preview", "path": "index.html", "kind": "page"})];
+        let ask = |content: &str, own: bool, trace: &[Value]| {
+            edits_own_page(&on, WorkflowOverride::Auto, own, true, true, content, trace)
+        };
+        assert!(ask("Change the letters to green.", true, &made));
+        assert!(ask("Make the title bigger", true, &made));
+        // Not a page Kip made here, not its own folder, not clearly an edit, or bigger work.
+        assert!(!ask("Change the letters to green.", true, &[]));
+        assert!(!ask("Change the letters to green.", false, &made));
+        assert!(!ask("What color are the letters?", true, &made));
+        assert!(!ask(
+            "Add a backend API with tests for the form",
+            true,
+            &made
+        ));
+        assert!(!ask(
+            &"Change the letters to green. ".repeat(20),
+            true,
+            &made
+        ));
+        // An explicit choice of workflow is kept.
+        assert!(!edits_own_page(
+            &on,
+            WorkflowOverride::Code,
+            true,
+            true,
+            true,
+            "Change the letters to green.",
+            &made
+        ));
     }
 
     #[test]

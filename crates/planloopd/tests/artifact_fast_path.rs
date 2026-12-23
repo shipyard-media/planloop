@@ -816,6 +816,71 @@ async fn expect_coding_workflow(daemon: &Daemon, conv: &str, run_id: &str) -> Ve
 
 // ---------- tests ----------
 
+/// planloop#149: after Kip made a page in this conversation's own folder, "Change the letters
+/// to green." is one ordinary turn too: no coding workflow and no question first.
+#[tokio::test]
+async fn a_small_change_to_the_page_made_here_is_one_turn_without_asking() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "index.html", "content": PAGE}),
+    ));
+    model
+        .script
+        .push(MockReply::text("I made `index.html`, a check splitter."));
+    let green = PAGE.replace("font:16px sans-serif", "font:16px sans-serif;color:green");
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "index.html", "content": green}),
+    ));
+    model.script.push(MockReply::text(
+        "The letters in `index.html` are green now.",
+    ));
+    write_cfg(&root, &artifact_yaml(&model.base_url, &proj, &mcp, ""));
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let first = post_message(&daemon, &conv, json!({"content": RECEIPT_REQUEST})).await;
+    let first_run = first["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), first_run).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Change the letters to green."}),
+    )
+    .await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(run["workflow"].is_null(), "{run}");
+    assert_eq!(model.script.requests().len(), 4, "two turns, nothing more");
+    let ws = root.join("workspaces").join(&conv);
+    assert_eq!(
+        std::fs::read_to_string(ws.join("index.html")).unwrap(),
+        green
+    );
+    let evs = validate_and_read_trace(&root, &conv);
+    assert_no_workflow(&evs, &run_id);
+    assert_eq!(
+        of_run(&evs, &run_id, "preview").len(),
+        1,
+        "the page is checked again"
+    );
+    daemon.stop().await;
+}
+
 /// An HTTP model answers a receipt photo + "make me a quick html file" in ONE ordinary
 /// tool-enabled turn: the page is written in the conversation's own workspace, `file.change`
 /// (`root: "project"`) and `preview` are traced, and no coding-workflow event appears.
