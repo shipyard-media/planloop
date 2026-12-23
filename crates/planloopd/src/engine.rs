@@ -60,6 +60,7 @@ pub const CAPABILITIES: &[&str] = &[
     "ticks",
     "made",
     "looked",
+    "seen",
     "skills",
     "context_compaction",
     "transcript_search",
@@ -1332,6 +1333,15 @@ impl Engine {
             json!({"type": "tick", "conv": conv, "run": run, "item": item, "done": done}),
         );
         Ok(json!({"run": run, "item": item, "done": done}))
+    }
+
+    /// `PUT /v1/conversations/{id}/seen`: an app has this conversation on screen, with someone
+    /// looking at it. Every app of theirs gets a `seen` event, so one that would notify them
+    /// about the conversation doesn't, and takes back what it already sent. Nothing is kept.
+    pub fn seen(&self, conv: &str) -> Result<Value, ApiError> {
+        self.known_conversation(conv)?;
+        self.emit(conv, "", json!({"type": "seen", "conv": conv}));
+        Ok(json!({"conv": conv}))
     }
 
     /// `GET /v1/looked`: when the person last looked at an app, on any device; null before the

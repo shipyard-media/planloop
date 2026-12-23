@@ -1487,6 +1487,40 @@ async fn a_person_ticks_a_list_and_what_was_made_is_in_one_place() {
         history["ticks"],
         json!([{"run": run, "item": 0, "done": true}])
     );
+    // On someone's screen: every app of theirs hears it, and nothing is kept.
+    let mut events = d
+        .req(&d.mac, Method::GET, "/v1/events")
+        .send()
+        .await
+        .unwrap();
+    let see = |conv: String| {
+        d.req(
+            &d.phone,
+            Method::PUT,
+            &format!("/v1/conversations/{conv}/seen"),
+        )
+        .send()
+    };
+    assert_eq!(see(packing.clone()).await.unwrap().status(), 200);
+    assert_eq!(see("conv_nothere".into()).await.unwrap().status(), 404);
+    let want = json!({"type": "seen", "conv": packing}).to_string();
+    let mut heard = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !heard.contains(&want) {
+            let part = events
+                .chunk()
+                .await
+                .unwrap()
+                .expect("the stream stays open");
+            heard.push_str(&String::from_utf8_lossy(&part));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no seen event in {heard}"));
+    assert_eq!(
+        get(format!("/v1/conversations/{packing}/messages")).await,
+        history
+    );
     // The reply stays as it was written, and the model gets it with the tick.
     assert!(history.to_string().contains("- [ ] Headlamp"));
     say(packing.clone(), "What's left?").await;

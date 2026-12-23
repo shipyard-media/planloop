@@ -10,6 +10,7 @@ added when it is tagged.
 
 ### Added
 
+- `PUT /v1/conversations/{id}/seen` sends the person's apps a `seen` event, so Kip can notify a closed iPhone without ringing for a conversation someone is reading, and clear a notification once it's read elsewhere (shipyard-media/kip#134). Advertised as `seen` in the health capabilities.
 - Signing in to a connector on the service's own page (shipyard-media/kip#178). Paired devices can call `POST /v1/connections/mcp/{name}/sign-in`, `POST …/sign-in/finish`, `DELETE …/sign-in` and `DELETE /v1/connections/mcp/{name}`, passed through to exeat, which keeps the tokens and only takes names from its own list or servers the Mac added. The connector list carries `services`, `title`, `signed_in` and `needs_sign_in`. A remote server that is signed out or can't be reached is a note for the model, in planloopd's own words, instead of a system line in every run.
 - A starter set of six skills for Kip runs, built into planloopd (shipyard-media/kip#36): split the
   check, plan dinners, plan my week, read this for me, write a reply and compare before buying. The
