@@ -4,7 +4,7 @@
 //! The trace stays the log of record for what was said; these files only hold choices about
 //! the list, so the derived index never needs them.
 //!
-//! - `sessions/<conv>/meta.json`: `{"title"?: "…", "auto_title"?: "…", "workspace"?: {…}}`.
+//! - `sessions/<conv>/meta.json`: `{"title"?: "…", "auto_title"?: "…", "symbol"?: "…", "workspace"?: {…}}`.
 //!   `title` is the person's own name and always wins; `auto_title` is the short name the
 //!   model suggested after the first reply. Without either the list shows the first message.
 //!   `workspace` is where the conversation's files live (`crate::workspace`):
@@ -33,6 +33,9 @@ pub struct Meta {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_title: Option<String>,
+    /// Its picture in the list, one of [`crate::symbols::SYMBOLS`], picked once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceMeta>,
     /// The folder the conversation's latest coding workflow ran in (canonical when it
@@ -61,6 +64,7 @@ impl Meta {
     pub fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.auto_title.is_none()
+            && self.symbol.is_none()
             && self.workspace.is_none()
             && self.coding_folder.is_none()
     }
@@ -442,6 +446,7 @@ mod tests {
         let meta = Meta {
             title: Some("Dog demo".into()),
             auto_title: None,
+            symbol: None,
             workspace: None,
             coding_folder: None,
         };
