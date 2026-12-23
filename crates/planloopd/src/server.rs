@@ -1570,7 +1570,7 @@ async fn pair(State(s): State<DeviceState>, body: Bytes) -> Response {
     };
     let code = v["code"].as_str().unwrap_or("");
     let name = v["name"].as_str().unwrap_or("");
-    match s.devices.redeem(code, name) {
+    match s.devices.redeem_for(code, name, v["install"].as_str()) {
         Ok(Some(new)) => (
             StatusCode::CREATED,
             Json(json!({

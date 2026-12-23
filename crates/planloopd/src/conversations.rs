@@ -189,6 +189,85 @@ pub fn clean_auto_title(reply: &str) -> Option<String> {
     Some(t)
 }
 
+/// A short name made from the first message alone, for a chat no title model can name (one
+/// answered by a coding agent subscription): its first sentence, without a greeting or a
+/// "can you" in front, cut to a few words. `None` when nothing is left.
+pub fn local_auto_title(first_message: &str) -> Option<String> {
+    let line = first_message
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let end = line
+        .char_indices()
+        .find(|&(i, c)| {
+            matches!(c, '?' | '!' | '。' | '？' | '！')
+                || (c == '.' && line[i + 1..].starts_with(char::is_whitespace))
+        })
+        .map_or(line.len(), |(i, _)| i);
+    let mut words: Vec<&str> = line[..end].split_whitespace().collect();
+    const LEADS: &[&[&str]] = &[
+        &["hey"],
+        &["hi"],
+        &["hello"],
+        &["ok"],
+        &["okay"],
+        &["so"],
+        &["kip"],
+        &["please"],
+        &["can", "you"],
+        &["could", "you"],
+        &["would", "you"],
+        &["will", "you"],
+        &["i", "want", "you", "to"],
+        &["i'd", "like", "you", "to"],
+        &["i", "need", "you", "to"],
+        &["help", "me"],
+        &["i", "want", "to"],
+        &["i'd", "like", "to"],
+        &["let's"],
+    ];
+    let bare = |w: &str| {
+        w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+            .to_lowercase()
+    };
+    'strip: loop {
+        for lead in LEADS {
+            if words.len() > lead.len() && lead.iter().zip(&words).all(|(l, w)| bare(w) == *l) {
+                words.drain(..lead.len());
+                continue 'strip;
+            }
+        }
+        break;
+    }
+    words.truncate(AUTO_TITLE_MAX_WORDS);
+    // A cut name shouldn't end on "to" or "the".
+    const TAILS: &[&str] = &[
+        "a", "an", "the", "to", "for", "of", "in", "on", "with", "and", "or", "at", "by", "from",
+        "my", "your", "our", "that", "this", "who", "which", "when", "where", "is", "are",
+    ];
+    while words.len() > 1
+        && words
+            .last()
+            .is_some_and(|w| TAILS.contains(&bare(w).as_str()))
+    {
+        words.pop();
+    }
+    let mut t = String::new();
+    for w in &words {
+        if t.chars().count() + 1 + w.chars().count() > AUTO_TITLE_MAX_CHARS {
+            break;
+        }
+        if !t.is_empty() {
+            t.push(' ');
+        }
+        t.push_str(w);
+    }
+    let t = t.trim_end_matches(['.', ',', ':', ';', '-', '—']);
+    let mut chars = t.chars();
+    let first = chars.next()?;
+    clean_title(&(first.to_uppercase().collect::<String>() + chars.as_str()))
+}
+
 /// The messages for the one small model call that names a conversation.
 pub fn auto_title_prompt(first_message: &str, reply: &str) -> Vec<serde_json::Value> {
     let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
@@ -326,6 +405,33 @@ mod tests {
             clean_auto_title("Dog demo\nSecond line"),
             Some("Dog demo".into())
         );
+    }
+
+    #[test]
+    fn a_local_title_is_the_first_sentence_without_its_lead_in() {
+        let t = |s: &str| local_auto_title(s);
+        assert_eq!(
+            t("Hey Kip, can you plan a weekend trip to Big Sur for two? We like hiking."),
+            Some("Plan a weekend trip to Big Sur".into())
+        );
+        assert_eq!(
+            t("please fix the login page."),
+            Some("Fix the login page".into())
+        );
+        assert_eq!(t("Three.js dog demo"), Some("Three.js dog demo".into()));
+        assert_eq!(
+            t("Write a long story about a fox who lives in the woods"),
+            Some("Write a long story about a fox".into())
+        );
+        assert_eq!(
+            t("\n\nI want you to write a haiku about rain\nand more"),
+            Some("Write a haiku about rain".into())
+        );
+        assert_eq!(t("Kip"), Some("Kip".into()));
+        assert_eq!(t("   "), None);
+        assert_eq!(t("?"), None);
+        let long = "a".repeat(200);
+        assert_eq!(t(&long), None);
     }
 
     #[test]

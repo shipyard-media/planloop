@@ -1044,7 +1044,7 @@ workflows:
         .unwrap_or_else(|| panic!("--allowedTools missing\n{context}"));
     assert_eq!(
         argv.get(tools + 1).map(String::as_str),
-        Some("Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit"),
+        Some("Bash,Edit,Write,Read,Glob,Grep,NotebookEdit"),
         "{context}"
     );
     let modes: Vec<usize> = argv
