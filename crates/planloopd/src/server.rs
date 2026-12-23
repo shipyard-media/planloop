@@ -874,6 +874,10 @@ fn percent_decode(v: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+async fn run_steps(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.run_steps(&id)?)
+}
+
 async fn get_run(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
     ok(e.get_run(&id)?)
 }
@@ -1018,6 +1022,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/schedule/{id}", axum::routing::delete(cancel_scheduled))
         .route("/v1/memory/search", get(memory_search))
         .route("/v1/runs/{id}", get(get_run))
+        .route("/v1/runs/{id}/steps", get(run_steps))
         .route("/v1/runs/{id}/cancel", post(cancel_run))
         .route("/v1/events", get(events))
         .fallback(not_found)

@@ -106,6 +106,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 ## Your plan
 
 - For a task with several steps, Kip shows a checklist pinned at the top of the conversation and ticks steps off as they're done.
+- While Kip works, one line says what it's doing now. Once it's done, a small gray line above the reply says how long it took, such as "Worked for 40 seconds · 4 steps". Tapping the line, during or after, shows every step in order, with Kip's plan and notes and anything they allowed. A quick answer has no such line.
 
 ## Coding agents
 
@@ -117,7 +118,8 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - New Message (the pencil button) starts a conversation. Kip gives it a short title after the first reply.
 - To rename a conversation, use its menu in the list (long-press on iPhone and iPad, right-click on the Mac) or tap its title.
 - To delete one, swipe it left in the list or use the same menu.
-- Drag conversations to put them in the order they like. The order, names and deletions reach every paired device.
+- The list is in groups: Needs You, Working, Pinned, then Today, Yesterday, Previous 7 Days and Earlier. Conversations with the same automatic name on the same day show as one row with a count, which opens to show them.
+- To keep one near the top, swipe it right in the list and choose Pin, or use its menu. Drag pinned conversations to put them in the order they like. Pins stay on the device they were made on; names and deletions reach every paired device.
 
 ## Version and build
 

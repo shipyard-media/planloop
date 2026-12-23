@@ -248,6 +248,7 @@ curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
      -d '{"content":"hello"}' http://planloop/v1/conversations/conv_…/messages           # 202 {"run":"run_…","plan":…}
 curl --unix-socket "$S" http://planloop/v1/runs/run_…
 curl --unix-socket "$S" -X POST http://planloop/v1/runs/run_…/cancel
+curl --unix-socket "$S" http://planloop/v1/runs/run_…/steps                              # what it did, with its notes and thoughts
 curl --unix-socket "$S" http://planloop/v1/conversations
 curl --unix-socket "$S" http://planloop/v1/conversations/conv_…/messages                  # what you and the agent said
 curl --unix-socket "$S" -X PATCH -H 'content-type: application/json' \
@@ -268,6 +269,20 @@ curl --unix-socket "$S" "http://planloop/v1/memory/search?q=surf"               
 ```
 
 Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, approval (questions are approvals with `kind: question`), notify, conversation (renamed, titled, deleted) and conversations (reordered) events, and takes `?conv=` or `?run=`. A message body may carry `"toolsets": ["files", "web"]`.
+
+### Steps
+
+What the agent did for a request is one ordered list, read from the trace: the stages of a coding job, tool calls (a subscription agent's own ones too, when its output tells them), notes (text it wrote for the job, such as its plan) and thoughts, when a model shares them. A row is
+
+```json
+{"id":"tc_…","run":"run_…","n":3,"kind":"tool","tool":"files.edit","target":"index.html","state":"finished","ok":true,"ms":840,"parent":"stage-12","ts":"…"}
+```
+
+with `kind` one of `stage` (then `stage` is plan, code, verify, review, revise or re_review), `tool`, `note` or `thought`, `state` started or finished, and `parent` the stage it happened in. Notes and thoughts say `"has_text": true` in place of their text, which only `GET /v1/runs/{id}/steps` has.
+
+- While a run goes, `GET /v1/events` sends a `step` event with the whole row each time one starts or changes, and `run.time` (`{run, state, ms, waited_ms}`, where `waited_ms` is the time it waited for a person) once it ends.
+- `GET /v1/conversations/{id}/messages` has the same rows as `steps`, and the same times as `runs`. `work` stays for older apps.
+- Text from a stage of a coding job never streams as the reply, and notes and thoughts are never sent back to a model. The trace keeps up to 16 KB for each and 256 KB for a run (`step.text`).
 
 ## Reaching planloopd from your phone
 
