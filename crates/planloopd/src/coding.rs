@@ -285,6 +285,8 @@ struct WorkflowCtx {
     last_diff_hash: String,
     last_review_diff_stat: String,
     last_verify_summary: String,
+    /// What the coder said when it last finished a pass: the start of Kip's reply (#150).
+    last_coder_reply: String,
     last_verify_failures: Option<String>,
     last_blockers: Vec<Blocker>,
     last_verdict: Option<ReviewVerdict>,
@@ -3548,6 +3550,7 @@ impl Engine {
             last_diff_hash: String::new(),
             last_review_diff_stat: String::new(),
             last_verify_summary: String::new(),
+            last_coder_reply: String::new(),
             last_verify_failures: None,
             last_blockers: Vec::new(),
             last_verdict: None,
@@ -4429,6 +4432,9 @@ Do not modify any files in the repository during planning; output only the markd
         .await
         .map_err(|e| map_git_err(e, &ctx.cancel))?;
         ctx.last_diff_hash = after_snap.sha256.clone();
+        if !coder_reply.trim().is_empty() {
+            ctx.last_coder_reply = coder_reply.clone();
+        }
 
         if after_snap.sha256 == before_hash {
             if let Some(phrase) = detect_write_permission_refusal(&coder_reply) {
@@ -5454,6 +5460,14 @@ fn escalation_choice(answer: &str, switch: Option<&str>) -> EscalationChoice {
 }
 
 fn build_final_assistant_summary(ctx: &WorkflowCtx, status: WorkflowStatus) -> String {
+    if ctx.voice == Voice::Kip {
+        return kip_final_reply(
+            status,
+            &ctx.last_coder_reply,
+            &ctx.last_review_diff_stat,
+            ctx.last_verdict.as_ref(),
+        );
+    }
     let mut out = String::new();
     match status {
         WorkflowStatus::Approved => out.push_str("Coding workflow completed and approved.\n"),
@@ -5487,6 +5501,84 @@ fn build_final_assistant_summary(ctx: &WorkflowCtx, status: WorkflowStatus) -> S
         ));
     }
     redact_secrets(out.trim())
+}
+
+/// A coding job's last message in Kip, like a chat reply (#150): what was made or changed and
+/// where, in everyday words; if it isn't finished, what the person can do next. The stages,
+/// verdict, commands and exit codes stay in the trace and the steps under the work line.
+fn kip_final_reply(
+    status: WorkflowStatus,
+    coder_reply: &str,
+    diff_stat: &str,
+    verdict: Option<&ReviewVerdict>,
+) -> String {
+    let files = changed_files(diff_stat);
+    let named = match files.len() {
+        0 => None,
+        1 => Some(format!("`{}`", files[0])),
+        2 => Some(format!("`{}` and `{}`", files[0], files[1])),
+        n => Some(format!(
+            "`{}`, `{}` and {} more files",
+            files[0],
+            files[1],
+            n - 2
+        )),
+    };
+    let said = strip_think(coder_reply);
+    let said = said.trim();
+    let out = match status {
+        WorkflowStatus::Approved => match (said.is_empty(), &named) {
+            (false, _) => said.to_string(),
+            (true, Some(n)) => format!("Done. I changed {n}."),
+            (true, None) => "Done. Nothing needed to change.".to_string(),
+        },
+        WorkflowStatus::Escalated => {
+            let why = verdict
+                .and_then(|v| v.blockers.first().map(|b| b.issue.trim().to_string()))
+                .filter(|s| !s.is_empty());
+            let mut t = match &named {
+                Some(n) => format!("I changed {n}, but it isn't finished yet"),
+                None => "I couldn't finish this yet".to_string(),
+            };
+            match why {
+                Some(w) => t.push_str(&format!(": {}", w.trim_end_matches('.'))),
+                None => t.push_str(": my check still doesn't pass"),
+            }
+            t.push_str(". You can ask me to keep going, or tell me what to change.");
+            t
+        }
+        WorkflowStatus::Stopped => match &named {
+            Some(n) => format!("I stopped here. What I changed so far is in {n}."),
+            None => "I stopped here, and nothing was changed.".to_string(),
+        },
+        WorkflowStatus::Failed => match &named {
+            Some(n) => format!("I couldn't finish this. What I changed so far is in {n}."),
+            None => "I couldn't finish this, and nothing was changed.".to_string(),
+        },
+        WorkflowStatus::Cancelled => "Stopped.".to_string(),
+    };
+    redact_secrets(&out)
+}
+
+/// The files in a `git diff --stat` ("index.html | 3 ++-"), leaving out its total line.
+fn changed_files(diff_stat: &str) -> Vec<String> {
+    diff_stat
+        .lines()
+        .filter_map(|l| l.split_once('|').map(|(name, _)| name.trim().to_string()))
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// A model's `<think>…</think>` is never part of the reply.
+fn strip_think(text: &str) -> String {
+    let mut t = text.to_string();
+    while let Some(start) = t.find("<think>") {
+        match t[start..].find("</think>") {
+            Some(end) => t.replace_range(start..start + end + "</think>".len(), ""),
+            None => t.truncate(start),
+        }
+    }
+    t
 }
 
 fn role_source(raw_cfg: &Config, overrides: &CodingWorkflowOverrides, role: &str) -> &'static str {
@@ -5598,6 +5690,48 @@ pub(crate) fn conversation_has_workflow(paths: &crate::paths::Paths, conv: &str)
 #[cfg(test)]
 mod coding_security_tests {
     use super::*;
+
+    #[test]
+    fn a_coding_reply_in_kip_reads_like_a_chat_reply() {
+        let stat = " index.html | 3 ++-\n 1 file changed, 2 insertions(+), 1 deletion(-)\n";
+        // Finished: the coder's own words, never the report.
+        let done = kip_final_reply(
+            WorkflowStatus::Approved,
+            "<think>colors</think>The letters on the page are green now.",
+            stat,
+            None,
+        );
+        assert_eq!(done, "The letters on the page are green now.");
+        assert_eq!(
+            kip_final_reply(WorkflowStatus::Approved, "", stat, None),
+            "Done. I changed `index.html`."
+        );
+        for status in [
+            WorkflowStatus::Approved,
+            WorkflowStatus::Escalated,
+            WorkflowStatus::Stopped,
+            WorkflowStatus::Failed,
+        ] {
+            let r = kip_final_reply(status, "", stat, None);
+            for word in ["Coding workflow", "verdict", "exit code", "Verification"] {
+                assert!(!r.contains(word), "{status:?}: {r}");
+            }
+        }
+        assert_eq!(
+            kip_final_reply(WorkflowStatus::Stopped, "", stat, None),
+            "I stopped here. What I changed so far is in `index.html`."
+        );
+        let escalated = kip_final_reply(WorkflowStatus::Escalated, "", stat, None);
+        assert!(
+            escalated.starts_with("I changed `index.html`, but it isn't finished yet"),
+            "{escalated}"
+        );
+        assert!(escalated.ends_with("You can ask me to keep going, or tell me what to change."));
+        assert_eq!(
+            changed_files(" a.rs | 1 +\n b/c.rs | 2 +-\n 2 files changed"),
+            ["a.rs", "b/c.rs"]
+        );
+    }
 
     #[test]
     fn an_answer_to_the_stuck_question_is_matched_by_its_choice() {
