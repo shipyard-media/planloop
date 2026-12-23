@@ -11833,6 +11833,21 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
                 r["label"] = label;
                 rows.push(r);
             }
+            // A request you stopped says so where its reply ended, after a restart too
+            // (kip#149). Not for a run that showed nothing (a scheduled task cancelled before
+            // it ran), nor one a "stop" message of yours already marks.
+            Some("run.end") if e["status"] == "cancelled" => {
+                let run = &e["run"];
+                let shown = rows.iter().any(|r| &r["run"] == run);
+                let stopped_by_message = rows.iter().any(|r| {
+                    r["disposition"] == "stopped" && (&r["run"] == run || &r["target_run"] == run)
+                });
+                if shown && !stopped_by_message {
+                    let mut r = row("assistant", &json!(""));
+                    r["kind"] = json!("stopped");
+                    rows.push(r);
+                }
+            }
             _ => {}
         }
     }
@@ -12849,6 +12864,42 @@ mod resend_tests {
 
     fn reply(seq: u64, run: &str, text: &str) -> Value {
         json!({"type": "message", "seq": seq, "run": run, "role": "assistant", "content": text})
+    }
+
+    #[test]
+    fn a_request_you_stopped_says_so_where_its_reply_ended() {
+        let end = |seq: u64, run: &str, status: &str| json!({"type": "run.end", "seq": seq, "run": run, "status": status});
+        let stopped = vec![
+            user(1, "run_a", "write a long story"),
+            reply(2, "run_a", "Once upon"),
+            end(3, "run_a", "cancelled"),
+        ];
+        let rows = transcript(&stopped);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[2]["kind"], "stopped");
+        assert_eq!(rows[2]["run"], "run_a");
+        assert_eq!(rows[2]["role"], "assistant");
+        // A finished request doesn't.
+        let done = vec![
+            user(1, "run_a", "hi"),
+            reply(2, "run_a", "Hello"),
+            end(3, "run_a", "success"),
+        ];
+        assert_eq!(transcript(&done).len(), 2);
+        // Nor a scheduled task cancelled before it showed anything.
+        assert!(transcript(&[end(1, "run_s", "cancelled")]).is_empty());
+        // Nor one your "stop" message already marks.
+        let mut stop = user(3, "run_a", "stop");
+        stop["disposition"] = json!("stopped");
+        let by_message = vec![
+            user(1, "run_a", "write a long story"),
+            reply(2, "run_a", "Once upon"),
+            stop,
+            end(4, "run_a", "cancelled"),
+        ];
+        assert!(transcript(&by_message)
+            .iter()
+            .all(|r| r["kind"] != "stopped"));
     }
 
     #[test]
