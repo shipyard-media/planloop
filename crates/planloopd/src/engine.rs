@@ -244,6 +244,30 @@ fn approval_label(tool: &str, args: &Value) -> String {
     squash(&format!("{tool}: {hint}"), 160)
 }
 
+/// The title of the note a memory call names by `id` alone, from the memory server itself.
+/// None when it can't be read; a remote server is never asked before the person has.
+async fn note_title(toolbox: &mut Toolbox, server: &str, args: &Value) -> Option<String> {
+    if args["path"].is_string() {
+        return None;
+    }
+    let id = args["id"].as_str()?;
+    if toolbox.is_remote_tool(&format!("{server}.memory.read")) {
+        return None;
+    }
+    let read = toolbox
+        .session(server)?
+        .call("memory.read", json!({"id": id}))
+        .await
+        .ok()?;
+    if read["isError"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let title = mcp::result_json(&read)?["front_matter"]["title"]
+        .as_str()
+        .map(|t| one_line(&redact_secrets(t.trim()), 120))?;
+    (!title.is_empty()).then_some(title)
+}
+
 /// An HTTP status and a message, rendered as `{"error":"..."}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError(pub u16, pub String);
@@ -8929,7 +8953,16 @@ impl Engine {
                 let timeout = cfg.map(|c| c.tools.approval_timeout()).unwrap_or(
                     std::time::Duration::from_secs(config::DEFAULT_APPROVAL_TIMEOUT_SECS),
                 );
-                let label = approval_label(&tool, &args);
+                // A note named only by its id says nothing on a card: show its title.
+                let note = if matches!(short, "memory.delete" | "memory.append") {
+                    note_title(toolbox, server, &args).await
+                } else {
+                    None
+                };
+                let label = match note {
+                    Some(title) => squash(&format!("{tool}: {title}"), 160),
+                    None => approval_label(&tool, &args),
+                };
                 let (approved, by) = self
                     .ask_person(conv, run, tc, &tool, &label, &args, timeout, cancel)
                     .await;
