@@ -1197,6 +1197,12 @@ Planloop MCP tools (server `planloop`):\n\
         let list = tool_names.join(", ");
         out.push_str(&format!("\n- Available `planloop` MCP tools: {list}"));
     }
+    // Skills bring their own room, and come first: whatever is cut for length, they aren't.
+    let mut max = MAX_SUBSCRIPTION_PREAMBLE_BYTES;
+    if let Some(skills) = skills {
+        out.push_str(&format!("\n\n{skills}\n"));
+        max += skills.len().min(crate::skills::MAX_PROMPT_BYTES) + 3;
+    }
     // Before the servers' own notes, so a long note never crowds these out of the budget.
     let tool = |end: &str| tool_names.iter().find(|n| n.ends_with(end));
     if let (Some(search), Some(write)) = (tool("memory__search"), tool("memory__write")) {
@@ -1215,11 +1221,6 @@ Planloop MCP tools (server `planloop`):\n\
         out.push_str(FILE_LINK_CHAT_INSTRUCTION);
         out.push('\n');
         out.push_str(crate::voice::REPLY_SHAPES);
-    }
-    let mut max = MAX_SUBSCRIPTION_PREAMBLE_BYTES;
-    if let Some(skills) = skills {
-        out.push_str(&format!("\n\n{skills}\n"));
-        max += skills.len().min(crate::skills::MAX_PROMPT_BYTES);
     }
     const CLOSE: &str = "\n[/Session context]";
     for (server, text) in instructions {
@@ -2455,6 +2456,24 @@ mod tests {
             assert!(p.ends_with("[/Session context]"), "{p}");
             assert!(p.contains("Active reminders/tasks:"), "{p}");
         }
+    }
+
+    #[test]
+    fn skills_are_never_cut_from_the_preamble() {
+        let now = jiff::Zoned::now();
+        // As many tools as a Mac with everything connected has, and long notes.
+        let mut tools: Vec<String> = (0..60).map(|i| format!("some_service__tool_{i}")).collect();
+        tools.extend(["memory__search", "memory__write", "memory__delete"].map(String::from));
+        let notes = [("a".to_string(), "x".repeat(4000))].into();
+        let skills = format!(
+            "{}last skill",
+            "s".repeat(crate::skills::MAX_PROMPT_BYTES - 10)
+        );
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools, &notes, Some(&skills), true);
+        assert!(p.contains("last skill"), "{p}");
+        assert!(p.ends_with("[/Session context]"), "{p}");
+        let room = MAX_SUBSCRIPTION_PREAMBLE_BYTES + crate::skills::MAX_PROMPT_BYTES + 3;
+        assert!(p.len() <= room, "{}", p.len());
     }
 
     #[test]

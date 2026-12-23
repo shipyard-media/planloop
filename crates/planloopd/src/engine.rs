@@ -9765,8 +9765,9 @@ impl Engine {
         // The preamble is capped so the latest user message always fits after it.
         let latest_len = turns[turns.len() - 1].1.len();
         let preamble_cap = (crate::schedule::MAX_SUBSCRIPTION_PREAMBLE_BYTES
-            + crate::skills::MAX_PROMPT_BYTES)
-            .min(max_bytes.saturating_sub(latest_len.min(max_bytes) + "User: ".len() + 2));
+            + crate::skills::MAX_PROMPT_BYTES
+            + 3)
+        .min(max_bytes.saturating_sub(latest_len.min(max_bytes) + "User: ".len() + 2));
         let preamble_prefix = match preamble.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => format!(
                 "{}\n\n",
