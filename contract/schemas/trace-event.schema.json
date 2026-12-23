@@ -1076,6 +1076,33 @@
           "promoted_run": { "$ref": "urn:planloop:schema:1:common#/$defs/runId" }
         }
       }
+    },
+    {
+      "if": { "properties": { "type": { "const": "step.text" } }, "required": ["type"] },
+      "then": {
+        "description": "PROPOSED: the text of a note or a thought the agent had on the way to its reply. Never part of a reply and never sent to a model.",
+        "required": ["step", "kind", "text"],
+        "properties": {
+          "step": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "kind": { "enum": ["note", "thought"] },
+          "text": { "type": "string" },
+          "cut": { "type": "boolean", "description": "The text was longer than what is kept." }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "step.tool" } }, "required": ["type"] },
+      "then": {
+        "description": "PROPOSED: something a coding agent did with a tool of its own, as its output told it.",
+        "required": ["step", "state"],
+        "properties": {
+          "step": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "tool": { "type": "string", "minLength": 1 },
+          "target": { "type": "string" },
+          "state": { "enum": ["started", "finished"] },
+          "ok": { "type": "boolean" }
+        }
+      }
     }
   ],
   "$defs": {

@@ -2,7 +2,8 @@
 //!
 //! The agent sets them with `schedule.add` (one time or repeating, in the person's time
 //! zone), lists them with `schedule.list` and cancels them with `schedule.cancel`; the apps
-//! list and cancel them with `GET /v1/schedule` and `DELETE /v1/schedule/{id}`. They are kept
+//! list and cancel them with `GET /v1/schedule` and `DELETE /v1/schedule/{id}`, and answer one
+//! that went off with `POST /v1/schedule/{id}/done` or `/later` (`{"minutes": 10}`). They are kept
 //! in `<home>/schedule.json` and fired by planloopd itself, so they go off whether or not an
 //! app is open:
 //!
@@ -118,6 +119,12 @@ pub struct Item {
     /// occurrence is this instant, not the earlier of the two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instant: Option<String>,
+    /// A reminder that went off and that nobody has marked as done or moved yet: since when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rang: Option<String>,
+    /// When the person marked its last ring as done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<String>,
 }
 
 impl Item {
@@ -224,6 +231,12 @@ impl Item {
         }
         if let Some(l) = &self.last_fired {
             v["last_fired"] = json!(l);
+        }
+        if let Some(r) = &self.rang {
+            v["rang"] = json!(r);
+        }
+        if let Some(c) = &self.checked {
+            v["checked"] = json!(c);
         }
         v
     }
@@ -732,6 +745,8 @@ impl Schedule {
             fired: 0,
             last_fired: None,
             hold_until: None,
+            rang: None,
+            checked: None,
             instant: req
                 .instant
                 .map(|t| rfc3339(&t.to_zoned(zone(tz).unwrap_or_else(TimeZone::system)))),
@@ -763,7 +778,45 @@ impl Schedule {
         let i = items.iter_mut().find(|i| i.id == id && i.is_active())?;
         i.state = "cancelled".into();
         i.next = None;
+        i.rang = None;
         i.ended = Some(now_ts());
+        let out = i.clone();
+        self.save(&mut items);
+        drop(items);
+        self.wake.notify_one();
+        Some(out)
+    }
+
+    /// The person marks a reminder that went off as done. None: no such one, or it isn't
+    /// waiting for that (it hasn't gone off, or another device was first).
+    pub fn check_off(&self, id: &str) -> Option<Item> {
+        let mut items = lock(&self.items);
+        let i = items.iter_mut().find(|i| i.id == id && i.rang.is_some())?;
+        i.rang = None;
+        i.checked = Some(now_ts());
+        let out = i.clone();
+        self.save(&mut items);
+        Some(out)
+    }
+
+    /// A reminder that went off goes off again `minutes` from `now`. A repeating one keeps its
+    /// own times too, so one that is sooner anyway stays the next.
+    pub fn later(&self, id: &str, now: Timestamp, minutes: i64) -> Option<Item> {
+        let mut items = lock(&self.items);
+        let i = items.iter_mut().find(|i| i.id == id && i.rang.is_some())?;
+        let again = Timestamp::from_second(now.as_second() + minutes * 60).ok()?;
+        let own = i
+            .next
+            .as_deref()
+            .and_then(|t| t.parse::<Timestamp>().ok())
+            .filter(|t| i.is_active() && *t <= again);
+        if own.is_none() {
+            i.next = Some(rfc3339(&again.to_zoned(i.tz())));
+        }
+        i.state = "active".into();
+        i.ended = None;
+        i.rang = None;
+        i.checked = None;
         let out = i.clone();
         self.save(&mut items);
         drop(items);
@@ -851,6 +904,10 @@ impl Schedule {
         if fired {
             i.fired += 1;
             i.last_fired = Some(now_ts());
+            if i.kind == Kind::Reminder {
+                i.rang = i.last_fired.clone();
+                i.checked = None;
+            }
         }
         i.hold_until = None;
         match i.next_after(now) {
@@ -945,7 +1002,7 @@ const MAX_INLINE_ACTIVE_ITEMS: usize = 15;
 const MAX_ITEM_PREVIEW_CHARS: usize = 100;
 /// The whole preamble stays within this many bytes, so the conversation (and always the
 /// latest user message) keeps most of exeat's `MAX_TASK_BYTES` prompt budget.
-pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 2400;
+pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 3800;
 
 /// Format `now` in `tz_name` as an unambiguous local timestamp for prompts, e.g.
 /// `Saturday, Dec 19, 2026, 7:38 PM PST (America/Los_Angeles, UTC-08:00)`.
@@ -1011,6 +1068,9 @@ impl SubscriptionScheduleCaps {
 /// so ask the model not to produce them. Coding workflow stages are not rewritten.
 /// Main chat turns are read-only (#104). Without this, a CLI asked for an edit tried to write,
 /// was refused, and told the person to grant it file permissions, which no app can do.
+/// For a turn whose agent can't reach Kip's tools because its image is being rebuilt.
+pub const TOOLS_UPDATING_NOTE: &str = "[Kip is updating the part of itself that connects its tools here. Answer normally. If the user asks for something only those tools can do, say in plain words that Kip is finishing an update and to ask again in a few minutes. Never mention servers, MCP, containers or commands.]";
+
 const READ_ONLY_CHAT_INSTRUCTION: &str = "\nThis turn is read-only. If the user asks for file changes, describe what you would change; planloop will switch to coding mode to apply edits. Never ask the user to grant file or /work permissions.";
 
 const FILE_LINK_CHAT_INSTRUCTION: &str = "\nNever write file:// URLs or local file links (such as file:///Users/...) in replies; they do not open on the user's other devices. Refer to files by name or project-relative path in plain text or backticks.";
@@ -1086,6 +1146,8 @@ Always interpret, compute, and report all dates and times in {tz_name}, NEVER UT
     if chat {
         out.push_str(READ_ONLY_CHAT_INSTRUCTION);
         out.push_str(FILE_LINK_CHAT_INSTRUCTION);
+        out.push('\n');
+        out.push_str(crate::voice::REPLY_SHAPES);
     }
     out.push_str("\n[/Session context]");
     if show_active_slot(&out) {
@@ -1106,15 +1168,18 @@ pub fn subscription_mcp_preamble(
     tool_names: &[String],
     instructions: &std::collections::BTreeMap<String, String>,
 ) -> String {
-    subscription_mcp_preamble_for(tz_name, now, tool_names, instructions, false)
+    subscription_mcp_preamble_for(tz_name, now, tool_names, instructions, None, false)
 }
 
-/// Like [subscription_mcp_preamble]; `chat` adds the chat-only instruction about file:// links.
+/// Like [subscription_mcp_preamble]; `chat` adds the chat-only instruction about file:// links,
+/// and `skills` is the list of what the agent knows how to do (`crate::skills`), which gets
+/// room of its own.
 pub fn subscription_mcp_preamble_for(
     tz_name: &str,
     now: &Zoned,
     tool_names: &[String],
     instructions: &std::collections::BTreeMap<String, String>,
+    skills: Option<&str>,
     chat: bool,
 ) -> String {
     let clock = format_local_clock(tz_name, now);
@@ -1125,25 +1190,45 @@ User timezone: {tz_name}\n\
 Always interpret, compute, and report all dates and times in {tz_name}, NEVER UTC. Ignore any container UTC clock.\n\n\
 Planloop MCP tools (server `planloop`):\n\
 - NEVER use built-in ephemeral or session-only timers/cron tools (such as CronCreate, ScheduleWakeup, sleep, or shell cron/at). They die when this headless turn exits and will never fire.\n\
-- Use the `planloop` MCP tools directly (do NOT output `[[planloop:...]]` text directives)."
+- Use the `planloop` MCP tools directly (do NOT output `[[planloop:...]]` text directives).\n\
+- If they can't be reached, tell the user in plain words that Kip's tools aren't answering right now. Never mention servers, MCP, commands or error codes."
     );
     if !tool_names.is_empty() {
         let list = tool_names.join(", ");
         out.push_str(&format!("\n- Available `planloop` MCP tools: {list}"));
     }
+    // Skills bring their own room, and come first: whatever is cut for length, they aren't.
+    let mut max = MAX_SUBSCRIPTION_PREAMBLE_BYTES;
+    if let Some(skills) = skills {
+        out.push_str(&format!("\n\n{skills}\n"));
+        max += skills.len().min(crate::skills::MAX_PROMPT_BYTES) + 3;
+    }
     // Before the servers' own notes, so a long note never crowds these out of the budget.
+    let tool = |end: &str| tool_names.iter().find(|n| n.ends_with(end));
+    if let (Some(search), Some(write)) = (tool("memory__search"), tool("memory__write")) {
+        out.push_str(&format!(
+            "\n- What the user asked you to remember, in any conversation, is in memory. Call {search} before you say you don't know something about them, and whenever an answer depends on their preferences, people or plans. Save with {write} only when they ask"
+        ));
+        match tool("memory__delete") {
+            Some(delete) => out.push_str(&format!(
+                "; when they ask you to forget something, find the note and call {delete}."
+            )),
+            None => out.push('.'),
+        }
+    }
     if chat {
         out.push_str(READ_ONLY_CHAT_INSTRUCTION);
         out.push_str(FILE_LINK_CHAT_INSTRUCTION);
+        out.push('\n');
+        out.push_str(crate::voice::REPLY_SHAPES);
     }
     const CLOSE: &str = "\n[/Session context]";
     for (server, text) in instructions {
         let note = format!("\n- {server}: {}", text.trim());
-        if out.len() + note.len() + CLOSE.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES {
+        if out.len() + note.len() + CLOSE.len() <= max {
             out.push_str(&note);
         } else {
-            let room = MAX_SUBSCRIPTION_PREAMBLE_BYTES
-                .saturating_sub(out.len() + CLOSE.len() + server.len() + 6);
+            let room = max.saturating_sub(out.len() + CLOSE.len() + server.len() + 6);
             if room >= 32 {
                 let clipped = clip_chars(text.trim(), room);
                 out.push_str(&format!("\n- {server}: {clipped}"));
@@ -1152,7 +1237,7 @@ Planloop MCP tools (server `planloop`):\n\
         }
     }
     out.push_str(CLOSE);
-    cap_preamble(out)
+    cap_preamble_at(out, max)
 }
 
 fn show_active_slot(out: &str) -> bool {
@@ -1226,11 +1311,15 @@ fn clip_chars(s: &str, max: usize) -> String {
 /// Keep the preamble within MAX_SUBSCRIPTION_PREAMBLE_BYTES, cutting on a char boundary
 /// and keeping the closing tag.
 fn cap_preamble(out: String) -> String {
-    if out.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES {
+    cap_preamble_at(out, MAX_SUBSCRIPTION_PREAMBLE_BYTES)
+}
+
+fn cap_preamble_at(out: String, max: usize) -> String {
+    if out.len() <= max {
         return out;
     }
     let close = "\n[/Session context]";
-    let mut end = MAX_SUBSCRIPTION_PREAMBLE_BYTES - close.len();
+    let mut end = max - close.len();
     while !out.is_char_boundary(end) {
         end -= 1;
     }
@@ -1841,6 +1930,62 @@ mod tests {
     }
 
     #[test]
+    fn a_reminder_that_went_off_waits_for_done_or_ten_more_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Schedule::open(dir.path().join("schedule.json"));
+        let now = Zoned::now().with_time_zone(la());
+        let add = |args: Value| {
+            let req = parse_request(&args, &now).unwrap();
+            s.add("conv_AAAA1111", req, "America/Los_Angeles", None)
+                .unwrap()
+        };
+        let secs = |t: &str| t.parse::<Timestamp>().unwrap().as_second();
+
+        // Nothing to answer before it goes off.
+        let once = add(json!({"kind": "reminder", "text": "stretch", "in_minutes": 10}));
+        assert!(s.check_off(&once.id).is_none());
+        assert!(s.later(&once.id, Timestamp::now(), 10).is_none());
+
+        // It went off, and waits. Ten more minutes: it's on the clock again.
+        let t = Timestamp::from_second(Timestamp::now().as_second() + 601).unwrap();
+        let rang = s.advance(&once.id, t, true).unwrap();
+        assert_eq!(rang.state, "done");
+        assert!(rang.view()["rang"].is_string());
+        let moved = s.later(&once.id, t, 10).unwrap();
+        assert!(moved.is_active() && moved.rang.is_none());
+        assert_eq!(secs(moved.next.as_deref().unwrap()), t.as_second() + 600);
+        assert!(s.later(&once.id, t, 10).is_none(), "one tap, one move");
+
+        // The second time, done: for every device, and once.
+        let t2 = Timestamp::from_second(t.as_second() + 601).unwrap();
+        assert!(s.due(t2).iter().any(|i| i.id == once.id));
+        assert_eq!(s.advance(&once.id, t2, true).unwrap().fired, 2);
+        let done = s.check_off(&once.id).unwrap();
+        assert!(done.view()["checked"].is_string() && done.view()["rang"].is_null());
+        assert!(s.check_off(&once.id).is_none());
+
+        // A repeating one rings again in ten minutes, then keeps its own times.
+        let daily = add(
+            json!({"kind": "reminder", "text": "water the plants", "at": "08:00",
+                               "repeat": {"every": "day"}}),
+        );
+        let first = secs(daily.next.as_deref().unwrap());
+        let ring = Timestamp::from_second(first + 1).unwrap();
+        let after = s.advance(&daily.id, ring, true).unwrap();
+        let own = after.next.clone().unwrap();
+        let moved = s.later(&daily.id, ring, 10).unwrap();
+        assert_eq!(secs(moved.next.as_deref().unwrap()), first + 601);
+        assert_eq!(moved.upcoming(2)[1].timestamp().as_second(), secs(&own));
+        let again = Timestamp::from_second(first + 602).unwrap();
+        assert_eq!(s.advance(&daily.id, again, true).unwrap().next, Some(own));
+
+        // A task is Kip's to do, so there's nothing to mark.
+        let task = add(json!({"kind": "task", "text": "check the mail", "in_minutes": 5}));
+        s.advance(&task.id, t, true).unwrap();
+        assert!(s.check_off(&task.id).is_none());
+    }
+
+    #[test]
     fn a_busy_task_is_held_and_deleting_a_conversation_cancels_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let s = Schedule::open(dir.path().join("schedule.json"));
@@ -1920,6 +2065,8 @@ mod tests {
             fired: 0,
             last_fired: None,
             hold_until: None,
+            rang: None,
+            checked: None,
             instant: instant.map(str::to_string),
         }
     }
@@ -2312,6 +2459,24 @@ mod tests {
     }
 
     #[test]
+    fn skills_are_never_cut_from_the_preamble() {
+        let now = jiff::Zoned::now();
+        // As many tools as a Mac with everything connected has, and long notes.
+        let mut tools: Vec<String> = (0..60).map(|i| format!("some_service__tool_{i}")).collect();
+        tools.extend(["memory__search", "memory__write", "memory__delete"].map(String::from));
+        let notes = [("a".to_string(), "x".repeat(4000))].into();
+        let skills = format!(
+            "{}last skill",
+            "s".repeat(crate::skills::MAX_PROMPT_BYTES - 10)
+        );
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools, &notes, Some(&skills), true);
+        assert!(p.contains("last skill"), "{p}");
+        assert!(p.ends_with("[/Session context]"), "{p}");
+        let room = MAX_SUBSCRIPTION_PREAMBLE_BYTES + crate::skills::MAX_PROMPT_BYTES + 3;
+        assert!(p.len() <= room, "{}", p.len());
+    }
+
+    #[test]
     fn subscription_mcp_preamble_preserves_tz_anti_ephemeral_and_instructions() {
         let now = at("2026-12-19T19:38:00");
         let tools = vec![
@@ -2332,6 +2497,34 @@ mod tests {
     }
 
     #[test]
+    fn the_preamble_says_what_memory_is_for_even_when_the_notes_are_long() {
+        let now = at("2026-12-19T19:38:00");
+        // Everything Kip offers with every connection on, and a note that would fill the rest.
+        let mut tools: Vec<String> = [
+            "memory__search",
+            "memory__read",
+            "memory__write",
+            "memory__append",
+            "memory__delete",
+        ]
+        .map(String::from)
+        .to_vec();
+        tools.extend((0..45).map(|i| format!("reminders__tool_{i:02}")));
+        let mut instr = std::collections::BTreeMap::new();
+        instr.insert("GitHub".into(), "x".repeat(4000));
+        instr.insert("memory".into(), "READ freely".into());
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, None, true);
+        assert!(p.contains("Call memory__search before you say you don't know"));
+        assert!(p.contains("find the note and call memory__delete."), "{p}");
+        assert!(p.contains(READ_ONLY_CHAT_INSTRUCTION));
+        assert!(p.contains(crate::voice::REPLY_SHAPES));
+        assert!(p.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES, "{}", p.len());
+        // No memory, no promise of one.
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools[5..], &instr, None, true);
+        assert!(!p.contains("remember, in any conversation"), "{p}");
+    }
+
+    #[test]
     fn chat_preambles_say_the_turn_is_read_only_and_never_ask_for_permissions() {
         let now = at("2026-12-19T19:38:00");
         let line = "This turn is read-only. If the user asks for file changes, describe what you would change; planloop will switch to coding mode to apply edits. Never ask the user to grant file or /work permissions.";
@@ -2339,7 +2532,7 @@ mod tests {
         let mut instr = std::collections::BTreeMap::new();
         instr.insert("exeat".into(), "x".repeat(4000));
         let tools = vec!["exeat__read".to_string()];
-        let mcp = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, true);
+        let mcp = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, None, true);
         assert!(mcp.contains(line), "{mcp}");
         assert!(mcp.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES);
         let plain =

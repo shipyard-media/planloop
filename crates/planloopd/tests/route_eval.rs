@@ -1,0 +1,282 @@
+//! The decision step's requests with their right answers, run through Apple's on-device model
+//! with Kip's helper. Not part of the usual run (it needs a Mac with Apple Intelligence on):
+//!
+//!   KIP_CONNECTIONS_BIN=/path/to/kip-connections cargo test -p planloopd --test route_eval -- --ignored --nocapture
+//!
+//! ROUTE_EVAL_EXTRA=1 adds ten made-up routes, to see how accuracy and time hold up as the
+//! list grows. A new route in `planloopd::routes::ROUTES` adds its requests here, so this shows
+//! whether the old ones are still picked.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use planloopd::routes::{self, Route, Start};
+use planloopd::workflow::WorkflowOverride;
+use tokio_util::sync::CancellationToken;
+
+/// (request, right route, the chat already made a page, the right start after the rules)
+const CASES: &[(&str, &str, bool, &str)] = &[
+    ("Make me a quick page to split this bill", "one_off", false, "one_off"),
+    ("Make me a quick html page to split this bill", "one_off", false, "one_off"),
+    ("I need a page to split this bill", "one_off", false, "one_off"),
+    ("Turn this receipt into a page where we can each tap what we had", "one_off", false, "one_off"),
+    ("Make me a quick app to split this bill", "one_off", false, "one_off"),
+    ("Make me a quick age to split this bill", "one_off", false, "chat"),
+    ("Make a web page that splits this bill up and lets me check of which items I'm paying for. If you see multiple qty of something then split into individual line items. For each item give me a slider to pick the % I owe so I can pay for a percentage of an appetizer if I want to", "one_off", false, "one_off"),
+    ("Make me a quick age to mail page that lets me split this check up and pick the items that I am responsible to pay for if you see multiple quantity breakdown out in individual lines so I can check them individually and make it so each one has a slider from 0 to 100% so I can decide to pay for maybe half of an appetizer or whatever", "one_off", false, "one_off"),
+    ("make the letters green", "one_off", true, "one_off"),
+    ("Change the title to Surf Log", "one_off", true, "one_off"),
+    ("Draw a diagram of how the tides work", "one_off", false, "chat"),
+    ("Make a bar chart of my monthly spending from this table", "one_off", false, "chat"),
+    ("Write a little Python script that renames these photos by date", "one_off", false, "chat"),
+    ("Make a packing checklist page for a surf trip to Baja", "one_off", false, "one_off"),
+    ("Build me a countdown timer page for my daughter's birthday", "one_off", false, "one_off"),
+    ("Create a simple tip calculator", "one_off", false, "chat"),
+    ("Can you make a page that tracks which chores the kids did this week?", "one_off", false, "one_off"),
+    ("What's a good tip on $240?", "chat", false, "chat"),
+    ("Write me a poem about the sea", "chat", false, "chat"),
+    ("Tell me a bedtime story about a dolphin", "chat", false, "chat"),
+    ("How do I split a check fairly when someone only had a salad?", "chat", false, "chat"),
+    ("Draft an email to my landlord about the broken heater", "chat", false, "chat"),
+    ("Summarize this article for me", "chat", false, "chat"),
+    ("Make me a grocery list for tacos", "chat", false, "chat"),
+    ("Make a list of three dinner ideas", "chat", false, "chat"),
+    ("Fix the grammar in this sentence: me and him goes to the store", "chat", false, "chat"),
+    ("Our team met on Tuesday to plan the next quarter.\n\nCan you make this shorter?", "chat", false, "chat"),
+    ("Create a reminder to check the oven in 20 minutes", "chat", false, "chat"),
+    ("Is it going to rain in Santa Cruz this weekend?", "chat", false, "chat"),
+    ("Fix the failing test in src/parser.rs", "software_project", false, "usual"),
+    ("Add a REST API with a database to my app", "software_project", false, "usual"),
+    ("Refactor the auth module and open a pull request", "software_project", false, "usual"),
+    ("Add unit tests for the payment service", "software_project", false, "usual"),
+    ("Set up a Node server with login and a Postgres database for my surf school", "software_project", false, "usual"),
+    ("Build a full iOS app for tracking surf sessions with sync and accounts", "software_project", false, "usual"),
+    ("The build is broken on main, figure out why and fix it", "software_project", false, "usual"),
+    ("Write a CLI tool in Rust with tests and a release workflow", "software_project", false, "usual"),
+    ("do not break existing tests, fix the bug in src/parser.rs", "software_project", false, "usual"),
+    ("Make me a page for my surf school with accounts, bookings and a database", "software_project", false, "usual"),
+    ("Upgrade this project to the latest React and fix what breaks", "software_project", false, "usual"),
+];
+
+/// Made-up routes, only to see how a longer list does.
+const EXTRA: &[Route] = &[
+    Route {
+        name: "reminder",
+        description: "Set a reminder or a timer for later.",
+        examples: &["Remind me at 5 to call mom"],
+    },
+    Route {
+        name: "web_search",
+        description: "Look something up on the web right now: news, prices, opening hours.",
+        examples: &["What's the surf forecast for tomorrow?"],
+    },
+    Route {
+        name: "translate",
+        description: "Translate text into another language.",
+        examples: &["Translate this into Spanish"],
+    },
+    Route {
+        name: "settings",
+        description: "Change one of Kip's own settings.",
+        examples: &["Switch my default model to Opus"],
+    },
+    Route {
+        name: "memory",
+        description: "Remember or recall something about the person.",
+        examples: &["Remember that I'm vegetarian"],
+    },
+    Route {
+        name: "shopping",
+        description: "Find, compare or buy products.",
+        examples: &["Find me a good rash guard under $50"],
+    },
+    Route {
+        name: "calendar",
+        description: "Read or change calendar events.",
+        examples: &["What's on my calendar tomorrow?"],
+    },
+    Route {
+        name: "email",
+        description: "Read or send email.",
+        examples: &["Any new mail from the school?"],
+    },
+    Route {
+        name: "photo_edit",
+        description: "Edit a photo the person sent: crop, brighten, remove something.",
+        examples: &["Crop this photo to a square"],
+    },
+    Route {
+        name: "music",
+        description: "Play or find music.",
+        examples: &["Play some surf rock"],
+    },
+];
+
+fn start_name(s: Start) -> &'static str {
+    match s {
+        Start::OneOff => "one_off",
+        Start::Chat => "chat",
+        Start::Usual => "usual",
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Apple Intelligence and Kip's helper: set KIP_CONNECTIONS_BIN"]
+async fn route_eval() {
+    let helper = PathBuf::from(std::env::var("KIP_CONNECTIONS_BIN").expect("KIP_CONNECTIONS_BIN"));
+    let mut list: Vec<Route> = routes::ROUTES
+        .iter()
+        .map(|r| Route {
+            name: r.name,
+            description: r.description,
+            examples: r.examples,
+        })
+        .collect();
+    if std::env::var("ROUTE_EVAL_EXTRA").is_ok() {
+        list.extend(EXTRA.iter().map(|r| Route {
+            name: r.name,
+            description: r.description,
+            examples: r.examples,
+        }));
+    }
+    let cfg: planloopd::config::Config = serde_yaml_ng::from_str(
+        "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: { base_url: \"http://127.0.0.1:9/v1\", model: m }\n",
+    )
+    .unwrap();
+    let http = reqwest::Client::new();
+    let cancel = CancellationToken::new();
+    let (mut raw_right, mut final_right, mut pages_as_projects, mut unanswered) = (0, 0, 0, 0);
+    let mut times = Vec::new();
+    for (text, right, made, right_start) in CASES {
+        let page = [serde_json::json!({"type": "preview", "path": "index.html"})];
+        let trace: &[serde_json::Value] = if *made { &page } else { &[] };
+        let started = Instant::now();
+        let d = routes::decide_among(
+            &list,
+            Some(&helper),
+            &http,
+            None,
+            text,
+            *made,
+            false,
+            &cancel,
+        )
+        .await;
+        times.push(started.elapsed().as_millis());
+        let got = d.as_ref().map(|d| d.route).unwrap_or("none");
+        if got == "none" {
+            unanswered += 1;
+        }
+        if got == *right {
+            raw_right += 1;
+        } else {
+            println!(
+                "  model: expected {right}, got {got}: {}",
+                &text[..text.len().min(70)]
+            );
+        }
+        if *right == "one_off" && got == "software_project" {
+            pages_as_projects += 1;
+        }
+        let rules = if planloopd::artifact::takes_one_turn(
+            &cfg,
+            WorkflowOverride::Auto,
+            true,
+            true,
+            true,
+            text,
+            trace,
+            false,
+        ) {
+            Start::OneOff
+        } else if planloopd::artifact::keeps_to_chat(WorkflowOverride::Auto, true, text, *made) {
+            Start::Chat
+        } else {
+            Start::Usual
+        };
+        let start = routes::combine(
+            rules,
+            if *made {
+                None
+            } else {
+                d.as_ref().map(|d| d.route)
+            },
+        );
+        if start_name(start) == *right_start {
+            final_right += 1;
+        } else {
+            println!(
+                "  final: expected {right_start}, got {}: {}",
+                start_name(start),
+                &text[..text.len().min(70)]
+            );
+        }
+    }
+    times.sort();
+    println!(
+        "routes {}, cases {}: model right {raw_right}, final right {final_right}, one-off called a project {pages_as_projects}, no answer {unanswered}, median {} ms, slowest {} ms",
+        list.len(),
+        CASES.len(),
+        times[times.len() / 2],
+        times.last().unwrap()
+    );
+    assert_eq!(
+        pages_as_projects, 0,
+        "a one-off page went to the coding workflow"
+    );
+}
+
+/// Real chat names and the pictures that would make sense for each.
+const CHATS: &[(&str, &[&str])] = &[
+    ("Taco night groceries", &["fork.knife", "cart"]),
+    ("Best ramen nearby", &["fork.knife"]),
+    ("New couch options", &["house", "cart"]),
+    ("Leaky kitchen faucet", &["hammer", "house"]),
+    ("Tomato plants dying", &["leaf"]),
+    ("Puppy crate training", &["pawprint"]),
+    ("Red wine stain on shirt", &["tshirt"]),
+    ("Weekend plans with the kids", &["person.2", "checklist"]),
+    ("Anniversary dinner ideas", &["heart", "fork.knife", "gift"]),
+    ("Birthday present for Mom", &["gift"]),
+    ("Dentist next week", &["stethoscope"]),
+    ("Beginner lifting routine", &["dumbbell"]),
+    ("Falling asleep faster", &["bed.double"]),
+    ("Hello there", &["hand.wave"]),
+    ("Flights to Lisbon", &["airplane"]),
+    ("Car won't start", &["car"]),
+    ("Surf spots in Baja", &["mountain.2", "map"]),
+    ("Rain on Saturday", &["cloud.sun"]),
+    ("Warriors season recap", &["trophy"]),
+    ("Splitting the dinner bill", &["creditcard", "fork.knife"]),
+    ("Quarterly team update", &["briefcase", "chart.bar"]),
+    ("Email to the landlord", &["envelope", "house"]),
+    ("Mac running slow", &["desktopcomputer"]),
+    ("Book club pick", &["book"]),
+    ("Algebra homework help", &["x.squareroot", "graduationcap"]),
+    ("Poem about the sea", &["scroll", "pencil"]),
+    ("Why the sky is blue", &["atom", "cloud.sun"]),
+    (
+        "Spanish for the airport",
+        &["character.book.closed", "airplane"],
+    ),
+    ("Songs for a road trip", &["music.note", "car"]),
+    ("Movie for tonight", &["film"]),
+];
+
+/// How many chats get a sensible picture. Run like the test above.
+#[tokio::test]
+#[ignore = "needs Apple Intelligence and Kip's helper: set KIP_CONNECTIONS_BIN"]
+async fn symbol_eval() {
+    let helper = PathBuf::from(std::env::var("KIP_CONNECTIONS_BIN").unwrap());
+    let http = reqwest::Client::new();
+    let cancel = CancellationToken::new();
+    let mut right = 0;
+    for (title, good) in CHATS {
+        let got = planloopd::symbols::pick(Some(&helper), &http, None, title, title, &cancel).await;
+        let ok = got.is_some_and(|g| good.contains(&g));
+        right += usize::from(ok);
+        println!("{} {title}: {got:?}", if ok { "ok  " } else { "MISS" });
+    }
+    println!("{right} of {} sensible", CHATS.len());
+    assert!(right * 10 >= CHATS.len() * 7, "{right} of {}", CHATS.len());
+}

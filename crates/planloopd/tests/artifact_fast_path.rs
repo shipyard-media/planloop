@@ -219,15 +219,21 @@ struct MockExeat {
     sub_run_requests: Arc<Mutex<Vec<Value>>>,
     sub_run_reply: Arc<Mutex<String>>,
     sub_write: Arc<Mutex<Option<(String, String)>>>,
+    /// Offers Kip's own tools to the agents it runs.
+    bridge: Arc<std::sync::atomic::AtomicBool>,
     sessions: Arc<Mutex<Vec<MockSubSession>>>,
     events: tokio::sync::broadcast::Sender<Value>,
 }
 
 async fn exeat_health(State(st): State<MockExeat>) -> Response {
+    let mut capabilities = vec!["egress.v1", "approvals"];
+    if st.bridge.load(std::sync::atomic::Ordering::SeqCst) {
+        capabilities.push("mcp_bridge");
+    }
     axum::Json(json!({
         "ok": true,
         "name": "exeat",
-        "capabilities": ["egress.v1", "approvals"],
+        "capabilities": capabilities,
         "egress": {"providers": st.providers}
     }))
     .into_response()
@@ -395,6 +401,7 @@ async fn start_mock_exeat_with_agents(
     let _ = std::fs::remove_file(&sock);
     let (events, _) = tokio::sync::broadcast::channel(64);
     let state = MockExeat {
+        bridge: Default::default(),
         providers: providers.into_iter().map(str::to_string).collect(),
         agents: agents.into_iter().map(str::to_string).collect(),
         models: ScriptedModel::default(),
@@ -816,6 +823,226 @@ async fn expect_coding_workflow(daemon: &Daemon, conv: &str, run_id: &str) -> Ve
 
 // ---------- tests ----------
 
+/// Bug bash review, Dec 22: everyday asks in a new chat are answered in the chat. The model
+/// is never told to save a file, no workflow runs and nothing is written; a reminder is set
+/// with the reminder tool, not saved as a file.
+#[tokio::test]
+async fn everyday_asks_are_answered_in_the_chat_without_a_file() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    write_cfg(&root, &artifact_yaml(&model.base_url, &proj, &mcp, ""));
+    let daemon = Daemon::start(&root).await;
+    let asks = [
+        "Make me a grocery list for tacos",
+        "Make a list of three dinner ideas",
+        "Fix the grammar in this sentence: me and him goes to the store",
+        "Our team met on Tuesday to talk about the plan for the next quarter, and we decided to meet again next week.\n\nCan you make this shorter?",
+    ];
+    for ask in asks {
+        model
+            .script
+            .push(MockReply::text("Here you go: an answer in the chat."));
+        let before = model.script.requests().len();
+        let c = daemon.client();
+        let conv = blocking(move || c.create_conversation().unwrap()).await;
+        let posted = post_message(&daemon, &conv, json!({"content": ask, "client": "kip"})).await;
+        let run_id = posted["run"].as_str().unwrap().to_string();
+        let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+        assert_eq!(run["state"], "success", "{ask}: {run}");
+        assert!(run["workflow"].is_null(), "{ask}: {run}");
+        let reqs = model.script.requests();
+        assert_eq!(reqs.len(), before + 1, "{ask}: one model turn");
+        let last_user = reqs[before]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .unwrap()
+            .clone();
+        assert!(
+            !user_text(&last_user).contains(planloopd::artifact::SINGLE_ARTIFACT_INSTRUCTION),
+            "{ask}: told to save a file"
+        );
+        let evs = validate_and_read_trace(&root, &conv);
+        assert_no_workflow(&evs, &run_id);
+        assert!(of_run(&evs, &run_id, "preview").is_empty(), "{ask}");
+        let ws = root.join("workspaces").join(&conv);
+        let made: Vec<String> = std::fs::read_dir(&ws)
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| !n.starts_with('.'))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(made.is_empty(), "{ask}: made {made:?}");
+    }
+
+    // The reminder is set with the reminder tool, in this test copy only.
+    model.script.push(MockReply::tool(
+        "schedule__add",
+        json!({"kind": "reminder", "text": "Check the oven", "in_minutes": 20}),
+    ));
+    model
+        .script
+        .push(MockReply::text("I'll remind you in 20 minutes."));
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Create a reminder to check the oven in 20 minutes", "client": "kip", "time_zone": "America/Los_Angeles"}),
+    )
+    .await;
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(run["workflow"].is_null(), "{run}");
+    let c = daemon.client();
+    let items = blocking(move || c.call("GET", "/v1/schedule", None).unwrap()).await;
+    let list = items["items"].as_array().unwrap();
+    assert!(
+        list.iter().any(|i| i["text"] == "Check the oven"),
+        "{items}"
+    );
+    let ws = root.join("workspaces").join(&conv);
+    let made: Vec<String> = std::fs::read_dir(&ws)
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(made.is_empty(), "reminder made {made:?}");
+    daemon.stop().await;
+}
+
+/// Receipt test, Dec 22: the dictated request that went into the four-stage workflow is one
+/// turn that writes the page, with the photo, and no plan, tests or review.
+#[tokio::test]
+async fn the_dictated_receipt_request_is_one_turn_with_a_page() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    model.script.push(MockReply::tool(
+        "files__write",
+        json!({"path": "index.html", "content": PAGE}),
+    ));
+    model.script.push(MockReply::text("I made `index.html`."));
+    write_cfg(&root, &artifact_yaml(&model.base_url, &proj, &mcp, ""));
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let att = upload_receipt(daemon.socket.clone(), conv.clone()).await;
+    // From Kip, as it was sent: Kip's turns write with files__write.
+    let dictated = "Make me a quick age to mail page that lets me split this check up and pick the items that I am responsible to pay for if you see multiple quantity breakdown out in individual lines so I can check them individually and make it so each one has a slider from 0 to 100% so I can decide to pay for maybe half of an appetizer or whatever";
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": dictated, "attachments": [att], "client": "kip"}),
+    )
+    .await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert_eq!(model.script.requests().len(), 2, "one turn");
+    let evs = validate_and_read_trace(&root, &conv);
+    assert_no_workflow(&evs, &run_id);
+    let types: Vec<String> = evs
+        .iter()
+        .map(|e| format!("{}:{}", e["type"], e["path"]))
+        .collect();
+    assert_eq!(of_run(&evs, &run_id, "preview").len(), 1, "{types:?}");
+    let ws = root.join("workspaces").join(&conv);
+    assert!(ws.join("index.html").exists());
+    assert!(
+        !ws.join("tests").exists(),
+        "no test files for a one-off page"
+    );
+    daemon.stop().await;
+}
+
+/// planloop#149: after Kip made a page in this conversation's own folder, "Change the letters
+/// to green." is one ordinary turn too: no coding workflow and no question first.
+#[tokio::test]
+async fn a_small_change_to_the_page_made_here_is_one_turn_without_asking() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "index.html", "content": PAGE}),
+    ));
+    model
+        .script
+        .push(MockReply::text("I made `index.html`, a check splitter."));
+    let green = PAGE.replace("font:16px sans-serif", "font:16px sans-serif;color:green");
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "index.html", "content": green}),
+    ));
+    model.script.push(MockReply::text(
+        "The letters in `index.html` are green now.",
+    ));
+    write_cfg(&root, &artifact_yaml(&model.base_url, &proj, &mcp, ""));
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let first = post_message(&daemon, &conv, json!({"content": RECEIPT_REQUEST})).await;
+    let first_run = first["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), first_run).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Change the letters to green."}),
+    )
+    .await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(run["workflow"].is_null(), "{run}");
+    assert_eq!(model.script.requests().len(), 4, "two turns, nothing more");
+    let ws = root.join("workspaces").join(&conv);
+    assert_eq!(
+        std::fs::read_to_string(ws.join("index.html")).unwrap(),
+        green
+    );
+    let evs = validate_and_read_trace(&root, &conv);
+    assert_no_workflow(&evs, &run_id);
+    assert_eq!(
+        of_run(&evs, &run_id, "preview").len(),
+        1,
+        "the page is checked again"
+    );
+    daemon.stop().await;
+}
+
 /// An HTTP model answers a receipt photo + "make me a quick html file" in ONE ordinary
 /// tool-enabled turn: the page is written in the conversation's own workspace, `file.change`
 /// (`root: "project"`) and `preview` are traced, and no coding-workflow event appears.
@@ -980,10 +1207,14 @@ async fn subscription_agent_single_artifact_writes_with_accept_edits() {
     assert_eq!(
         reqs[0]["command"],
         json!([
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
             "--permission-mode",
             "acceptEdits",
             "--allowedTools",
-            "Edit,Write,Read,Glob,Grep,MultiEdit",
+            "Edit,Write,Read,Glob,Grep",
             "--disallowedTools",
             "Bash,NotebookEdit"
         ]),
@@ -1391,5 +1622,398 @@ async fn subscription_agent_fast_path_with_exeat_unreachable_errors_without_fall
         "must not fall back to a paid egress model"
     );
 
+    daemon.stop().await;
+}
+
+// ---------- the decision step (crate::routes) ----------
+
+/// A stand-in for `kip-connections route`: it keeps what it was asked and answers `route`,
+/// after `delay` seconds.
+fn fake_route_helper(dir: &Path, route: &str, delay: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("kip-connections");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = route ] || exit 2\ncat > \"{}/asked.json\"\nsleep {delay}\necho '{{\"route\":\"{route}\"}}'\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+fn decider_yaml(model_url: &str, proj: &Path, mcp: &Path) -> String {
+    artifact_yaml(model_url, proj, mcp, "").replace(
+        "auto_title: false",
+        "auto_title: false\n  route_decider: true",
+    )
+}
+
+/// Apple's model (here a stand-in helper) says a named page is real software work: the
+/// coding workflow takes it. The helper was asked with the route table.
+#[tokio::test]
+async fn the_decision_step_can_send_a_named_page_to_the_workflow() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let helper = fake_route_helper(tmp.path(), "software_project", 0);
+    // SAFETY: ENV_LOCK is held for the whole test.
+    unsafe { std::env::set_var("KIP_CONNECTIONS_BIN", &helper) };
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        "## Deliverables\n- `index.html`\n\n## Steps\n- [ ] Write index.html\n",
+    ));
+    write_cfg(&root, &decider_yaml(&model.base_url, &proj, &mcp));
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Make me a page for my surf school with accounts, bookings and a database"}),
+    )
+    .await;
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    expect_coding_workflow(&daemon, &conv, &run_id).await;
+    let asked: Value =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("asked.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        asked["routes"],
+        json!(["chat", "one_off", "software_project"])
+    );
+    assert!(asked["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("one_off: Make or change one small thing"));
+    assert!(asked["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Message: Make me a page for my surf school"));
+    unsafe { std::env::remove_var("KIP_CONNECTIONS_BIN") };
+    daemon.stop().await;
+}
+
+/// The decision never orders a file nobody named: "one_off" for a grocery list is answered in
+/// the chat. A slow helper is not waited for: the fixed rules decide and the page is made.
+#[tokio::test]
+async fn the_decision_step_never_orders_an_unnamed_file_and_never_holds_a_message_up() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    write_cfg(&root, &decider_yaml(&model.base_url, &proj, &mcp));
+    let daemon = Daemon::start(&root).await;
+
+    let helper = fake_route_helper(tmp.path(), "one_off", 0);
+    unsafe { std::env::set_var("KIP_CONNECTIONS_BIN", &helper) };
+    model
+        .script
+        .push(MockReply::text("Tortillas, beef, cheese, salsa, limes."));
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Make me a grocery list for tacos", "client": "kip"}),
+    )
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    let reqs = model.script.requests();
+    let last_user = reqs.last().unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap()
+        .clone();
+    assert!(!user_text(&last_user).contains(planloopd::artifact::SINGLE_ARTIFACT_INSTRUCTION));
+    assert!(
+        tmp.path().join("asked.json").exists(),
+        "the helper was asked"
+    );
+
+    // A helper slower than its time limit isn't waited for: the chat's own model answers the
+    // question instead, and the page is made.
+    let slow = fake_route_helper(tmp.path(), "chat", 20);
+    unsafe { std::env::set_var("KIP_CONNECTIONS_BIN", &slow) };
+    model.script.push(MockReply::text("one_off"));
+    model.script.push(MockReply::tool(
+        "files__write",
+        json!({"path": "index.html", "content": PAGE}),
+    ));
+    model.script.push(MockReply::text("I made `index.html`."));
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let started = std::time::Instant::now();
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Make me a quick html page to split this bill", "client": "kip"}),
+    )
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "waited {:?}",
+        started.elapsed()
+    );
+    assert!(root
+        .join("workspaces")
+        .join(&conv)
+        .join("index.html")
+        .exists());
+    unsafe { std::env::remove_var("KIP_CONNECTIONS_BIN") };
+    daemon.stop().await;
+}
+
+/// Without Apple's model, the conversation's own API model answers the same question first.
+#[tokio::test]
+async fn without_apples_model_the_chats_own_model_decides() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    unsafe { std::env::set_var("KIP_CONNECTIONS_BIN", tmp.path().join("no-such-helper")) };
+    let model = start_local_model().await;
+    model.script.push(MockReply::text("chat"));
+    model
+        .script
+        .push(MockReply::text("He and I go to the store."));
+    write_cfg(&root, &decider_yaml(&model.base_url, &proj, &mcp));
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Fix the grammar in this sentence: me and him goes to the store"}),
+    )
+    .await;
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(run["workflow"].is_null(), "{run}");
+    let reqs = model.script.requests();
+    assert_eq!(reqs.len(), 2, "the routing question, then the answer");
+    assert!(reqs[0]
+        .to_string()
+        .contains("Decide how an assistant should handle a message"));
+    assert!(
+        reqs[0]["tools"].as_array().is_none_or(|t| t.is_empty()),
+        "no tools for the question"
+    );
+    let evs = validate_and_read_trace(&root, &conv);
+    assert_no_workflow(&evs, &run_id);
+    unsafe { std::env::remove_var("KIP_CONNECTIONS_BIN") };
+    daemon.stop().await;
+}
+
+// ---------- skills (kip#36, kip#167) ----------
+
+/// The receipt test's request, word for word.
+const SPLIT_THIS_BILL: &str = "Make a web page that splits this bill up and lets me check of which items I\u{2019}m paying for. If you see multiple qty of something then split into individual line items. For each item give me a slider to pick the % I owe so I can pay for a percentage of an appetizer if I want to";
+
+fn small_receipt(total: f64) -> Value {
+    json!({"skill": "split-the-check", "data": {
+        "place": "Harbor Grill",
+        "items": [{"name": "Fish tacos", "qty": 2, "amount": 31}, {"name": "Lemonade", "qty": 1, "amount": 4.5}],
+        "subtotal": 35.5, "tax": 2.75, "total": total
+    }})
+}
+
+/// A receipt photo and "split this bill" goes straight to the skill: nobody is asked which
+/// route it is, the sums are checked, and code makes the page. With the skill off the model
+/// writes the page as it always did.
+#[tokio::test]
+async fn a_receipt_photo_uses_the_split_the_check_skill() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    write_cfg(&root, &decider_yaml(&model.base_url, &proj, &mcp));
+    // Would send the request to the coding workflow, if it were asked.
+    let helper = fake_route_helper(tmp.path(), "software_project", 0);
+    unsafe { std::env::set_var("KIP_CONNECTIONS_BIN", &helper) };
+    let daemon = Daemon::start(&root).await;
+
+    for (content, off) in [
+        (SPLIT_THIS_BILL, false),
+        ("split this check", false),
+        (SPLIT_THIS_BILL, true),
+    ] {
+        let _ = std::fs::remove_file(tmp.path().join("asked.json"));
+        let c = daemon.client();
+        let listed = blocking(move || {
+            c.call(
+                "PUT",
+                "/v1/skills/split-the-check",
+                Some(&json!({"on": !off})),
+            )
+            .unwrap()
+        })
+        .await;
+        assert_eq!(listed["skills"][0]["on"], !off, "{listed}");
+        if off {
+            // The one-off path, with the rules alone.
+            unsafe { std::env::remove_var("KIP_CONNECTIONS_BIN") };
+            model.script.push(MockReply::text("one_off"));
+            model.script.push(MockReply::tool(
+                "files__write",
+                json!({"path": "index.html", "content": PAGE}),
+            ));
+            model.script.push(MockReply::text("I made `index.html`."));
+        } else {
+            model.script.push(MockReply::tool(
+                "skill__open",
+                json!({"name": "split-the-check"}),
+            ));
+            model
+                .script
+                .push(MockReply::tool("skill__page", small_receipt(39.25)));
+            model
+                .script
+                .push(MockReply::tool("skill__page", small_receipt(38.25)));
+            model.script.push(MockReply::text("It's ready."));
+        }
+        let before = model.script.requests().len();
+        let c = daemon.client();
+        let conv = blocking(move || c.create_conversation().unwrap()).await;
+        let att = upload_receipt(daemon.socket.clone(), conv.clone()).await;
+        let posted = post_message(
+            &daemon,
+            &conv,
+            json!({"content": content, "attachments": [att], "client": "kip"}),
+        )
+        .await;
+        let run_id = posted["run"].as_str().unwrap().to_string();
+        let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+        assert_eq!(run["state"], "success", "{run}");
+        let reqs = model.script.requests()[before..].to_vec();
+        let evs = validate_and_read_trace(&root, &conv);
+        assert_no_workflow(&evs, &run_id);
+        let previews = of_run(&evs, &run_id, "preview");
+        assert_eq!(previews.len(), 1, "{previews:?}");
+        let ws = root.join("workspaces").join(&conv);
+        let offered = reqs.last().unwrap()["tools"].to_string();
+        if off {
+            assert_eq!(previews[0]["path"], "index.html");
+            assert!(!offered.contains("skill__page"), "{offered}");
+            assert!(!reqs.last().unwrap().to_string().contains("split-the-check"));
+            continue;
+        }
+        assert!(
+            !tmp.path().join("asked.json").exists(),
+            "nothing was left to decide"
+        );
+        assert_eq!(reqs.len(), 4);
+        let asked = reqs[0]["messages"].as_array().unwrap().last().unwrap();
+        let asked = user_text(asked);
+        assert!(
+            asked.contains("[Skill]") && asked.contains("skill__open"),
+            "{asked}"
+        );
+        assert!(
+            !asked.contains(planloopd::artifact::SINGLE_ARTIFACT_INSTRUCTION),
+            "{asked}"
+        );
+        let said = |i: usize| {
+            reqs[i]["messages"].as_array().unwrap().last().unwrap()["content"].to_string()
+        };
+        assert!(said(1).contains("# Split the check"), "{}", said(1));
+        assert!(
+            said(2).contains("the total says 39.25 (1.00 missing)"),
+            "{}",
+            said(2)
+        );
+        assert_eq!(previews[0]["path"], "split-the-check-harbor-grill.html");
+        assert_eq!(previews[0]["title"], "Split the check: Harbor Grill");
+        let page = std::fs::read_to_string(ws.join("split-the-check-harbor-grill.html")).unwrap();
+        assert!(page.contains("Fish tacos") && page.contains("type: \"range\""));
+        let changes = of_run(&evs, &run_id, "file.change");
+        assert!(
+            changes.iter().any(|e| e["path"] == "split-the-check-harbor-grill.html" && e["root"] == "project"),
+            "{changes:?}"
+        );
+    }
+    unsafe { std::env::remove_var("KIP_CONNECTIONS_BIN") };
+    daemon.stop().await;
+}
+
+/// On a Claude plan the skills are in the prompt, which stays within what the agent takes, and
+/// the request is pointed to its skill.
+#[tokio::test]
+async fn a_claude_plan_hears_of_the_skills() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, exeat) =
+        start_mock_exeat_with_agents(tmp.path(), vec!["openrouter"], vec!["claude"]).await;
+    *exeat.sub_run_reply.lock().unwrap() = "It's ready.".into();
+    exeat
+        .bridge
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let model = start_local_model().await;
+    write_cfg(&root, &artifact_yaml(&model.base_url, &proj, &mcp, ""));
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let att = upload_receipt(daemon.socket.clone(), conv.clone()).await;
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": SPLIT_THIS_BILL, "attachments": [att], "client": "kip", "alias": "agent/claude"}),
+    )
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    let reqs = exeat.sub_run_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1, "{reqs:#?}");
+    let prompt = reqs[0]["prompt"].as_str().unwrap();
+    assert!(
+        prompt.len() <= planloopd::tools::MAX_TASK_BYTES,
+        "{}",
+        prompt.len()
+    );
+    assert!(prompt.contains("[Skill]"), "{prompt}");
+    for name in [
+        "split-the-check",
+        "plan-dinners",
+        "plan-my-week",
+        "read-this-for-me",
+        "write-a-reply",
+        "compare-before-buying",
+    ] {
+        assert!(prompt.contains(&format!("- {name}: ")), "{name}: {prompt}");
+    }
+    assert!(prompt.contains(SPLIT_THIS_BILL), "{prompt}");
     daemon.stop().await;
 }

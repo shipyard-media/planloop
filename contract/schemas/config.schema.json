@@ -34,16 +34,20 @@
           "propertyNames": { "pattern": "^[A-Za-z0-9_-]{1,64}$", "not": { "enum": ["exeat", "user"] } },
           "additionalProperties": {
             "type": "object",
-            "required": ["command", "trust"],
+            "required": ["trust"],
             "properties": {
               "command": { "type": "string", "minLength": 1 },
               "args":    { "type": "array", "items": { "type": "string" } },
-              "trust":   { "enum": ["host", "sandbox"] }
-            }
+              "trust":   { "enum": ["host", "sandbox", "remote"] },
+              "remote":  { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$", "description": "For trust: remote, the server's name in exeat (GET /v1/connections/mcp). exeat keeps its address and token; planloopd never holds the token." }
+            },
+            "if": { "properties": { "trust": { "const": "remote" } } },
+            "then": { "required": ["remote"], "not": { "required": ["command"] } },
+            "else": { "required": ["command"], "not": { "required": ["remote"] } }
           }
         },
         "approvals": {
-          "description": "PROPOSED (M4): server.tool, server.* or * to allow | ask | deny; the most specific key wins. memory.write, memory.append and Hashmark's export/open tools are always at least ask.",
+          "description": "PROPOSED (M4): server.tool, server.* or * to allow | ask | deny; the most specific key wins. memory.write, memory.append, memory.delete and Hashmark's export/open tools are always at least ask.",
           "type": "object",
           "propertyNames": { "$ref": "urn:planloop:schema:1:common#/$defs/toolRef" },
           "additionalProperties": { "enum": ["allow", "ask", "deny"] }

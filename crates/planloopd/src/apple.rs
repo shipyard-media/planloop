@@ -128,6 +128,7 @@ pub fn apply(cfg: &mut Config, enabled: &[String], helper: Option<&Path>) {
                 command: helper.to_string_lossy().into_owned(),
                 args: vec!["mcp".into(), id.clone()],
                 trust: "host".into(),
+                remote: None,
             });
     }
 }

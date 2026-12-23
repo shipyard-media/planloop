@@ -6,10 +6,12 @@
 //! approvals (M4); and sandboxed work through exeat's socket API (M3).
 
 pub mod agy;
+pub mod app_settings;
 pub mod apple;
 pub mod artifact;
 pub mod assets;
 pub mod attachments;
+mod check;
 pub mod coding;
 pub mod compaction;
 pub mod config;
@@ -26,18 +28,25 @@ pub mod links;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod model;
+pub mod people;
+pub mod spaces;
 pub use planloop_contract::paths;
 pub mod plan;
 pub mod preview;
 mod profile;
 pub mod remote;
+pub mod routes;
+pub mod run_steps;
 pub mod schedule;
 pub mod server;
 pub mod settings;
 pub mod shop;
+pub mod skills;
 pub mod steer;
 pub mod steps;
+pub mod symbols;
 pub mod tailscale;
+pub mod ticks;
 pub mod tools;
 pub mod trace;
 pub mod transcript;

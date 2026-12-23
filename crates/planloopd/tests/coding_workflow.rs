@@ -1201,6 +1201,228 @@ workflows:
     daemon.stop().await;
 }
 
+/// #148: a page change whose checks pass is done, even when the plan wrote sentences (and a
+/// "None.") under Required tests. No file will ever have those names.
+#[tokio::test]
+async fn sentences_under_required_tests_never_block_a_change_whose_checks_pass() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        "## Goal\nChange the letters to green.\n\n## Deliverables\n- `index.html` — make the text green\n\n## Required tests\n- The h1 rule contains `color: green`.\n- The old blue #1e63e9 no longer appears.\n- None.\n\n## Verify\n- `grep -q green index.html`\n\n## Steps\n- [ ] Edit index.html\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "index.html", "content": "<h1 style=\"color: green\">Hi</h1>\n"}),
+    ));
+    model
+        .script
+        .push(MockReply::text("The letters are green now."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Green.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Change the letters to green", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let verifies: Vec<&Value> = evs
+        .iter()
+        .filter(|e| e["type"] == "workflow.verify")
+        .collect();
+    assert_eq!(verifies.len(), 1, "{verifies:?}");
+    assert_eq!(verifies[0]["ok"], true);
+    assert_eq!(verifies[0]["missing_tests"], json!([]));
+    let wf_end = evs.iter().find(|e| e["type"] == "workflow.end").unwrap();
+    assert_eq!(wf_end["status"], "approved");
+
+    daemon.stop().await;
+}
+
+/// kip#154 and planloop#150: the question a stuck coding job asks is in everyday words, its
+/// choices come as `options` to press, and the answer is matched by the choice.
+#[tokio::test]
+async fn a_stuck_coding_job_asks_in_plain_words_with_choices_to_press() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    let planner = start_local_model().await;
+    let coder = start_local_model().await;
+    let reviewer = start_local_model().await;
+
+    planner.script.push(MockReply::text(
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // Initial code pass writes src/lib.rs. Subsequent revise passes return default "Done."
+    // without touching any files (unchanged sha256 on both Revise #1 and Revise #2).
+    coder.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 1 }\n"}),
+    ));
+    coder.script.push(MockReply::text("Wrote 1."));
+
+    // Review #1 requests changes (blocker b1).
+    reviewer.script.push(MockReply::text(
+        r#"{"verdict":"request_changes","summary":"Needs 42.","blockers":[{"id":"b1","issue":"Wrong value","kind":"bug"}]}"#,
+    ));
+    // Re-review #1 requests changes with a NEW blocker id b2 (not structural, still requests changes).
+    reviewer.script.push(MockReply::text(
+        r#"{"verdict":"request_changes","summary":"Still wrong.","blockers":[{"id":"b2","issue":"Still wrong","kind":"bug"}]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/planner
+  aliases:
+    local/planner:  {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+    local/coder:    {{ base_url: "{}", model: "deepseek-r1:7b" }}
+    local/reviewer: {{ base_url: "{}", model: "llama3.3:8b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    max_revisions: 5
+    escalate: ask
+    roles:
+      planner: [local/planner]
+      coder: [local/coder]
+      reviewer: [local/reviewer]
+      rereviewer: [local/reviewer]
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        planner.base_url,
+        coder.base_url,
+        reviewer.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Fix src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let c3 = daemon.client();
+    let asked = blocking(move || {
+        for _ in 0..800 {
+            let v = c3.call("GET", "/v1/approvals", None).unwrap();
+            let list = v["approvals"]
+                .as_array()
+                .cloned()
+                .or_else(|| v.as_array().cloned())
+                .unwrap_or_default();
+            if let Some(q) = list.into_iter().find(|a| a["kind"] == "question") {
+                return q;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("the stuck job never asked");
+    })
+    .await;
+    let question = asked["question"].as_str().unwrap();
+    assert!(
+        question.starts_with(
+            "The review still asks for changes I haven't managed to make. Should I keep trying, stop here"
+        ),
+        "{question}"
+    );
+    assert!(!question.contains("Coding workflow"), "{question}");
+    let options = asked["options"].as_array().unwrap();
+    assert_eq!(options[..2], [json!("Keep trying"), json!("Stop here")]);
+    let id = asked["id"].as_str().unwrap().to_string();
+    let c4 = daemon.client();
+    blocking(move || {
+        c4.call(
+            "POST",
+            &format!("/v1/approvals/{id}/answer"),
+            Some(&json!({"text": "Stop here"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), run_id).await;
+    assert_eq!(run["state"], "success", "{run}");
+    let evs = validate_and_read_trace(&root, &conv);
+    let wf_end = evs.iter().find(|e| e["type"] == "workflow.end").unwrap();
+    assert_eq!(wf_end["status"], "stopped");
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn no_progress_sha256_guard_escalates_on_second_unchanged_revise() {
     let _guard = ENV_LOCK.lock().await;
@@ -3327,10 +3549,14 @@ workflows:
     assert_eq!(
         sub_reqs[0]["command"],
         json!([
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
             "--permission-mode",
             "acceptEdits",
             "--allowedTools",
-            "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit"
+            "Bash,Edit,Write,Read,Glob,Grep,NotebookEdit"
         ]),
         "sandboxed code stage must pass root-safe Claude Code write/tool flags"
     );
@@ -3841,6 +4067,151 @@ workflows:
     daemon.stop().await;
 }
 
+/// #152: what an agent writes in the stages of a coding job (the plan, its notes) never streams
+/// as the reply. It's kept with the job's steps, live, in the history and when they are opened.
+#[tokio::test]
+async fn text_from_coding_stages_is_kept_as_steps_and_never_streams_as_the_reply() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, exeat) =
+        start_mock_exeat_with_agents(tmp.path(), vec![], vec!["claude"]).await;
+    // Every turn (planner, then coder) answers with this, ending without a line break.
+    *exeat.sub_run_reply.lock().unwrap() = "## Goal\nReturn 42.\n\n## Deliverables\n- `src/lib.rs`\n\n## Verify\n- `true`\n\n## Steps\n- [ ] Write src/lib.rs".to_string();
+
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Looks good.","blockers":[]}"#,
+    ));
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    roles:
+      planner: ["agent/claude"]
+      coder: ["agent/claude"]
+      reviewer: ["local/m"]
+      rereviewer: ["local/m"]
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let (streamed, live, times, run) = blocking(move || {
+        let mut events = c2.events(&format!("conv={conv2}")).unwrap();
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap();
+        let mut streamed = String::new();
+        let mut live: Vec<serde_json::Value> = Vec::new();
+        let mut times: Vec<serde_json::Value> = Vec::new();
+        let mut run = String::new();
+        for _ in 0..5000 {
+            let Some(Ok(e)) = events.next() else { break };
+            if e["type"] == "message" && e["role"] == "assistant" {
+                streamed.push_str(e["delta"].as_str().unwrap_or(""));
+            }
+            if e["type"] == "run.time" {
+                times.push(e.clone());
+            }
+            if e["type"] == "step" {
+                match live.iter_mut().find(|r| r["id"] == e["id"]) {
+                    Some(r) => *r = e.clone(),
+                    None => live.push(e.clone()),
+                }
+            }
+            if e["type"] == "run"
+                && !matches!(e["run"]["state"].as_str(), Some("running" | "queued"))
+            {
+                run = e["run"]["id"].as_str().unwrap_or("").to_string();
+                break;
+            }
+        }
+        (streamed, live, times, run)
+    })
+    .await;
+    assert_eq!(streamed, "", "stage text streamed as the reply");
+    let stages = |rows: &[serde_json::Value]| -> Vec<String> {
+        rows.iter()
+            .filter_map(|r| r["stage"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert_eq!(stages(&live), ["plan", "code", "verify", "review"]);
+    assert!(live.iter().all(|r| r["state"] == "finished"), "{live:?}");
+
+    let c3 = daemon.client();
+    let (history, opened) = blocking(move || {
+        let h = c3
+            .call("GET", &format!("/v1/conversations/{conv}/messages"), None)
+            .unwrap();
+        let o = c3
+            .call("GET", &format!("/v1/runs/{run}/steps"), None)
+            .unwrap();
+        (h, o)
+    })
+    .await;
+    let steps = history["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), live.len(), "{steps:?}");
+    assert_eq!(stages(steps), stages(&live));
+    assert!(!json!(steps).to_string().contains("## Goal"));
+    assert_eq!(history["runs"][0]["state"], "success", "{history}");
+    assert_eq!(times.len(), 1, "{times:?}");
+    assert_eq!(times[0]["ms"], history["runs"][0]["ms"]);
+    // Only the finished reply is in the conversation.
+    let replies = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .count();
+    assert_eq!(replies, 1, "{history}");
+    // Opened: the plan is under planning, the coder's note under the change.
+    let opened = opened["steps"].as_array().unwrap();
+    for stage in ["plan", "code"] {
+        let id = opened.iter().find(|r| r["stage"] == stage).unwrap()["id"].clone();
+        assert!(
+            opened
+                .iter()
+                .any(|r| r["parent"] == id
+                    && r["text"].as_str().is_some_and(|t| t.contains("## Goal"))),
+            "{stage}: {opened:?}"
+        );
+    }
+    assert!(opened.iter().any(|r| r["text"] == "Looks good."));
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn coding_workflow_passes_claude_write_flags_only_for_coder_stages() {
     let _guard = ENV_LOCK.lock().await;
@@ -3923,18 +4294,26 @@ workflows:
         "expected plan, code, and revise runs via exeat: {sub_reqs:?}"
     );
     let expected_flags = json!([
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
         "--permission-mode",
         "acceptEdits",
         "--allowedTools",
-        "Bash,Edit,Write,Read,Glob,Grep,MultiEdit,NotebookEdit"
+        "Bash,Edit,Write,Read,Glob,Grep,NotebookEdit"
     ]);
     // 1. Read-only planner stage must NOT pass write-enabling flags.
     assert_eq!(sub_reqs[0]["agent"], "claude");
     assert_eq!(
         sub_reqs[0]["command"],
         json!([
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
             "--disallowedTools",
-            "Bash,Edit,Write,MultiEdit,NotebookEdit"
+            "Bash,Edit,Write,NotebookEdit"
         ]),
         "read-only plan stage must deny writing tools, got: {}",
         sub_reqs[0]

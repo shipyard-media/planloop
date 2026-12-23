@@ -20,6 +20,9 @@ pub struct TraceIdemRecord {
     pub content: String,
     pub attachment_ids: Vec<String>,
     pub receipt: Value,
+    /// The run was refused before the agent did anything (`run.end` with `refused`), so
+    /// sending the message again has to start a new run, not repeat this receipt.
+    pub refused: bool,
 }
 
 pub struct TraceFile {
@@ -45,6 +48,7 @@ impl TraceFile {
         let mut run_workflows: HashSetInfo = HashSetInfo::default();
         let mut client_msgs: Vec<(String, TraceIdemRecord)> = Vec::new();
         let mut asset_events = Vec::new();
+        let mut refused_runs = std::collections::HashSet::new();
 
         #[derive(Default)]
         struct HashSetInfo(std::collections::HashSet<String>);
@@ -78,6 +82,9 @@ impl TraceFile {
                                     ),
                                 );
                             }
+                        }
+                        Some("run.end") if v["refused"] == true => {
+                            refused_runs.insert(run_id.to_string());
                         }
                         Some("workflow.start") if !run_id.is_empty() => {
                             run_workflows.0.insert(run_id.to_string());
@@ -119,6 +126,7 @@ impl TraceFile {
                                         content,
                                         attachment_ids: att_ids,
                                         receipt,
+                                        refused: false,
                                     },
                                 ));
                             }
@@ -132,6 +140,7 @@ impl TraceFile {
         let mut client_id_order = VecDeque::new();
         for (cid, mut rec) in client_msgs {
             if let Some(run_id) = rec.receipt["run"].as_str().map(str::to_string) {
+                rec.refused = refused_runs.contains(&run_id);
                 if rec.receipt["disposition"] == "started" {
                     if run_workflows.0.contains(&run_id) {
                         rec.receipt["workflow"] = json!("coding");

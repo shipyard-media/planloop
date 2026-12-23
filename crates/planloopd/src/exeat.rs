@@ -33,6 +33,26 @@ pub struct SubscriptionAgentInfo {
     pub via: &'static str,
 }
 
+/// What one look at exeat says about the subscription agents.
+#[derive(Debug, Clone, Default)]
+pub struct SubscriptionProbe {
+    pub agents: Vec<SubscriptionAgentInfo>,
+    /// The agents a person may use that aren't ready, and why.
+    pub gaps: Vec<(String, SubscriptionGap)>,
+    pub outdated: Vec<OutdatedAgent>,
+    pub agy_disabled_by_setup: bool,
+    pub answered: bool,
+}
+
+/// An agent whose image was built from an older recipe than this exeat ships. It still
+/// answers, but parts it needs, such as the relay to Kip's tools, may be missing (exeat#67).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutdatedAgent {
+    pub id: String,
+    /// Its image is being rebuilt right now.
+    pub building: bool,
+}
+
 /// One model a subscription CLI can run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionModelInfo {
@@ -184,6 +204,8 @@ pub struct Stream {
     pub status: u16,
     pub content_type: String,
     pub retry_after: Option<String>,
+    /// Response headers, names in lowercase.
+    pub headers: Vec<(String, String)>,
     chunked: bool,
     s: UnixStream,
     raw: Vec<u8>,
@@ -191,6 +213,14 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// A response header by its lowercase name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
     /// The next piece of the body, `None` at the end.
     pub async fn next(&mut self) -> Option<Result<Vec<u8>, String>> {
         self.next_bounded(usize::MAX).await
@@ -337,6 +367,15 @@ impl Client {
         self.take_cached_or_get(&RECENT_HEALTH, "/v1/health", limit)
             .await
     }
+}
+
+/// The person this planloopd works for, when it is a family member's space (`spaces`): sent to
+/// exeat with every request as `X-Exeat-Person`, so exeat keeps their sandboxes, approvals,
+/// allowed sites and usage apart. The owner's requests carry none, as before.
+pub fn person_header() -> Option<String> {
+    std::env::var(crate::spaces::EXEAT_PERSON_ENV)
+        .ok()
+        .filter(|p| p != crate::people::OWNER && crate::people::valid_id(p))
 }
 
 pub struct Client {
@@ -570,6 +609,9 @@ impl Client {
         let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nAccept: {accept}\r\n"
         );
+        if let Some(p) = person_header() {
+            req.push_str(&format!("X-Exeat-Person: {p}\r\n"));
+        }
         if body.is_some() || method == "POST" {
             req.push_str(&format!(
                 "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -725,19 +767,14 @@ impl Client {
         self.subscription_agents_with_agy_policy_inner(false).await
     }
 
-    /// As above, plus whether exeat answered at least one of the two requests (a probe that
-    /// got no answer is a failure and is not cached).
-    pub async fn subscription_agents_probe_uncached(
-        &self,
-    ) -> (
-        Vec<SubscriptionAgentInfo>,
-        Vec<(String, SubscriptionGap)>,
-        bool,
-        bool,
-    ) {
+    /// As above, plus the agents that aren't ready, the images that need a rebuild, and whether
+    /// exeat answered at least one of the two requests (a probe that got no answer is a failure
+    /// and is not cached). `limit` is how long to wait: exeat asks its engine about each image,
+    /// which takes seconds on a busy Mac.
+    pub async fn subscription_agents_probe_uncached(&self, limit: Duration) -> SubscriptionProbe {
         let (setup_res, addons_res) = tokio::join!(
-            self.request_within("GET", "/v1/setup", None, Duration::from_secs(2)),
-            self.request_within("GET", "/v1/addons", None, Duration::from_secs(2)),
+            self.request_within("GET", "/v1/setup", None, limit),
+            self.request_within("GET", "/v1/addons", None, limit),
         );
         let answered = setup_res.is_ok() || addons_res.is_ok();
         let setup_ok = setup_res.as_ref().ok().filter(|r| r.ok()).map(|r| r.json());
@@ -746,8 +783,6 @@ impl Client {
             .ok()
             .filter(|r| r.ok())
             .map(|r| r.json());
-        let agents = parse_subscription_agents(setup_ok.as_ref(), addons_ok.as_ref());
-        let gaps = parse_subscription_gaps(setup_ok.as_ref(), addons_ok.as_ref());
         let socket_exists = self.socket.exists();
         let agy_disabled_by_setup = match &setup_res {
             Ok(r) if r.ok() => match setup_ok.as_ref().and_then(|s| s["agents"].as_array()) {
@@ -760,7 +795,13 @@ impl Client {
             Ok(_) => true,
             Err(_) => socket_exists || addons_res.is_ok(),
         };
-        (agents, gaps, agy_disabled_by_setup, answered)
+        SubscriptionProbe {
+            agents: parse_subscription_agents(setup_ok.as_ref(), addons_ok.as_ref()),
+            gaps: parse_subscription_gaps(setup_ok.as_ref(), addons_ok.as_ref()),
+            outdated: parse_outdated_agents(addons_ok.as_ref()),
+            agy_disabled_by_setup,
+            answered,
+        }
     }
 
     async fn subscription_agents_with_agy_policy_inner(
@@ -849,6 +890,9 @@ impl Client {
             let mut req = format!(
                 "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nAuthorization: Bearer {GITHUB_EGRESS_PLACEHOLDER}\r\nx-exeat-client: {CLIENT}\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nUser-Agent: {ua}\r\n"
             );
+            if let Some(p) = person_header() {
+                req.push_str(&format!("X-Exeat-Person: {p}\r\n"));
+            }
             if let Some(p) = &payload {
                 req.push_str(&format!(
                     "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -905,8 +949,9 @@ impl Client {
     /// is `Ok` with both flags `false`.
     pub async fn probe_capabilities(&self, agent: &str) -> Result<ExeatCapabilities, String> {
         let (health, setup) = tokio::join!(
-            self.take_health_for_probe(Duration::from_secs(2)),
-            self.take_setup_for_probe(Duration::from_secs(2)),
+            // A message waits on this answer, and a busy Mac is slow to give it (planloop#139).
+            self.take_health_for_probe(Duration::from_secs(10)),
+            self.take_setup_for_probe(Duration::from_secs(10)),
         );
         let health = match health {
             Ok(r) if r.ok() => r.json(),
@@ -956,22 +1001,47 @@ impl Client {
         headers: &[(&str, String)],
         body: &Value,
     ) -> Result<Stream, String> {
-        let mut s = self.connect().await?;
         let payload = if method == "GET" {
             String::new()
         } else {
             body.to_string()
         };
+        let mut all: Vec<(&str, String)> = vec![
+            ("Accept", "text/event-stream, application/json".into()),
+            ("Content-Type", "application/json".into()),
+        ];
+        all.extend(headers.iter().cloned());
+        self.stream_raw(method, path, &all, payload.as_bytes())
+            .await
+    }
+
+    /// [`Self::stream`] with every request header given by the caller and a raw body (sent with
+    /// its length, even when empty). The response's headers are kept on the [`Stream`].
+    pub async fn stream_raw(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<Stream, String> {
+        let mut s = self.connect().await?;
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nAccept: text/event-stream, application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
-            payload.len()
+            "{method} {path} HTTP/1.1\r\nHost: exeat\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
         );
+        if let Some(p) = person_header() {
+            req.push_str(&format!("X-Exeat-Person: {p}\r\n"));
+        }
         for (k, v) in headers {
+            if v.contains(['\r', '\n']) {
+                return Err(format!("header {k} holds a line break"));
+            }
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         req.push_str("\r\n");
-        req.push_str(&payload);
-        s.write_all(req.as_bytes())
+        let mut bytes = req.into_bytes();
+        bytes.extend_from_slice(body);
+        s.write_all(&bytes)
             .await
             .map_err(|e| format!("exeat: {e}"))?;
         let mut raw = Vec::new();
@@ -996,15 +1066,21 @@ impl Client {
                 break h;
             }
         };
-        let retry_after = head_lines.split("\r\n").find_map(|l| {
-            l.to_ascii_lowercase()
-                .strip_prefix("retry-after:")
-                .map(|v| v.trim().to_string())
-        });
+        let headers: Vec<(String, String)> = head_lines
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        let retry_after = headers
+            .iter()
+            .find(|(k, _)| k == "retry-after")
+            .map(|(_, v)| v.clone());
         Ok(Stream {
             status: head.status,
             content_type: head.content_type,
             retry_after,
+            headers,
             chunked: head.chunked,
             s,
             raw,
@@ -1103,6 +1179,8 @@ pub enum SubscriptionGap {
     /// Signed in, but the agent itself isn't on this Mac (exeat's `/v1/addons` says
     /// `installed: false`). A run would fail with a container error (planloop#124).
     NotAdded,
+    /// Not on this Mac yet, but on its way: exeat is building it right now.
+    Adding,
     /// No sign-in for it is saved (or exeat doesn't know the agent at all).
     NotSignedIn,
 }
@@ -1130,14 +1208,19 @@ fn subscription_readiness(
     } else if let Some(a) = a_row {
         // Without a setup row, `installed` must be reported as true (older behaviour).
         let installed = a["installed"].as_bool() == Some(true);
-        let signed_in = a["signed_in"].as_bool() == Some(true);
+        // exeat's own agents say whether the subscription is signed in; `signed_in` is their
+        // API key (planloop#139).
+        let signed_in = a["subscription_signed_in"]
+            .as_bool()
+            .or_else(|| a["signed_in"].as_bool())
+            == Some(true);
         let auth_str = a["auth"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("subscription");
         if signed_in && !installed {
-            return (Some(SubscriptionGap::NotAdded), auth_str.to_string());
+            return (Some(not_added(a)), auth_str.to_string());
         }
         (signed_in, auth_str.to_string())
     } else {
@@ -1148,10 +1231,18 @@ fn subscription_readiness(
     }
     // Signed in, but `/v1/addons` says its image isn't on this Mac: not ready (planloop#124).
     // An unknown `installed` (no container engine to ask) doesn't block it.
-    if a_row.is_some_and(|a| a["installed"].as_bool() == Some(false)) {
-        return (Some(SubscriptionGap::NotAdded), auth);
+    if let Some(a) = a_row.filter(|a| a["installed"].as_bool() == Some(false)) {
+        return (Some(not_added(a)), auth);
     }
     (None, auth)
+}
+
+fn not_added(a_row: &Value) -> SubscriptionGap {
+    if a_row["build"]["state"].as_str() == Some("building") {
+        SubscriptionGap::Adding
+    } else {
+        SubscriptionGap::NotAdded
+    }
 }
 
 /// The subscription agents a person may use that can't run right now, and why, in
@@ -1172,6 +1263,22 @@ pub fn parse_subscription_gaps(
             subscription_readiness(s_row, a_row)
                 .0
                 .map(|gap| (id.to_string(), gap))
+        })
+        .collect()
+}
+
+/// exeat's own agents that `/v1/addons` marks `outdated`.
+pub fn parse_outdated_agents(addons: Option<&Value>) -> Vec<OutdatedAgent> {
+    addons
+        .and_then(|a| a["agents"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|r| r["outdated"].as_bool() == Some(true))
+        .filter_map(|r| {
+            Some(OutdatedAgent {
+                id: r["name"].as_str()?.to_string(),
+                building: r["build"]["state"].as_str() == Some("building"),
+            })
         })
         .collect()
 }

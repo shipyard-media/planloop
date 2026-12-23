@@ -10,6 +10,23 @@ added when it is tagged.
 
 ### Added
 
+- A starter set of six skills for Kip runs, built into planloopd (shipyard-media/kip#36): split the
+  check, plan dinners, plan my week, read this for me, write a reply and compare before buying. The
+  model sees one line for each skill that's on and reads the rest with `skill.open`. A skill the
+  person saved in Musterbook under the same name wins over the built-in one, so an update never
+  touches a skill they changed. `GET /v1/skills` lists them, `PUT /v1/skills/{name}` `{"on": false}`
+  turns one off (`skills_off` in `settings.json`), and `DELETE /v1/skills/{name}` removes the
+  person's own. In a Kip run `skill.open` takes the place of Musterbook's `skills.list`.
+- `skill.page` makes the page a skill comes with (shipyard-media/kip#167). For a receipt the model
+  hands over what it read; planloopd checks the sums, counts in cents and fills in one fixed page.
+  Sums that are off are sent back, never made to fit. A receipt photo with "split this bill" goes
+  straight to the skill, without the decision step and never to the coding workflow. With the skill
+  off, the request takes the same path as before.
+- Forgetting: a memory server's `memory.delete` always waits for the person's OK, like
+  `memory.write`, and the card names the note by its title. Kip's guide says how remembering and
+  forgetting work, and a chat on a subscription is told to look in memory before it says it doesn't
+  know something about the person (needs Musterbook with `memory.delete`).
+- Remote MCP servers over the Streamable HTTP transport (#95). A `tools.mcp_servers` entry with `trust: remote` and `remote: <name>` names a server that exeat keeps, with its address and token; servers added in exeat (`GET /v1/connections/mcp`) are found for each run without a config entry. planloopd speaks to them through exeat's socket at `/v1/egress/mcp/<name>` with a placeholder, so the token never reaches planloopd, the model or the sandbox. JSON and Server-Sent Events answers, `Mcp-Session-Id`, `MCP-Protocol-Version`, a mid-stream `ping` and the closing `DELETE` are handled. A remote server's tools are `ask` unless `approvals` names them (a bare `*: allow` does not reach them), its `readOnlyHint` and `idempotentHint` are not trusted, and its `instructions` are not passed to the model. `GET /v1/connections/mcp` passes exeat's list to paired devices with each address cut to its host; adding or removing a server goes from the Mac straight to exeat, so a token never passes through planloopd. A remote server offers the model at most 64 tools with input schemas of at most 16 KiB, remote servers start side by side, a failed start ends the remote session, and a remote tool's result never triggers memory events.
 - Gmail and Google Calendar tools (`google.*`) when Google is connected in exeat and exeat advertises
   `google_egress`: search and read mail, write drafts, send, trash, and list, add, change or
   delete events. Sending, trash and every calendar change are built-in approvals that config
@@ -18,6 +35,33 @@ added when it is tagged.
 
 ### Changed
 
+- Kip's own tools work in a chat on a Claude subscription: Claude Code is now allowed to call the
+  `planloop` MCP server, in chat, coding and single-file turns alike. It refused every one of
+  them, reminders included. planloopd still checks each call against its approvals and asks the
+  person where they say so (#141).
+- A coding job in a chat on a Claude subscription is planned and reviewed on that subscription
+  too, unless `config.yaml` or the app sets other roles (#142). A provider that refuses its key
+  is named in the error, with where to replace the key.
+- One word no longer makes a message a coding job: "test" or "build" alone isn't both what to do
+  and what to do it to, everyday tests ("my blood test") aren't code, and a request for a
+  reminder stays in chat (#143).
+- A message refused before its run did anything (not signed in, for one) counts as unsent.
+  Sending it again with the same `client_message_id` starts a new run and may carry the same
+  attachments; until now it got the refused run's receipt back and was never answered. Its
+  `run.end` has `refused: true`, and the conversation lists the message once
+  (shipyard-media/kip#142).
+- Only a missing or refused sign-in is reported as one. An agent that isn't added, is still
+  being added, or couldn't be checked says that instead. When exeat is slow to answer, as right
+  after it builds an image, planloopd goes by what it knew, and waits up to 10 seconds before it
+  refuses a message (#139).
+- An agent whose image exeat marks `outdated` is rebuilt once per start of planloopd, when the
+  person is signed in to it. Until that is done its turns run without the MCP bridge, so the
+  model never meets a tool server its image can't reach (shipyard-media/exeat#67).
+- Claude Code's notices about its own command line stay out of the reply, and planloopd no
+  longer names `MultiEdit`, a tool Claude Code doesn't have (#138).
+- A saved default whose subscription isn't ready gives the same plain `why` and `needs` in
+  `GET /v1/models` as the agent's own row, and `GET /v1/coding-agents` passes
+  `subscription_signed_in` on, so an API key alone no longer reads as signed in (#136).
 - Kip offers and runs exactly the agent and subscription chosen (planloop#127, fixes #124).
   `GET /v1/models` lists every subscription a person may use (Claude Code, Codex, Grok Build,
   Antigravity), signed in or not: one that isn't ready is a single `available: false` row
@@ -39,6 +83,38 @@ added when it is tagged.
 
 ### Added
 
+- Family spaces (shipyard-media/kip#32). The Mac's owner can add people (`POST /v1/people`,
+  owner's Mac only), and each gets a space of their own: a planloopd that the owner's planloopd
+  starts, watches and restarts, with its own home under `<home>/people/<id>/` (conversations,
+  plans, settings, schedule, workspaces), its own socket and cache, its own Musterbook root
+  (`--root <space>/memory`) and its own work folder. A space reads the owner's `config.yaml` for
+  models and limits, but gets no other host MCP server and none of the owner's project folders.
+  Every device and pairing code now belongs to one person (`person`, the owner for everything
+  paired before). A member's device is served only from their space: the network listener
+  passes its requests to that space's socket and streams the answer back, so one person's
+  devices never see another's conversations, approvals or live events. `GET /v1/me` says whose
+  space a device works in; `GET /v1/people` lists everyone by name; `PATCH` and `DELETE
+  /v1/people/{id}` rename and remove (their devices stop at once, their files stay);
+  `POST /v1/people/{id}/pairing` makes a code for their next device, with `local_url` when the
+  listener is on loopback, for Kip in another Mac login. Members see and manage only their own
+  devices. A space sends `X-Exeat-Person` with every exeat request and lists only exeat
+  approvals that name its person.
+- The person who set up Kip manages people from any of their devices (kip#32). When Kip runs
+  in a Mac login of its own, the owner's Mac makes an admin code (`POST /v1/devices/pairing`
+  `{"admin": true}`, owner's Mac only) for Kip in that person's own Mac login, which pairs as
+  an admin device in the owner's space. The people routes and `manages_people` in `GET /v1/me`
+  now take any device of the owner's space, so their phone can add and remove people too.
+- A family member's space never reaches the owner's Apple Contacts, Notes or Reminders: a
+  space's own settings are applied before its config is narrowed to its own memory, so an Apple
+  connection turned on there never starts, and `/v1/connections/apple` answers 403 there.
+- Kip can change some of its own settings from a conversation (shipyard-media/kip#99). Kip runs
+  get `kip__settings`, which reads the default model, daily limit, today's limit, default coding
+  agent and the person's name, and `kip__change_settings`, which checks the requested changes and
+  sends a `settings.offer` event with each setting's old and new value. Nothing changes until the
+  person taps Change on the card (`POST /v1/conversations/{id}/settings-offers/{tc}/apply`; Not Now
+  is `…/dismiss`). Each offer applies once, expires after a day, and goes through the same calls
+  as Settings, so every paired device updates at once. Pairing, devices, connections, websites,
+  software, sign-ins and keys can't be offered.
 - Kip's Doctor reaches iPhone and iPad (kip#123). Kip on the Mac sends its health report with `PUT /v1/doctor` (socket or admin device only); every paired device reads it with `GET /v1/doctor` and can ask the Mac to run a fix the report offers them with `POST /v1/doctor/fixes`. planloopd only relays: it checks the request against the report, broadcasts `doctor.fix`, and drops the request once the Mac's next report lists it as handled. Capability `doctor`.
 - A chat turn knows when GitHub is connected (fixes #105). planloopd checks exeat's `GET /v1/health` (`github_egress` capability) and `GET /v1/connections/github` once per turn and, when connected, offers the read-only `github.overview`, `github.list_repos`, `github.list_projects` and `github.read_project` tools and a short connected-account note, on direct model turns and on subscription CLI turns over the MCP bridge. All GitHub REST (`GET /v1/egress/github/<rest-path>`) and read-only GraphQL (`POST /v1/egress/github/graphql`) calls route through exeat's Unix socket with `Authorization: Bearer exeat-egress-github-placeholder` and `x-exeat-client: planloopd`; planloopd makes zero direct `https://api.github.com` calls, holds no GitHub token, bounds egress responses to 8 MiB, and runs `redact_secrets` on `github.*` outputs.
 

@@ -127,6 +127,8 @@ tools:
   mcp_servers:             # optional; started by planloopd over stdio for each run
     musterbook:  { command: "musterbook", args: ["mcp"], trust: host }
     hashmark: { command: "hashmark", args: ["mcp"], trust: host }   # DMG/Homebrew Hashmark 1.0.2+
+    shop: { trust: remote, remote: shop }  # a remote MCP server exeat keeps, with its token (optional:
+                                           # servers added in exeat are found without an entry)
   approvals:               # optional; server.tool, server.* or * → allow | ask | deny
     musterbook.memory.write: ask        # memory writes and appends are always at least ask
     exeat.run: ask                   # ask before every sandbox run (default: allow)
@@ -246,8 +248,12 @@ curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
      -d '{"content":"hello"}' http://planloop/v1/conversations/conv_…/messages           # 202 {"run":"run_…","plan":…}
 curl --unix-socket "$S" http://planloop/v1/runs/run_…
 curl --unix-socket "$S" -X POST http://planloop/v1/runs/run_…/cancel
+curl --unix-socket "$S" http://planloop/v1/runs/run_…/steps                              # what it did, with its notes and thoughts
 curl --unix-socket "$S" http://planloop/v1/conversations
 curl --unix-socket "$S" http://planloop/v1/conversations/conv_…/messages                  # what you and the agent said
+curl --unix-socket "$S" -X PUT -H 'content-type: application/json' \
+     -d '{"run":"run_…","item":0,"done":true}' http://planloop/v1/conversations/conv_…/ticks  # tick the first item of a list in a reply
+curl --unix-socket "$S" "http://planloop/v1/made?limit=60"                               # what the agent made, in every conversation
 curl --unix-socket "$S" -X PATCH -H 'content-type: application/json' \
      -d '{"title":"Dog demo"}' http://planloop/v1/conversations/conv_…                   # rename; null clears
 curl --unix-socket "$S" -X PUT -H 'content-type: application/json' \
@@ -260,12 +266,41 @@ curl --unix-socket "$S" -X POST http://planloop/v1/approvals/tc_…/approve     
 curl --unix-socket "$S" -X POST -d '{"always":true}' http://planloop/v1/approvals/ap_…/approve  # Always Allow a site
 curl --unix-socket "$S" http://planloop/v1/sites                                         # sites the person always allows
 curl --unix-socket "$S" -X DELETE http://planloop/v1/sites/example.com                   # stop allowing one
+curl --unix-socket "$S" http://planloop/v1/skills                                        # the skills Kip has, on or off
 curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
      -d '{"text":"Goldenwest"}' http://planloop/v1/approvals/tc_…/answer                # answer a user.ask question
 curl --unix-socket "$S" "http://planloop/v1/memory/search?q=surf"                        # Musterbook's memory.search
+curl --unix-socket "$S" "http://planloop/v1/schedule?finished=1"                         # reminders and scheduled tasks
+curl --unix-socket "$S" -X POST http://planloop/v1/schedule/sch_…/done                   # a reminder that went off (its `rang`) is done
+curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
+     -d '{"minutes":10}' http://planloop/v1/schedule/sch_…/later                         # or goes off again in ten minutes
 ```
 
-Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, approval (questions are approvals with `kind: question`), notify, conversation (renamed, titled, deleted) and conversations (reordered) events, and takes `?conv=` or `?run=`. A message body may carry `"toolsets": ["files", "web"]`.
+Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, approval (questions are approvals with `kind: question`), notify, conversation (renamed, titled, symbol, deleted) and conversations (reordered) events, and takes `?conv=` or `?run=`. A message body may carry `"toolsets": ["files", "web"]`.
+
+### Steps
+
+What the agent did for a request is one ordered list, read from the trace: the stages of a coding job, tool calls (a subscription agent's own ones too, when its output tells them), notes (text it wrote for the job, such as its plan) and thoughts, when a model shares them. A row is
+
+```json
+{"id":"tc_…","run":"run_…","n":3,"kind":"tool","tool":"files.edit","target":"index.html","state":"finished","ok":true,"ms":840,"parent":"stage-12","ts":"…"}
+```
+
+with `kind` one of `stage` (then `stage` is plan, code, verify, review, revise or re_review), `tool`, `note` or `thought`, `state` started or finished, and `parent` the stage it happened in. Notes and thoughts say `"has_text": true` in place of their text, which only `GET /v1/runs/{id}/steps` has.
+
+- While a run goes, `GET /v1/events` sends a `step` event with the whole row each time one starts or changes, and `run.time` (`{run, state, ms, waited_ms}`, where `waited_ms` is the time it waited for a person) once it ends.
+- `GET /v1/conversations/{id}/messages` has the same rows as `steps`, and the same times as `runs`. `work` stays for older apps.
+- Text from a stage of a coding job never streams as the reply, and notes and thoughts are never sent back to a model. The trace keeps up to 16 KB for each and 256 KB for a run (`step.text`).
+
+### Ticks, and what was made
+
+A reply can hold a list to tick off: Markdown task items (`- [ ] Headlamp`), counted from 0 over all of a run's replies, leaving out code blocks. `PUT /v1/conversations/{id}/ticks` ticks one or takes the tick off, sends every app a `tick` event (`{conv, run, item, done}`), and later turns give the model the reply with those ticks. `GET /v1/conversations/{id}/messages` has them as `ticks`, `[{run, item, done}]`, and the reply's own text stays as it was written.
+
+`GET /v1/made` lists the pages and files the agent showed or sent in every conversation, newest first, as `{conv, title, run, ts}` with a `preview` or an `attachment`. A page shown again is there once. `next` in the answer goes in `?before=` for the ones after.
+
+`PUT /v1/looked` notes that the person just looked at an app, and `GET` gives when that last was, on any device (`{"at": "…"}`), so what they read on one isn't news on another.
+
+A conversation in `GET /v1/conversations` has `last_state`, how its last run went: `success`, `error`, `cancelled` or `running`.
 
 ## Reaching planloopd from your phone
 

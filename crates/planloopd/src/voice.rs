@@ -93,6 +93,8 @@ impl Voice {
         p.push_str(&format!(
             "\n\nYou are {name}. Speak about yourself only as {name}. Never name the software {name} is built from or its parts: do not say planloop, planloopd, exeat, Musterbook or Hashmark. Never say the names you call tools by (such as files__read), ids such as tc_ or sbx_, or anything about sandboxes, proxies, policies, sockets, config files or HTTP status codes. Say what you did and what happened in everyday words: \"I read the file\", \"I couldn't open that site because it isn't allowed yet\", \"I couldn't reach the model\". If the user asks what you are built on, say you are {name}, an assistant that runs on their Mac with the model named above."
         ));
+        p.push_str("\n\n");
+        p.push_str(REPLY_SHAPES);
         p
     }
 
@@ -156,6 +158,10 @@ impl Voice {
         }
     }
 }
+
+/// The two shapes a reply can take that an app shows as more than text (kip#161, kip#164): a list
+/// to tick off, and a story to open as a book. Both read as plain Markdown anywhere else.
+pub const REPLY_SHAPES: &str = "When the user asks for a list of things to buy, pack, bring or do, write each thing on its own line as \"- [ ] thing\", so they can tick it off in the app. Just write the list in your reply: it needs no file, page or tool. \"- [x] thing\" in an earlier message of yours means the user has ticked it since. Don't use these boxes for anything else, such as your own steps.\n\nWhen the user asks for a story to read, such as a bedtime story, write it in your reply so the app can open it as a book: first a line \"# 📖 \" and the title, then the story in pages of 40 to 120 words, with a line holding only \"---\" between pages, and nothing after the last page. It needs no file or tool either. An essay, an article or a recipe is not a story: write those as usual.";
 
 /// The coding agents `exeat.run` offers, by the names people know them by.
 pub fn agent_name(agent: &str) -> String {
@@ -246,6 +252,35 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("valid pattern"))
 }
 
+/// The sentence for a model provider that turned the saved key down, or `None`. Sending the
+/// message again can't fix that, so it says what can.
+fn refused_key(text: &str) -> Option<String> {
+    let t = text.to_ascii_lowercase();
+    let refused = [
+        "incorrect api key provided",
+        "invalid x-api-key",
+        "invalid api key provided",
+        "api key not valid",
+        "no auth credentials found",
+    ];
+    if !refused.iter().any(|r| t.contains(r)) {
+        return None;
+    }
+    let who = [
+        ("x.ai", "xAI "),
+        ("openai.com", "OpenAI "),
+        ("x-api-key", "Anthropic "),
+        ("api key not valid", "Google "),
+        ("no auth credentials", "OpenRouter "),
+    ]
+    .iter()
+    .find(|(mark, _)| t.contains(mark))
+    .map_or("", |(_, name)| name);
+    Some(format!(
+        "The {who}key saved on your Mac was refused. Replace it in Kip's settings on the Mac, or pick another model."
+    ))
+}
+
 /// Error and status text in plain words: no building-block names, tool ids, internal ids,
 /// sandbox or policy wording, config file names or HTTP status codes. Used only on text the
 /// engine or a tool wrote about a failure, never on a tool's successful output.
@@ -271,6 +306,9 @@ pub fn plain(text: &str) -> String {
     static TUNNEL: OnceLock<Regex> = OnceLock::new();
     static BEFORE: OnceLock<Regex> = OnceLock::new();
 
+    if let Some(words) = refused_key(text) {
+        return words;
+    }
     let mut t = text.to_string();
     // Internal ids say nothing to a person.
     t = re(&IDS, r"\b(?:sbx|ap|tc|run|conv)_[0-9A-Za-z]{6,}\b")
@@ -511,6 +549,11 @@ mod tests {
 
     #[test]
     fn error_text_comes_out_in_plain_words() {
+        let refused = plain("model server answered 400: {\"code\":\"invalid-argument\",\"error\":\"Incorrect API key provided. You can obtain an API key from https://console.x.ai.\"}");
+        assert!(
+            refused.starts_with("The xAI key saved on your Mac was refused."),
+            "{refused}"
+        );
         for (raw, want) in [
             (
                 "Error from exeat.web_fetch: fetch failed: CONNECT tunnel failed, response 403\nThe exeat policy may not allow this host.",

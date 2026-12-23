@@ -115,6 +115,14 @@ async fn completions(State(st): State<MockState>, headers: HeaderMap, body: Byte
         chunks.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
         return event_stream(sse(chunks));
     }
+    let picking = v["messages"][0]["content"]
+        .as_str()
+        .is_some_and(|c| c.starts_with("Pick the picture"));
+    if picking {
+        let mut chunks = vec![delta("creditcard")];
+        chunks.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+        return event_stream(sse(chunks));
+    }
     if last.contains("FAIL500") {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2180,10 +2188,13 @@ async fn the_model_names_a_conversation_after_its_first_reply_unless_you_did() {
     let watcher = std::thread::spawn(move || {
         let events = c.events("").unwrap();
         subscribed_tx.send(()).unwrap();
+        let mut titled = None;
         for ev in events {
             let ev = ev.unwrap();
             if ev["type"] == "conversation" && ev["change"] == "titled" {
-                return ev;
+                titled = Some(ev);
+            } else if ev["type"] == "conversation" && ev["change"] == "symbol" {
+                return (titled.expect("named first"), ev);
             }
         }
         panic!("event stream closed");
@@ -2196,7 +2207,7 @@ async fn the_model_names_a_conversation_after_its_first_reply_unless_you_did() {
             .unwrap()
     })
     .await;
-    let ev = blocking(move || watcher.join().unwrap()).await;
+    let (ev, picked) = blocking(move || watcher.join().unwrap()).await;
     assert_eq!(
         (ev["conv"].as_str(), ev["title"].as_str()),
         (Some(r.conv.as_str()), Some("Billing test fix"))
@@ -2208,9 +2219,19 @@ async fn the_model_names_a_conversation_after_its_first_reply_unless_you_did() {
     assert_eq!(row["title"], "Billing test fix");
     assert!(row.get("renamed").is_none());
 
-    // The naming call is its own small request, not part of the run's trace.
+    // Right after its name it gets its picture for the list, kept with it.
+    assert_eq!(picked["conv"], json!(r.conv));
+    assert_eq!(picked["symbol"], "creditcard");
+    assert_eq!(row["symbol"], "creditcard");
+
+    // The naming call and the picture are small requests of their own, not part of the run's
+    // trace.
     let reqs = mock.requests();
-    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[2].1["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("The chat is called: Billing test fix"));
     let naming = &reqs[1].1["messages"];
     assert!(naming[1]["content"]
         .as_str()
@@ -2240,7 +2261,7 @@ async fn the_model_names_a_conversation_after_its_first_reply_unless_you_did() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(mock.requests().len(), 3);
+    assert_eq!(mock.requests().len(), 4);
     assert_eq!(list(&d)[0]["title"], "Billing");
     // Clearing your name shows the suggested one again.
     let c = d.client();
@@ -2260,12 +2281,12 @@ async fn the_model_names_a_conversation_after_its_first_reply_unless_you_did() {
     let c = d.client();
     let r2 = blocking(move || c.chat(None, None, "NONAME hello", |_| {}).unwrap()).await;
     for _ in 0..50 {
-        if mock.requests().len() == 5 {
+        if mock.requests().len() == 6 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(mock.requests().len(), 5);
+    assert_eq!(mock.requests().len(), 6);
     tokio::time::sleep(Duration::from_millis(200)).await;
     let row = list(&d)
         .into_iter()
