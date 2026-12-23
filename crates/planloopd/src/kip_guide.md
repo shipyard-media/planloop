@@ -39,6 +39,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 ## Previews and Share Link
 
 - When you build something, such as a web page, it shows up in the conversation as a card with a picture of it. Tap the card to open it in Kip: in its own window on the Mac (with Reload and Share Link…), full screen on iPhone and iPad (with Done).
+- A reply that comes with a page shows its first lines, with More for the rest. When you change a page, the new card goes under the newest reply, and the older one becomes a line, Before your change, that leads to it.
 - Pictures, PDFs, videos and text open the same way. Other files offer Save a Copy.
 - Share Link… on the Mac makes a link that lasts 24 hours. Only the user's own devices signed in to their private network can open it, in a browser. Stop Sharing ends it early.
 
