@@ -1636,7 +1636,7 @@ fn is_standalone_web_request(texts: &[&str], scope_dir: &Path) -> bool {
 const STANDALONE_WEB_PLANNER_NOTE: &str = "\nStandalone web page default: the user wants a web page or interactive tool they can open directly. \
 Unless they asked for a framework or build setup, plan ONE self-contained static file (for example `index.html`) with its CSS inline in a <style> tag and its JavaScript inline in a classic <script> tag. \
 Do not use <script type=\"module\">, ES module import/export, separate .js files loaded with <script src>, package.json, npm, a bundler, or a dev server: module imports and local script files fail when the page is opened over file:// or inside an embedded web view. \
-Put any tests inside that page or check it with POSIX shell commands; in ## Verify do not use node, npm, or npx for a dependency-free static page (for example use `test -s index.html`). If there are no automated checks, write `- none` under ## Verify.";
+Put any tests inside that page or check it with POSIX shell commands; in ## Verify do not use node, npm, or npx for a dependency-free static page (for example use `test -s index.html`). If there are no automated checks, write `- none` under ## Verify. If no test files are needed, write `- none` under ## Required tests: never sentences about what to check.";
 
 const STANDALONE_WEB_CODER_NOTE: &str = "\nStandalone web page default: deliver one self-contained static .html file with inline CSS (<style>) and inline classic JavaScript (<script>). \
 Do not use <script type=\"module\">, ES module import/export, separate local script files, package.json, npm, or a bundler, so the page opens correctly over file:// and inside an embedded web view.";

@@ -3429,6 +3429,84 @@ fn clean_plan_token(raw: &str) -> String {
     head.trim().trim_matches('`').to_string()
 }
 
+/// A Deliverables or Required tests bullet as a relative file path, or nothing when it isn't
+/// one (#148). The planner sometimes writes sentences there ("The old blue #1e63e9 no longer
+/// appears"), or "None.", and no file will ever have those names: they must never be required.
+/// A backticked token is the path when it looks like one; otherwise the bullet's first word,
+/// before any description, has to.
+fn plan_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bare = trimmed
+        .trim_matches(|c: char| c.is_ascii_punctuation() && c != '/')
+        .to_ascii_lowercase();
+    if matches!(
+        bare.as_str(),
+        "" | "none" | "n/a" | "na" | "nothing" | "not applicable"
+    ) || bare.starts_with("none ")
+        || bare.starts_with("no ")
+    {
+        return None;
+    }
+    // A path in backticks anywhere in the bullet: "Update `index.html` for the colors".
+    let mut rest = trimmed;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else { break };
+        let token = after[..end].trim();
+        if looks_like_relative_path(token) {
+            return Some(token.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    let head = clean_plan_token(trimmed);
+    looks_like_relative_path(&head).then_some(head)
+}
+
+/// One relative path with no spaces, no `..` and not absolute, naming a file with an extension
+/// (`tests/a.test.js`), a folder (`tests/`), or a well-known file without one (`Makefile`).
+fn looks_like_relative_path(token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty()
+        || t.chars().any(char::is_whitespace)
+        || t.starts_with('/')
+        || t.starts_with('~')
+        || t.contains("://")
+        || t.split('/').any(|part| part == "..")
+        || !t
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-/+@".contains(c))
+    {
+        return false;
+    }
+    if t.ends_with('/') {
+        return t.len() > 1;
+    }
+    let name = t.rsplit('/').next().unwrap_or(t);
+    const KNOWN: &[&str] = &[
+        "Makefile",
+        "Dockerfile",
+        "Justfile",
+        "Rakefile",
+        "Gemfile",
+        "Procfile",
+        "LICENSE",
+        "README",
+    ];
+    if KNOWN.contains(&name) {
+        return true;
+    }
+    match name.rsplit_once('.') {
+        // A dotfile such as `.eslintrc`.
+        Some(("", ext)) => !ext.is_empty(),
+        Some((_, ext)) => {
+            (1..=10).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && ext.chars().any(|c| c.is_ascii_alphabetic())
+        }
+        None => false,
+    }
+}
+
 fn is_shell_fence_lang(lang: &str) -> bool {
     matches!(
         lang.trim().to_ascii_lowercase().as_str(),
@@ -3573,19 +3651,13 @@ pub fn parse_plan_sections(markdown: &str) -> ParsedPlan {
         match section {
             Section::None => {}
             Section::Deliverables => {
-                if let Some(item) = strip_list_marker(raw_line) {
-                    let path = clean_plan_token(item);
-                    if !path.is_empty() && !path.eq_ignore_ascii_case("none") {
-                        out.deliverables.push(path);
-                    }
+                if let Some(path) = strip_list_marker(raw_line).and_then(plan_path) {
+                    out.deliverables.push(path);
                 }
             }
             Section::RequiredTests => {
-                if let Some(item) = strip_list_marker(raw_line) {
-                    let path = clean_plan_token(item);
-                    if !path.is_empty() && !path.eq_ignore_ascii_case("none") {
-                        out.required_tests.push(path);
-                    }
+                if let Some(path) = strip_list_marker(raw_line).and_then(plan_path) {
+                    out.required_tests.push(path);
                 }
             }
             Section::Verify => {
@@ -3630,7 +3702,7 @@ Short goal and non-goals.\n\
 ## Deliverables\n\
 - Exact relative file paths to create or modify.\n\
 ## Required tests\n\
-- Exact relative test file paths that must be created or modified.\n\
+- Exact relative test file paths that must be created or modified, one per line, nothing else on the line. If no test files are needed, write `- none`.\n\
 ## Verify\n\
 - Exact, executable shell commands only (in backticks or a ```sh block). Never include manual browser checks or prose instructions here. For Node.js tests, pass explicit test files or globs (for example `node --test tests/*.test.js`), not a bare directory.\n\
 ## Steps\n\
@@ -5477,6 +5549,63 @@ Here is the real verdict:
         assert!(packaged.contains("### src/lib.rs\n+fn head_marker() {}"));
         assert!(packaged.ends_with("\n[truncated]\n"));
         assert!(!packaged.contains("### src/lib.rs [truncated]"));
+    }
+
+    /// #148: the plan from a page change that failed although its checks passed.
+    #[test]
+    fn sentences_and_nones_in_a_plan_are_never_required_files() {
+        let md = r#"
+## Goal
+Change the letters to green.
+
+## Deliverables
+- `index.html` — set the h1 and body text to green
+- No other files.
+
+## Required tests
+- The h1 rule contains `color: green`.
+- The old blue #1e63e9 no longer appears.
+- grep confirms the page still has its title
+- None.
+- N/A
+- No test files are needed.
+- tests/colors.test.js - checks the colors
+- `tests/page.test.js`
+- Check that `index.html` stays one file
+
+## Verify
+- `grep -q green index.html`
+"#;
+        let parsed = parse_plan_sections(md);
+        assert_eq!(parsed.deliverables, vec!["index.html"]);
+        assert_eq!(
+            parsed.required_tests,
+            vec!["tests/colors.test.js", "tests/page.test.js", "index.html"]
+        );
+        let only_sentences = parse_plan_sections(
+            "## Required tests\n- The h1 rule contains `color: green`.\n- The old blue #1e63e9 no longer appears.\n- none\n",
+        );
+        assert!(only_sentences.required_tests.is_empty());
+        for not_a_path in [
+            "/etc/passwd",
+            "../x.js",
+            "~/a.js",
+            "e.g.",
+            "1.5",
+            "a file.js",
+            "https://x.io/a.js",
+        ] {
+            assert!(!looks_like_relative_path(not_a_path), "{not_a_path}");
+        }
+        for path in [
+            "tests/",
+            "src/a.rs",
+            ".eslintrc",
+            "Makefile",
+            "web/app.test.tsx",
+        ] {
+            assert!(looks_like_relative_path(path), "{path}");
+        }
     }
 
     #[test]

@@ -1201,6 +1201,92 @@ workflows:
     daemon.stop().await;
 }
 
+/// #148: a page change whose checks pass is done, even when the plan wrote sentences (and a
+/// "None.") under Required tests. No file will ever have those names.
+#[tokio::test]
+async fn sentences_under_required_tests_never_block_a_change_whose_checks_pass() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        "## Goal\nChange the letters to green.\n\n## Deliverables\n- `index.html` — make the text green\n\n## Required tests\n- The h1 rule contains `color: green`.\n- The old blue #1e63e9 no longer appears.\n- None.\n\n## Verify\n- `grep -q green index.html`\n\n## Steps\n- [ ] Edit index.html\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "index.html", "content": "<h1 style=\"color: green\">Hi</h1>\n"}),
+    ));
+    model
+        .script
+        .push(MockReply::text("The letters are green now."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Green.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Change the letters to green", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let verifies: Vec<&Value> = evs
+        .iter()
+        .filter(|e| e["type"] == "workflow.verify")
+        .collect();
+    assert_eq!(verifies.len(), 1, "{verifies:?}");
+    assert_eq!(verifies[0]["ok"], true);
+    assert_eq!(verifies[0]["missing_tests"], json!([]));
+    let wf_end = evs.iter().find(|e| e["type"] == "workflow.end").unwrap();
+    assert_eq!(wf_end["status"], "approved");
+
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn no_progress_sha256_guard_escalates_on_second_unchanged_revise() {
     let _guard = ENV_LOCK.lock().await;
