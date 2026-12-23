@@ -54,7 +54,9 @@ pub const CAPABILITIES: &[&str] = &[
     "attachments",
     "previews",
     "work",
+    "steps",
     "schedule",
+    "schedule_later",
     "context_compaction",
     "transcript_search",
     "fast_submit",
@@ -3748,6 +3750,40 @@ impl Engine {
             }
             None => match self.schedule.get(id) {
                 Some(item) => Ok(json!({"item": item.view()})),
+                None => Err(ApiError::new(404, format!("unknown reminder {id}"))),
+            },
+        }
+    }
+
+    /// `POST /v1/schedule/{id}/done`: the person is done with a reminder that went off. Asking
+    /// twice, or from two devices, is fine: it answers with the reminder as it is.
+    pub fn check_off_scheduled(&self, id: &str) -> Result<Value, ApiError> {
+        if let Some(item) = self.schedule.check_off(id) {
+            self.emit_schedule("checked", &item, "");
+            return Ok(json!({"item": item.view()}));
+        }
+        match self.schedule.get(id) {
+            Some(item) if item.checked.is_some() => Ok(json!({"item": item.view()})),
+            Some(_) => Err(ApiError::new(409, "this reminder hasn't gone off")),
+            None => Err(ApiError::new(404, format!("unknown reminder {id}"))),
+        }
+    }
+
+    /// `POST /v1/schedule/{id}/later`: a reminder that went off goes off again in a while.
+    pub fn move_scheduled(&self, id: &str, minutes: i64) -> Result<Value, ApiError> {
+        if !(1..=24 * 60).contains(&minutes) {
+            return Err(ApiError::new(400, "minutes must be from 1 to 1440"));
+        }
+        match self.schedule.later(id, jiff::Timestamp::now(), minutes) {
+            Some(item) => {
+                self.emit_schedule("moved", &item, "");
+                Ok(json!({"item": item.view()}))
+            }
+            None => match self.schedule.get(id) {
+                Some(_) => Err(ApiError::new(
+                    409,
+                    "this reminder isn't waiting for an answer",
+                )),
                 None => Err(ApiError::new(404, format!("unknown reminder {id}"))),
             },
         }

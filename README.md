@@ -266,6 +266,10 @@ curl --unix-socket "$S" -X DELETE http://planloop/v1/sites/example.com          
 curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
      -d '{"text":"Goldenwest"}' http://planloop/v1/approvals/tc_…/answer                # answer a user.ask question
 curl --unix-socket "$S" "http://planloop/v1/memory/search?q=surf"                        # Musterbook's memory.search
+curl --unix-socket "$S" "http://planloop/v1/schedule?finished=1"                         # reminders and scheduled tasks
+curl --unix-socket "$S" -X POST http://planloop/v1/schedule/sch_…/done                   # a reminder that went off (its `rang`) is done
+curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
+     -d '{"minutes":10}' http://planloop/v1/schedule/sch_…/later                         # or goes off again in ten minutes
 ```
 
 Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, approval (questions are approvals with `kind: question`), notify, conversation (renamed, titled, deleted) and conversations (reordered) events, and takes `?conv=` or `?run=`. A message body may carry `"toolsets": ["files", "web"]`.

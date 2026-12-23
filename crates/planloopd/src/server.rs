@@ -829,6 +829,21 @@ async fn cancel_scheduled(State(e): State<Arc<Engine>>, Path(id): Path<String>) 
     ok(e.cancel_scheduled(&id)?)
 }
 
+/// `POST /v1/schedule/{id}/done`: the person is done with a reminder that went off.
+async fn check_off_scheduled(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.check_off_scheduled(&id)?)
+}
+
+/// `POST /v1/schedule/{id}/later` with `{"minutes": 10}`: it goes off again then.
+async fn move_scheduled(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Bytes) -> Api {
+    let minutes = if body.is_empty() {
+        10
+    } else {
+        parse_body(&body)?["minutes"].as_i64().unwrap_or(10)
+    };
+    ok(e.move_scheduled(&id, minutes)?)
+}
+
 async fn deny(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
     ok(e.decide_approval(&id, false).await?)
 }
@@ -1020,6 +1035,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/installs/{kind}", axum::routing::delete(remove_install))
         .route("/v1/schedule", get(schedule))
         .route("/v1/schedule/{id}", axum::routing::delete(cancel_scheduled))
+        .route("/v1/schedule/{id}/done", post(check_off_scheduled))
+        .route("/v1/schedule/{id}/later", post(move_scheduled))
         .route("/v1/memory/search", get(memory_search))
         .route("/v1/runs/{id}", get(get_run))
         .route("/v1/runs/{id}/steps", get(run_steps))
