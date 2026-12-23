@@ -1812,7 +1812,7 @@ async fn without_apples_model_the_chats_own_model_decides() {
         .to_string()
         .contains("Decide how an assistant should handle a message"));
     assert!(
-        reqs[0]["tools"].as_array().map_or(true, |t| t.is_empty()),
+        reqs[0]["tools"].as_array().is_none_or(|t| t.is_empty()),
         "no tools for the question"
     );
     let evs = validate_and_read_trace(&root, &conv);
