@@ -38,6 +38,8 @@ pub struct ConvRow {
     pub title: Option<String>,
     pub runs: i64,
     pub last_run: Option<String>,
+    /// How the last run went: `success`, `error`, `cancelled`, or `running`.
+    pub last_state: Option<String>,
     pub updated: Option<String>,
 }
 
@@ -209,10 +211,42 @@ impl Index {
 
     pub fn conv_stats(&self, conv: &str) -> rusqlite::Result<ConvRow> {
         self.conn.query_row(
-            "SELECT COUNT(*), MAX(title), (SELECT id FROM planloop_runs WHERE conv=?1 ORDER BY started DESC, id DESC LIMIT 1), MAX(COALESCE(ended, started)) FROM planloop_runs WHERE conv=?1",
+            "SELECT COUNT(*), MAX(title), (SELECT id FROM planloop_runs WHERE conv=?1 ORDER BY started DESC, id DESC LIMIT 1), MAX(COALESCE(ended, started)), (SELECT state FROM planloop_runs WHERE conv=?1 ORDER BY started DESC, id DESC LIMIT 1) FROM planloop_runs WHERE conv=?1",
             params![conv],
-            |r| Ok(ConvRow { id: conv.to_string(), runs: r.get(0)?, title: r.get(1)?, last_run: r.get(2)?, updated: r.get(3)? }),
+            |r| Ok(ConvRow { id: conv.to_string(), runs: r.get(0)?, title: r.get(1)?, last_run: r.get(2)?, updated: r.get(3)?, last_state: r.get(4)? }),
         )
+    }
+
+    /// What the agent made in every conversation, newest first: the trace events that showed a
+    /// page or a file, and the replies that sent one. A page shown again later is there once,
+    /// as it was shown last. `before` is where the page before this one ended.
+    pub fn made(
+        &self,
+        before: Option<(&str, &str, i64)>,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(String, i64, String, Value)>> {
+        let (ts, conv, seq) = before.unwrap_or(("\u{10ffff}", "", 0));
+        let mut q = self.conn.prepare(
+            "SELECT e.conv, e.seq, e.ts, e.json FROM planloop_events e
+             WHERE (e.type='preview' OR (e.type='message' AND e.json LIKE '%\"attachments\"%'
+                    AND json_extract(e.json,'$.role')='assistant'
+                    AND json_array_length(e.json,'$.attachments')>0))
+               AND (e.ts,e.conv,e.seq) < (?1,?2,?3)
+               AND NOT (e.type='preview' AND EXISTS (SELECT 1 FROM planloop_events n
+                    WHERE n.conv=e.conv AND n.seq>e.seq AND n.type='preview'
+                    AND json_extract(n.json,'$.path')=json_extract(e.json,'$.path')))
+             ORDER BY e.ts DESC, e.conv DESC, e.seq DESC LIMIT ?4",
+        )?;
+        let rows = q.query_map(params![ts, conv, seq, limit as i64], |r| {
+            let json: String = r.get(3)?;
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                serde_json::from_str(&json).unwrap_or(Value::Null),
+            ))
+        })?;
+        rows.collect()
     }
 
     /// Forget a deleted conversation.

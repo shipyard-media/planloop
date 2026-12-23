@@ -38,7 +38,9 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Previews and Share Link
 
-- When you build something, such as a web page, it shows up in the conversation as a card with a picture of it. Tap the card to open it in Kip: in its own window on the Mac (with Reload and Share Link…), full screen on iPhone and iPad (with Done).
+- When you build something, such as a web page, it shows up in the conversation as a card with a picture of it. Tap the card to open it in Kip. On the Mac and iPad a web page opens beside the conversation when there's room, with a divider to drag; on iPhone it opens full screen, with the message field under it and Done. On the Mac, Open in New Window in the card's menu gives it a window of its own, with Share Link….
+- Ask for a change while a page is open and it changes right there: it keeps its place, and what's new is outlined for a moment.
+- A reply that comes with a page shows its first lines, with More for the rest. When you change a page, the new card goes under the newest reply, and the older one becomes a line, Before your change, that leads to it.
 - Pictures, PDFs, videos and text open the same way. Other files offer Save a Copy.
 - Share Link… on the Mac makes a link that lasts 24 hours. Only the user's own devices signed in to their private network can open it, in a browser. Stop Sharing ends it early.
 
@@ -48,6 +50,22 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - They show above the message as thumbnails; the ✕ removes one. Send works with only a photo.
 - Kip removes a photo's location before sending it. Up to 10 items a message. Videos are made smaller before sending.
 - What you send back, like a screenshot of a web page, shows in the conversation the same way. Tap any of them to open it.
+
+## Lists to tick
+
+- Ask for a list of things to buy, pack or do, and it shows as a card to tick off, on any of the user's devices. Ticks stay after a restart, and one made while the Mac can't be reached is sent later. Ask "what's left?" and Kip knows. A long list shows its first twelve things, then Show All.
+
+## What Kip made
+
+- Once Kip has made something, the list of conversations has two tabs: Chats, and Made with every page, picture and file Kip made, newest first. Tap one to open it. Touch and hold it, or right-click on the Mac, for Go to Chat. Search looks in the tab that's showing.
+
+## Stories
+
+- Ask for a story, such as a bedtime story, and it comes as a book. Read opens it one page at a time in large type: swipe, or use the arrow keys. It works without a connection.
+
+## While you were away
+
+- After two hours or more away, a card says what came back: what needs the user first, then what couldn't finish, what's finished and reminders that went off. It's above the list on iPhone, and on the New Message screen on the Mac and iPad. It goes once they open something or close it.
 
 ## Dictation
 
@@ -87,7 +105,8 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 ## Reminders and scheduled tasks
 
 - Ask for a reminder in your own words, like "remind me in ten minutes to take the laundry out" or "every weekday at 8:30 remind me to stand up". Kip can also do something later or on a schedule, like "every morning at 7, check the weather and tell me if I need a jacket".
-- Each one shows as a card in the conversation with when it goes off and a Cancel button. Settings › Reminders lists all of them, and you can cancel any from there.
+- Each one shows as a card in the conversation with when it goes off and a Cancel button. In its last hour the card counts down in large numbers. Settings › Reminders lists all of them, and you can cancel any from there.
+- When a reminder goes off, tap Done, or In 10 Minutes to hear it again then. The notification has the same two choices. Done on one device is done on all of them.
 - They go off from your Mac, even when Kip is closed: a notification on your iPhone, iPad and Mac, and a message in the conversation. A scheduled task's request shows in the conversation marked Scheduled, and Kip answers it like any other.
 - The first time you set one, Kip asks to send notifications. Tap Turn On Notifications, then Allow. If notifications are off, the card offers Open Settings to turn them on. Without them, reminders still show in the conversation.
 - If the Mac is asleep or off at the time, a reminder goes off as soon as it's back, marked late. A task more than an hour late is skipped, with a note saying so.
@@ -105,7 +124,8 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Your plan
 
-- For a task with several steps, Kip shows a checklist pinned at the top of the conversation and ticks steps off as they're done.
+- While Kip works, the line at the end of the chat says what it's doing now, beside Kip's little boat. For a task with several steps it also says which one it's on, such as 2 of 4. Tap the line to see the steps, ticked off as they're done. When Kip needs an answer or an OK, the line says so.
+- Once Kip is done, a small gray line under the reply says how long it took, such as "Worked for 40 seconds · 4 steps". Tapping the line shows every step in order, with Kip's plan and notes and anything they allowed. A quick answer has no such line.
 
 ## Coding agents
 
@@ -117,7 +137,8 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - New Message (the pencil button) starts a conversation. Kip gives it a short title after the first reply.
 - To rename a conversation, use its menu in the list (long-press on iPhone and iPad, right-click on the Mac) or tap its title.
 - To delete one, swipe it left in the list or use the same menu.
-- Drag conversations to put them in the order they like. The order, names and deletions reach every paired device.
+- The list is in groups: Needs You, Working, Pinned, then Today, Yesterday, Previous 7 Days and Earlier. Conversations with the same automatic name on the same day show as one row with a count, which opens to show them.
+- To keep one near the top, swipe it right in the list and choose Pin, or use its menu. Drag pinned conversations to put them in the order they like. Pins stay on the device they were made on; names and deletions reach every paired device.
 
 ## Version and build
 

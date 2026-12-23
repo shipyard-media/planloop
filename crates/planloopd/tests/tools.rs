@@ -8007,6 +8007,33 @@ async fn kip_sets_reminders_and_tasks_and_the_clock_fires_them() {
     assert!(again["items"].as_array().unwrap().is_empty());
     assert!(missing.is_err());
 
+    // The one that went off takes ten more minutes, and then waits on the clock again.
+    let rang = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["rang"].is_string())
+        .expect("a reminder that went off")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let c = d.client();
+    let (bad, moved, twice, early) = blocking(move || {
+        let path = |what: &str| format!("/v1/schedule/{rang}/{what}");
+        let bad = c.call("POST", &path("later"), Some(&json!({"minutes": 0})));
+        let moved = c
+            .call("POST", &path("later"), Some(&json!({"minutes": 10})))
+            .unwrap();
+        let twice = c.call("POST", &path("later"), Some(&json!({"minutes": 10})));
+        let early = c.call("POST", &path("done"), None);
+        c.call("DELETE", &format!("/v1/schedule/{rang}"), None)
+            .unwrap();
+        (bad, moved, twice, early)
+    })
+    .await;
+    assert!(bad.is_err() && twice.is_err() && early.is_err());
+    assert_eq!(moved["item"]["state"], "active");
+
     // The trace still replays (`trace` checks): the reminder went off in a run of its own.
     let evs = trace(&root, &conv);
     assert_eq!(of_type(&evs, "reminder").len(), 1);

@@ -19,6 +19,10 @@ use crate::config::Resolved;
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub content: String,
+    /// What the model shared of its thinking, apart from its answer. Empty for most.
+    pub thoughts: String,
+    /// Splits `<think>` out of the answer while it streams.
+    split: ThinkSplit,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub estimated: bool,
@@ -28,6 +32,148 @@ pub struct Outcome {
     pub finish_reason: Option<String>,
     /// Native OpenAI-style tool calls, in order. Empty when the model just answered.
     pub tool_calls: Vec<ToolCall>,
+}
+
+impl Outcome {
+    /// A piece of the answer as the model sent it: its thinking is kept apart, the rest is
+    /// passed on.
+    fn answer(&mut self, piece: &str, on_delta: &mut impl FnMut(&str)) {
+        let shown = self.split.push(piece, &mut self.thoughts);
+        self.show(&shown, on_delta);
+    }
+
+    /// The answer is complete.
+    fn answered(&mut self, on_delta: &mut impl FnMut(&str)) {
+        let shown = self.split.finish(&mut self.thoughts);
+        self.show(&shown, on_delta);
+        // Some servers leave the opening tag out: what comes before a closing tag on a line of
+        // its own is thinking too. It has streamed by now; the finished reply replaces it.
+        if let Some((before, after)) = self.content.split_once("</think>\n") {
+            if self.thoughts.is_empty() && !before.contains("<think") && !after.trim().is_empty() {
+                let (before, after) = (before.trim().to_string(), after.trim_start().to_string());
+                self.thoughts = before;
+                self.content = after;
+            }
+        }
+        // Thinking that never ended, and no answer after it: it's all there is to show.
+        if self.split.unclosed && self.content.trim().is_empty() && self.tool_calls.is_empty() {
+            let all = std::mem::take(&mut self.thoughts);
+            self.show(&all, on_delta);
+        }
+    }
+
+    fn show(&mut self, text: &str, on_delta: &mut impl FnMut(&str)) {
+        if !text.is_empty() {
+            self.content.push_str(text);
+            on_delta(text);
+        }
+    }
+}
+
+/// Takes `<think>…</think>` (or `<thinking>`) out of the start of a model's answer, however
+/// the stream cuts it. Only at the start: a reply that talks about the tag keeps it.
+#[derive(Debug, Clone, Default)]
+struct ThinkSplit {
+    state: Think,
+    held: String,
+    unclosed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Think {
+    /// Nothing but white space so far, or the start of a tag.
+    #[default]
+    Start,
+    /// Inside, until this tag.
+    Inside(&'static str),
+    /// After the thinking: white space before the answer is dropped.
+    After,
+    Answer,
+}
+
+const THINK_TAGS: [(&str, &str); 2] = [("<think>", "</think>"), ("<thinking>", "</thinking>")];
+
+impl ThinkSplit {
+    fn push(&mut self, piece: &str, thoughts: &mut String) -> String {
+        if self.state == Think::Answer {
+            return piece.to_string();
+        }
+        self.held.push_str(piece);
+        loop {
+            match self.state {
+                Think::Start => {
+                    let t = self.held.trim_start();
+                    if let Some((open, close)) =
+                        THINK_TAGS.iter().find(|(open, _)| t.starts_with(open))
+                    {
+                        self.held = t[open.len()..].to_string();
+                        self.state = Think::Inside(close);
+                    } else if THINK_TAGS.iter().any(|(open, _)| open.starts_with(t)) {
+                        return String::new(); // white space, or a tag cut in two
+                    } else {
+                        self.state = Think::Answer;
+                        return std::mem::take(&mut self.held);
+                    }
+                }
+                Think::Inside(close) => {
+                    let Some(at) = self.held.find(close) else {
+                        // Keep back only what could be the start of the closing tag.
+                        let keep = (1..close.len())
+                            .rev()
+                            .find(|n| self.held.ends_with(&close[..*n]))
+                            .unwrap_or(0);
+                        thoughts.push_str(&self.held[..self.held.len() - keep]);
+                        self.held.drain(..self.held.len() - keep);
+                        return String::new();
+                    };
+                    thoughts.push_str(&self.held[..at]);
+                    self.held.drain(..at + close.len());
+                    self.state = Think::After;
+                }
+                Think::After => {
+                    let t = self.held.trim_start();
+                    if t.is_empty() {
+                        self.held.clear();
+                        return String::new();
+                    }
+                    let shown = t.to_string();
+                    self.held.clear();
+                    self.state = Think::Answer;
+                    return shown;
+                }
+                Think::Answer => return std::mem::take(&mut self.held),
+            }
+        }
+    }
+
+    fn finish(&mut self, thoughts: &mut String) -> String {
+        let held = std::mem::take(&mut self.held);
+        match self.state {
+            Think::Inside(_) => {
+                thoughts.push_str(&held);
+                self.unclosed = true;
+                String::new()
+            }
+            _ => held,
+        }
+    }
+}
+
+/// Thinking a server sends beside the answer: `reasoning` (OpenRouter), `reasoning_content`
+/// (many OpenAI-style servers), or OpenRouter's `reasoning_details`. A server that sends more
+/// than one says the same thing in each, so the first one there counts.
+fn reasoning(message: &Value) -> String {
+    for k in ["reasoning", "reasoning_content"] {
+        if let Some(t) = message[k].as_str().filter(|t| !t.is_empty()) {
+            return t.to_string();
+        }
+    }
+    message["reasoning_details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d["text"].as_str().or_else(|| d["summary"].as_str()))
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -170,6 +316,8 @@ pub async fn stream_chat(
 
     let mut out = Outcome {
         content: String::new(),
+        thoughts: String::new(),
+        split: ThinkSplit::default(),
         input_tokens: 0,
         output_tokens: 0,
         estimated: true,
@@ -222,11 +370,12 @@ pub async fn stream_chat(
             }
         }
     }
+    out.answered(&mut on_delta);
     out.tool_calls.retain(|c| !c.name.is_empty());
     if out.estimated {
         let prompt_chars: usize = messages.iter().map(crate::attachments::text_len).sum();
         out.input_tokens = (prompt_chars / 4) as u64;
-        out.output_tokens = (out.content.len() / 4) as u64;
+        out.output_tokens = ((out.content.len() + out.thoughts.len()) / 4) as u64;
     }
     out.ms = started.elapsed().as_millis() as u64;
     Ok(out)
@@ -270,11 +419,13 @@ fn apply_chunk(
             &choice["delta"]["content"]
         };
         if let Some(s) = piece.as_str() {
-            if !s.is_empty() {
-                out.content.push_str(s);
-                on_delta(s);
-            }
+            out.answer(s, on_delta);
         }
+        out.thoughts.push_str(&reasoning(if whole {
+            &choice["message"]
+        } else {
+            &choice["delta"]
+        }));
         let calls = if whole {
             &choice["message"]["tool_calls"]
         } else {
@@ -513,8 +664,9 @@ fn apply_anthropic(
                 });
                 blocks.insert(v["index"].as_u64().unwrap_or(0), out.tool_calls.len() - 1);
             } else if let Some(t) = b["text"].as_str().filter(|t| !t.is_empty()) {
-                out.content.push_str(t);
-                on_delta(t);
+                out.answer(t, on_delta);
+            } else if let Some(t) = b["thinking"].as_str() {
+                out.thoughts.push_str(t);
             }
         }
         Some("content_block_delta") => {
@@ -522,9 +674,11 @@ fn apply_anthropic(
             match d["type"].as_str() {
                 Some("text_delta") => {
                     if let Some(t) = d["text"].as_str().filter(|t| !t.is_empty()) {
-                        out.content.push_str(t);
-                        on_delta(t);
+                        out.answer(t, on_delta);
                     }
+                }
+                Some("thinking_delta") => {
+                    out.thoughts.push_str(d["thinking"].as_str().unwrap_or(""));
                 }
                 Some("input_json_delta") => {
                     if let Some(i) = blocks.get(&v["index"].as_u64().unwrap_or(0)) {
@@ -590,6 +744,8 @@ async fn stream_egress(
     }
     let mut out = Outcome {
         content: String::new(),
+        thoughts: String::new(),
+        split: ThinkSplit::default(),
         input_tokens: 0,
         output_tokens: 0,
         estimated: true,
@@ -667,11 +823,12 @@ async fn stream_egress(
             }
         }
     }
+    out.answered(on_delta);
     out.tool_calls.retain(|c| !c.name.is_empty());
     if out.estimated {
         let prompt_chars: usize = messages.iter().map(crate::attachments::text_len).sum();
         out.input_tokens = (prompt_chars / 4) as u64;
-        out.output_tokens = (out.content.len() / 4) as u64;
+        out.output_tokens = ((out.content.len() + out.thoughts.len()) / 4) as u64;
     }
     out.ms = started.elapsed().as_millis() as u64;
     Ok(out)
@@ -1060,6 +1217,8 @@ mod tests {
     fn anthropic_cache_tokens_count_as_input_like_exeat() {
         let mut out = Outcome {
             content: String::new(),
+            thoughts: String::new(),
+            split: ThinkSplit::default(),
             input_tokens: 0,
             output_tokens: 0,
             estimated: true,
@@ -1107,6 +1266,8 @@ mod tests {
     fn openrouter_usage_cost_populates_outcome_cost_usd() {
         let mut out = Outcome {
             content: String::new(),
+            thoughts: String::new(),
+            split: ThinkSplit::default(),
             input_tokens: 0,
             output_tokens: 0,
             estimated: true,
@@ -1153,6 +1314,8 @@ mod hardening_tests {
     fn empty() -> Outcome {
         Outcome {
             content: String::new(),
+            thoughts: String::new(),
+            split: ThinkSplit::default(),
             input_tokens: 0,
             output_tokens: 0,
             estimated: true,
@@ -1161,6 +1324,86 @@ mod hardening_tests {
             finish_reason: None,
             tool_calls: vec![],
         }
+    }
+
+    /// What the person sees, what streamed, and the thinking, for an answer in these pieces.
+    fn split(pieces: &[&str]) -> (String, String, String) {
+        let mut out = empty();
+        let mut streamed = String::new();
+        for p in pieces {
+            let v = json!({"choices": [{"delta": {"content": p}}]});
+            apply_chunk(&v, &mut out, &mut |d| streamed.push_str(d), false).unwrap();
+        }
+        out.answered(&mut |d| streamed.push_str(d));
+        (out.content, streamed, out.thoughts)
+    }
+
+    #[test]
+    fn thinking_in_the_text_never_becomes_the_reply() {
+        for pieces in [
+            vec!["<think>It's blue.</think>\n\nBecause of the air."],
+            vec![
+                "<thi",
+                "nk>It's",
+                " blue.</th",
+                "ink>\n",
+                "\nBecause",
+                " of the air.",
+            ],
+            vec!["\n<thinking>It's blue.</thinking>Because of the air."],
+        ] {
+            let (content, streamed, thoughts) = split(&pieces);
+            assert_eq!(content, "Because of the air.", "{pieces:?}");
+            assert_eq!(streamed, content);
+            assert_eq!(thoughts, "It's blue.");
+        }
+        // No opening tag: it streams, and the finished reply is without it.
+        let (content, _, thoughts) = split(&["It's blue.\n</think>\n", "Because of the air."]);
+        assert_eq!(content, "Because of the air.");
+        assert_eq!(thoughts, "It's blue.");
+    }
+
+    #[test]
+    fn a_reply_about_the_tag_keeps_it_and_no_reply_is_ever_empty() {
+        let about = "Models write <think>like this</think> sometimes.";
+        assert_eq!(split(&[about]).0, about);
+        assert_eq!(split(&["<", "b>bold</b>"]).0, "<b>bold</b>");
+        assert_eq!(split(&["  ", "hi"]).0, "  hi");
+        let (content, streamed, thoughts) = split(&["<think>Only ", "this"]);
+        assert_eq!(
+            (content.as_str(), streamed.as_str()),
+            ("Only this", "Only this")
+        );
+        assert_eq!(thoughts, "");
+    }
+
+    #[test]
+    fn thinking_sent_beside_the_answer_is_kept_apart() {
+        let mut out = empty();
+        for delta in [
+            json!({"reasoning": "Hm. ", "reasoning_details": [{"text": "Hm. "}]}),
+            json!({"reasoning_content": "Right."}),
+            json!({"reasoning_details": [{"type": "reasoning.summary", "summary": " Yes."}]}),
+            json!({"content": "Blue."}),
+        ] {
+            let v = json!({"choices": [{"delta": delta}]});
+            apply_chunk(&v, &mut out, &mut |_| {}, false).unwrap();
+        }
+        assert_eq!(out.thoughts, "Hm. Right. Yes.");
+        assert_eq!(out.content, "Blue.");
+        let mut out = empty();
+        for d in [
+            json!({"type": "thinking_delta", "thinking": "Hm."}),
+            json!({"type": "signature_delta", "signature": "x"}),
+            json!({"type": "text_delta", "text": "Blue."}),
+        ] {
+            let v = json!({"type": "content_block_delta", "index": 0, "delta": d});
+            apply_anthropic(&v, &mut out, &mut Default::default(), &mut |_| {}).unwrap();
+        }
+        assert_eq!(
+            (out.thoughts.as_str(), out.content.as_str()),
+            ("Hm.", "Blue.")
+        );
     }
 
     fn chunk(index: u64) -> Value {
