@@ -47,7 +47,7 @@
           }
         },
         "approvals": {
-          "description": "PROPOSED (M4): server.tool, server.* or * to allow | ask | deny; the most specific key wins. memory.write, memory.append and Hashmark's export/open tools are always at least ask.",
+          "description": "PROPOSED (M4): server.tool, server.* or * to allow | ask | deny; the most specific key wins. memory.write, memory.append, memory.delete and Hashmark's export/open tools are always at least ask.",
           "type": "object",
           "propertyNames": { "$ref": "urn:planloop:schema:1:common#/$defs/toolRef" },
           "additionalProperties": { "enum": ["allow", "ask", "deny"] }
