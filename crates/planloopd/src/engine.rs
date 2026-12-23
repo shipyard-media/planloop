@@ -3317,16 +3317,23 @@ impl Engine {
             .clone();
         let (me, conv, reply) = (self.clone(), conv.to_string(), reply.to_string());
         tokio::spawn(async move {
-            let messages = conversations::auto_title_prompt(&first, &reply);
-            let cancel = me.shutdown.child_token();
-            let out = tokio::time::timeout(
-                AUTO_TITLE_WAIT,
-                model::stream_chat(&me.http, &target, &messages, &[], &cancel, |_| {}),
-            )
-            .await;
-            let title = match out {
-                Ok(Ok(o)) => conversations::clean_auto_title(&redact_secrets(&o.content)),
-                _ => None,
+            // A coding agent subscription answers through its CLI, not an HTTP server, and an
+            // extra turn would wait for the agent and hold up the next message. Its name is
+            // made here from the first message instead, and never by a paid model (#144).
+            let title = if target.subscription_agent.is_some() {
+                conversations::local_auto_title(&redact_secrets(&first))
+            } else {
+                let messages = conversations::auto_title_prompt(&first, &reply);
+                let cancel = me.shutdown.child_token();
+                let out = tokio::time::timeout(
+                    AUTO_TITLE_WAIT,
+                    model::stream_chat(&me.http, &target, &messages, &[], &cancel, |_| {}),
+                )
+                .await;
+                match out {
+                    Ok(Ok(o)) => conversations::clean_auto_title(&redact_secrets(&o.content)),
+                    _ => None,
+                }
             };
             let saved = title.filter(|t| {
                 let _g = lock(&me.lists);

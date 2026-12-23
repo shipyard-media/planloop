@@ -3760,9 +3760,7 @@ impl Engine {
                     &ctx.bare_egress,
                     &ctx.avail_agents,
                 ) {
-                    if chain[0].subscription_agent.is_none() {
-                        self.maybe_auto_title(&ctx.conv, &chain, &ctx.roles.planner, &reply);
-                    }
+                    self.maybe_auto_title(&ctx.conv, &chain, &ctx.roles.planner, &reply);
                 }
             }
         }

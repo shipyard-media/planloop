@@ -481,6 +481,44 @@ async fn the_clis_own_notices_stay_out_of_the_reply() {
     d.stop().await;
 }
 
+/// A chat answered by a Claude subscription gets a short name after its first reply, made
+/// without another model call: the CLI ran once, and no paid model was asked (#144).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_chat_gets_a_short_title_without_another_model_call() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    st.lock().unwrap().log = "Here is a plan for the trip.\n".into();
+    let dir = home(&st).await;
+    let config = dir.path().join("config.yaml");
+    let yaml = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        yaml.replace("auto_title: false", "auto_title: true"),
+    )
+    .unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let conv = d.conversation().await;
+    let run = d
+        .send(
+            &conv,
+            json!({"content": "Hey Kip, can you plan a weekend trip to Big Sur for two? We like hiking."}),
+        )
+        .await;
+    assert_eq!(run["state"], "success", "{run}");
+    let paths = Paths::under(dir.path());
+    let mut title = None;
+    for _ in 0..50 {
+        title = planloopd::conversations::read_meta(&paths, &conv).auto_title;
+        if title.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(title.as_deref(), Some("Plan a weekend trip to Big Sur"));
+    assert_eq!(st.lock().unwrap().runs.len(), 1, "no extra agent turn");
+    d.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_outdated_agent_is_updated_once_and_answers_without_a_broken_tool_server() {
     let _g = ENV_LOCK.lock().await;
