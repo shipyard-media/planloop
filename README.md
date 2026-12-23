@@ -275,7 +275,7 @@ curl --unix-socket "$S" -X POST -H 'content-type: application/json' \
      -d '{"minutes":10}' http://planloop/v1/schedule/sch_…/later                         # or goes off again in ten minutes
 ```
 
-Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, approval (questions are approvals with `kind: question`), notify, conversation (renamed, titled, deleted) and conversations (reordered) events, and takes `?conv=` or `?run=`. A message body may carry `"toolsets": ["files", "web"]`.
+Errors are `{"error":"…"}`. `GET /v1/events` streams run, message, tool, approval (questions are approvals with `kind: question`), notify, conversation (renamed, titled, symbol, deleted) and conversations (reordered) events, and takes `?conv=` or `?run=`. A message body may carry `"toolsets": ["files", "web"]`.
 
 ### Steps
 

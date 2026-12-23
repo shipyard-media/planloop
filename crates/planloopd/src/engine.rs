@@ -3284,6 +3284,9 @@ impl Engine {
         if meta.title.is_some() {
             v["renamed"] = json!(true);
         }
+        if let Some(symbol) = &meta.symbol {
+            v["symbol"] = json!(symbol);
+        }
         // Where its files live, from meta alone (no config read per row): `isolated`,
         // `project` with its path, or `legacy` (the shared folder, from before workspaces).
         v["workspace"] = match &meta.workspace {
@@ -3596,8 +3599,44 @@ impl Engine {
                     "",
                     json!({"type": "conversation", "change": "titled", "conv": conv, "title": t, "renamed": false}),
                 );
+                me.pick_symbol(&conv, &target, &t, &first).await;
             }
         });
+    }
+
+    /// Picks the picture a just named conversation has in the list ([`crate::symbols`]), once.
+    /// When nothing fits it has none.
+    async fn pick_symbol(&self, conv: &str, target: &Resolved, title: &str, first: &str) {
+        let helper = crate::apple::helper_path();
+        let cancel = self.shutdown.child_token();
+        let Some(symbol) = crate::symbols::pick(
+            helper.as_deref(),
+            &self.http,
+            Some(target),
+            title,
+            &redact_secrets(first),
+            &cancel,
+        )
+        .await
+        else {
+            return;
+        };
+        {
+            let _g = lock(&self.lists);
+            let mut meta = conversations::read_meta(&self.paths, conv);
+            if meta.symbol.is_some() {
+                return;
+            }
+            meta.symbol = Some(symbol.to_string());
+            if conversations::write_meta(&self.paths, conv, &meta).is_err() {
+                return; // deleted meanwhile
+            }
+        }
+        self.emit(
+            conv,
+            "",
+            json!({"type": "conversation", "change": "symbol", "conv": conv, "symbol": symbol}),
+        );
     }
 
     /// `GET /v1/conversations/{id}/messages`: what the person and the agent said, oldest
