@@ -54,7 +54,12 @@ pub const CAPABILITIES: &[&str] = &[
     "attachments",
     "previews",
     "work",
+    "steps",
     "schedule",
+    "schedule_later",
+    "ticks",
+    "made",
+    "looked",
     "context_compaction",
     "transcript_search",
     "fast_submit",
@@ -584,6 +589,8 @@ pub struct Engine {
     /// Per conversation, the run whose agent turns have already sent text: a later turn in the
     /// same run (the next coding step) starts a new paragraph (#151).
     spoke: Mutex<HashMap<String, String>>,
+    /// Per conversation, the steps of the runs going on now (planloop#152).
+    step_folds: Mutex<HashMap<String, crate::run_steps::Fold>>,
     pub shutdown: CancellationToken,
     /// What the agent made: files for the apps, share links, and checks by Kip on the Mac.
     pub previews: crate::preview::Previews,
@@ -881,6 +888,7 @@ impl Engine {
             lists: Mutex::new(()),
             titling: Mutex::new(HashSet::new()),
             spoke: Mutex::new(HashMap::new()),
+            step_folds: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -995,6 +1003,7 @@ impl Engine {
             // Under the trace's lock, so the conversation's events are told in trace order.
             if let Ok(ev) = &r {
                 self.note_assets(conv, run, ev);
+                self.tell_steps(conv, run, ev);
             }
             r
         };
@@ -1032,6 +1041,111 @@ impl Engine {
         drop(inner);
         drop(active);
         r
+    }
+
+    /// `step`: a step of the run that started or changed, and `run.time`, how long the run took
+    /// (planloop#152). Both come from the trace, like `steps` and `runs` in the history.
+    fn tell_steps(&self, conv: &str, run: &str, ev: &Value) {
+        use crate::run_steps::Change;
+        let changes = {
+            let mut folds = lock(&self.step_folds);
+            if ev["type"] != "run.start" && !folds.get(conv).is_some_and(|f| f.has(run)) {
+                return;
+            }
+            let fold = folds.entry(conv.to_string()).or_default();
+            let changes = fold.push(ev);
+            if ev["type"] == "run.end" {
+                fold.forget(run);
+                if fold.is_empty() {
+                    folds.remove(conv);
+                }
+            }
+            changes
+        };
+        for change in changes {
+            let (ty, mut out) = match change {
+                Change::Step(row) => ("step", row),
+                Change::Run(end) => ("run.time", end),
+            };
+            out["type"] = json!(ty);
+            out["conv"] = json!(conv);
+            self.emit(conv, run, out);
+        }
+    }
+
+    /// Keeps the text of a note or a thought with the run's steps. Never part of a reply, and
+    /// never sent to a model.
+    pub(crate) fn note_step_text(&self, conv: &str, run: &str, kind: &str, text: &str) {
+        let text = redact_secrets(text.trim());
+        if text.is_empty() {
+            return;
+        }
+        let used = lock(&self.step_folds)
+            .get(conv)
+            .map_or(0, |f| f.text_len(run));
+        let (text, cut) = crate::run_steps::fit(&text, used);
+        let mut ev = json!({"step": new_id("st_"), "kind": kind, "text": text});
+        if cut {
+            ev["cut"] = json!(true);
+        }
+        let _ = self.append(conv, run, crate::run_steps::TEXT_EVENT, ev);
+    }
+
+    /// Keeps what a coding agent did with its own tools, and what it thought. In a stage of a
+    /// coding job, what it wrote on the way too: that is for the job, not the person. Returns
+    /// whether it wrote anything there.
+    fn note_agent_activity(
+        &self,
+        conv: &str,
+        run: &str,
+        in_stage: bool,
+        activity: Vec<crate::run_steps::Activity>,
+    ) -> bool {
+        use crate::run_steps::{Activity, TOOL_EVENT};
+        let mut wrote = false;
+        for a in activity {
+            match a {
+                Activity::Started { id, tool, input } => {
+                    let mut ev = json!({"step": id, "tool": tool, "state": "started"});
+                    if let Some(t) = tool_target(&tool, &redact_value(&input)) {
+                        ev["target"] = json!(t);
+                    }
+                    let _ = self.append(conv, run, TOOL_EVENT, ev);
+                }
+                Activity::Ended { id, ok } => {
+                    let ev = json!({"step": id, "state": "finished", "ok": ok});
+                    let _ = self.append(conv, run, TOOL_EVENT, ev);
+                }
+                Activity::Thought(t) => self.note_step_text(conv, run, "thought", &t),
+                Activity::Text(t) if in_stage => {
+                    wrote = true;
+                    self.note_stage_text(conv, run, &t);
+                }
+                Activity::Text(_) => {}
+            }
+        }
+        wrote
+    }
+
+    /// What an agent wrote in a stage of a coding job. A review is left out: it's a verdict for
+    /// the job to read, and its words are in `workflow.review`.
+    pub(crate) fn note_stage_text(&self, conv: &str, run: &str, text: &str) {
+        let reviewing = lock(&self.step_folds)
+            .get(conv)
+            .and_then(|f| f.open_stage(run))
+            .is_some_and(|s| s.ends_with("review"));
+        if !reviewing {
+            self.note_step_text(conv, run, "note", text);
+        }
+    }
+
+    /// `GET /v1/runs/{id}/steps`: what the agent did in one run, with the text of its notes and
+    /// thoughts, for when somebody opens them.
+    pub fn run_steps(&self, id: &str) -> Result<Value, ApiError> {
+        let row = self.get_run(id)?;
+        let conv = row["conv"].as_str().unwrap_or("");
+        let steps = crate::run_steps::with_text(&read_trace(&self.paths, conv), id);
+        Ok(json!({"run": id, "conv": conv, "steps": steps}))
     }
 
     /// `assets.updated`: the media, files and links `ev` adds to the conversation's inspector
@@ -1130,6 +1244,109 @@ impl Engine {
             _ => Vec::new(),
         };
         Ok(json!({"conversation_id": conv, "media_and_files": files, "links": links}))
+    }
+
+    /// `PUT /v1/conversations/{id}/ticks` `{run, item, done}`: the person ticks an item of a list
+    /// in one of the replies, or takes the tick off.
+    pub fn tick(&self, conv: &str, run: &str, item: usize, done: bool) -> Result<Value, ApiError> {
+        self.known_conversation(conv)?;
+        let items: usize = read_trace(&self.paths, conv)
+            .iter()
+            .filter(|e| {
+                e["type"] == "message"
+                    && e["role"] == "assistant"
+                    && e["run"] == run
+                    && e["note"] != true
+            })
+            .map(|e| crate::ticks::count(e["content"].as_str().unwrap_or("")))
+            .sum();
+        if item >= items {
+            return Err(ApiError::new(404, "there is no such item in that reply"));
+        }
+        {
+            let _g = lock(&self.lists);
+            let mut ticks = crate::ticks::read(&self.paths, conv);
+            ticks.entry(run.to_string()).or_default().insert(item, done);
+            crate::ticks::write(&self.paths, conv, &ticks)
+                .map_err(|e| ApiError::new(500, e.to_string()))?;
+        }
+        self.emit(
+            conv,
+            run,
+            json!({"type": "tick", "conv": conv, "run": run, "item": item, "done": done}),
+        );
+        Ok(json!({"run": run, "item": item, "done": done}))
+    }
+
+    /// `GET /v1/looked`: when the person last looked at an app, on any device; null before the
+    /// first time. `PUT` says it was just now.
+    pub fn looked(&self) -> Value {
+        let at = fs::read(self.paths.sessions().join("looked.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .map(|v| v["at"].clone());
+        json!({"at": at})
+    }
+
+    pub fn look(&self) -> Result<Value, ApiError> {
+        let v = json!({"at": now_ts()});
+        crate::util::atomic_write(
+            &self.paths.sessions().join("looked.json"),
+            v.to_string().as_bytes(),
+        )
+        .map_err(|e| ApiError::new(500, e.to_string()))?;
+        Ok(v)
+    }
+
+    /// `GET /v1/made?limit=&before=`: what the agent made in every conversation, newest first,
+    /// a page at a time. Each is `{conv, title, run, ts}` with a `preview` (as in a
+    /// conversation's history) or an `attachment`. `next` goes in `before` for the page after.
+    pub fn made(&self, before: Option<&str>, limit: usize) -> Result<Value, ApiError> {
+        let limit = limit.clamp(1, 200);
+        let bad = || ApiError::new(400, "`before` must be the `next` of an earlier answer");
+        let cursor = match before {
+            Some(b) => {
+                let mut p = b.splitn(3, '|');
+                let (ts, conv, seq) = (p.next(), p.next(), p.next());
+                match (ts, conv, seq.and_then(|s| s.parse::<i64>().ok())) {
+                    (Some(t), Some(c), Some(s)) => Some((t, c, s)),
+                    _ => return Err(bad()),
+                }
+            }
+            None => None,
+        };
+        let rows = lock(&self.index)
+            .made(cursor, limit)
+            .map_err(|e| ApiError::new(500, e.to_string()))?;
+        let next = (rows.len() == limit)
+            .then(|| rows.last().map(|(c, s, t, _)| format!("{t}|{c}|{s}")))
+            .flatten();
+        let mut titles: HashMap<String, Value> = HashMap::new();
+        let mut items = Vec::new();
+        for (conv, _, ts, ev) in rows {
+            let title = titles
+                .entry(conv.clone())
+                .or_insert_with(|| self.conversation_row(&conv)["title"].clone());
+            let base = json!({"conv": conv, "title": title, "run": ev["run"], "ts": ts});
+            if ev["type"] == "preview" {
+                for p in crate::preview::history(std::slice::from_ref(&ev)) {
+                    let mut item = base.clone();
+                    item["preview"] = p;
+                    items.push(item);
+                }
+            } else {
+                for a in ev["attachments"].as_array().into_iter().flatten() {
+                    let mut item = base.clone();
+                    item["attachment"] = a.clone();
+                    items.push(item);
+                }
+            }
+        }
+        let mut out = json!({"items": items});
+        if let Some(n) = next {
+            out["next"] = json!(n);
+        }
+        Ok(out)
     }
 
     /// Send the apps the conversation's checklist: `{"type": "plan", conv, run, plan}`, where
@@ -3484,6 +3701,23 @@ impl Engine {
         if !work.is_empty() {
             out["work"] = json!(work);
         }
+        // The same and more, in order: stages, the agent's own tools, notes and thoughts
+        // (without their text), and how long each run took (planloop#152).
+        let mut fold = crate::run_steps::Fold::default();
+        for ev in &trace {
+            fold.push(ev);
+        }
+        let (steps, ended) = (fold.steps(), fold.ended());
+        if !steps.is_empty() {
+            out["steps"] = json!(steps);
+        }
+        if !ended.is_empty() {
+            out["runs"] = json!(ended);
+        }
+        let ticks = crate::ticks::view(&crate::ticks::read(&self.paths, conv));
+        if !ticks.is_empty() {
+            out["ticks"] = json!(ticks);
+        }
         if let Some(active) = self.running_active(conv) {
             out["active_run"] = json!(active);
         }
@@ -3642,6 +3876,40 @@ impl Engine {
             }
             None => match self.schedule.get(id) {
                 Some(item) => Ok(json!({"item": item.view()})),
+                None => Err(ApiError::new(404, format!("unknown reminder {id}"))),
+            },
+        }
+    }
+
+    /// `POST /v1/schedule/{id}/done`: the person is done with a reminder that went off. Asking
+    /// twice, or from two devices, is fine: it answers with the reminder as it is.
+    pub fn check_off_scheduled(&self, id: &str) -> Result<Value, ApiError> {
+        if let Some(item) = self.schedule.check_off(id) {
+            self.emit_schedule("checked", &item, "");
+            return Ok(json!({"item": item.view()}));
+        }
+        match self.schedule.get(id) {
+            Some(item) if item.checked.is_some() => Ok(json!({"item": item.view()})),
+            Some(_) => Err(ApiError::new(409, "this reminder hasn't gone off")),
+            None => Err(ApiError::new(404, format!("unknown reminder {id}"))),
+        }
+    }
+
+    /// `POST /v1/schedule/{id}/later`: a reminder that went off goes off again in a while.
+    pub fn move_scheduled(&self, id: &str, minutes: i64) -> Result<Value, ApiError> {
+        if !(1..=24 * 60).contains(&minutes) {
+            return Err(ApiError::new(400, "minutes must be from 1 to 1440"));
+        }
+        match self.schedule.later(id, jiff::Timestamp::now(), minutes) {
+            Some(item) => {
+                self.emit_schedule("moved", &item, "");
+                Ok(json!({"item": item.view()}))
+            }
+            None => match self.schedule.get(id) {
+                Some(_) => Err(ApiError::new(
+                    409,
+                    "this reminder isn't waiting for an answer",
+                )),
                 None => Err(ApiError::new(404, format!("unknown reminder {id}"))),
             },
         }
@@ -6945,6 +7213,14 @@ impl Engine {
         let raw = read_trace(&self.paths, conv);
         let index_by_seq: HashMap<u64, usize> =
             turns.iter().map(|t| (t.seq, t.turn_index)).collect();
+        // With what the person ticked since laid over it, as the turns have it.
+        let content = |e: &Value| match turns
+            .iter()
+            .find(|t| e["role"] == "assistant" && Some(t.seq) == e["seq"].as_u64())
+        {
+            Some(t) => json!(t.content),
+            None => e["content"].clone(),
+        };
         let mut promoted_run_of: HashMap<String, String> = HashMap::new();
         for e in &raw {
             if e["type"] == "steer.rejected" {
@@ -7004,7 +7280,7 @@ impl Engine {
                         atts,
                     )
                 }
-                _ => json!({"role": e["role"], "content": e["content"]}),
+                _ => json!({"role": e["role"], "content": content(e)}),
             })
             .collect()
     }
@@ -7194,6 +7470,16 @@ impl Engine {
         let mut plan_intro: Option<Value> = None;
         let mut status_in_request: Option<String> = None;
         let know_ro = toolbox.knows_read_only();
+        // In a stage of a coding job, what the model says between its tool calls is for the job:
+        // it's kept with the steps instead of showing as a reply (planloop#152).
+        let in_stage = initial_steps.is_some();
+        let narration = |content: &str| {
+            let mut m = json!({"role": "assistant", "content": content});
+            if in_stage {
+                m["note"] = json!(true);
+            }
+            m
+        };
         let mut run_steps: Vec<(String, String)> = initial_steps.clone().unwrap_or_default();
         let skip_planning_call = initial_steps.is_some();
         let mut cur_id: Option<String> = None;
@@ -7542,12 +7828,7 @@ impl Engine {
                 match nudge {
                     Some(n) => {
                         if !content.trim().is_empty() {
-                            let _ = self.append(
-                                conv,
-                                run,
-                                "message",
-                                json!({"role": "assistant", "content": content}),
-                            );
+                            let _ = self.append(conv, run, "message", narration(&content));
                             turn.push(json!({"role": "assistant", "content": content}));
                         }
                         let _ = self.append(
@@ -7581,12 +7862,7 @@ impl Engine {
                         late_steers = unseen;
                         if !late_steers.is_empty() {
                             if !content.trim().is_empty() {
-                                let _ = self.append(
-                                    conv,
-                                    run,
-                                    "message",
-                                    json!({"role": "assistant", "content": content}),
-                                );
+                                let _ = self.append(conv, run, "message", narration(&content));
                             }
                             turn.push(json!({"role": "assistant", "content": content}));
                             for item in late_steers {
@@ -7631,12 +7907,7 @@ impl Engine {
             }
             let ids: Vec<String> = out.tool_calls.iter().map(|_| new_id("tc_")).collect();
             if !content.trim().is_empty() {
-                let _ = self.append(
-                    conv,
-                    run,
-                    "message",
-                    json!({"role": "assistant", "content": content}),
-                );
+                let _ = self.append(conv, run, "message", narration(&content));
             }
             turn.push(json!({
                 "role": "assistant",
@@ -8052,6 +8323,8 @@ impl Engine {
             }
         }
         if let Ok((out, target)) = &result {
+            // What the model shared of its thinking is a step, never part of the reply.
+            self.note_step_text(conv, run, "thought", &out.thoughts);
             let mut resp = json!({
                 "alias": target.alias, "model": target.model,
                 "input_tokens": out.input_tokens, "output_tokens": out.output_tokens, "ms": out.ms,
@@ -9707,8 +9980,16 @@ impl Engine {
             let mut link_filter = rewrite_links.then(crate::links::FileLinkStreamFilter::default);
 
             let mut spoke_this_turn = false;
+            // What an agent writes in a stage of a coding job (the plan, its notes, a review)
+            // is for the job: it's kept with the steps and never streams as the reply
+            // (planloop#152).
+            let in_stage = matches!(
+                mode,
+                SubscriptionAgentMode::PlanOrReview | SubscriptionAgentMode::CodingWrite
+            );
+            let mut wrote_note = false;
             let mut emit_delta = |delta: &str| {
-                if delta.is_empty() {
+                if delta.is_empty() || in_stage {
                     return;
                 }
                 let filtered;
@@ -9803,6 +10084,7 @@ impl Engine {
                                 if let Some(raw) = extract_output_chunk(&ev, &sbx) {
                                     let delta = recon.sse_chunk(raw, &mut sanitizer);
                                     emit_delta(&delta);
+                                    wrote_note |= self.note_agent_activity(conv, run, in_stage, sanitizer.take_activity());
                                 }
                             }
                         }
@@ -9816,6 +10098,7 @@ impl Engine {
                             if let Some((tail, truncated)) = client.log_tail(&sbx, log_window).await {
                                 let delta = recon.log_snapshot(&tail, truncated, &mut sanitizer);
                                 emit_delta(&delta);
+                                wrote_note |= self.note_agent_activity(conv, run, in_stage, sanitizer.take_activity());
                                 // The 8 KiB window moved past what was fed (or starts without
                                 // context): read a larger window so the missing range lines up.
                                 if truncated && recon.has_gap() {
@@ -9824,6 +10107,7 @@ impl Engine {
                                     {
                                         let delta = recon.log_snapshot_last_resort(&big, big_trunc, &mut sanitizer);
                                         emit_delta(&delta);
+                                        wrote_note |= self.note_agent_activity(conv, run, in_stage, sanitizer.take_activity());
                                     }
                                 }
                             }
@@ -9867,6 +10151,7 @@ impl Engine {
                     if let Some(raw) = extract_output_chunk(&ev, &sbx) {
                         let delta = recon.sse_chunk(raw, &mut sanitizer);
                         emit_delta(&delta);
+                        wrote_note |= self.note_agent_activity(conv, run, in_stage, sanitizer.take_activity());
                     }
                 }
             }
@@ -9892,11 +10177,13 @@ impl Engine {
                 Some((t, truncated)) => {
                     let delta = recon.log_snapshot(&t, truncated, &mut sanitizer);
                     emit_delta(&delta);
+                    wrote_note |= self.note_agent_activity(conv, run, in_stage, sanitizer.take_activity());
                     if truncated && recon.has_gap() {
                         if let Some((big, big_trunc)) = client.log_tail(&sbx, exeat::MAX_LOG_TAIL).await
                         {
                             let delta = recon.log_snapshot_last_resort(&big, big_trunc, &mut sanitizer);
                             emit_delta(&delta);
+                            wrote_note |= self.note_agent_activity(conv, run, in_stage, sanitizer.take_activity());
                         }
                     }
                 }
@@ -9905,12 +10192,14 @@ impl Engine {
                         let delta =
                             recon.log_snapshot(&exeat::strip_ansi(&last), false, &mut sanitizer);
                         emit_delta(&delta);
+                        wrote_note |= self.note_agent_activity(conv, run, in_stage, sanitizer.take_activity());
                     }
                 }
                 None => {}
             }
             let tail_delta = sanitizer.finish();
             emit_delta(&tail_delta);
+            wrote_note |= self.note_agent_activity(conv, run, in_stage, sanitizer.take_activity());
             drop(emit_delta);
             let mut tail = String::new();
             if let Some(f) = directive_filter.as_mut() {
@@ -9935,6 +10224,10 @@ impl Engine {
                 );
             }
             let final_output = sanitizer.emitted().to_string();
+            // An agent that only prints its answer: that is its note on the stage.
+            if in_stage && !wrote_note {
+                self.note_stage_text(conv, run, &final_output);
+            }
 
             let exit_code = session.as_ref().and_then(|s| s.exit_code);
             if exit_code == Some(0) && (recon.has_gap() || sanitizer.lost_lines()) {
@@ -11656,7 +11949,7 @@ fn is_tools_sandbox(
 
 /// Tools the apps never list as work: the checklist, talking to the person and reminders show
 /// up in their own ways (the plan bar, questions, notes and files, reminder cards).
-fn is_quiet_tool(tool: &str) -> bool {
+pub(crate) fn is_quiet_tool(tool: &str) -> bool {
     tool.starts_with("plan.")
         || tool.starts_with("schedule.")
         || tool == crate::tools::USER_ASK
@@ -11808,6 +12101,8 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
     for e in events {
         let row = |role: &str, content: &Value| json!({"seq": e["seq"], "ts": e["ts"], "run": e["run"], "role": role, "content": content});
         match e["type"].as_str() {
+            // What a coder said between its tool calls is a step, not a reply (planloop#152).
+            Some("message") if e["note"] == true => {}
             Some("message") if e["role"] == "user" || e["role"] == "assistant" => {
                 let mut r = row(e["role"].as_str().unwrap_or("user"), &e["content"]);
                 if e["attachments"].is_array() {
@@ -12397,6 +12692,8 @@ pub(crate) struct ClaudeStreamJson {
     /// Lines before the first JSON line that aren't known notices: a warning from a newer
     /// Claude Code, or the start of plain text. Held until the output shows which (#147).
     held: String,
+    /// What Claude Code did besides writing the reply, since it was last taken.
+    activity: Vec<crate::run_steps::Activity>,
     /// `Some(true)` once the output proved to be JSON lines, `Some(false)` once it proved to be
     /// plain text (a Claude Code that ignored the flags, or a stand-in): then it passes through
     /// untouched, still streaming. Until then the CLI's own notices are skipped.
@@ -12549,6 +12846,7 @@ impl ClaudeStreamJson {
         if !v["parent_tool_use_id"].is_null() {
             return;
         }
+        self.activity.extend(crate::run_steps::claude_activity(&v));
         match v["type"].as_str() {
             Some("stream_event") => {
                 let ev = &v["event"];
@@ -12646,6 +12944,14 @@ impl StreamSanitizer {
 
     pub fn emitted(&self) -> &str {
         &self.emitted
+    }
+
+    /// What the agent did besides writing its reply, since this was last asked.
+    pub fn take_activity(&mut self) -> Vec<crate::run_steps::Activity> {
+        self.json
+            .as_mut()
+            .map(|j| std::mem::take(&mut j.activity))
+            .unwrap_or_default()
     }
 
     /// The output is JSON lines, each standing alone, so after a gap in the log it can start
@@ -13119,6 +13425,20 @@ mod resend_tests {
         let rows = transcript(&trace);
         let runs: Vec<&str> = rows.iter().map(|r| r["run"].as_str().unwrap()).collect();
         assert_eq!(runs, ["run_b", "run_b"], "{rows:?}");
+    }
+
+    #[test]
+    fn what_a_coder_says_between_its_tool_calls_is_not_a_reply() {
+        let mut aside = reply(2, "run_a", "Now I'll change the title.");
+        aside["note"] = json!(true);
+        let trace = vec![
+            user(1, "run_a", "make it green"),
+            aside,
+            reply(3, "run_a", "It's green now."),
+        ];
+        let rows = transcript(&trace);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1]["content"], "It's green now.");
     }
 
     #[test]
@@ -14552,6 +14872,46 @@ mod claude_stream_json_tests {
             let (big, big_cut) = window(log, exeat::MAX_LOG_TAIL);
             r.log_snapshot_last_resort(&big, big_cut, s);
         }
+    }
+
+    /// #152: what Claude Code did with its own tools, what it wrote and what it thought come
+    /// out once each, beside the reply; a helper's own steps don't.
+    #[test]
+    fn what_claude_did_on_the_way_is_told_beside_its_reply() {
+        use crate::run_steps::Activity;
+        let line = |v: Value| v.to_string() + "\n";
+        let mut log = json!({"type": "system", "subtype": "init"}).to_string() + "\n";
+        log += &line(
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+            {"type": "thinking", "thinking": "The page is a table."},
+            {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "/w/index.html"}}]}}),
+        );
+        log += &line(
+            json!({"type": "assistant", "parent_tool_use_id": "toolu_9", "message": {"content": [
+            {"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"file_path": "/w/other"}}]}}),
+        );
+        log += &line(
+            json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "<h1>"}]}}),
+        );
+        log += &block_start();
+        log += &delta("It's green now.");
+        log += &result(false, "It's green now.");
+        let mut r = RawStreamReconciler::default();
+        let mut s = StreamSanitizer::claude_stream_json();
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            poll(&log, &mut r, &mut s);
+            got.extend(s.take_activity());
+        }
+        s.finish();
+        got.extend(s.take_activity());
+        assert_eq!(s.emitted(), "It's green now.");
+        assert!(
+            matches!(&got[..], [Activity::Thought(t), Activity::Started { id, tool, .. }, Activity::Ended { id: end, ok: true }]
+                if t == "The page is a table." && id == "toolu_1" && tool == "files.read" && end == "toolu_1"),
+            "{got:?}"
+        );
     }
 
     #[test]

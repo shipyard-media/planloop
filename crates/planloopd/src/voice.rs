@@ -93,6 +93,8 @@ impl Voice {
         p.push_str(&format!(
             "\n\nYou are {name}. Speak about yourself only as {name}. Never name the software {name} is built from or its parts: do not say planloop, planloopd, exeat, Musterbook or Hashmark. Never say the names you call tools by (such as files__read), ids such as tc_ or sbx_, or anything about sandboxes, proxies, policies, sockets, config files or HTTP status codes. Say what you did and what happened in everyday words: \"I read the file\", \"I couldn't open that site because it isn't allowed yet\", \"I couldn't reach the model\". If the user asks what you are built on, say you are {name}, an assistant that runs on their Mac with the model named above."
         ));
+        p.push_str("\n\n");
+        p.push_str(REPLY_SHAPES);
         p
     }
 
@@ -156,6 +158,10 @@ impl Voice {
         }
     }
 }
+
+/// The two shapes a reply can take that an app shows as more than text (kip#161, kip#164): a list
+/// to tick off, and a story to open as a book. Both read as plain Markdown anywhere else.
+pub const REPLY_SHAPES: &str = "When the user asks for a list of things to buy, pack, bring or do, write each thing on its own line as \"- [ ] thing\", so they can tick it off in the app. Just write the list in your reply: it needs no file, page or tool. \"- [x] thing\" in an earlier message of yours means the user has ticked it since. Don't use these boxes for anything else, such as your own steps.\n\nWhen the user asks for a story to read, such as a bedtime story, write it in your reply so the app can open it as a book: first a line \"# 📖 \" and the title, then the story in pages of 40 to 120 words, with a line holding only \"---\" between pages, and nothing after the last page. It needs no file or tool either. An essay, an article or a recipe is not a story: write those as usual.";
 
 /// The coding agents `exeat.run` offers, by the names people know them by.
 pub fn agent_name(agent: &str) -> String {
