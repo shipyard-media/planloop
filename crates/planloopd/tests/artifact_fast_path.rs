@@ -1617,3 +1617,206 @@ async fn subscription_agent_fast_path_with_exeat_unreachable_errors_without_fall
 
     daemon.stop().await;
 }
+
+// ---------- the decision step (crate::routes) ----------
+
+/// A stand-in for `kip-connections route`: it keeps what it was asked and answers `route`,
+/// after `delay` seconds.
+fn fake_route_helper(dir: &Path, route: &str, delay: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("kip-connections");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = route ] || exit 2\ncat > \"{}/asked.json\"\nsleep {delay}\necho '{{\"route\":\"{route}\"}}'\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+fn decider_yaml(model_url: &str, proj: &Path, mcp: &Path) -> String {
+    artifact_yaml(model_url, proj, mcp, "").replace(
+        "auto_title: false",
+        "auto_title: false\n  route_decider: true",
+    )
+}
+
+/// Apple's model (here a stand-in helper) says a named page is real software work: the
+/// coding workflow takes it. The helper was asked with the route table.
+#[tokio::test]
+async fn the_decision_step_can_send_a_named_page_to_the_workflow() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let helper = fake_route_helper(tmp.path(), "software_project", 0);
+    // SAFETY: ENV_LOCK is held for the whole test.
+    unsafe { std::env::set_var("KIP_CONNECTIONS_BIN", &helper) };
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        "## Deliverables\n- `index.html`\n\n## Steps\n- [ ] Write index.html\n",
+    ));
+    write_cfg(&root, &decider_yaml(&model.base_url, &proj, &mcp));
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Make me a page for my surf school with accounts, bookings and a database"}),
+    )
+    .await;
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    expect_coding_workflow(&daemon, &conv, &run_id).await;
+    let asked: Value =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("asked.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        asked["routes"],
+        json!(["chat", "one_off", "software_project"])
+    );
+    assert!(asked["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("one_off: Make or change one small thing"));
+    assert!(asked["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Message: Make me a page for my surf school"));
+    unsafe { std::env::remove_var("KIP_CONNECTIONS_BIN") };
+    daemon.stop().await;
+}
+
+/// The decision never orders a file nobody named: "one_off" for a grocery list is answered in
+/// the chat. A slow helper is not waited for: the fixed rules decide and the page is made.
+#[tokio::test]
+async fn the_decision_step_never_orders_an_unnamed_file_and_never_holds_a_message_up() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    write_cfg(&root, &decider_yaml(&model.base_url, &proj, &mcp));
+    let daemon = Daemon::start(&root).await;
+
+    let helper = fake_route_helper(tmp.path(), "one_off", 0);
+    unsafe { std::env::set_var("KIP_CONNECTIONS_BIN", &helper) };
+    model
+        .script
+        .push(MockReply::text("Tortillas, beef, cheese, salsa, limes."));
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Make me a grocery list for tacos", "client": "kip"}),
+    )
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    let reqs = model.script.requests();
+    let last_user = reqs.last().unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap()
+        .clone();
+    assert!(!user_text(&last_user).contains(planloopd::artifact::SINGLE_ARTIFACT_INSTRUCTION));
+    assert!(
+        tmp.path().join("asked.json").exists(),
+        "the helper was asked"
+    );
+
+    // A helper slower than its time limit isn't waited for: the chat's own model answers the
+    // question instead, and the page is made.
+    let slow = fake_route_helper(tmp.path(), "chat", 20);
+    unsafe { std::env::set_var("KIP_CONNECTIONS_BIN", &slow) };
+    model.script.push(MockReply::text("one_off"));
+    model.script.push(MockReply::tool(
+        "files__write",
+        json!({"path": "index.html", "content": PAGE}),
+    ));
+    model.script.push(MockReply::text("I made `index.html`."));
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let started = std::time::Instant::now();
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Make me a quick html page to split this bill", "client": "kip"}),
+    )
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "waited {:?}",
+        started.elapsed()
+    );
+    assert!(root
+        .join("workspaces")
+        .join(&conv)
+        .join("index.html")
+        .exists());
+    unsafe { std::env::remove_var("KIP_CONNECTIONS_BIN") };
+    daemon.stop().await;
+}
+
+/// Without Apple's model, the conversation's own API model answers the same question first.
+#[tokio::test]
+async fn without_apples_model_the_chats_own_model_decides() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    unsafe { std::env::set_var("KIP_CONNECTIONS_BIN", tmp.path().join("no-such-helper")) };
+    let model = start_local_model().await;
+    model.script.push(MockReply::text("chat"));
+    model
+        .script
+        .push(MockReply::text("He and I go to the store."));
+    write_cfg(&root, &decider_yaml(&model.base_url, &proj, &mcp));
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Fix the grammar in this sentence: me and him goes to the store"}),
+    )
+    .await;
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(run["workflow"].is_null(), "{run}");
+    let reqs = model.script.requests();
+    assert_eq!(reqs.len(), 2, "the routing question, then the answer");
+    assert!(reqs[0]
+        .to_string()
+        .contains("Decide how an assistant should handle a message"));
+    assert!(
+        reqs[0]["tools"].as_array().is_none_or(|t| t.is_empty()),
+        "no tools for the question"
+    );
+    let evs = validate_and_read_trace(&root, &conv);
+    assert_no_workflow(&evs, &run_id);
+    unsafe { std::env::remove_var("KIP_CONNECTIONS_BIN") };
+    daemon.stop().await;
+}
