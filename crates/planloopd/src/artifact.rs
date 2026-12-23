@@ -220,6 +220,12 @@ fn names_source_file(content: &str) -> bool {
 
 /// Small things a person asks to have made, which a page in one file can be.
 const SMALL_THINGS: &[&str] = &[
+    "page",
+    "pages",
+    "webpage",
+    "site",
+    "website",
+    "html",
     "app",
     "tool",
     "calculator",
@@ -315,10 +321,15 @@ const BIGGER_WORK: &[&str] = &[
 ];
 
 fn names_bigger_work(content: &str) -> bool {
-    content
-        .to_lowercase()
+    let lower = content.to_lowercase();
+    let words: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric())
-        .any(|w| BIGGER_WORK.contains(&w))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        // "Build me a countdown page" asks to make something; "the build" is the work.
+        BIGGER_WORK.contains(w) && !(*w == "build" && i < 3)
+    })
 }
 
 /// The chat's folder already holds files of the person's or Kip's (anything but hidden ones

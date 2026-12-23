@@ -6015,6 +6015,71 @@ impl Engine {
             &read_trace(&self.paths, &conv),
             prior_coding,
         );
+        let own_folder = ws.as_ref().is_some_and(|w| w.is_isolated());
+        let made_something = prior_coding
+            || crate::artifact::made_a_page(&read_trace(&self.paths, &conv))
+            || project_dir
+                .as_deref()
+                .is_some_and(crate::artifact::folder_has_files);
+        let rules = if artifact_turn {
+            crate::routes::Start::OneOff
+        } else if crate::artifact::keeps_to_chat(
+            msg.workflow,
+            own_folder,
+            &msg.content,
+            made_something,
+        ) {
+            crate::routes::Start::Chat
+        } else {
+            crate::routes::Start::Usual
+        };
+        // The decision step (`crate::routes`): in a fresh chat's own folder, Apple's model or
+        // else the chat's own API model picks the starting route; the fixed rules stand when
+        // neither answers in time.
+        let decided = if msg.workflow == crate::workflow::WorkflowOverride::Auto
+            && own_folder
+            && !made_something
+            && has_git_project
+            && toolsets_allow_coding
+            && cfg.workflows.coding.enabled != config::WorkflowEnabled::Never
+            && cfg.conversations.route_decider()
+        {
+            let egress = self
+                .cached_health_egress_nonblocking()
+                .map(|h| h.egress_providers)
+                .unwrap_or_default();
+            let target = cfg
+                .resolve(Some(&selected_alias), &egress)
+                .ok()
+                .and_then(|c| c.into_iter().next());
+            let helper = crate::apple::helper_path();
+            let d = crate::routes::decide(
+                helper.as_deref(),
+                &self.http,
+                target.as_ref(),
+                &msg.content,
+                false,
+                false,
+                &msg.cancel,
+            )
+            .await;
+            match &d {
+                Some(d) => eprintln!(
+                    "planloopd: route for {run}: {} by {:?} in {} ms",
+                    d.route, d.by, d.ms
+                ),
+                None => eprintln!("planloopd: route for {run}: no answer, the fixed rules decide"),
+            }
+            d
+        } else {
+            None
+        };
+        let start = crate::routes::combine(rules, decided.as_ref().map(|d| d.route));
+        let artifact_turn = start == crate::routes::Start::OneOff;
+        let project_decided = start == crate::routes::Start::Usual
+            && decided
+                .as_ref()
+                .is_some_and(|d| d.route == "software_project");
 
         // Edit-intent routing (#104): a message that only sounds like an edit asks the person
         // first; Some(true) asks, Some(false) codes right away.
@@ -6041,20 +6106,13 @@ impl Engine {
                 return;
             }
             Some(false)
+        } else if project_decided {
+            // The decision step found real software work: the coding workflow takes it.
+            Some(false)
         } else if msg.workflow == crate::workflow::WorkflowOverride::Auto
             && has_git_project
             && toolsets_allow_coding
-            && !artifact_turn
-            && !crate::artifact::keeps_to_chat(
-                msg.workflow,
-                ws.as_ref().is_some_and(|w| w.is_isolated()),
-                &msg.content,
-                prior_coding
-                    || crate::artifact::made_a_page(&read_trace(&self.paths, &conv))
-                    || project_dir
-                        .as_deref()
-                        .is_some_and(crate::artifact::folder_has_files),
-            )
+            && start == crate::routes::Start::Usual
         {
             // Code: clearly a coding request, or a follow-up to this conversation's coding run.
             // Otherwise a message that only sounds like an edit ("make it blue") asks the person
