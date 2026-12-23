@@ -106,8 +106,8 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Your plan
 
-- For a task with several steps, Kip shows a checklist pinned at the top of the conversation and ticks steps off as they're done.
-- While Kip works, one line says what it's doing now. Once it's done, a small gray line above the reply says how long it took, such as "Worked for 40 seconds · 4 steps". Tapping the line, during or after, shows every step in order, with Kip's plan and notes and anything they allowed. A quick answer has no such line.
+- Kip's boat rests on the water above the message field. While Kip works it sails, and one line beside it says what it's doing now. For a task with several steps it passes a dot for each one. Tap the water to see the steps, ticked off as they're done. When Kip needs an answer or an OK, the boat stops and says so.
+- Once Kip is done, a small gray line above the reply says how long it took, such as "Worked for 40 seconds · 4 steps". Tapping the line shows every step in order, with Kip's plan and notes and anything they allowed. A quick answer has no such line.
 
 ## Coding agents
 
