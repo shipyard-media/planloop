@@ -12329,6 +12329,9 @@ pub(crate) struct ClaudeStreamJson {
     succeeded: bool,
     /// Some lines were lost in a gap in the log (planloop#146): the `result` text fills in.
     lost: bool,
+    /// Lines before the first JSON line that aren't known notices: a warning from a newer
+    /// Claude Code, or the start of plain text. Held until the output shows which (#147).
+    held: String,
     /// `Some(true)` once the output proved to be JSON lines, `Some(false)` once it proved to be
     /// plain text (a Claude Code that ignored the flags, or a stand-in): then it passes through
     /// untouched, still streaming. Until then the CLI's own notices are skipped.
@@ -12349,6 +12352,16 @@ impl ClaudeStreamJson {
     /// Decode the complete lines in `chunk` (a partial last line waits for the next chunk).
     pub(crate) fn push(&mut self, chunk: &str) -> String {
         if self.json == Some(false) {
+            // Plain text, unless Claude Code's JSON lines start after all (a warning that
+            // looked like the start of plain text): the lines from there on are the reply.
+            if let Some(at) = Self::first_stream_json_line(chunk) {
+                let (plain, rest) = chunk.split_at(at);
+                let mut out = plain.to_string();
+                self.text.push_str(plain);
+                self.json = Some(true);
+                out.push_str(&self.push(rest));
+                return out;
+            }
             self.text.push_str(chunk);
             return chunk.to_string();
         }
@@ -12361,20 +12374,54 @@ impl ClaudeStreamJson {
                 if t.is_empty() || CLI_NOTICES.iter().any(|n| t.starts_with(n)) {
                     continue;
                 }
-                if !t.starts_with('{') {
-                    // Plain text: everything from here on passes through as it is.
-                    self.json = Some(false);
-                    let rest = std::mem::take(&mut self.line);
-                    out.push_str(&line);
-                    out.push_str(&rest);
-                    self.text.push_str(&out);
-                    return out;
+                if Self::is_stream_json_line(t) {
+                    // Whatever was held was the CLI talking about itself: it stays in the log.
+                    self.held.clear();
+                    self.json = Some(true);
+                } else if t.starts_with('{') && self.held.is_empty() {
+                    self.json = Some(true);
+                } else {
+                    self.held.push_str(&line);
+                    // A few lines with no JSON after them: this is plain text after all.
+                    if self.held.lines().count() >= HELD_PLAIN_LINES
+                        || self.held.len() >= HELD_PLAIN_BYTES
+                    {
+                        self.json = Some(false);
+                        out.push_str(&std::mem::take(&mut self.held));
+                        out.push_str(&std::mem::take(&mut self.line));
+                        self.text.push_str(&out);
+                        return out;
+                    }
+                    continue;
                 }
-                self.json = Some(true);
             }
             self.handle(&line, &mut out);
         }
         out
+    }
+
+    /// A line of Claude Code's stream-json output: an object with one of its event types.
+    fn is_stream_json_line(line: &str) -> bool {
+        let t = line.trim();
+        t.starts_with('{')
+            && serde_json::from_str::<Value>(t).is_ok_and(|v| {
+                matches!(
+                    v["type"].as_str(),
+                    Some("system" | "stream_event" | "assistant" | "user" | "result")
+                )
+            })
+    }
+
+    /// Where the first whole stream-json line in [chunk] starts, if one does.
+    fn first_stream_json_line(chunk: &str) -> Option<usize> {
+        let mut at = 0;
+        for line in chunk.split_inclusive('\n') {
+            if line.ends_with('\n') && Self::is_stream_json_line(line) {
+                return Some(at);
+            }
+            at += line.len();
+        }
+        None
     }
 
     /// The rest at the end of the output.
@@ -12383,6 +12430,7 @@ impl ClaudeStreamJson {
         let rest = std::mem::take(&mut self.line);
         if self.json != Some(true) {
             // Never proved to be JSON: whatever is left is plain text.
+            out.push_str(&std::mem::take(&mut self.held));
             if !rest.trim().is_empty() && !CLI_NOTICES.iter().any(|n| rest.trim().starts_with(n)) {
                 out.push_str(&rest);
             }
@@ -12480,6 +12528,11 @@ impl ClaudeStreamJson {
         }
     }
 }
+
+/// How many lines, or bytes, with no JSON line after them make Claude Code's output plain text
+/// (a version that ignores `--output-format`), not a warning before its JSON (#147).
+const HELD_PLAIN_LINES: usize = 4;
+const HELD_PLAIN_BYTES: usize = 2048;
 
 /// How a coding agent's CLI opens the notices it prints about its own command line, before the
 /// reply. They go to stderr, which the run's log holds together with the reply, and mean
@@ -14577,10 +14630,49 @@ mod claude_stream_json_tests {
             s.push("Permission deny rule \"MultiEdit\" matches no known tool\n"),
             ""
         );
-        let out = s.push("Just text from an older CLI.\nMore ");
+        // A few lines are held, in case they were a warning before JSON (#147); then it streams.
+        s.push("Just text from an older CLI.\n");
+        s.push("Line two.\nLine three.\n");
+        let out = s.push("Line four.\nMore ");
         assert!(out.starts_with("Just text from an older CLI."), "{out}");
-        s.push("words.");
+        assert!(s.push("words ").contains("words"));
+        s.push("and more.");
         s.finish();
-        assert_eq!(s.emitted(), "Just text from an older CLI.\nMore words.");
+        assert_eq!(
+            s.emitted(),
+            "Just text from an older CLI.\nLine two.\nLine three.\nLine four.\nMore words and more."
+        );
+        // A short plain reply comes out whole at the end.
+        let mut short = StreamSanitizer::claude_stream_json();
+        short.push("Hi there.\n");
+        short.finish();
+        assert_eq!(short.emitted(), "Hi there.\n");
+    }
+
+    #[test]
+    fn an_unknown_warning_before_the_json_stays_out_of_the_reply() {
+        let mut s = StreamSanitizer::claude_stream_json();
+        s.push("Warning: a setting Claude Code doesn't know yet is ignored.\n");
+        s.push("See the docs for details.\n");
+        s.push(&(json!({"type": "system", "subtype": "init"}).to_string() + "\n"));
+        s.push(&block_start());
+        s.push(&delta("Hello there."));
+        s.push(&result(false, "Hello there."));
+        s.finish();
+        assert_eq!(s.emitted(), "Hello there.");
+        // Also when the warning ran long enough to look like plain text.
+        let mut late = StreamSanitizer::claude_stream_json();
+        late.push("Note one.\nNote two.\nNote three.\nNote four.\n");
+        late.push(&(json!({"type": "system", "subtype": "init"}).to_string() + "\n"));
+        late.push(&block_start());
+        late.push(&delta("Hello."));
+        late.push(&result(false, "Hello."));
+        late.finish();
+        assert!(late.emitted().ends_with("Hello."), "{}", late.emitted());
+        assert!(
+            !late.emitted().contains("{\""),
+            "no raw JSON: {}",
+            late.emitted()
+        );
     }
 }
