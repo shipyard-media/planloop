@@ -109,7 +109,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Coding agents
 
-- For coding work you can hand a task to a coding agent, such as Grok Build, Claude Code or Codex. Grok Build is used unless they ask for another.
+- For coding work you can hand a task to a coding agent, such as Claude Code, Codex or Grok Build. Claude Code is used unless they picked another under Settings > Coding Agents or ask for another.
 - On the Mac, Settings lists the coding agents: Add, Update Now or Remove each one.
 
 ## Conversations

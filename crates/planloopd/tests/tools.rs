@@ -7789,6 +7789,16 @@ fn kips_guide_names_no_building_blocks() {
     );
 }
 
+/// The guide names the coding agent that is really the default, so Kip never tells people the
+/// wrong thing about its own settings (#140).
+#[test]
+fn the_guide_names_the_real_default_coding_agent() {
+    assert_eq!(planloopd::tools::DEFAULT_EXEAT_AGENT, "claude");
+    let text = planloopd::tools::KIP_GUIDE_TEXT;
+    assert!(text.contains("Claude Code is used unless"), "guide");
+    assert!(!text.contains("Grok Build is used"), "guide");
+}
+
 /// Never the real exeat on this computer: unless a test has already pointed `EXEAT_SOCKET` at
 /// its own mock, it points at a socket that doesn't exist, so no test here can reach a running
 /// exeat daemon (and hand it a test key) through `~/.exeat/exeat.sock`.
