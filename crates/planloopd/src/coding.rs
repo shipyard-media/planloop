@@ -4183,6 +4183,7 @@ Do not modify any files in the repository during planning; output only the markd
                 cost_usd: out.cost_usd,
                 estimated: out.estimated,
             };
+            self.note_stage_text(&ctx.conv, &ctx.run, &out.content);
             (
                 redact_secrets(&out.content),
                 ctx.usage_accum.record_api_or_local(&[call]),
@@ -4395,7 +4396,10 @@ Do not modify any files in the repository during planning; output only the markd
                 ctx.totals.tool_calls += res.totals.tool_calls;
                 let stage_usage = ctx.usage_accum.record_api_or_local(&res.calls);
                 match res.outcome {
-                    Ok((reply, _)) => Ok((stage_usage, reply)),
+                    Ok((reply, _)) => {
+                        self.note_stage_text(&ctx.conv, &ctx.run, &reply);
+                        Ok((stage_usage, reply))
+                    }
                     Err(e) => {
                         // Still record stage usage if partial calls ran before error.
                         if is_quota_overflow(&e) {

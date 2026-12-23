@@ -4067,10 +4067,10 @@ workflows:
     daemon.stop().await;
 }
 
-/// #151: the text of one step of a coding job on a subscription doesn't run into the next:
-/// a later agent turn in the same run starts a new paragraph, as a client joins the deltas.
+/// #152: what an agent writes in the stages of a coding job (the plan, its notes) never streams
+/// as the reply. It's kept with the job's steps, live, in the history and when they are opened.
 #[tokio::test]
-async fn text_from_consecutive_coding_steps_is_in_separate_paragraphs() {
+async fn text_from_coding_stages_is_kept_as_steps_and_never_streams_as_the_reply() {
     let _guard = ENV_LOCK.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("home");
@@ -4125,7 +4125,7 @@ workflows:
     let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
     let c2 = daemon.client();
     let conv2 = conv.clone();
-    let joined = blocking(move || {
+    let (streamed, live, times, run) = blocking(move || {
         let mut events = c2.events(&format!("conv={conv2}")).unwrap();
         c2.call(
             "POST",
@@ -4133,26 +4133,82 @@ workflows:
             Some(&json!({"content": "Return 42 in src/lib.rs", "workflow": "code"})),
         )
         .unwrap();
-        let mut joined = String::new();
+        let mut streamed = String::new();
+        let mut live: Vec<serde_json::Value> = Vec::new();
+        let mut times: Vec<serde_json::Value> = Vec::new();
+        let mut run = String::new();
         for _ in 0..5000 {
             let Some(Ok(e)) = events.next() else { break };
             if e["type"] == "message" && e["role"] == "assistant" {
-                if let Some(d) = e["delta"].as_str() {
-                    joined.push_str(d);
+                streamed.push_str(e["delta"].as_str().unwrap_or(""));
+            }
+            if e["type"] == "run.time" {
+                times.push(e.clone());
+            }
+            if e["type"] == "step" {
+                match live.iter_mut().find(|r| r["id"] == e["id"]) {
+                    Some(r) => *r = e.clone(),
+                    None => live.push(e.clone()),
                 }
             }
             if e["type"] == "run"
                 && !matches!(e["run"]["state"].as_str(), Some("running" | "queued"))
             {
+                run = e["run"]["id"].as_str().unwrap_or("").to_string();
                 break;
             }
         }
-        joined
+        (streamed, live, times, run)
     })
     .await;
-    assert!(joined.matches("## Goal").count() >= 2, "{joined}");
-    assert!(!joined.contains("src/lib.rs## Goal"), "{joined}");
-    assert!(joined.contains("Write src/lib.rs\n\n## Goal"), "{joined}");
+    assert_eq!(streamed, "", "stage text streamed as the reply");
+    let stages = |rows: &[serde_json::Value]| -> Vec<String> {
+        rows.iter()
+            .filter_map(|r| r["stage"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert_eq!(stages(&live), ["plan", "code", "verify", "review"]);
+    assert!(live.iter().all(|r| r["state"] == "finished"), "{live:?}");
+
+    let c3 = daemon.client();
+    let (history, opened) = blocking(move || {
+        let h = c3
+            .call("GET", &format!("/v1/conversations/{conv}/messages"), None)
+            .unwrap();
+        let o = c3
+            .call("GET", &format!("/v1/runs/{run}/steps"), None)
+            .unwrap();
+        (h, o)
+    })
+    .await;
+    let steps = history["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), live.len(), "{steps:?}");
+    assert_eq!(stages(steps), stages(&live));
+    assert!(!json!(steps).to_string().contains("## Goal"));
+    assert_eq!(history["runs"][0]["state"], "success", "{history}");
+    assert_eq!(times.len(), 1, "{times:?}");
+    assert_eq!(times[0]["ms"], history["runs"][0]["ms"]);
+    // Only the finished reply is in the conversation.
+    let replies = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .count();
+    assert_eq!(replies, 1, "{history}");
+    // Opened: the plan is under planning, the coder's note under the change.
+    let opened = opened["steps"].as_array().unwrap();
+    for stage in ["plan", "code"] {
+        let id = opened.iter().find(|r| r["stage"] == stage).unwrap()["id"].clone();
+        assert!(
+            opened
+                .iter()
+                .any(|r| r["parent"] == id
+                    && r["text"].as_str().is_some_and(|t| t.contains("## Goal"))),
+            "{stage}: {opened:?}"
+        );
+    }
+    assert!(opened.iter().any(|r| r["text"] == "Looks good."));
     daemon.stop().await;
 }
 
