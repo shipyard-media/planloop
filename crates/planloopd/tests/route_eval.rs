@@ -225,3 +225,58 @@ async fn route_eval() {
         "a one-off page went to the coding workflow"
     );
 }
+
+/// Real chat names and the pictures that would make sense for each.
+const CHATS: &[(&str, &[&str])] = &[
+    ("Taco night groceries", &["fork.knife", "cart"]),
+    ("Best ramen nearby", &["fork.knife"]),
+    ("New couch options", &["house", "cart"]),
+    ("Leaky kitchen faucet", &["hammer", "house"]),
+    ("Tomato plants dying", &["leaf"]),
+    ("Puppy crate training", &["pawprint"]),
+    ("Red wine stain on shirt", &["tshirt"]),
+    ("Weekend plans with the kids", &["person.2", "checklist"]),
+    ("Anniversary dinner ideas", &["heart", "fork.knife", "gift"]),
+    ("Birthday present for Mom", &["gift"]),
+    ("Dentist next week", &["stethoscope"]),
+    ("Beginner lifting routine", &["dumbbell"]),
+    ("Falling asleep faster", &["bed.double"]),
+    ("Hello there", &["hand.wave"]),
+    ("Flights to Lisbon", &["airplane"]),
+    ("Car won't start", &["car"]),
+    ("Surf spots in Baja", &["mountain.2", "map"]),
+    ("Rain on Saturday", &["cloud.sun"]),
+    ("Warriors season recap", &["trophy"]),
+    ("Splitting the dinner bill", &["creditcard", "fork.knife"]),
+    ("Quarterly team update", &["briefcase", "chart.bar"]),
+    ("Email to the landlord", &["envelope", "house"]),
+    ("Mac running slow", &["desktopcomputer"]),
+    ("Book club pick", &["book"]),
+    ("Algebra homework help", &["x.squareroot", "graduationcap"]),
+    ("Poem about the sea", &["scroll", "pencil"]),
+    ("Why the sky is blue", &["atom", "cloud.sun"]),
+    (
+        "Spanish for the airport",
+        &["character.book.closed", "airplane"],
+    ),
+    ("Songs for a road trip", &["music.note", "car"]),
+    ("Movie for tonight", &["film"]),
+];
+
+/// How many chats get a sensible picture. Run like the test above.
+#[tokio::test]
+#[ignore = "needs Apple Intelligence and Kip's helper: set KIP_CONNECTIONS_BIN"]
+async fn symbol_eval() {
+    let helper = PathBuf::from(std::env::var("KIP_CONNECTIONS_BIN").unwrap());
+    let http = reqwest::Client::new();
+    let cancel = CancellationToken::new();
+    let mut right = 0;
+    for (title, good) in CHATS {
+        let got = planloopd::symbols::pick(Some(&helper), &http, None, title, title, &cancel).await;
+        let ok = got.is_some_and(|g| good.contains(&g));
+        right += usize::from(ok);
+        println!("{} {title}: {got:?}", if ok { "ok  " } else { "MISS" });
+    }
+    println!("{right} of {} sensible", CHATS.len());
+    assert!(right * 10 >= CHATS.len() * 7, "{right} of {}", CHATS.len());
+}
