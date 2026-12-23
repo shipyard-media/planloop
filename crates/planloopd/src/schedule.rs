@@ -1168,15 +1168,18 @@ pub fn subscription_mcp_preamble(
     tool_names: &[String],
     instructions: &std::collections::BTreeMap<String, String>,
 ) -> String {
-    subscription_mcp_preamble_for(tz_name, now, tool_names, instructions, false)
+    subscription_mcp_preamble_for(tz_name, now, tool_names, instructions, None, false)
 }
 
-/// Like [subscription_mcp_preamble]; `chat` adds the chat-only instruction about file:// links.
+/// Like [subscription_mcp_preamble]; `chat` adds the chat-only instruction about file:// links,
+/// and `skills` is the list of what the agent knows how to do (`crate::skills`), which gets
+/// room of its own.
 pub fn subscription_mcp_preamble_for(
     tz_name: &str,
     now: &Zoned,
     tool_names: &[String],
     instructions: &std::collections::BTreeMap<String, String>,
+    skills: Option<&str>,
     chat: bool,
 ) -> String {
     let clock = format_local_clock(tz_name, now);
@@ -1193,6 +1196,12 @@ Planloop MCP tools (server `planloop`):\n\
     if !tool_names.is_empty() {
         let list = tool_names.join(", ");
         out.push_str(&format!("\n- Available `planloop` MCP tools: {list}"));
+    }
+    // Skills bring their own room, and come first: whatever is cut for length, they aren't.
+    let mut max = MAX_SUBSCRIPTION_PREAMBLE_BYTES;
+    if let Some(skills) = skills {
+        out.push_str(&format!("\n\n{skills}\n"));
+        max += skills.len().min(crate::skills::MAX_PROMPT_BYTES) + 3;
     }
     // Before the servers' own notes, so a long note never crowds these out of the budget.
     let tool = |end: &str| tool_names.iter().find(|n| n.ends_with(end));
@@ -1216,11 +1225,10 @@ Planloop MCP tools (server `planloop`):\n\
     const CLOSE: &str = "\n[/Session context]";
     for (server, text) in instructions {
         let note = format!("\n- {server}: {}", text.trim());
-        if out.len() + note.len() + CLOSE.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES {
+        if out.len() + note.len() + CLOSE.len() <= max {
             out.push_str(&note);
         } else {
-            let room = MAX_SUBSCRIPTION_PREAMBLE_BYTES
-                .saturating_sub(out.len() + CLOSE.len() + server.len() + 6);
+            let room = max.saturating_sub(out.len() + CLOSE.len() + server.len() + 6);
             if room >= 32 {
                 let clipped = clip_chars(text.trim(), room);
                 out.push_str(&format!("\n- {server}: {clipped}"));
@@ -1229,7 +1237,7 @@ Planloop MCP tools (server `planloop`):\n\
         }
     }
     out.push_str(CLOSE);
-    cap_preamble(out)
+    cap_preamble_at(out, max)
 }
 
 fn show_active_slot(out: &str) -> bool {
@@ -1303,11 +1311,15 @@ fn clip_chars(s: &str, max: usize) -> String {
 /// Keep the preamble within MAX_SUBSCRIPTION_PREAMBLE_BYTES, cutting on a char boundary
 /// and keeping the closing tag.
 fn cap_preamble(out: String) -> String {
-    if out.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES {
+    cap_preamble_at(out, MAX_SUBSCRIPTION_PREAMBLE_BYTES)
+}
+
+fn cap_preamble_at(out: String, max: usize) -> String {
+    if out.len() <= max {
         return out;
     }
     let close = "\n[/Session context]";
-    let mut end = MAX_SUBSCRIPTION_PREAMBLE_BYTES - close.len();
+    let mut end = max - close.len();
     while !out.is_char_boundary(end) {
         end -= 1;
     }
@@ -2447,6 +2459,24 @@ mod tests {
     }
 
     #[test]
+    fn skills_are_never_cut_from_the_preamble() {
+        let now = jiff::Zoned::now();
+        // As many tools as a Mac with everything connected has, and long notes.
+        let mut tools: Vec<String> = (0..60).map(|i| format!("some_service__tool_{i}")).collect();
+        tools.extend(["memory__search", "memory__write", "memory__delete"].map(String::from));
+        let notes = [("a".to_string(), "x".repeat(4000))].into();
+        let skills = format!(
+            "{}last skill",
+            "s".repeat(crate::skills::MAX_PROMPT_BYTES - 10)
+        );
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools, &notes, Some(&skills), true);
+        assert!(p.contains("last skill"), "{p}");
+        assert!(p.ends_with("[/Session context]"), "{p}");
+        let room = MAX_SUBSCRIPTION_PREAMBLE_BYTES + crate::skills::MAX_PROMPT_BYTES + 3;
+        assert!(p.len() <= room, "{}", p.len());
+    }
+
+    #[test]
     fn subscription_mcp_preamble_preserves_tz_anti_ephemeral_and_instructions() {
         let now = at("2026-12-19T19:38:00");
         let tools = vec![
@@ -2483,14 +2513,14 @@ mod tests {
         let mut instr = std::collections::BTreeMap::new();
         instr.insert("GitHub".into(), "x".repeat(4000));
         instr.insert("memory".into(), "READ freely".into());
-        let p = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, true);
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, None, true);
         assert!(p.contains("Call memory__search before you say you don't know"));
         assert!(p.contains("find the note and call memory__delete."), "{p}");
         assert!(p.contains(READ_ONLY_CHAT_INSTRUCTION));
         assert!(p.contains(crate::voice::REPLY_SHAPES));
         assert!(p.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES, "{}", p.len());
         // No memory, no promise of one.
-        let p = subscription_mcp_preamble_for("UTC", &now, &tools[5..], &instr, true);
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools[5..], &instr, None, true);
         assert!(!p.contains("remember, in any conversation"), "{p}");
     }
 
@@ -2502,7 +2532,7 @@ mod tests {
         let mut instr = std::collections::BTreeMap::new();
         instr.insert("exeat".into(), "x".repeat(4000));
         let tools = vec!["exeat__read".to_string()];
-        let mcp = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, true);
+        let mcp = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, None, true);
         assert!(mcp.contains(line), "{mcp}");
         assert!(mcp.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES);
         let plain =

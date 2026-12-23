@@ -10,6 +10,18 @@ added when it is tagged.
 
 ### Added
 
+- A starter set of six skills for Kip runs, built into planloopd (shipyard-media/kip#36): split the
+  check, plan dinners, plan my week, read this for me, write a reply and compare before buying. The
+  model sees one line for each skill that's on and reads the rest with `skill.open`. A skill the
+  person saved in Musterbook under the same name wins over the built-in one, so an update never
+  touches a skill they changed. `GET /v1/skills` lists them, `PUT /v1/skills/{name}` `{"on": false}`
+  turns one off (`skills_off` in `settings.json`), and `DELETE /v1/skills/{name}` removes the
+  person's own. In a Kip run `skill.open` takes the place of Musterbook's `skills.list`.
+- `skill.page` makes the page a skill comes with (shipyard-media/kip#167). For a receipt the model
+  hands over what it read; planloopd checks the sums, counts in cents and fills in one fixed page.
+  Sums that are off are sent back, never made to fit. A receipt photo with "split this bill" goes
+  straight to the skill, without the decision step and never to the coding workflow. With the skill
+  off, the request takes the same path as before.
 - Forgetting: a memory server's `memory.delete` always waits for the person's OK, like
   `memory.write`, and the card names the note by its title. Kip's guide says how remembering and
   forgetting work, and a chat on a subscription is told to look in memory before it says it doesn't

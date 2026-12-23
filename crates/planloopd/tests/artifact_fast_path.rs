@@ -219,15 +219,21 @@ struct MockExeat {
     sub_run_requests: Arc<Mutex<Vec<Value>>>,
     sub_run_reply: Arc<Mutex<String>>,
     sub_write: Arc<Mutex<Option<(String, String)>>>,
+    /// Offers Kip's own tools to the agents it runs.
+    bridge: Arc<std::sync::atomic::AtomicBool>,
     sessions: Arc<Mutex<Vec<MockSubSession>>>,
     events: tokio::sync::broadcast::Sender<Value>,
 }
 
 async fn exeat_health(State(st): State<MockExeat>) -> Response {
+    let mut capabilities = vec!["egress.v1", "approvals"];
+    if st.bridge.load(std::sync::atomic::Ordering::SeqCst) {
+        capabilities.push("mcp_bridge");
+    }
     axum::Json(json!({
         "ok": true,
         "name": "exeat",
-        "capabilities": ["egress.v1", "approvals"],
+        "capabilities": capabilities,
         "egress": {"providers": st.providers}
     }))
     .into_response()
@@ -395,6 +401,7 @@ async fn start_mock_exeat_with_agents(
     let _ = std::fs::remove_file(&sock);
     let (events, _) = tokio::sync::broadcast::channel(64);
     let state = MockExeat {
+        bridge: Default::default(),
         providers: providers.into_iter().map(str::to_string).collect(),
         agents: agents.into_iter().map(str::to_string).collect(),
         models: ScriptedModel::default(),
@@ -1818,5 +1825,195 @@ async fn without_apples_model_the_chats_own_model_decides() {
     let evs = validate_and_read_trace(&root, &conv);
     assert_no_workflow(&evs, &run_id);
     unsafe { std::env::remove_var("KIP_CONNECTIONS_BIN") };
+    daemon.stop().await;
+}
+
+// ---------- skills (kip#36, kip#167) ----------
+
+/// The receipt test's request, word for word.
+const SPLIT_THIS_BILL: &str = "Make a web page that splits this bill up and lets me check of which items I\u{2019}m paying for. If you see multiple qty of something then split into individual line items. For each item give me a slider to pick the % I owe so I can pay for a percentage of an appetizer if I want to";
+
+fn small_receipt(total: f64) -> Value {
+    json!({"skill": "split-the-check", "data": {
+        "place": "Harbor Grill",
+        "items": [{"name": "Fish tacos", "qty": 2, "amount": 31}, {"name": "Lemonade", "qty": 1, "amount": 4.5}],
+        "subtotal": 35.5, "tax": 2.75, "total": total
+    }})
+}
+
+/// A receipt photo and "split this bill" goes straight to the skill: nobody is asked which
+/// route it is, the sums are checked, and code makes the page. With the skill off the model
+/// writes the page as it always did.
+#[tokio::test]
+async fn a_receipt_photo_uses_the_split_the_check_skill() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    write_cfg(&root, &decider_yaml(&model.base_url, &proj, &mcp));
+    // Would send the request to the coding workflow, if it were asked.
+    let helper = fake_route_helper(tmp.path(), "software_project", 0);
+    unsafe { std::env::set_var("KIP_CONNECTIONS_BIN", &helper) };
+    let daemon = Daemon::start(&root).await;
+
+    for (content, off) in [
+        (SPLIT_THIS_BILL, false),
+        ("split this check", false),
+        (SPLIT_THIS_BILL, true),
+    ] {
+        let _ = std::fs::remove_file(tmp.path().join("asked.json"));
+        let c = daemon.client();
+        let listed = blocking(move || {
+            c.call(
+                "PUT",
+                "/v1/skills/split-the-check",
+                Some(&json!({"on": !off})),
+            )
+            .unwrap()
+        })
+        .await;
+        assert_eq!(listed["skills"][0]["on"], !off, "{listed}");
+        if off {
+            // The one-off path, with the rules alone.
+            unsafe { std::env::remove_var("KIP_CONNECTIONS_BIN") };
+            model.script.push(MockReply::text("one_off"));
+            model.script.push(MockReply::tool(
+                "files__write",
+                json!({"path": "index.html", "content": PAGE}),
+            ));
+            model.script.push(MockReply::text("I made `index.html`."));
+        } else {
+            model.script.push(MockReply::tool(
+                "skill__open",
+                json!({"name": "split-the-check"}),
+            ));
+            model
+                .script
+                .push(MockReply::tool("skill__page", small_receipt(39.25)));
+            model
+                .script
+                .push(MockReply::tool("skill__page", small_receipt(38.25)));
+            model.script.push(MockReply::text("It's ready."));
+        }
+        let before = model.script.requests().len();
+        let c = daemon.client();
+        let conv = blocking(move || c.create_conversation().unwrap()).await;
+        let att = upload_receipt(daemon.socket.clone(), conv.clone()).await;
+        let posted = post_message(
+            &daemon,
+            &conv,
+            json!({"content": content, "attachments": [att], "client": "kip"}),
+        )
+        .await;
+        let run_id = posted["run"].as_str().unwrap().to_string();
+        let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+        assert_eq!(run["state"], "success", "{run}");
+        let reqs = model.script.requests()[before..].to_vec();
+        let evs = validate_and_read_trace(&root, &conv);
+        assert_no_workflow(&evs, &run_id);
+        let previews = of_run(&evs, &run_id, "preview");
+        assert_eq!(previews.len(), 1, "{previews:?}");
+        let ws = root.join("workspaces").join(&conv);
+        let offered = reqs.last().unwrap()["tools"].to_string();
+        if off {
+            assert_eq!(previews[0]["path"], "index.html");
+            assert!(!offered.contains("skill__page"), "{offered}");
+            assert!(!reqs.last().unwrap().to_string().contains("split-the-check"));
+            continue;
+        }
+        assert!(
+            !tmp.path().join("asked.json").exists(),
+            "nothing was left to decide"
+        );
+        assert_eq!(reqs.len(), 4);
+        let asked = reqs[0]["messages"].as_array().unwrap().last().unwrap();
+        let asked = user_text(asked);
+        assert!(
+            asked.contains("[Skill]") && asked.contains("skill__open"),
+            "{asked}"
+        );
+        assert!(
+            !asked.contains(planloopd::artifact::SINGLE_ARTIFACT_INSTRUCTION),
+            "{asked}"
+        );
+        let said = |i: usize| {
+            reqs[i]["messages"].as_array().unwrap().last().unwrap()["content"].to_string()
+        };
+        assert!(said(1).contains("# Split the check"), "{}", said(1));
+        assert!(
+            said(2).contains("the total says 39.25 (1.00 missing)"),
+            "{}",
+            said(2)
+        );
+        assert_eq!(previews[0]["path"], "split-the-check-harbor-grill.html");
+        assert_eq!(previews[0]["title"], "Split the check: Harbor Grill");
+        let page = std::fs::read_to_string(ws.join("split-the-check-harbor-grill.html")).unwrap();
+        assert!(page.contains("Fish tacos") && page.contains("type: \"range\""));
+        let changes = of_run(&evs, &run_id, "file.change");
+        assert!(
+            changes.iter().any(|e| e["path"] == "split-the-check-harbor-grill.html" && e["root"] == "project"),
+            "{changes:?}"
+        );
+    }
+    unsafe { std::env::remove_var("KIP_CONNECTIONS_BIN") };
+    daemon.stop().await;
+}
+
+/// On a Claude plan the skills are in the prompt, which stays within what the agent takes, and
+/// the request is pointed to its skill.
+#[tokio::test]
+async fn a_claude_plan_hears_of_the_skills() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, exeat) =
+        start_mock_exeat_with_agents(tmp.path(), vec!["openrouter"], vec!["claude"]).await;
+    *exeat.sub_run_reply.lock().unwrap() = "It's ready.".into();
+    exeat
+        .bridge
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let model = start_local_model().await;
+    write_cfg(&root, &artifact_yaml(&model.base_url, &proj, &mcp, ""));
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let att = upload_receipt(daemon.socket.clone(), conv.clone()).await;
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": SPLIT_THIS_BILL, "attachments": [att], "client": "kip", "alias": "agent/claude"}),
+    )
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    let reqs = exeat.sub_run_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1, "{reqs:#?}");
+    let prompt = reqs[0]["prompt"].as_str().unwrap();
+    assert!(
+        prompt.len() <= planloopd::tools::MAX_TASK_BYTES,
+        "{}",
+        prompt.len()
+    );
+    assert!(prompt.contains("[Skill]"), "{prompt}");
+    for name in [
+        "split-the-check",
+        "plan-dinners",
+        "plan-my-week",
+        "read-this-for-me",
+        "write-a-reply",
+        "compare-before-buying",
+    ] {
+        assert!(prompt.contains(&format!("- {name}: ")), "{name}: {prompt}");
+    }
+    assert!(prompt.contains(SPLIT_THIS_BILL), "{prompt}");
     daemon.stop().await;
 }

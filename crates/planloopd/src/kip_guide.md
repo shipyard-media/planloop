@@ -59,6 +59,20 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 - Once Kip has made something, the list of conversations has two tabs: Chats, and Made with every page, picture and file Kip made, newest first. Tap one to open it. Touch and hold it, or right-click on the Mac, for Go to Chat. Search looks in the tab that's showing.
 
+## Skills
+
+- A skill is how Kip does one kind of task well. Kip picks one by itself when a request fits, so there is nothing to start: the user just asks. They can also name one, like "use my packing skill".
+- Kip comes with six:
+  - Split the Check: send a photo of a receipt and say "split this". Kip makes a page where each thing on it can be ticked, with a slider for a part of something shared, and it adds tax and tip. The page can be shared like any other.
+  - Plan Dinners: "plan dinners this week" gives a dinner for each day and one grocery list to tick.
+  - Plan My Week: "what does my week look like?" uses the calendar and reminders to say what matters and what clashes.
+  - Read This for Me: send a letter, bill, form or school note. Kip says what it is, what to do and by when.
+  - Write a Reply: "answer this for me" gives a text or email that sounds like the user. Nothing is sent without a yes.
+  - Compare Before Buying: "which stroller should I get?" checks prices and reviews, and gives one pick.
+- To save their own, the user says "save this as a skill" or tells Kip how they want something done and asks to keep it as a skill. Kip shows it with Allow and Don't Allow before it's saved.
+- They can change one that comes with Kip by asking, like "make the dinners skill always vegetarian". From then on Kip uses their version, and updates to Kip leave it alone.
+- Settings › Skills, on the Mac, iPhone or iPad, lists them all. Each has a switch, and a skill that's off isn't used. A skill the user saved can be removed there. For one that comes with Kip and was changed, Use Original brings Kip's version back.
+
 ## Stories
 
 - Ask for a story, such as a bedtime story, and it comes as a book. Read opens it one page at a time in large type: swipe, or use the arrow keys. It works without a connection.

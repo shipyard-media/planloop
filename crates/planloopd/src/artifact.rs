@@ -47,7 +47,11 @@ Refer to the file by its name or workspace-relative path, never a file:// link.\
 /// is added when the message carries images, so attachments reach the model unchanged). The
 /// trace keeps the person's own words; only the turn's prompt carries the instruction.
 pub fn add_instruction(history: &mut Vec<Value>) {
-    let note = system_instruction();
+    add_note(history, &system_instruction());
+}
+
+/// Appends a note to the latest user message of a turn's history.
+pub fn add_note(history: &mut Vec<Value>, note: &str) {
     let Some(last) = history.iter_mut().rev().find(|m| m["role"] == "user") else {
         history.push(json!({"role": "user", "content": note}));
         return;
@@ -57,7 +61,7 @@ pub fn add_instruction(history: &mut Vec<Value>) {
             if !s.trim().is_empty() {
                 s.push_str("\n\n");
             }
-            s.push_str(&note);
+            s.push_str(note);
         }
         Value::Array(parts) => parts.push(json!({"type": "text", "text": note})),
         other => *other = json!(note),
@@ -320,7 +324,7 @@ const BIGGER_WORK: &[&str] = &[
     "build",
 ];
 
-fn names_bigger_work(content: &str) -> bool {
+pub(crate) fn names_bigger_work(content: &str) -> bool {
     let lower = content.to_lowercase();
     let words: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric())
