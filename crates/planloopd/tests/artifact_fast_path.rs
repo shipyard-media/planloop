@@ -816,6 +816,109 @@ async fn expect_coding_workflow(daemon: &Daemon, conv: &str, run_id: &str) -> Ve
 
 // ---------- tests ----------
 
+/// Bug bash review, Dec 22: everyday asks in a new chat are answered in the chat. The model
+/// is never told to save a file, no workflow runs and nothing is written; a reminder is set
+/// with the reminder tool, not saved as a file.
+#[tokio::test]
+async fn everyday_asks_are_answered_in_the_chat_without_a_file() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    write_cfg(&root, &artifact_yaml(&model.base_url, &proj, &mcp, ""));
+    let daemon = Daemon::start(&root).await;
+    let asks = [
+        "Make me a grocery list for tacos",
+        "Make a list of three dinner ideas",
+        "Fix the grammar in this sentence: me and him goes to the store",
+        "Our team met on Tuesday to talk about the plan for the next quarter, and we decided to meet again next week.\n\nCan you make this shorter?",
+    ];
+    for ask in asks {
+        model
+            .script
+            .push(MockReply::text("Here you go: an answer in the chat."));
+        let before = model.script.requests().len();
+        let c = daemon.client();
+        let conv = blocking(move || c.create_conversation().unwrap()).await;
+        let posted = post_message(&daemon, &conv, json!({"content": ask, "client": "kip"})).await;
+        let run_id = posted["run"].as_str().unwrap().to_string();
+        let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+        assert_eq!(run["state"], "success", "{ask}: {run}");
+        assert!(run["workflow"].is_null(), "{ask}: {run}");
+        let reqs = model.script.requests();
+        assert_eq!(reqs.len(), before + 1, "{ask}: one model turn");
+        let last_user = reqs[before]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .unwrap()
+            .clone();
+        assert!(
+            !user_text(&last_user).contains(planloopd::artifact::SINGLE_ARTIFACT_INSTRUCTION),
+            "{ask}: told to save a file"
+        );
+        let evs = validate_and_read_trace(&root, &conv);
+        assert_no_workflow(&evs, &run_id);
+        assert!(of_run(&evs, &run_id, "preview").is_empty(), "{ask}");
+        let ws = root.join("workspaces").join(&conv);
+        let made: Vec<String> = std::fs::read_dir(&ws)
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| !n.starts_with('.'))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(made.is_empty(), "{ask}: made {made:?}");
+    }
+
+    // The reminder is set with the reminder tool, in this test copy only.
+    model.script.push(MockReply::tool(
+        "schedule__add",
+        json!({"kind": "reminder", "text": "Check the oven", "in_minutes": 20}),
+    ));
+    model
+        .script
+        .push(MockReply::text("I'll remind you in 20 minutes."));
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": "Create a reminder to check the oven in 20 minutes", "client": "kip", "time_zone": "America/Los_Angeles"}),
+    )
+    .await;
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert!(run["workflow"].is_null(), "{run}");
+    let c = daemon.client();
+    let items = blocking(move || c.call("GET", "/v1/schedule", None).unwrap()).await;
+    let list = items["items"].as_array().unwrap();
+    assert!(
+        list.iter().any(|i| i["text"] == "Check the oven"),
+        "{items}"
+    );
+    let ws = root.join("workspaces").join(&conv);
+    let made: Vec<String> = std::fs::read_dir(&ws)
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(made.is_empty(), "reminder made {made:?}");
+    daemon.stop().await;
+}
+
 /// Receipt test, Dec 22: the dictated request that went into the four-stage workflow is one
 /// turn that writes the page, with the photo, and no plan, tests or review.
 #[tokio::test]
