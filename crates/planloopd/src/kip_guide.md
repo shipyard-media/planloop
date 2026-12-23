@@ -105,7 +105,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 ## Reminders and scheduled tasks
 
 - Ask for a reminder in your own words, like "remind me in ten minutes to take the laundry out" or "every weekday at 8:30 remind me to stand up". Kip can also do something later or on a schedule, like "every morning at 7, check the weather and tell me if I need a jacket".
-- Each one shows as a card in the conversation with when it goes off and a Cancel button. In its last hour the card counts down, with Kip's boat sailing toward a flag. Settings › Reminders lists all of them, and you can cancel any from there.
+- Each one shows as a card in the conversation with when it goes off and a Cancel button. In its last hour the card counts down in large numbers. Settings › Reminders lists all of them, and you can cancel any from there.
 - When a reminder goes off, tap Done, or In 10 Minutes to hear it again then. The notification has the same two choices. Done on one device is done on all of them.
 - They go off from your Mac, even when Kip is closed: a notification on your iPhone, iPad and Mac, and a message in the conversation. A scheduled task's request shows in the conversation marked Scheduled, and Kip answers it like any other.
 - The first time you set one, Kip asks to send notifications. Tap Turn On Notifications, then Allow. If notifications are off, the card offers Open Settings to turn them on. Without them, reminders still show in the conversation.
@@ -124,8 +124,8 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Your plan
 
-- Kip's boat rests on the water above the message field. While Kip works it sails, and one line beside it says what it's doing now. For a task with several steps it passes a dot for each one. Tap the water to see the steps, ticked off as they're done. When Kip needs an answer or an OK, the boat stops and says so.
-- Once Kip is done, a small gray line above the reply says how long it took, such as "Worked for 40 seconds · 4 steps". Tapping the line shows every step in order, with Kip's plan and notes and anything they allowed. A quick answer has no such line.
+- While Kip works, the line at the end of the chat says what it's doing now, beside Kip's little boat. For a task with several steps it also says which one it's on, such as 2 of 4. Tap the line to see the steps, ticked off as they're done. When Kip needs an answer or an OK, the line says so.
+- Once Kip is done, a small gray line under the reply says how long it took, such as "Worked for 40 seconds · 4 steps". Tapping the line shows every step in order, with Kip's plan and notes and anything they allowed. A quick answer has no such line.
 
 ## Coding agents
 
