@@ -2654,7 +2654,11 @@ impl Engine {
     /// `config.yaml`, with the choices made in the apps (`settings.json`) applied.
     /// Cached by `(mtime, len)` of `config.yaml` and `settings.json` for sub-ms reads.
     pub(crate) fn load_config(&self) -> Result<config::Config, String> {
-        let cfg_path = self.paths.config();
+        // A family member's space reads the owner's config.yaml, with their own memory and
+        // folders put in (`spaces::member_config`).
+        let owner_config = std::env::var_os(crate::spaces::OWNER_CONFIG_ENV).map(PathBuf::from);
+        let member = owner_config.is_some();
+        let cfg_path = owner_config.unwrap_or_else(|| self.paths.config());
         let settings_path = settings::settings_path(&self.paths);
         let stamp_of = |p: &Path| -> FileStamp {
             fs::metadata(p)
@@ -2672,7 +2676,17 @@ impl Engine {
                 }
             }
         }
-        let cfg = config::load(&cfg_path).map(|c| settings::apply(&self.paths, c))?;
+        // The space's own choices go in first, so nothing they add (an Apple connection, a
+        // server started on the owner's Mac) outlives `member_config`.
+        let cfg = config::load(&cfg_path)
+            .map(|c| settings::apply(&self.paths, c))
+            .map(|c| {
+                if member {
+                    crate::spaces::member_config(c, &self.paths.home)
+                } else {
+                    c
+                }
+            })?;
         if cfg_stamp.0.is_some() {
             *lock(&self.config_cache) = Some(ConfigCacheEntry {
                 cfg_stamp,
@@ -2807,11 +2821,15 @@ impl Engine {
             match c.request("GET", "/v1/approvals", None).await {
                 Ok(r) if r.ok() => {
                     let ended = lock(&self.ended_approvals);
+                    let me = crate::spaces::this_person();
                     let list: Vec<Value> = r.json()["approvals"]
                         .as_array()
                         .cloned()
                         .unwrap_or_default()
                         .into_iter()
+                        // Only this person's own: exeat names whose sandbox asked, and an
+                        // ask with no name is the owner's (exeat from before people).
+                        .filter(|a| a["person"].as_str().unwrap_or(crate::people::OWNER) == me)
                         .filter(|a| {
                             !a["id"]
                                 .as_str()
@@ -2911,12 +2929,14 @@ impl Engine {
     /// `GET /v1/connections/apple`: Apple Contacts, Notes and Reminders on this Mac: whether
     /// Kip's helper is here, and each one's on/off and what macOS allows (`apple::view`).
     pub async fn apple_connections(&self) -> Result<Value, ApiError> {
+        refuse_in_member_space("use the Apple connections on this Mac")?;
         Ok(crate::apple::status(&self.paths).await)
     }
 
     /// `PUT /v1/connections/apple/{id}` `{"enabled": bool}`: turns one on or off for the next
     /// run. Any paired device may; macOS access itself is given on the Mac.
     pub async fn set_apple_connection(&self, id: &str, enabled: bool) -> Result<Value, ApiError> {
+        refuse_in_member_space("use the Apple connections on this Mac")?;
         if !crate::apple::is_connection(id) {
             return Err(ApiError::new(404, format!("there is no connection `{id}`")));
         }
@@ -15246,4 +15266,16 @@ mod claude_stream_json_tests {
             late.emitted()
         );
     }
+}
+
+/// Apple's Contacts, Notes and Reminders read the Mac login that runs planloopd, which is the
+/// owner's: a family member's space never reaches them.
+fn refuse_in_member_space(what: &str) -> Result<(), ApiError> {
+    if crate::spaces::this_person() == crate::people::OWNER {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        403,
+        format!("only the person who set up Kip can {what}"),
+    ))
 }

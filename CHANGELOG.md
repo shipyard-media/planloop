@@ -72,6 +72,30 @@ added when it is tagged.
 
 ### Added
 
+- Family spaces (shipyard-media/kip#32). The Mac's owner can add people (`POST /v1/people`,
+  owner's Mac only), and each gets a space of their own: a planloopd that the owner's planloopd
+  starts, watches and restarts, with its own home under `<home>/people/<id>/` (conversations,
+  plans, settings, schedule, workspaces), its own socket and cache, its own Musterbook root
+  (`--root <space>/memory`) and its own work folder. A space reads the owner's `config.yaml` for
+  models and limits, but gets no other host MCP server and none of the owner's project folders.
+  Every device and pairing code now belongs to one person (`person`, the owner for everything
+  paired before). A member's device is served only from their space: the network listener
+  passes its requests to that space's socket and streams the answer back, so one person's
+  devices never see another's conversations, approvals or live events. `GET /v1/me` says whose
+  space a device works in; `GET /v1/people` lists everyone by name; `PATCH` and `DELETE
+  /v1/people/{id}` rename and remove (their devices stop at once, their files stay);
+  `POST /v1/people/{id}/pairing` makes a code for their next device, with `local_url` when the
+  listener is on loopback, for Kip in another Mac login. Members see and manage only their own
+  devices. A space sends `X-Exeat-Person` with every exeat request and lists only exeat
+  approvals that name its person.
+- The person who set up Kip manages people from any of their devices (kip#32). When Kip runs
+  in a Mac login of its own, the owner's Mac makes an admin code (`POST /v1/devices/pairing`
+  `{"admin": true}`, owner's Mac only) for Kip in that person's own Mac login, which pairs as
+  an admin device in the owner's space. The people routes and `manages_people` in `GET /v1/me`
+  now take any device of the owner's space, so their phone can add and remove people too.
+- A family member's space never reaches the owner's Apple Contacts, Notes or Reminders: a
+  space's own settings are applied before its config is narrowed to its own memory, so an Apple
+  connection turned on there never starts, and `/v1/connections/apple` answers 403 there.
 - Kip can change some of its own settings from a conversation (shipyard-media/kip#99). Kip runs
   get `kip__settings`, which reads the default model, daily limit, today's limit, default coding
   agent and the person's name, and `kip__change_settings`, which checks the requested changes and

@@ -328,6 +328,7 @@ pub async fn require_device(
     match caller {
         Some(c)
             if !c.admin
+                && !member_may(&c, req.uri().path())
                 && ["/v1/devices", "/v1/renders"]
                     .iter()
                     .any(|p| req.uri().path().starts_with(p)) =>
@@ -385,6 +386,16 @@ pub async fn require_device(
             r
         }
     }
+}
+
+/// A family member's device manages their own space's devices and renders its previews (Kip in
+/// their own Mac login does both); the device routes check that it's their own. The owner's
+/// other devices still can't, and nobody but the owner's Mac reaches Tailscale or the Mac's
+/// sign-in door.
+fn member_may(c: &crate::devices::Caller, path: &str) -> bool {
+    c.person != crate::people::OWNER
+        && !path.starts_with("/v1/devices/pairing/tailscale")
+        && !path.starts_with("/v1/devices/this-mac")
 }
 
 /// How often a long-lived response (the event stream) checks that its device is still paired.

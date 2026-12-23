@@ -1236,11 +1236,40 @@ async fn connections_pass(
     }
 }
 
+/// A request from a device of someone else's space goes to that space's planloopd; the
+/// owner's, and the routes about people and devices, are answered here.
+async fn forward_to_space(
+    State(spaces): State<Option<Arc<crate::spaces::Spaces>>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let person = req
+        .extensions()
+        .get::<crate::devices::Caller>()
+        .map(|c| c.person.clone());
+    match (person, spaces) {
+        (Some(p), Some(spaces))
+            if p != crate::people::OWNER && !crate::spaces::stays_here(req.uri().path()) =>
+        {
+            spaces.forward(&p, req).await
+        }
+        (Some(p), None) if p != crate::people::OWNER => ApiError(
+            503,
+            "this Mac can't run a space for anyone else right now".into(),
+        )
+        .into_response(),
+        _ => next.run(req).await,
+    }
+}
+
 /// What the device routes need: the devices, and how to find the address a pairing link
 /// points at.
 #[derive(Clone)]
 struct DeviceState {
     devices: Arc<Devices>,
+    /// The people on this Mac besides the owner, and the planloopd that serves each one's space.
+    people: Arc<crate::people::People>,
+    spaces: Option<Arc<crate::spaces::Spaces>>,
     reach: Reach,
     /// The Mac's own sign-in door, `http://127.0.0.1:<port>`, once it is listening.
     door: Arc<std::sync::OnceLock<String>>,
@@ -1304,7 +1333,188 @@ fn device_router(state: DeviceState) -> Router {
         .route("/v1/devices/pairing/tailscale", post(serve_with_tailscale))
         .route("/v1/devices/this-mac", get(this_mac))
         .route("/v1/devices/{id}", axum::routing::delete(remove_device))
+        .route("/v1/me", get(me))
+        .route("/v1/people", get(list_people).post(add_person))
+        .route(
+            "/v1/people/{id}",
+            axum::routing::patch(rename_person).delete(remove_person),
+        )
+        .route("/v1/people/{id}/pairing", post(person_pairing_code))
         .with_state(state)
+}
+
+type CallerExt = Option<axum::Extension<crate::devices::Caller>>;
+
+/// The person a request is for: the device's, or the owner's on the socket.
+fn person_of(caller: &CallerExt) -> String {
+    caller
+        .as_ref()
+        .map(|c| c.0.person.clone())
+        .unwrap_or_else(|| crate::people::OWNER.to_string())
+}
+
+/// The owner's Mac: the socket, or an admin device.
+fn is_owner_mac(caller: &CallerExt) -> bool {
+    caller.as_ref().is_none_or(|c| c.0.admin)
+}
+
+/// Who may add and remove people: the owner's Mac, and every device of the person who set Kip
+/// up, so they can do it from their phone or their own Mac login when Kip runs in a login of
+/// its own.
+fn manages_people(caller: &CallerExt) -> bool {
+    is_owner_mac(caller) || person_of(caller) == crate::people::OWNER
+}
+
+fn owner_only() -> ApiError {
+    ApiError(
+        403,
+        "only the person who set up Kip can change who uses it".into(),
+    )
+}
+
+fn person_json(p: &crate::people::Person) -> Value {
+    json!({"id": p.id, "name": p.name, "created": p.created, "owner": false})
+}
+
+/// `GET /v1/me`: whose space this device works in, so an app can show their name and leave
+/// out what only the Mac's owner can change.
+async fn me(State(s): State<DeviceState>, caller: CallerExt) -> Api {
+    let person = person_of(&caller);
+    let owner = person == crate::people::OWNER;
+    let name = if owner {
+        None
+    } else {
+        s.people.get(&person).map(|p| p.name)
+    };
+    ok(json!({
+        "person": {"id": person, "name": name, "owner": owner},
+        "device": caller.as_ref().map(|c| json!({"id": c.0.id, "admin": c.0.admin})),
+        "manages_people": manages_people(&caller),
+    }))
+}
+
+/// `GET /v1/people`: the owner and everyone else with a space here, by name, so sharing can
+/// offer them. Never anything of their spaces.
+async fn list_people(State(s): State<DeviceState>, caller: CallerExt) -> Api {
+    let me = person_of(&caller);
+    let mut out = vec![
+        json!({"id": crate::people::OWNER, "name": null, "owner": true, "me": me == crate::people::OWNER}),
+    ];
+    for p in s.people.list().map_err(|e| ApiError(500, e))? {
+        let mut v = person_json(&p);
+        v["me"] = json!(p.id == me);
+        out.push(v);
+    }
+    ok(json!({ "people": out }))
+}
+
+/// `POST /v1/people` `{"name": "Sam"}`: someone new gets a space, and a pairing code for their
+/// first device (Kip in their own Mac login, or their phone). Only the person who set up Kip.
+async fn add_person(State(s): State<DeviceState>, caller: CallerExt, body: Bytes) -> Api {
+    if !manages_people(&caller) {
+        return Err(owner_only());
+    }
+    let v = parse_body(&body)?;
+    let name = v["name"].as_str().unwrap_or("");
+    let person = s.people.add(name).map_err(|e| ApiError(400, e))?;
+    if let Some(spaces) = &s.spaces {
+        spaces.start(&person.id).map_err(|e| ApiError(500, e))?;
+    }
+    let pairing = pairing_offer(&s, &person.id).await?;
+    let mut out = person_json(&person);
+    out["pairing"] = pairing;
+    Ok((StatusCode::CREATED, Json(json!({ "person": out }))))
+}
+
+async fn rename_person(
+    State(s): State<DeviceState>,
+    caller: CallerExt,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Api {
+    if !manages_people(&caller) {
+        return Err(owner_only());
+    }
+    let v = parse_body(&body)?;
+    match s
+        .people
+        .rename(&id, v["name"].as_str().unwrap_or(""))
+        .map_err(|e| ApiError(400, e))?
+    {
+        Some(p) => ok(json!({ "person": person_json(&p) })),
+        None => Err(ApiError(404, format!("no person {id}"))),
+    }
+}
+
+/// `DELETE /v1/people/{id}`: their devices stop working at once and their space stops. Their
+/// conversations, memory and files stay on the Mac, in their space's folder.
+async fn remove_person(
+    State(s): State<DeviceState>,
+    caller: CallerExt,
+    Path(id): Path<String>,
+) -> Response {
+    if !manages_people(&caller) {
+        return owner_only().into_response();
+    }
+    if id == crate::people::OWNER {
+        return ApiError(409, "the Mac's owner can't be removed".into()).into_response();
+    }
+    match s.people.remove(&id) {
+        Ok(true) => {}
+        Ok(false) => return ApiError(404, format!("no person {id}")).into_response(),
+        Err(e) => return ApiError(500, e).into_response(),
+    }
+    if let Err(e) = s.devices.remove_person(&id) {
+        return ApiError(500, e).into_response();
+    }
+    if let Some(spaces) = &s.spaces {
+        spaces.stop(&id);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /v1/people/{id}/pairing`: a pairing code whose device lands in that person's space.
+async fn person_pairing_code(
+    State(s): State<DeviceState>,
+    caller: CallerExt,
+    Path(id): Path<String>,
+) -> Api {
+    if !manages_people(&caller) {
+        return Err(owner_only());
+    }
+    if !s.people.exists(&id) {
+        return Err(ApiError(404, format!("no person {id}")));
+    }
+    Ok((StatusCode::CREATED, Json(pairing_offer(&s, &id).await?)))
+}
+
+/// `{code, expires, url, link}` (or the `problem`) for a new code in `person`'s space, and
+/// `local_url` when the listener is on this Mac's loopback, for Kip in another Mac login.
+async fn pairing_offer(s: &DeviceState, person: &str) -> Result<Value, ApiError> {
+    let code = s
+        .devices
+        .new_code_for(person)
+        .map_err(|e| ApiError(500, e))?;
+    offer_json(s, person, code).await
+}
+
+async fn offer_json(
+    s: &DeviceState,
+    person: &str,
+    code: crate::devices::PairingCode,
+) -> Result<Value, ApiError> {
+    let expires = jiff::Timestamp::from_second(code.expires as i64)
+        .map(|t| t.to_string())
+        .unwrap_or_default();
+    let mut out = json!({ "code": code.code, "expires": expires, "person": person });
+    let fields = pairing_fields(s.reach.url().await, s.reach.port(), &code.code);
+    if let (Some(o), Value::Object(f)) = (out.as_object_mut(), fields) {
+        o.extend(f);
+    }
+    if let Some(a) = s.reach.addr.filter(|a| a.ip().is_loopback()) {
+        out["local_url"] = json!(crate::remote::Remote::base_url(a));
+    }
+    Ok(out)
 }
 
 /// `GET /v1/devices/this-mac`: where Kip on the Mac that runs planloopd signs coding agents
@@ -1328,9 +1538,13 @@ async fn list_devices(
     caller: Option<axum::Extension<crate::devices::Caller>>,
 ) -> Api {
     let list = s.devices.list().map_err(|e| ApiError(500, e))?;
+    // The owner's Mac sees everyone's devices; anyone else sees only their own.
+    let all = is_owner_mac(&caller);
+    let person = person_of(&caller);
     let me = caller.map(|c| c.0.id);
     let list: Vec<Value> = list
         .iter()
+        .filter(|d| all || d.person == person)
         .map(|d| {
             let mut v = crate::devices::device_json(d);
             v["current"] = json!(me.as_deref() == Some(d.id.as_str()));
@@ -1340,18 +1554,31 @@ async fn list_devices(
     ok(json!({ "devices": list }))
 }
 
-async fn new_pairing_code(State(s): State<DeviceState>, body: Bytes) -> Api {
-    parse_body(&body)?;
-    let code = s.devices.new_code().map_err(|e| ApiError(500, e))?;
-    let expires = jiff::Timestamp::from_second(code.expires as i64)
-        .map(|t| t.to_string())
-        .unwrap_or_default();
-    let mut out = json!({ "code": code.code, "expires": expires });
-    let fields = pairing_fields(s.reach.url().await, s.reach.port(), &code.code);
-    if let (Some(o), Value::Object(f)) = (out.as_object_mut(), fields) {
-        o.extend(f);
+/// Body optional: `{"person": "p_…"}` from the owner's Mac pairs a device into that person's
+/// space. Anyone else's code is always for their own space. `{"admin": true}` from the owner's
+/// Mac pairs another admin device: Kip in the own Mac login of the person who set Kip up, when
+/// Kip runs in a Mac login of its own.
+async fn new_pairing_code(State(s): State<DeviceState>, caller: CallerExt, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    if v["admin"].as_bool() == Some(true) {
+        if !is_owner_mac(&caller) {
+            return Err(owner_only());
+        }
+        let code = s.devices.new_admin_code().map_err(|e| ApiError(500, e))?;
+        let mut out = offer_json(&s, crate::people::OWNER, code).await?;
+        out["admin"] = json!(true);
+        return Ok((StatusCode::CREATED, Json(out)));
     }
-    Ok((StatusCode::CREATED, Json(out)))
+    let person = match v["person"].as_str() {
+        Some(p) if is_owner_mac(&caller) => {
+            if !s.people.exists(p) {
+                return Err(ApiError(404, format!("no person {p}")));
+            }
+            p.to_string()
+        }
+        _ => person_of(&caller),
+    };
+    Ok((StatusCode::CREATED, Json(pairing_offer(&s, &person).await?)))
 }
 
 /// `POST /v1/devices/pairing/tailscale`: has Tailscale serve the network listener's loopback
@@ -1391,7 +1618,22 @@ fn problem_response(p: crate::tailscale::Problem, port: u16) -> Response {
         .into_response()
 }
 
-async fn remove_device(State(s): State<DeviceState>, Path(id): Path<String>) -> Response {
+async fn remove_device(
+    State(s): State<DeviceState>,
+    caller: CallerExt,
+    Path(id): Path<String>,
+) -> Response {
+    if !is_owner_mac(&caller) {
+        let person = person_of(&caller);
+        let theirs = s
+            .devices
+            .list()
+            .map(|l| l.iter().any(|d| d.id == id && d.person == person))
+            .unwrap_or(false);
+        if !theirs {
+            return ApiError(404, format!("no paired device {id}")).into_response();
+        }
+    }
     match s.devices.remove(&id) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => ApiError(404, format!("no paired device {id}")).into_response(),
@@ -1539,7 +1781,24 @@ pub async fn serve_with(
             tailscale: r.tailscale.clone(),
         })
         .unwrap_or_default();
+    // The owner's planloopd runs a space for everyone else on this Mac (`spaces`); a space's
+    // own planloopd runs none.
+    let people = Arc::new(crate::people::People::new(&paths));
+    let spaces = (crate::spaces::this_person() == crate::people::OWNER).then(|| {
+        let spaces = crate::spaces::Spaces::new(&paths);
+        for p in people.list().unwrap_or_else(|e| {
+            eprintln!("planloopd: {e}");
+            vec![]
+        }) {
+            if let Err(e) = spaces.start(&p.id) {
+                eprintln!("planloopd: {}'s space: {e}", p.name);
+            }
+        }
+        spaces
+    });
     let dev_state = DeviceState {
+        people: people.clone(),
+        spaces: spaces.clone(),
         devices: devices.clone(),
         reach,
         door: Arc::new(std::sync::OnceLock::new()),
@@ -1556,6 +1815,10 @@ pub async fn serve_with(
             .merge(device_router(dev_state.clone()))
             .merge(connections_router())
             .merge(crate::preview::router(engine.clone()))
+            .layer(axum::middleware::from_fn_with_state(
+                spaces.clone(),
+                forward_to_space,
+            ))
             .layer(axum::middleware::from_fn_with_state(
                 devices.clone(),
                 crate::remote::require_device,
@@ -1614,6 +1877,9 @@ pub async fn serve_with(
     // and end its event streams, which would otherwise keep it open.
     stop.cancel();
     e3.shutdown.cancel();
+    if let Some(spaces) = &spaces {
+        spaces.stop_all();
+    }
     if let Some(net) = net {
         if let Ok(Err(e)) = net.await {
             eprintln!("planloopd: network listener: {e}");
