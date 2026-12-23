@@ -154,6 +154,9 @@ pub fn takes_one_turn(
         // Asked for tests, a server, packages, or work on a source file: a software build.
         && !names_bigger_work(content)
         && !names_source_file(content)
+        // A page, app, site or file is named: anything else is answered in the chat, which
+        // writes a file only when plainly asked ("Make me a grocery list" is words).
+        && names_made_thing(content)
         && (matches!(
             crate::workflow::decide_in_conversation(
                 cfg,
@@ -166,6 +169,40 @@ pub fn takes_one_turn(
             Ok(crate::workflow::Decision::Code)
         ) || crate::workflow::asks_to_edit(content)
             || asks_to_make_something_small(content))
+}
+
+/// In a conversation's own folder, a message the word lists take for coding but that names
+/// no page, app, site or file, no tests or bigger work and no source file is answered in the
+/// chat ("Fix the grammar in this sentence: …"), never by the coding workflow.
+///
+/// Once the chat has made something (a page, or an earlier coding run), a follow-up may be a
+/// change to it ("It should include tax and tip"): then the usual follow-up routing decides.
+pub fn keeps_to_chat(
+    workflow: WorkflowOverride,
+    own_folder: bool,
+    content: &str,
+    made_something: bool,
+) -> bool {
+    workflow == WorkflowOverride::Auto
+        && own_folder
+        && !made_something
+        && !names_bigger_work(content)
+        && !names_source_file(content)
+        && !names_made_thing(content)
+}
+
+/// Things a person names when they want a page or file made, not words in the chat.
+const MADE_THINGS: &[&str] = &[
+    "page", "pages", "webpage", "web-page", "html", "app", "apps", "site", "website", "file",
+    "files",
+];
+
+/// The message names a page, app, site or file to make ("… a quick age to mail page …").
+fn names_made_thing(content: &str) -> bool {
+    content
+        .to_lowercase()
+        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+        .any(|w| MADE_THINGS.contains(&w))
 }
 
 /// A source file by name ("src/parser.rs", "split.js"): work on code, not a one-off.
@@ -284,8 +321,18 @@ fn names_bigger_work(content: &str) -> bool {
         .any(|w| BIGGER_WORK.contains(&w))
 }
 
+/// The chat's folder already holds files of the person's or Kip's (anything but hidden ones
+/// such as `.kip` and `.git`): a message about one keeps the usual routing.
+pub fn folder_has_files(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|e| !e.file_name().to_string_lossy().starts_with('.'))
+    })
+}
+
 /// Kip showed a page it made in this conversation (a `preview` of an HTML or SVG file).
-fn made_a_page(trace: &[Value]) -> bool {
+pub fn made_a_page(trace: &[Value]) -> bool {
     trace.iter().any(|e| {
         e["type"] == "preview"
             && e["path"].as_str().is_some_and(|p| {
@@ -3172,13 +3219,51 @@ mod tests {
             "Make me a quick html page to split this bill",
             "I need a page to split this bill",
             "Make me a quick app to split this bill",
-            "Make me a quick age to split this bill",
             "Make a web page that splits this bill up and lets me check of which items I'm paying for. If you see multiple qty of something then split into individual line items. For each item give me a slider to pick the % I owe so I can pay for a percentage of an appetizer if I want to",
             "Make me a quick age to mail page that lets me split this check up and pick the items that I am responsible to pay for if you see multiple quantity breakdown out in individual lines so I can check them individually and make it so each one has a slider from 0 to 100% so I can decide to pay for maybe half of an appetizer or whatever",
-            "make the letters green",
         ] {
             assert!(one_turn(request), "{request}");
         }
+        // A change to the page Kip made in this chat.
+        let made = [json!({"type": "preview", "path": "index.html", "kind": "page"})];
+        assert!(takes_one_turn(
+            &on,
+            WorkflowOverride::Auto,
+            true,
+            true,
+            true,
+            "make the letters green",
+            &made,
+            false
+        ));
+        // Everyday asks are answered in the chat: no file is ordered, and the word lists can't
+        // send them to the coding workflow either (bug bash review, Dec 22).
+        for everyday in [
+            "Make me a grocery list for tacos",
+            "Make a list of three dinner ideas",
+            "Fix the grammar in this sentence: me and him goes to the store",
+            "Our team met on Tuesday to talk about the plan for the next quarter.\n\nCan you make this shorter?",
+            "Create a reminder to check the oven in 20 minutes",
+            "Make me a quick age to split this bill",
+            "make the letters green",
+        ] {
+            assert!(!one_turn(everyday), "{everyday}");
+            assert!(keeps_to_chat(WorkflowOverride::Auto, true, everyday, false), "{everyday}");
+        }
+        // Outside a chat's own folder the old routing stands.
+        assert!(!keeps_to_chat(
+            WorkflowOverride::Auto,
+            false,
+            "Fix the grammar in this sentence: me and him goes to the store",
+            false
+        ));
+        // After the chat made something, a follow-up may change it: the usual routing decides.
+        assert!(!keeps_to_chat(
+            WorkflowOverride::Auto,
+            true,
+            "It should include tax and tip",
+            true
+        ));
         // Things to say in the chat stay chat.
         for chat in [
             "Write me a poem about the sea",
@@ -3195,7 +3280,7 @@ mod tests {
             true,
             true,
             "Make the sliders bigger",
-            &[],
+            &made,
             true
         ));
         // Asked for tests or work on a source file: a software build, even in its own folder.
@@ -3205,6 +3290,10 @@ mod tests {
             "Make me a page to split this bill, with tests",
         ] {
             assert!(!one_turn(build), "{build}");
+            assert!(
+                !keeps_to_chat(WorkflowOverride::Auto, true, build, false),
+                "{build}"
+            );
         }
         // An existing project keeps the workflow for a coding request.
         assert!(!takes_one_turn(
