@@ -6203,7 +6203,7 @@ impl Engine {
         } else {
             None
         };
-        let start = crate::routes::combine(rules, decided.as_ref().map(|d| d.route));
+        let start = crate::routes::start(rules, decided.as_ref().map(|d| d.route), &msg.content);
         let artifact_turn = start == crate::routes::Start::OneOff;
         let project_decided = start == crate::routes::Start::Usual
             && decided

@@ -285,6 +285,81 @@ pub enum Start {
 /// changed: the decision step can't order one that wasn't asked for, but it can say a named
 /// one is real software work, and it can send an unnamed request that the word lists took for
 /// coding back to the chat, or a chat-looking one on to the usual routing.
+/// The start for a message: `combine`, except that "chat", from the model or the rules, doesn't
+/// count when the message plainly asks to install, compile or run something. A chat turn can't
+/// run anything on a Claude or other subscription plan, so it would only say what it would do.
+pub fn start(rules: Start, decided: Option<&str>, content: &str) -> Start {
+    if !asks_to_run(content) {
+        return combine(rules, decided);
+    }
+    let rules = if rules == Start::Chat {
+        Start::Usual
+    } else {
+        rules
+    };
+    combine(rules, decided.filter(|d| *d != "chat"))
+}
+
+/// The message asks to install, compile or run a program, a script or code.
+pub fn asks_to_run(content: &str) -> bool {
+    let lower = content.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_alphanumeric() || c == '+' || c == '.' || c == '_'))
+        .map(|w| w.trim_matches('.'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let verb = words.iter().any(|w| {
+        matches!(
+            *w,
+            "install"
+                | "installs"
+                | "compile"
+                | "compiles"
+                | "run"
+                | "runs"
+                | "execute"
+                | "executes"
+        )
+    });
+    let runnable = words.iter().any(|w| {
+        matches!(
+            *w,
+            "program"
+                | "programs"
+                | "script"
+                | "scripts"
+                | "code"
+                | "binary"
+                | "command"
+                | "commands"
+                | "gcc"
+                | "g++"
+                | "clang"
+                | "python"
+                | "python3"
+                | "node"
+                | "npm"
+                | "pip"
+                | "cargo"
+                | "make"
+                | "c"
+                | "c++"
+                | "rust"
+                | "java"
+                | "go"
+                | "package"
+                | "packages"
+                | "terminal"
+                | "shell"
+        ) || [
+            ".py", ".cpp", ".c", ".sh", ".js", ".rs", ".go", ".java", ".rb",
+        ]
+        .iter()
+        .any(|ext| w.len() > ext.len() && w.ends_with(ext))
+    });
+    verb && runnable
+}
+
 pub fn combine(rules: Start, decided: Option<&str>) -> Start {
     match (rules, decided) {
         (rules, None) => rules,
@@ -301,6 +376,39 @@ pub fn combine(rules: Start, decided: Option<&str>) -> Start {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_ask_to_run_something_is_never_just_chat() {
+        for yes in [
+            "Install gcc, compile and run a C++ program that prints the primes below 100",
+            "In your workspace, install gcc with the system package manager. Then write primes.cpp, compile it with g++ and run it.",
+            "Run a quick Python script that adds up 1 to 1000",
+            "run hello.py and tell me what it prints",
+        ] {
+            assert!(asks_to_run(yes), "{yes}");
+            assert_eq!(start(Start::Usual, Some("chat"), yes), Start::Usual, "{yes}");
+            assert_eq!(start(Start::Chat, None, yes), Start::Usual, "{yes}: the rules' chat too");
+        }
+        for no in [
+            "Run me through the plan for Saturday",
+            "Install the app on my phone, how?",
+            "What's a good tip on $240?",
+            "Remind me to run the dishwasher",
+            "Make me a grocery list for tacos",
+        ] {
+            assert!(!asks_to_run(no), "{no}");
+            assert_eq!(start(Start::Usual, Some("chat"), no), Start::Chat, "{no}");
+        }
+        // Everything else is `combine`.
+        assert_eq!(
+            start(Start::OneOff, Some("chat"), "Make me a page"),
+            Start::OneOff
+        );
+        assert_eq!(
+            start(Start::Usual, None, "Run a quick Python script"),
+            Start::Usual
+        );
+    }
 
     #[test]
     fn the_question_and_answers_come_from_the_table() {

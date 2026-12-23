@@ -56,6 +56,9 @@ const CASES: &[(&str, &str, bool, &str)] = &[
     ("do not break existing tests, fix the bug in src/parser.rs", "software_project", false, "usual"),
     ("Make me a page for my surf school with accounts, bookings and a database", "software_project", false, "usual"),
     ("Upgrade this project to the latest React and fix what breaks", "software_project", false, "usual"),
+    ("In your workspace, install gcc with the system package manager (g++ included). Then write primes.cpp that prints the prime numbers below 100 on one line, compile it with g++, run it, and show me the exact output and the g++ version.", "one_off", false, "usual"),
+    ("Install gcc, compile and run a C++ program that prints the primes below 100", "one_off", false, "usual"),
+    ("Run a quick Python script that adds up 1 to 1000", "one_off", false, "usual"),
 ];
 
 /// Made-up routes, only to see how a longer list does.
@@ -194,13 +197,14 @@ async fn route_eval() {
         } else {
             Start::Usual
         };
-        let start = routes::combine(
+        let start = routes::start(
             rules,
             if *made {
                 None
             } else {
                 d.as_ref().map(|d| d.route)
             },
+            text,
         );
         if start_name(start) == *right_start {
             final_right += 1;
