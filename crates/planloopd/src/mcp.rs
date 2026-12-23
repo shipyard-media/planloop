@@ -47,6 +47,8 @@ pub fn call_timeout(args: &Value) -> Duration {
 
 /// The placeholder planloopd sends on exeat's remote MCP egress. exeat swaps in the real token.
 pub const REMOTE_PLACEHOLDER: &str = "Bearer exeat-egress-mcp-placeholder";
+/// What a call to a service that wants the person to sign in comes to.
+pub const SIGNED_OUT: &str = "the user is signed out of this service and has to sign in to it again in Settings \u{203a} Connections";
 /// The most one remote answer may hold.
 const MAX_REMOTE_BODY: usize = 16 * 1024 * 1024;
 
@@ -491,6 +493,7 @@ fn refusal(status: u16, body: &[u8], had_session: bool) -> String {
         (403, Some("provider_not_allowed" | "client_not_allowed")) => {
             "this Mac's settings do not let the agent use remote servers".into()
         }
+        (403, Some("needs_sign_in")) => SIGNED_OUT.into(),
         (403, Some(_)) => "the remote server call was refused".into(),
         (502, Some("connect_failed")) => "the remote server could not be reached".into(),
         (401, _) => "the remote server refused the credential".into(),
@@ -560,6 +563,10 @@ mod tests {
         assert!(refusal(403, exeat("unknown_provider").as_bytes(), false).contains("not set up"));
         assert!(refusal(403, exeat("provider_not_allowed").as_bytes(), false).contains("settings"));
         assert!(refusal(502, exeat("connect_failed").as_bytes(), false).contains("reached"));
+        assert_eq!(
+            refusal(403, exeat("needs_sign_in").as_bytes(), true),
+            SIGNED_OUT
+        );
         assert!(refusal(401, b"token abc expired", false).contains("credential"));
         assert!(!refusal(401, b"token abc expired", false).contains("abc"));
         assert!(refusal(404, b"", true).contains("ended the session"));
