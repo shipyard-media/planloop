@@ -707,7 +707,8 @@ async fn changing_a_page_in_a_claude_chat_stays_on_claude() {
         .await;
 
     assert_eq!(run["state"], "success", "{run}");
-    // Planned, coded and reviewed on the Claude subscription, never by a provider with a key.
+    // Done on the Claude subscription, never by a provider with a key. In the chat's own
+    // folder a change is one turn, not plan, code and review (receipt test, Dec 22).
     let agents: Vec<Value> = st
         .lock()
         .unwrap()
@@ -715,6 +716,6 @@ async fn changing_a_page_in_a_claude_chat_stays_on_claude() {
         .iter()
         .map(|r| r["agent"].clone())
         .collect();
-    assert_eq!(agents, ["claude", "claude", "claude"], "{run}");
+    assert_eq!(agents, ["claude"], "{run}");
     d.stop().await;
 }

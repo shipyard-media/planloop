@@ -111,6 +111,131 @@ pub fn edits_own_page(
         && made_a_page(trace)
 }
 
+/// The starting route for a message (receipt test, Dec 22): in a conversation's own folder,
+/// with no existing project, a request to make or change something is one ordinary turn that
+/// may write files there, never the four-stage coding workflow because of a word list ("Make
+/// me a quick page …" and "Make me a quick age to mail page …" went to it). The workflow still
+/// starts when the person asks for it (`workflow: code`) or the conversation works in an
+/// existing project. This is the default until a decision step picks the route.
+#[allow(clippy::too_many_arguments)]
+pub fn takes_one_turn(
+    cfg: &Config,
+    workflow: WorkflowOverride,
+    own_folder: bool,
+    has_git_project: bool,
+    toolsets_allow_coding: bool,
+    content: &str,
+    trace: &[Value],
+    prior_coding: bool,
+) -> bool {
+    if takes_fast_path(
+        cfg,
+        workflow,
+        has_git_project,
+        toolsets_allow_coding,
+        content,
+    ) || edits_own_page(
+        cfg,
+        workflow,
+        own_folder,
+        has_git_project,
+        toolsets_allow_coding,
+        content,
+        trace,
+    ) {
+        return true;
+    }
+    workflow == WorkflowOverride::Auto
+        && cfg.workflows.coding.enabled != WorkflowEnabled::Never
+        && cfg.workflows.coding.single_turn_artifacts()
+        && own_folder
+        && has_git_project
+        && toolsets_allow_coding
+        && (matches!(
+            crate::workflow::decide_in_conversation(
+                cfg,
+                content,
+                workflow,
+                has_git_project,
+                toolsets_allow_coding,
+                prior_coding,
+            ),
+            Ok(crate::workflow::Decision::Code)
+        ) || crate::workflow::asks_to_edit(content)
+            || asks_to_make_something_small(content))
+}
+
+/// Small things a person asks to have made, which a page in one file can be.
+const SMALL_THINGS: &[&str] = &[
+    "app",
+    "tool",
+    "calculator",
+    "site",
+    "website",
+    "game",
+    "tracker",
+    "widget",
+    "form",
+    "dashboard",
+    "timer",
+    "quiz",
+    "generator",
+    "splitter",
+    "converter",
+    "planner",
+    "list",
+    "checklist",
+];
+
+/// "Make me a quick app to split this bill": a creation verb near the start and something
+/// small to make. Only used in a conversation's own folder.
+fn asks_to_make_something_small(content: &str) -> bool {
+    let lower = content.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let verb_at = words
+        .iter()
+        .take(4)
+        .position(|w| CREATION_VERBS.contains(w));
+    let Some(at) = verb_at else {
+        return false;
+    };
+    let after = &words[at + 1..];
+    // Something small to make, or what it's for: "… to split this bill", "… that lets me pick".
+    after.iter().take(8).any(|w| SMALL_THINGS.contains(w))
+        || after.windows(2).any(|p| {
+            (p[0] == "to" && PURPOSES.contains(&p[1]))
+                || matches!(
+                    (p[0], p[1]),
+                    ("lets", "me") | ("let", "me") | ("lets", "us") | ("i", "can") | ("we", "can")
+                )
+        })
+}
+
+/// What a small thing someone asks for is for: "a quick page to split this bill".
+const PURPOSES: &[&str] = &[
+    "split",
+    "track",
+    "calculate",
+    "convert",
+    "plan",
+    "compare",
+    "count",
+    "sort",
+    "pick",
+    "choose",
+    "share",
+    "check",
+    "tally",
+    "total",
+    "divide",
+    "log",
+    "record",
+    "schedule",
+];
+
 /// Longer change requests are specifications, and keep the full coding workflow.
 const MAX_PAGE_EDIT_CHARS: usize = 280;
 
@@ -3005,6 +3130,79 @@ mod tests {
             true,
             "Change the letters to green.",
             &made
+        ));
+    }
+
+    /// Receipt test, Dec 22: in a conversation's own folder, every one of these is one turn
+    /// that can write the page, never the four-stage workflow. In an existing project, a
+    /// coding request still runs the workflow.
+    #[test]
+    fn one_off_pages_in_a_chats_own_folder_are_one_turn() {
+        let on = cfg("");
+        let one_turn = |content: &str| {
+            takes_one_turn(
+                &on,
+                WorkflowOverride::Auto,
+                true,
+                true,
+                true,
+                content,
+                &[],
+                false,
+            )
+        };
+        for request in [
+            "Make me a quick page to split this bill",
+            "Make me a quick html page to split this bill",
+            "I need a page to split this bill",
+            "Make me a quick app to split this bill",
+            "Make me a quick age to split this bill",
+            "Make a web page that splits this bill up and lets me check of which items I'm paying for. If you see multiple qty of something then split into individual line items. For each item give me a slider to pick the % I owe so I can pay for a percentage of an appetizer if I want to",
+            "Make me a quick age to mail page that lets me split this check up and pick the items that I am responsible to pay for if you see multiple quantity breakdown out in individual lines so I can check them individually and make it so each one has a slider from 0 to 100% so I can decide to pay for maybe half of an appetizer or whatever",
+            "make the letters green",
+        ] {
+            assert!(one_turn(request), "{request}");
+        }
+        // Things to say in the chat stay chat.
+        for chat in [
+            "Write me a poem about the sea",
+            "What's a good tip on $240?",
+            "Tell me a story",
+        ] {
+            assert!(!one_turn(chat), "{chat}");
+        }
+        // Even after an earlier coding run here, a change is one turn.
+        assert!(takes_one_turn(
+            &on,
+            WorkflowOverride::Auto,
+            true,
+            true,
+            true,
+            "Fix the bug in split.js",
+            &[],
+            true
+        ));
+        // An existing project keeps the workflow for a coding request.
+        assert!(!takes_one_turn(
+            &on,
+            WorkflowOverride::Auto,
+            false,
+            true,
+            true,
+            "Fix the bug in src/parser.rs and add a test",
+            &[],
+            false
+        ));
+        // Asked for by name, the workflow runs.
+        assert!(!takes_one_turn(
+            &on,
+            WorkflowOverride::Code,
+            true,
+            true,
+            true,
+            "Make me a quick page to split this bill",
+            &[],
+            false
         ));
     }
 

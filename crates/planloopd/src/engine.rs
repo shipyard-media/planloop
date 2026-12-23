@@ -4354,14 +4354,7 @@ impl Engine {
             if workflow_override == crate::workflow::WorkflowOverride::Auto
                 && has_git_project
                 && toolsets_allow_coding
-                && !crate::artifact::takes_fast_path(
-                    &cfg,
-                    workflow_override,
-                    has_git_project,
-                    toolsets_allow_coding,
-                    content,
-                )
-                && !crate::artifact::edits_own_page(
+                && !crate::artifact::takes_one_turn(
                     &cfg,
                     workflow_override,
                     ws.as_ref().is_some_and(|w| w.is_isolated()),
@@ -4369,6 +4362,7 @@ impl Engine {
                     toolsets_allow_coding,
                     content,
                     &read_trace(&self.paths, conv),
+                    prior_coding,
                 )
                 && matches!(
                     crate::workflow::decide_in_conversation(
@@ -5733,13 +5727,7 @@ impl Engine {
         // A clearly standalone one-off file ("Make me a quick html file …") is one ordinary
         // turn that may write in the workspace, never the four-stage coding workflow. An
         // explicit `workflow: code` still runs the full workflow (`crate::artifact`).
-        let artifact_turn = crate::artifact::takes_fast_path(
-            &cfg,
-            msg.workflow,
-            has_git_project,
-            toolsets_allow_coding,
-            &msg.content,
-        ) || crate::artifact::edits_own_page(
+        let artifact_turn = crate::artifact::takes_one_turn(
             &cfg,
             msg.workflow,
             ws.as_ref().is_some_and(|w| w.is_isolated()),
@@ -5747,6 +5735,7 @@ impl Engine {
             toolsets_allow_coding,
             &msg.content,
             &read_trace(&self.paths, &conv),
+            prior_coding,
         );
 
         // Edit-intent routing (#104): a message that only sounds like an edit asks the person

@@ -816,6 +816,58 @@ async fn expect_coding_workflow(daemon: &Daemon, conv: &str, run_id: &str) -> Ve
 
 // ---------- tests ----------
 
+/// Receipt test, Dec 22: the dictated request that went into the four-stage workflow is one
+/// turn that writes the page, with the photo, and no plan, tests or review.
+#[tokio::test]
+async fn the_dictated_receipt_request_is_one_turn_with_a_page() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let model = start_local_model().await;
+    model.script.push(MockReply::tool(
+        "files__write",
+        json!({"path": "index.html", "content": PAGE}),
+    ));
+    model.script.push(MockReply::text("I made `index.html`."));
+    write_cfg(&root, &artifact_yaml(&model.base_url, &proj, &mcp, ""));
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let att = upload_receipt(daemon.socket.clone(), conv.clone()).await;
+    // From Kip, as it was sent: Kip's turns write with files__write.
+    let dictated = "Make me a quick age to mail page that lets me split this check up and pick the items that I am responsible to pay for if you see multiple quantity breakdown out in individual lines so I can check them individually and make it so each one has a slider from 0 to 100% so I can decide to pay for maybe half of an appetizer or whatever";
+    let posted = post_message(
+        &daemon,
+        &conv,
+        json!({"content": dictated, "attachments": [att], "client": "kip"}),
+    )
+    .await;
+    assert!(posted["workflow"].is_null(), "{posted}");
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let run = wait_for_run_end(daemon.client(), run_id.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert_eq!(model.script.requests().len(), 2, "one turn");
+    let evs = validate_and_read_trace(&root, &conv);
+    assert_no_workflow(&evs, &run_id);
+    let types: Vec<String> = evs
+        .iter()
+        .map(|e| format!("{}:{}", e["type"], e["path"]))
+        .collect();
+    assert_eq!(of_run(&evs, &run_id, "preview").len(), 1, "{types:?}");
+    let ws = root.join("workspaces").join(&conv);
+    assert!(ws.join("index.html").exists());
+    assert!(
+        !ws.join("tests").exists(),
+        "no test files for a one-off page"
+    );
+    daemon.stop().await;
+}
+
 /// planloop#149: after Kip made a page in this conversation's own folder, "Change the letters
 /// to green." is one ordinary turn too: no coding workflow and no question first.
 #[tokio::test]
