@@ -11,6 +11,10 @@
 //! may not. The CLI and the daemon both edit the file, so it is read again whenever it
 //! changes on disk and written atomically.
 //!
+//! Each device and each pairing code belongs to one person (`person`, see `people`): the Mac's
+//! owner unless a code was made for someone else, so a family member's phone lands in her own
+//! space. Files written before people existed read as the owner's.
+//!
 //! The older `remote-token` file, if present, is still accepted as one admin device, so a
 //! device paired before this keeps working. Removing that device deletes the file.
 
@@ -36,6 +40,10 @@ const NAME_MAX: usize = 64;
 /// How often a device's last connection is written down.
 const LAST_SEEN_EVERY_SECS: u64 = 5 * 60;
 
+fn owner() -> String {
+    crate::people::OWNER.to_string()
+}
+
 /// One paired device, as the API shows it (never its token).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Device {
@@ -44,6 +52,9 @@ pub struct Device {
     #[serde(default)]
     pub admin: bool,
     pub created: String,
+    /// Whose space the device works in.
+    #[serde(default = "owner")]
+    pub person: String,
     /// When it last reached this Mac, to the nearest few minutes (kip#151).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<String>,
@@ -57,6 +68,13 @@ struct Code {
     code_sha256: String,
     /// Unix seconds.
     expires: u64,
+    /// The person the device that redeems it will belong to.
+    #[serde(default = "owner")]
+    person: String,
+    /// The device that redeems it is an admin device: Kip in the own Mac login of the person
+    /// who set Kip up, when Kip runs in a Mac login of its own.
+    #[serde(default)]
+    admin: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -76,6 +94,8 @@ struct StoredDevice {
     #[serde(default)]
     admin: bool,
     created: String,
+    #[serde(default = "owner")]
+    person: String,
     token_sha256: String,
     /// When it last reached this Mac (kip#151).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,6 +116,7 @@ impl From<&StoredDevice> for Device {
             name: d.name.clone(),
             admin: d.admin,
             created: d.created.clone(),
+            person: d.person.clone(),
             last_seen: d.last_seen.clone(),
             token_sha256: d.token_sha256.clone(),
         }
@@ -107,6 +128,8 @@ impl From<&StoredDevice> for Device {
 pub struct Caller {
     pub id: String,
     pub admin: bool,
+    /// Whose space the request works in.
+    pub person: String,
 }
 
 /// A new pairing code and when it stops working.
@@ -167,6 +190,7 @@ impl Devices {
                 found = Some(Caller {
                     id: d.id.clone(),
                     admin: d.admin,
+                    person: d.person.clone(),
                 });
                 matched = Some(i);
             }
@@ -188,6 +212,7 @@ impl Devices {
                 found = Some(Caller {
                     id: LEGACY_ID.into(),
                     admin: true,
+                    person: owner(),
                 });
             }
         }
@@ -202,6 +227,18 @@ impl Devices {
             .unwrap_or(true)
     }
 
+    /// Removes every device of `person` and the codes made for them; how many devices went.
+    pub fn remove_person(&self, person: &str) -> Result<usize, String> {
+        let mut c = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.refresh(&mut c)?;
+        let before = c.store.devices.len();
+        c.store.devices.retain(|d| d.person != person);
+        c.store.codes.retain(|k| k.person != person);
+        let gone = before - c.store.devices.len();
+        self.save(&mut c)?;
+        Ok(gone)
+    }
+
     /// Every paired device, oldest first, the older shared token first of all.
     pub fn list(&self) -> Result<Vec<Device>, String> {
         let mut c = self.lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -213,6 +250,7 @@ impl Devices {
                 name: "Paired earlier".into(),
                 admin: true,
                 created: String::new(),
+                person: owner(),
                 last_seen: None,
                 token_sha256: String::new(),
             });
@@ -223,9 +261,14 @@ impl Devices {
 
     /// Adds a device directly (the CLI does this for the Mac app itself).
     pub fn add(&self, name: &str, admin: bool) -> Result<NewDevice, String> {
+        self.add_for(name, admin, crate::people::OWNER)
+    }
+
+    /// [`Devices::add`] for someone's own space.
+    pub fn add_for(&self, name: &str, admin: bool, person: &str) -> Result<NewDevice, String> {
         let mut c = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         self.refresh(&mut c)?;
-        let new = new_device(name, admin)?;
+        let new = new_device(name, admin, person)?;
         c.store.devices.push(new.1);
         self.save(&mut c)?;
         Ok(new.0)
@@ -259,6 +302,21 @@ impl Devices {
 
     /// Makes a one-time pairing code, good for `CODE_SECS`.
     pub fn new_code(&self) -> Result<PairingCode, String> {
+        self.new_code_for(crate::people::OWNER)
+    }
+
+    /// A pairing code whose device lands in `person`'s space.
+    pub fn new_code_for(&self, person: &str) -> Result<PairingCode, String> {
+        self.make_code(person, false)
+    }
+
+    /// A pairing code for an admin device in the owner's space: Kip in the own Mac login of
+    /// the person who set Kip up, when Kip runs in a Mac login of its own.
+    pub fn new_admin_code(&self) -> Result<PairingCode, String> {
+        self.make_code(crate::people::OWNER, true)
+    }
+
+    fn make_code(&self, person: &str, admin: bool) -> Result<PairingCode, String> {
         let mut c = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         self.refresh(&mut c)?;
         let now = unix_now();
@@ -268,6 +326,8 @@ impl Devices {
         c.store.codes.push(Code {
             code_sha256: sha256_hex(code.as_bytes()),
             expires,
+            person: person.to_string(),
+            admin,
         });
         self.save(&mut c)?;
         Ok(PairingCode { code, expires })
@@ -301,9 +361,9 @@ impl Devices {
         let Some(i) = hit else {
             return Ok(None);
         };
-        c.store.codes.remove(i);
+        let code = c.store.codes.remove(i);
         c.store.codes.retain(|k| k.expires > now);
-        let mut new = new_device(name, false)?;
+        let mut new = new_device(name, code.admin, &code.person)?;
         let install = install.filter(|id| is_install_id(id));
         if let Some(id) = install {
             c.store
@@ -382,7 +442,7 @@ impl Devices {
 
 /// The JSON a device sees for itself or in the list.
 pub fn device_json(d: &Device) -> Value {
-    let mut v = json!({"id": d.id, "name": d.name, "admin": d.admin, "created": d.created});
+    let mut v = json!({"id": d.id, "name": d.name, "admin": d.admin, "created": d.created, "person": d.person});
     if let Some(seen) = &d.last_seen {
         v["last_seen"] = json!(seen);
     }
@@ -394,13 +454,14 @@ fn is_install_id(id: &str) -> bool {
     (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-fn new_device(name: &str, admin: bool) -> Result<(NewDevice, StoredDevice), String> {
+fn new_device(name: &str, admin: bool, person: &str) -> Result<(NewDevice, StoredDevice), String> {
     let token = random_hex(SECRET_BYTES)?;
     let stored = StoredDevice {
         id: crate::util::new_id("dev_"),
         name: clean_name(name),
         admin,
         created: crate::util::now_ts(),
+        person: person.to_string(),
         token_sha256: sha256_hex(token.as_bytes()),
         last_seen: None,
         last_seen_secs: None,
@@ -503,7 +564,8 @@ mod tests {
             dev.check(&new.token),
             Some(Caller {
                 id: new.device.id.clone(),
-                admin: false
+                admin: false,
+                person: crate::people::OWNER.into(),
             })
         );
         assert!(
@@ -586,6 +648,40 @@ mod tests {
     }
 
     #[test]
+    fn a_code_made_for_someone_pairs_into_their_space() {
+        let (_d, devices) = devices();
+        let code = devices.new_code_for("p_sam1").unwrap();
+        let new = devices.redeem(&code.code, "Sam's iPhone").unwrap().unwrap();
+        assert_eq!(new.device.person, "p_sam1");
+        assert_eq!(devices.check(&new.token).unwrap().person, "p_sam1");
+        let mine = devices
+            .redeem(&devices.new_code().unwrap().code, "iPad")
+            .unwrap()
+            .unwrap();
+        assert_eq!(mine.device.person, crate::people::OWNER);
+        assert_eq!(devices.remove_person("p_sam1").unwrap(), 1);
+        assert!(devices.check(&new.token).is_none());
+        assert!(devices.check(&mine.token).is_some());
+    }
+
+    #[test]
+    fn an_admin_code_pairs_an_admin_device_in_the_owners_space() {
+        let (_d, devices) = devices();
+        let code = devices.new_admin_code().unwrap();
+        let new = devices
+            .redeem(&code.code, "Todd's Mac login")
+            .unwrap()
+            .unwrap();
+        assert!(new.device.admin);
+        assert_eq!(new.device.person, crate::people::OWNER);
+        let phone = devices
+            .redeem(&devices.new_code().unwrap().code, "iPhone")
+            .unwrap()
+            .unwrap();
+        assert!(!phone.device.admin, "an ordinary code never makes an admin");
+    }
+
+    #[test]
     fn an_expired_code_is_refused() {
         let (_d, dev) = devices();
         let code = dev.new_code().unwrap();
@@ -624,7 +720,8 @@ mod tests {
             daemon.check(&mac.token),
             Some(Caller {
                 id: mac.device.id,
-                admin: true
+                admin: true,
+                person: crate::people::OWNER.into(),
             })
         );
     }
@@ -639,7 +736,8 @@ mod tests {
             dev.check(&token),
             Some(Caller {
                 id: LEGACY_ID.into(),
-                admin: true
+                admin: true,
+                person: crate::people::OWNER.into(),
             })
         );
         assert_eq!(dev.list().unwrap()[0].id, LEGACY_ID);
