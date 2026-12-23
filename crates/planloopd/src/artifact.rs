@@ -151,6 +151,9 @@ pub fn takes_one_turn(
         && own_folder
         && has_git_project
         && toolsets_allow_coding
+        // Asked for tests, a server, packages, or work on a source file: a software build.
+        && !names_bigger_work(content)
+        && !names_source_file(content)
         && (matches!(
             crate::workflow::decide_in_conversation(
                 cfg,
@@ -163,6 +166,19 @@ pub fn takes_one_turn(
             Ok(crate::workflow::Decision::Code)
         ) || crate::workflow::asks_to_edit(content)
             || asks_to_make_something_small(content))
+}
+
+/// A source file by name ("src/parser.rs", "split.js"): work on code, not a one-off.
+fn names_source_file(content: &str) -> bool {
+    content
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '`' | '"' | '\''))
+        .map(|w| w.trim_end_matches(['.', ':', '!', '?']))
+        .any(|w| {
+            w.starts_with("src/")
+                || w.rsplit_once('.').is_some_and(|(stem, ext)| {
+                    !stem.is_empty() && CODE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+                })
+        })
 }
 
 /// Small things a person asks to have made, which a page in one file can be.
@@ -3178,10 +3194,18 @@ mod tests {
             true,
             true,
             true,
-            "Fix the bug in split.js",
+            "Make the sliders bigger",
             &[],
             true
         ));
+        // Asked for tests or work on a source file: a software build, even in its own folder.
+        for build in [
+            "do not break existing tests, fix the bug in src/parser.rs",
+            "Fix the bug in split.js",
+            "Make me a page to split this bill, with tests",
+        ] {
+            assert!(!one_turn(build), "{build}");
+        }
         // An existing project keeps the workflow for a coding request.
         assert!(!takes_one_turn(
             &on,
