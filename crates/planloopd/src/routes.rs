@@ -348,6 +348,8 @@ pub fn asks_to_run(content: &str) -> bool {
                 | "java"
                 | "go"
                 | "package"
+                | "pytest"
+                | "tests"
                 | "packages"
                 | "terminal"
                 | "shell"
@@ -383,6 +385,7 @@ mod tests {
             "Install gcc, compile and run a C++ program that prints the primes below 100",
             "In your workspace, install gcc with the system package manager. Then write primes.cpp, compile it with g++ and run it.",
             "Run a quick Python script that adds up 1 to 1000",
+            "Start a new small Python project with pytest tests for it. Run the tests and tell me the result.",
             "run hello.py and tell me what it prints",
         ] {
             assert!(asks_to_run(yes), "{yes}");

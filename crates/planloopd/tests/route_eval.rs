@@ -59,6 +59,7 @@ const CASES: &[(&str, &str, bool, &str)] = &[
     ("In your workspace, install gcc with the system package manager (g++ included). Then write primes.cpp that prints the prime numbers below 100 on one line, compile it with g++, run it, and show me the exact output and the g++ version.", "one_off", false, "usual"),
     ("Install gcc, compile and run a C++ program that prints the primes below 100", "one_off", false, "usual"),
     ("Run a quick Python script that adds up 1 to 1000", "one_off", false, "usual"),
+    ("Start a new small Python project: a command-line tool that converts temperatures between Celsius and Fahrenheit, with pytest tests for both directions and for bad input. Run the tests and tell me the result.", "software_project", false, "usual"),
 ];
 
 /// Made-up routes, only to see how a longer list does.
