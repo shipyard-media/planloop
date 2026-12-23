@@ -8748,7 +8748,7 @@ impl Engine {
                         config::DEFAULT_APPROVAL_TIMEOUT_SECS,
                     ));
             let (answered, text) = self
-                .ask_user(conv, run, tc, &question, timeout, cancel)
+                .ask_user(conv, run, tc, &question, &[], timeout, cancel)
                 .await;
             if answered {
                 finish(true, "answered", json!({}));
@@ -9046,21 +9046,28 @@ impl Engine {
         (true, format!("Sent {}", meta.name))
     }
 
+    /// `options`: the choices, which a client shows as buttons (kip#154). An answer can
+    /// still be typed, and a client that doesn't know `options` only shows the question.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn ask_user(
         &self,
         conv: &str,
         run: &str,
         tc: &str,
         question: &str,
+        options: &[String],
         timeout: std::time::Duration,
         cancel: &CancellationToken,
     ) -> (bool, String) {
         let (tx, rx) = oneshot::channel();
-        let view = json!({
+        let mut view = json!({
             "id": tc, "kind": "question", "tool": USER_ASK, "label": question, "question": question,
             "conv": conv, "run": run, "created": now_ts(), "state": "pending",
             "timeout_secs": timeout.as_secs(),
         });
+        if !options.is_empty() {
+            view["options"] = json!(options);
+        }
         lock(&self.approvals).insert(
             tc.to_string(),
             Pending {

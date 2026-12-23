@@ -5338,24 +5338,34 @@ Do not modify any files in the repository during review; return only the JSON ve
         retry_stage: Stage,
         candidate: Option<String>,
     ) -> Result<Option<WorkflowStatus>, ModelError> {
+        // In everyday words, with the choices in it, so a typed answer works too (an app
+        // that knows `options` shows them as buttons, kip#154; planloop#150).
         let why = match reason {
-            EscalationReason::MaxVerifyFixes => "verification still fails after max fix attempts",
-            EscalationReason::VerifyNoProgress => {
-                "verification failed twice with no code changes between attempts"
+            EscalationReason::MaxVerifyFixes | EscalationReason::VerifyNoProgress => {
+                "I made the change, but my check still fails."
             }
-            EscalationReason::MaxRevisions => "review still requests changes after max revisions",
-            EscalationReason::ReviewNoProgress => "revision made no code changes twice in a row",
-            EscalationReason::Structural => "review flagged a structural or out-of-scope change",
-            EscalationReason::QuotaExhausted => "all configured coding models hit quota limits",
+            EscalationReason::MaxRevisions | EscalationReason::ReviewNoProgress => {
+                "The review still asks for changes I haven't managed to make."
+            }
+            EscalationReason::Structural => {
+                "The review thinks this change goes further than you asked."
+            }
+            EscalationReason::QuotaExhausted => {
+                "Every coding model I can use has reached its limit for now."
+            }
         };
-        let mut options = vec!["Keep trying".to_string(), "Stop here".to_string()];
-        if let Some(c) = &candidate {
-            options.push(format!("Switch model to {c}"));
-        }
-        let question = format!(
-            "Coding workflow paused ({why}). Choose an option: {}",
-            options.join(" | ")
-        );
+        let mut options = vec![KEEP_TRYING.to_string(), STOP_HERE.to_string()];
+        let switch = candidate.as_ref().map(|c| format!("Switch to {c}"));
+        let question = match &switch {
+            Some(sw) => {
+                options.push(sw.clone());
+                format!(
+                    "{why} Should I keep trying, stop here, or switch to {}?",
+                    &sw["Switch to ".len()..]
+                )
+            }
+            None => format!("{why} Should I keep trying, or stop here?"),
+        };
         let tc = new_id("tc_");
         let (answered, answer) = self
             .ask_user(
@@ -5363,6 +5373,7 @@ Do not modify any files in the repository during review; return only the JSON ve
                 &ctx.run,
                 &tc,
                 &question,
+                &options,
                 ctx.cfg.tools.approval_timeout(),
                 &ctx.cancel,
             )
@@ -5373,42 +5384,72 @@ Do not modify any files in the repository during review; return only the JSON ve
         if !answered {
             return Ok(Some(WorkflowStatus::Stopped));
         }
-        let lower = answer.to_ascii_lowercase();
-        if lower.contains("stop") {
-            return Ok(Some(WorkflowStatus::Stopped));
-        }
-        if lower.contains("switch") {
-            if let Some(cand) = candidate {
-                if let Ok(rev) = workflow::select_reviewer_for_coder(
-                    &ctx.cfg,
-                    &cand,
-                    &ctx.roles.planner,
-                    &ctx.avail_egress,
-                    &ctx.avail_agents,
-                ) {
-                    ctx.roles.coder = cand;
-                    ctx.roles.reviewer = rev.reviewer;
-                    ctx.roles.rereviewer = rev.rereviewer;
-                    ctx.roles.reviewer_fallbacks = rev.reviewer_fallbacks;
-                    ctx.roles.cross_family_satisfied = rev.cross_family_satisfied;
-                    ctx.state.revisions = 0;
-                    ctx.state.verify_fixes = 0;
-                    ctx.consecutive_no_progress = 0;
-                    ctx.state.stage = retry_stage;
-                    ctx.next_stage_reason = Some("escalated");
-                    return Ok(None);
+        match escalation_choice(&answer, switch.as_deref()) {
+            EscalationChoice::Stop => return Ok(Some(WorkflowStatus::Stopped)),
+            EscalationChoice::Switch => {
+                if let Some(cand) = candidate {
+                    if let Ok(rev) = workflow::select_reviewer_for_coder(
+                        &ctx.cfg,
+                        &cand,
+                        &ctx.roles.planner,
+                        &ctx.avail_egress,
+                        &ctx.avail_agents,
+                    ) {
+                        ctx.roles.coder = cand;
+                        ctx.roles.reviewer = rev.reviewer;
+                        ctx.roles.rereviewer = rev.rereviewer;
+                        ctx.roles.reviewer_fallbacks = rev.reviewer_fallbacks;
+                        ctx.roles.cross_family_satisfied = rev.cross_family_satisfied;
+                        ctx.state.revisions = 0;
+                        ctx.state.verify_fixes = 0;
+                        ctx.consecutive_no_progress = 0;
+                        ctx.state.stage = retry_stage;
+                        ctx.next_stage_reason = Some("escalated");
+                        return Ok(None);
+                    }
                 }
             }
-        }
-        // Keep trying (or custom user instructions).
-        if !lower.contains("keep trying") {
-            ctx.user_guidance = Some(answer);
+            EscalationChoice::KeepTrying => {}
+            // Anything else is a hint for the next try ("don't stop, try a smaller change").
+            EscalationChoice::Guidance => ctx.user_guidance = Some(answer),
         }
         ctx.state.max_revisions = ctx.state.max_revisions.saturating_add(1);
         ctx.state.max_verify_fixes = ctx.state.max_verify_fixes.saturating_add(1);
         ctx.consecutive_no_progress = 0;
         ctx.state.stage = retry_stage;
         Ok(None)
+    }
+}
+
+const KEEP_TRYING: &str = "Keep trying";
+const STOP_HERE: &str = "Stop here";
+
+#[derive(Debug, PartialEq, Eq)]
+enum EscalationChoice {
+    KeepTrying,
+    Stop,
+    Switch,
+    Guidance,
+}
+
+/// What an answer to the stuck question chose, matched by the choice itself (kip#154): any
+/// answer that merely contained "stop" used to stop the job, so "don't stop, try a smaller
+/// change" did. Short typed forms of a choice count; anything else is a hint for the next try.
+fn escalation_choice(answer: &str, switch: Option<&str>) -> EscalationChoice {
+    let a = answer
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .to_lowercase();
+    let is = |choices: &[&str]| choices.contains(&a.as_str());
+    if is(&["stop here", "stop", "stop it", "no", "no thanks", "cancel"]) {
+        EscalationChoice::Stop
+    } else if is(&["keep trying", "keep going", "try again", "yes", "continue"]) {
+        EscalationChoice::KeepTrying
+    } else if switch.is_some_and(|sw| a == sw.to_lowercase() || a == "switch") {
+        EscalationChoice::Switch
+    } else {
+        EscalationChoice::Guidance
     }
 }
 
@@ -5557,6 +5598,34 @@ pub(crate) fn conversation_has_workflow(paths: &crate::paths::Paths, conv: &str)
 #[cfg(test)]
 mod coding_security_tests {
     use super::*;
+
+    #[test]
+    fn an_answer_to_the_stuck_question_is_matched_by_its_choice() {
+        let sw = Some("Switch to agent/codex");
+        assert_eq!(escalation_choice("Stop here", sw), EscalationChoice::Stop);
+        assert_eq!(escalation_choice(" stop. ", None), EscalationChoice::Stop);
+        assert_eq!(
+            escalation_choice("Keep trying", sw),
+            EscalationChoice::KeepTrying
+        );
+        assert_eq!(
+            escalation_choice("Switch to agent/codex", sw),
+            EscalationChoice::Switch
+        );
+        assert_eq!(
+            escalation_choice("switch", None),
+            EscalationChoice::Guidance
+        );
+        // A hint is never taken for a choice because it contains its words (kip#154).
+        assert_eq!(
+            escalation_choice("Don't stop, try a smaller change", sw),
+            EscalationChoice::Guidance
+        );
+        assert_eq!(
+            escalation_choice("keep trying but use flexbox", sw),
+            EscalationChoice::Guidance
+        );
+    }
 
     #[test]
     fn safe_git_command_disables_hooks_fsmonitor_and_ext_diff() {

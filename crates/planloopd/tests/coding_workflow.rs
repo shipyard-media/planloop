@@ -1287,6 +1287,142 @@ workflows:
     daemon.stop().await;
 }
 
+/// kip#154 and planloop#150: the question a stuck coding job asks is in everyday words, its
+/// choices come as `options` to press, and the answer is matched by the choice.
+#[tokio::test]
+async fn a_stuck_coding_job_asks_in_plain_words_with_choices_to_press() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    let planner = start_local_model().await;
+    let coder = start_local_model().await;
+    let reviewer = start_local_model().await;
+
+    planner.script.push(MockReply::text(
+        "## Deliverables\n- `src/lib.rs`\n\n## Steps\n- [ ] Write src/lib.rs\n",
+    ));
+    // Initial code pass writes src/lib.rs. Subsequent revise passes return default "Done."
+    // without touching any files (unchanged sha256 on both Revise #1 and Revise #2).
+    coder.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "src/lib.rs", "content": "pub fn answer() -> i32 { 1 }\n"}),
+    ));
+    coder.script.push(MockReply::text("Wrote 1."));
+
+    // Review #1 requests changes (blocker b1).
+    reviewer.script.push(MockReply::text(
+        r#"{"verdict":"request_changes","summary":"Needs 42.","blockers":[{"id":"b1","issue":"Wrong value","kind":"bug"}]}"#,
+    ));
+    // Re-review #1 requests changes with a NEW blocker id b2 (not structural, still requests changes).
+    reviewer.script.push(MockReply::text(
+        r#"{"verdict":"request_changes","summary":"Still wrong.","blockers":[{"id":"b2","issue":"Still wrong","kind":"bug"}]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/planner
+  aliases:
+    local/planner:  {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+    local/coder:    {{ base_url: "{}", model: "deepseek-r1:7b" }}
+    local/reviewer: {{ base_url: "{}", model: "llama3.3:8b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    max_revisions: 5
+    escalate: ask
+    roles:
+      planner: [local/planner]
+      coder: [local/coder]
+      reviewer: [local/reviewer]
+      rereviewer: [local/reviewer]
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        planner.base_url,
+        coder.base_url,
+        reviewer.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Fix src/lib.rs", "workflow": "code"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run_id = posted["run"].as_str().unwrap().to_string();
+    let c3 = daemon.client();
+    let asked = blocking(move || {
+        for _ in 0..800 {
+            let v = c3.call("GET", "/v1/approvals", None).unwrap();
+            let list = v["approvals"]
+                .as_array()
+                .cloned()
+                .or_else(|| v.as_array().cloned())
+                .unwrap_or_default();
+            if let Some(q) = list.into_iter().find(|a| a["kind"] == "question") {
+                return q;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("the stuck job never asked");
+    })
+    .await;
+    let question = asked["question"].as_str().unwrap();
+    assert!(
+        question.starts_with(
+            "The review still asks for changes I haven't managed to make. Should I keep trying, stop here"
+        ),
+        "{question}"
+    );
+    assert!(!question.contains("Coding workflow"), "{question}");
+    let options = asked["options"].as_array().unwrap();
+    assert_eq!(options[..2], [json!("Keep trying"), json!("Stop here")]);
+    let id = asked["id"].as_str().unwrap().to_string();
+    let c4 = daemon.client();
+    blocking(move || {
+        c4.call(
+            "POST",
+            &format!("/v1/approvals/{id}/answer"),
+            Some(&json!({"text": "Stop here"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), run_id).await;
+    assert_eq!(run["state"], "success", "{run}");
+    let evs = validate_and_read_trace(&root, &conv);
+    let wf_end = evs.iter().find(|e| e["type"] == "workflow.end").unwrap();
+    assert_eq!(wf_end["status"], "stopped");
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn no_progress_sha256_guard_escalates_on_second_unchanged_revise() {
     let _guard = ENV_LOCK.lock().await;
