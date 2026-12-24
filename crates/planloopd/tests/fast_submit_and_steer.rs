@@ -1865,7 +1865,15 @@ conversations:
     })
     .await;
     let run3 = b3["run"].as_str().unwrap().to_string();
-    ex.session_started.notified().await;
+    // Wait for this message's own session, the third. `session_started` still holds the
+    // signal from the second one, which nothing waited for.
+    for _ in 0..500 {
+        if ex.sessions.lock().unwrap().len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ex.sessions.lock().unwrap().len(), 3);
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let (st_s, b_s) = blocking({
