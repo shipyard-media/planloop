@@ -181,7 +181,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - New Message (the pencil button) starts a conversation. Kip gives it a short title after the first reply.
 - To rename a conversation, use its menu in the list (long-press on iPhone and iPad, right-click on the Mac) or tap its title.
 - To delete one, swipe it left in the list or use the same menu.
-- The list is in groups: Needs You, Working, Pinned, then Today, Yesterday, Previous 7 Days and Earlier. Conversations with the same automatic name on the same day show as one row with a count, which opens to show them.
+- The list is in groups: Needs You, Working, Pinned, then Today, Yesterday, Previous 7 Days and Earlier. On the Mac there's no Working group: a conversation being answered is under Today, or stays under Pinned, with a spinner. Conversations with the same automatic name on the same day show as one row with a count, which opens to show them.
 - To keep one near the top, swipe it right in the list and choose Pin, or use its menu. Drag pinned conversations to put them in the order they like. Pins stay on the device they were made on; names and deletions reach every paired device.
 
 ## Setting up a Mac
