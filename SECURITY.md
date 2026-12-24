@@ -14,6 +14,7 @@ Only the latest commit on `main` is supported while planloop is at 0.x.
 - planloop holds no real keys. Frontier models go through exeat's egress with fixed placeholders, and exeat swaps in the key. planloop never opens `~/.exeat/secrets.env`.
 - planloop never runs code itself. Coding work goes only through `exeat.run`, only on folders listed under `exeat.projects` (empty by default), one run at a time.
 - planloop never approves anything. Tool approvals (`tc_…`) are answered by you; exeat approvals are forwarded to exeat.
+- `mac.run` asks to run one command on your own Mac. planloopd only passes it along: Kip for Mac runs it in your login, and only when it can confirm by itself that you allowed exactly that command (SPEC.md §2 says how, and what it can't prevent). Getting a command to run without that, in another person's login, or different from the one on the card is in scope.
 - Text that looks like a key is replaced with `[redacted]` before it reaches a trace, a plan or the model. This is a pattern match, not a guarantee.
 - Output from tools and from exeat reaches the model marked as untrusted text. A prompt injection that talks a model into asking for a risky tool call still has to pass the approval policy.
 

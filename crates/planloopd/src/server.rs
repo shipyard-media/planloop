@@ -875,7 +875,12 @@ async fn approvals(State(e): State<Arc<Engine>>) -> Api {
 
 /// Body optional: `{"always": true}` is "Always Allow" for an exeat ask.
 async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Bytes) -> Api {
-    let always = parse_body(&body)?["always"].as_bool().unwrap_or(false);
+    let body = parse_body(&body)?;
+    let always = body["always"].as_bool().unwrap_or(false);
+    // An iPhone's own proof of what it allowed, for the Mac that runs it (`mac.run`).
+    if let Some(proof) = body["proof"].as_str() {
+        e.macs.note_proof(&id, proof);
+    }
     ok(e.decide_approval_with(&id, true, always).await?)
 }
 
@@ -2067,6 +2072,7 @@ pub async fn serve_with(
             .merge(device_router(dev_state.clone()))
             .merge(connections_router())
             .merge(crate::preview::router(engine.clone()))
+            .merge(crate::macs::router(engine.clone()))
             .layer(axum::middleware::from_fn_with_state(
                 spaces.clone(),
                 forward_to_space,
@@ -2117,6 +2123,7 @@ pub async fn serve_with(
         .merge(device_router(dev_state.clone()))
         .merge(connections_router())
         .merge(crate::preview::router(engine.clone()))
+        .merge(crate::macs::router(engine.clone()))
         .merge(crate::preview::share_router(engine))
         .merge(pair_router(dev_state));
     let result = axum::serve(listener, socket_app)

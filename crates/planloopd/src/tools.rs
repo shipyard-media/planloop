@@ -414,6 +414,7 @@ pub const RESERVED_SERVER_NAMES: &[&str] = &[
     "shell",
     "memory",
     "coding_agent",
+    "mac",
 ];
 
 /// The remote MCP servers the person added in exeat (`GET /v1/connections/mcp`), as config

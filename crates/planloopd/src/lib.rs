@@ -28,6 +28,8 @@ pub mod google;
 pub mod index;
 pub mod links;
 pub mod long_run;
+pub mod mac_command;
+pub mod macs;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod model;
