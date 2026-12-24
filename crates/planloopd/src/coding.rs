@@ -4230,6 +4230,7 @@ Do not modify any files in the repository during planning; output only the markd
 
         // The line for the person was said in the chat; the plan is for the job.
         let (_, plan_text) = workflow::take_opening(&plan_text);
+        self.say_coding_line_if_silent(&ctx.conv, &ctx.run);
         ctx.plan_body = plan_text.clone();
         ctx.parsed_plan = workflow::parse_plan_sections(&plan_text);
         normalize_plan_paths_for_scope(&mut ctx.parsed_plan, ctx.git_scope.as_deref());

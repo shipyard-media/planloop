@@ -7714,6 +7714,7 @@ impl Engine {
         let mut retargeted: Vec<(evidence::Target, Vec<evidence::Target>)> = Vec::new();
         let mut max_steps = max_steps;
         let mut steered_after_tools = false;
+        let mut line_settled = false;
         // `steers_in_history`: steers accepted before the caller read the trace; they are
         // already in `history`, so they are not injected again.
         // The conversation's own folder, where its attachment placeholders were reserved
@@ -8131,6 +8132,8 @@ impl Engine {
             let ids: Vec<String> = out.tool_calls.iter().map(|_| new_id("tc_")).collect();
             if !content.trim().is_empty() {
                 let _ = self.append(conv, run, "message", narration(&content));
+            } else if !in_stage && !line_settled {
+                line_settled = self.say_line_if_silent(conv, run, false);
             }
             turn.push(json!({
                 "role": "assistant",
@@ -8998,13 +9001,79 @@ impl Engine {
             .collect()
     }
 
+    /// Whether the person has seen or been asked anything in this run.
+    fn spoke_in(&self, conv: &str, run: &str) -> bool {
+        read_trace(&self.paths, conv).iter().any(|e| {
+            e["run"] == run
+                && match e["type"].as_str() {
+                    Some("message") => e["role"] == "assistant" && e["note"] != true,
+                    Some("notify" | "question.asked") => true,
+                    _ => false,
+                }
+        })
+    }
+
+    /// Says the line before long work when the agent went to work without one
+    /// (`crate::first_line`). True once there is nothing left to do about it in this run.
+    fn say_line_if_silent(&self, conv: &str, run: &str, coding: bool) -> bool {
+        if !self.voice_of(run).is_product() {
+            return true;
+        }
+        let work = lock(&self.step_folds)
+            .get(conv)
+            .and_then(|f| f.at_work(run));
+        let Some((steps, tool, since)) = work else {
+            return false;
+        };
+        let waited = since
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .and_then(|t| jiff::Timestamp::now().duration_since(t).try_into().ok())
+            .unwrap_or_default();
+        if !crate::first_line::is_due(steps, waited) {
+            return false;
+        }
+        self.say_own_line(conv, run, &tool, coding);
+        true
+    }
+
+    /// The same for a coding job whose planner is done and said nothing.
+    pub(crate) fn say_coding_line_if_silent(&self, conv: &str, run: &str) {
+        if self.voice_of(run).is_product() {
+            self.say_own_line(conv, run, "", true);
+        }
+    }
+
+    fn say_own_line(&self, conv: &str, run: &str, tool: &str, coding: bool) {
+        if self.spoke_in(conv, run) {
+            return;
+        }
+        let request = read_trace(&self.paths, conv)
+            .iter()
+            .rfind(|e| e["type"] == "message" && e["role"] == "user" && e["run"] == run)
+            .map(text_of)
+            .unwrap_or_default();
+        match crate::first_line::line(&request, tool, coding) {
+            Some(line) => {
+                eprintln!(
+                    "planloopd: first line for {run}: the agent wrote none, so planloopd said it"
+                );
+                self.say(conv, run, line);
+            }
+            None => {
+                eprintln!("planloopd: first line for {run}: none, the request isn't in English")
+            }
+        }
+    }
+
     /// Takes the line for the person out of what a planner wrote (`workflow::take_opening`) and
     /// says it in the chat, once in a run, so a coding job starts with a word on what it will do
     /// (shipyard-media/kip#215). Returns the rest, which is for the job.
     fn say_opening(&self, conv: &str, run: &str, text: &str) -> String {
         let (line, rest) = crate::workflow::take_opening(text);
         if let Some(line) = line {
-            if self.said_in(conv, run).is_empty() {
+            if !self.spoke_in(conv, run) {
+                eprintln!("planloopd: first line for {run}: the planner wrote it");
                 self.say(conv, run, &redact_secrets(&line));
             }
         }
@@ -9876,9 +9945,8 @@ impl Engine {
         let latest_len = turns[turns.len() - 1].1.len();
         let preamble_cap = (crate::schedule::MAX_SUBSCRIPTION_PREAMBLE_BYTES
             + crate::skills::MAX_PROMPT_BYTES
-            + 3
-            + crate::voice::MAX_FIRST_LINE_BYTES)
-            .min(max_bytes.saturating_sub(latest_len.min(max_bytes) + "User: ".len() + 2));
+            + 3)
+        .min(max_bytes.saturating_sub(latest_len.min(max_bytes) + "User: ".len() + 2));
         let preamble_prefix = match preamble.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => format!(
                 "{}\n\n",
@@ -10047,16 +10115,21 @@ impl Engine {
                 .map(|f| voice.first_line_rule_with(&f))
                 .unwrap_or_default()
         };
-        let preamble = preamble + &first_line;
+        // After the request, where it isn't lost among the notes before it.
+        let first_line = match first_line.trim() {
+            "" => String::new(),
+            rule => format!("\n\n[From Kip, on how to start: {rule}]"),
+        };
         let mut prompt = Self::format_subscription_prompt_with_context(
             history,
             Some(&preamble),
             compaction_summary,
-            crate::tools::MAX_TASK_BYTES,
+            crate::tools::MAX_TASK_BYTES - first_line.len(),
         );
         if prompt.trim().is_empty() {
             return Err(ModelError::Stream("empty prompt".into()));
         }
+        prompt.push_str(&first_line);
 
         // Attachments for containerized subscription turns: stage copies into a per-turn
         // host dir mounted read-only at `/attachments`, and point the prompt there so the
@@ -10300,6 +10373,7 @@ impl Engine {
             // said before it used a tool (shipyard-media/kip#215).
             let mut piece = String::new();
             let mut finished = 0usize;
+            let mut line_settled = false;
             let mut emit_delta = |delta: &str| {
                 if delta.is_empty() || in_stage {
                     return;
@@ -10334,6 +10408,9 @@ impl Engine {
                 let to_send = if parted.is_empty() { to_send } else { parted.as_str() };
                 for (i, part) in to_send.split(SAID).enumerate() {
                     if i > 0 {
+                        if finished == 0 {
+                            eprintln!("planloopd: first line for {run}: the agent wrote it");
+                        }
                         self.say(conv, run, piece.trim());
                         piece.clear();
                         finished += 1;
@@ -10439,6 +10516,9 @@ impl Engine {
                                         wrote_note |= self.note_agent_activity(conv, run, in_stage, sanitizer.take_activity());
                                     }
                                 }
+                            }
+                            if !line_settled && (in_stage || sanitizer.emitted().trim().is_empty()) {
+                                line_settled = self.say_line_if_silent(conv, run, in_stage);
                             }
                         }
                         if let Some(at) = stop_sent {
@@ -15454,24 +15534,6 @@ mod claude_stream_json_tests {
         s.push(&delta("One. "));
         s.push(&whole);
         assert_eq!(s.emitted(), "One. ");
-    }
-
-    /// kip#215: the rule on the first line still fits after a full preamble.
-    #[test]
-    fn a_full_preamble_leaves_room_for_the_first_line() {
-        let rule = Voice::Kip.first_line_rule();
-        let full = "x".repeat(
-            crate::schedule::MAX_SUBSCRIPTION_PREAMBLE_BYTES + crate::skills::MAX_PROMPT_BYTES,
-        );
-        let history = [json!({"role": "user", "content": "Hello"})];
-        let prompt = Engine::format_subscription_prompt_with_context(
-            &history,
-            Some(&(full + &rule)),
-            None,
-            crate::tools::MAX_TASK_BYTES,
-        );
-        assert!(prompt.contains(rule.trim()), "{}", prompt.len());
-        assert!(prompt.ends_with("Hello"));
     }
 
     #[test]
