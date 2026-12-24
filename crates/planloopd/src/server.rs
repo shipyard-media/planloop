@@ -814,6 +814,17 @@ async fn set_usage_limit(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
     ok(e.set_usage_limit(tokens).await?)
 }
 
+/// `{"usd": 10}` for one request, or `{"usd": null}` for no limit.
+async fn set_request_limit(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    let usd = match v.get("usd") {
+        Some(Value::Null) => None,
+        Some(n) if n.is_number() => n.as_f64(),
+        _ => return Err(ApiError(400, "`usd` must be a number or null".into())),
+    };
+    ok(e.set_request_limit(usd).await?)
+}
+
 /// `{"tokens": 1000000}`: more for today only.
 async fn raise_usage_limit(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
     let v = parse_body(&body)?;
@@ -1072,6 +1083,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/usage", get(usage))
         .route("/v1/usage/limit", put(set_usage_limit))
         .route("/v1/usage/raise", post(raise_usage_limit))
+        .route("/v1/usage/request-limit", put(set_request_limit))
         .route("/v1/connections/apple", get(apple_connections))
         .route(
             "/v1/connections/apple/{id}",

@@ -27,7 +27,9 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - When a job has to stop early, Kip answers with what it found and what's left, and a card under that says why:
   - Kip got stuck: the same steps kept bringing the same results. Try Another Way asks for a different approach.
   - Kip ran out of room: the chat got too long for the model. Continue in a New Chat starts one with the request and the answer so far, to look over before sending.
-  - This is using a lot: no daily limit is set, and one request used about $5 worth. Keep Going carries on; Set a Limit… opens Settings.
+  - This request reached its limit: nobody answered while Kip was paused, or they chose Finish Now. Keep Going carries on; Change Limit… opens Settings.
+- One request may use $5 before Kip asks. Near that, Kip pauses where it is and shows a card: Add $5 (or the amount they set), Remove Limit for this request, Set a Limit… for a total of their own, or Finish Now. It carries on from the same place. After 30 minutes without an answer it finishes with what it has.
+- Limit for One Request is in Settings, under the daily limit: the Usage tab on the Mac, or Daily Usage on iPhone and iPad. No Limit turns it off. It covers models that charge for what they use, not a plan they're signed in to, and a coding job counts as one request. The daily limit holds as well. Only the person who set Kip up on the Mac can change it, and only they are asked; for anyone else in the family, the request finishes with what it has.
 
 ## Changing settings by asking
 

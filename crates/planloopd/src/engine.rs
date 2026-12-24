@@ -42,6 +42,7 @@ pub const CAPABILITIES: &[&str] = &[
     "chat",
     "model_choice",
     "usage_limit",
+    "request_limit",
     "sse",
     "plans",
     "traces",
@@ -666,6 +667,8 @@ pub struct Engine {
     /// What each conversation's inspector already lists, so `assets.updated` only reports
     /// what is new (`crate::assets`). Filled from the trace the first time it is needed.
     assets: Mutex<HashMap<String, crate::assets::Seen>>,
+    /// What each run that costs has used so far ([`crate::request_limit`]).
+    pub(crate) run_spend: Mutex<HashMap<String, crate::request_limit::RunSpend>>,
     /// Per-conversation async lock serializing compaction reads, summarization, and writes.
     compaction_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -933,6 +936,7 @@ impl Engine {
             zones: Mutex::new(HashMap::new()),
             assets: Mutex::new(HashMap::new()),
             compaction_locks: Mutex::new(HashMap::new()),
+            run_spend: Mutex::new(HashMap::new()),
             paths,
             home,
             index: Mutex::new(index),
@@ -1091,6 +1095,7 @@ impl Engine {
         run: &str,
         fields: Value,
     ) -> Result<Value, String> {
+        lock(&self.run_spend).remove(run);
         let active = lock(&self.active);
         let ctrl = match active.get(conv) {
             Some(ActiveSlot::Running(c)) if c.run_id == run => Some(c.clone()),
@@ -8641,6 +8646,17 @@ impl Engine {
             }
         }
         if let Ok((out, target)) = &result {
+            self.count_spend(
+                run,
+                &StageCallUsage {
+                    model: target.model.clone(),
+                    egress: target.egress.clone(),
+                    input_tokens: out.input_tokens,
+                    output_tokens: out.output_tokens,
+                    cost_usd: out.cost_usd,
+                    estimated: out.estimated,
+                },
+            );
             // What the model shared of its thinking is a step, never part of the reply.
             self.note_step_text(conv, run, "thought", &out.thoughts);
             let mut resp = json!({
@@ -9697,6 +9713,24 @@ impl Engine {
         timeout: std::time::Duration,
         cancel: &CancellationToken,
     ) -> (bool, String) {
+        self.ask_user_about(conv, run, tc, question, options, None, timeout, cancel)
+            .await
+    }
+
+    /// [`Self::ask_user`], with a field of its own on the question (`about`) that lets an app
+    /// draw it as what it is.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn ask_user_about(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        question: &str,
+        options: &[String],
+        about: Option<(&str, Value)>,
+        timeout: std::time::Duration,
+        cancel: &CancellationToken,
+    ) -> (bool, String) {
         let (tx, rx) = oneshot::channel();
         let mut view = json!({
             "id": tc, "kind": "question", "tool": USER_ASK, "label": question, "question": question,
@@ -9705,6 +9739,9 @@ impl Engine {
         });
         if !options.is_empty() {
             view["options"] = json!(options);
+        }
+        if let Some((key, about)) = about {
+            view[key] = about;
         }
         lock(&self.approvals).insert(
             tc.to_string(),
@@ -9781,6 +9818,10 @@ impl Engine {
                     409,
                     format!("{id} is an approval, not a question: approve or deny it"),
                 ))
+            }
+            Some(p) if p.view["spend"].is_object() => {
+                crate::request_limit::check_answer(&p.view["spend"], text)
+                    .map_err(|e| ApiError::new(400, e))?;
             }
             Some(_) => {}
         }

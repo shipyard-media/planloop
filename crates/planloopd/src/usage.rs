@@ -9,6 +9,8 @@
 //!   `{"daily_tokens": null}` goes back to the standard limit (the one in exeat's policy).
 //! - `POST /v1/usage/raise` `{"tokens": 1000000}`: more tokens for today only.
 //!
+//! - `PUT /v1/usage/request-limit`: how much one request may use ([`crate::request_limit`]).
+//!
 //! A change reaches every app on the event stream as `usage`.
 
 use crate::config::{self, Config};
@@ -222,7 +224,9 @@ impl Engine {
                 .map(|a| a.model.clone())
                 .or_else(|| config::parse_discovered_alias(&alias).map(|(_, m)| m.to_string()))
         });
-        shape(exeat, cfg.as_ref(), default_model.as_deref())
+        let mut out = shape(exeat, cfg.as_ref(), default_model.as_deref());
+        out["request_limit"] = crate::request_limit::view(&self.paths);
+        out
     }
 
     /// `GET /v1/usage`.
