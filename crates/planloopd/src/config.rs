@@ -699,7 +699,7 @@ pub fn subscription_gap_words(
         ),
         crate::exeat::SubscriptionGap::NotAdded => (
             format!(
-                "{name} isn't added on your Mac yet. Add it under Coding Agents in Kip's settings."
+                "{name} isn't added on your Mac yet. Set it up under Models in Kip's settings on the Mac."
             ),
             "add",
         ),

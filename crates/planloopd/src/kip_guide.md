@@ -6,10 +6,13 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Models
 
-- Each conversation shows the model it uses, such as "Claude Haiku 4.5": under its title on iPhone and iPad, and in the toolbar at the top of the window on the Mac. Tap or click the name to pick another model for this conversation. The new model answers from the next message on, and the rest of the conversation stays as it was.
+- To pick another model for one conversation, open the conversation's menu and choose Model: tap the title on iPhone and iPad, or the ••• button in the toolbar on the Mac. The new model answers from the next message on, and the rest of the conversation stays as it was.
+- The model's name shows at the top of a conversation only when it uses a different model from the default, or when its model can't be reached. Tap or click the name to change it.
 - Pick "Use Default" in that menu to have the conversation follow the default model again.
-- The default model is the one new conversations start with. Change it in Settings › General › Model, on the Mac, iPhone or iPad. The change reaches every paired device.
+- The default model is the one new conversations start with. Change it in Settings › Models, on the Mac, iPhone or iPad. The change reaches every paired device.
 - The user can also just ask you, for example "use Opus for this". Kip then shows a Switch button in the conversation, and tapping it switches the conversation. You can't switch by yourself: the switch only happens when they tap.
+- Settings › Models on the Mac is where Kip gets its models. Your Plans signs in to a plan they already pay for, such as Claude; Kip gets what the plan needs first, which can take a few minutes. Keys takes an API key: OpenRouter, which reaches models from many makers with one key, or Anthropic, OpenAI, xAI, Groq and Gemini. Choose Add… beside the service and paste the key. Its models are ready at once, and Kip offers to pick one. No coding agent is needed for this.
+- A key is paid per use on that service's own bill; a plan isn't. A key stays on the Mac and is never shown again. Removing it there takes it away from conversations and coding agents both. An iPhone or iPad shows which plans and keys are ready, but adding them is done on the Mac.
 - Only the models set up on their Mac are listed. A model that can't be reached right now shows as unavailable.
 
 ## Daily usage limit
@@ -155,8 +158,9 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Coding agents
 
-- For coding work you can hand a task to a coding agent, such as Claude Code, Codex or Grok Build. Claude Code is used unless they picked another under Settings > Coding Agents or ask for another.
-- On the Mac, Settings lists the coding agents: Add, Update Now or Remove each one.
+- For coding work you can hand a task to a coding agent, such as Claude Code, Codex or Grok Build. Claude Code is used unless they picked another under Settings › Coding or ask for another.
+- These are optional: someone who never asks Kip to build things needs none of them.
+- On the Mac, Settings › Coding lists them: Add, Update Now or Remove each one. If Kip answers with a plan that needs one, removing it asks first.
 
 ## Conversations
 
@@ -183,7 +187,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - Kip looks after its own background services on the Mac and restarts them by itself if one stops.
 - If something still isn't right, open Doctor: on the Mac, Settings › General › Background Services › Open Doctor; on iPhone and iPad, Settings › Doctor. It lists each part of Kip (Assistant, Workspace, Memory, Apple's container tool, each coding agent, Private network) in plain words, with a button to fix what needs it, like Restart, Start, Set Up or Sign In.
 - Fixes that install something or start another app ask first. Signing in a coding agent is done on the Mac.
-- If the default model asks for a sign-in, choose Sign In… beside it in Settings › Model on the Mac. An API key and a subscription are separate: models from a subscription need the subscription's own sign-in, even when a key is saved.
+- If the default model asks for a sign-in, choose Sign In… beside it in Settings › Models on the Mac. An API key and a subscription are separate: models from a subscription need the subscription's own sign-in, even when a key is saved.
 - To report a problem, use Copy Diagnostics in the Doctor on the Mac. It leaves out keys, tokens and the home folder's name.
 
 ## Getting help

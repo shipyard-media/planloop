@@ -88,7 +88,7 @@ pub fn agent_image_missing(addons: Option<&Value>, agent: &str) -> bool {
 /// The plain sentence for an agent whose image isn't on this Mac (planloop#124).
 pub fn agent_not_added_words(agent: &str) -> String {
     format!(
-        "{} isn't added on this Mac yet. It can be added under Coding Agents in Kip's settings",
+        "{} isn't added on this Mac yet. It can be added under Coding in Kip's settings",
         agent_display_name(agent)
     )
 }
@@ -251,7 +251,7 @@ pub fn choose_exeat_agent_with_addons(
             )),
         }),
         None => Err(format!(
-            "{why}, and no other coding agent is ready. Add one and sign in to it under Coding Agents in Kip's settings on the Mac."
+            "{why}, and no other coding agent is ready. Add one and sign in to it under Coding in Kip's settings on the Mac."
         )),
     }
 }
@@ -1529,7 +1529,7 @@ mod tests {
             "{e}"
         );
         // Plain words: where to fix it, never a Terminal command (planloop#127).
-        assert!(e.contains("Coding Agents"), "{e}");
+        assert!(e.contains("under Coding in Kip's settings"), "{e}");
         assert!(!e.contains("exeat"), "{e}");
 
         // An agent whose image isn't on this Mac is skipped too, never started (planloop#124).
@@ -1583,7 +1583,7 @@ mod tests {
         let m = plain_start_refusal("codex", raw);
         assert_eq!(
             m,
-            "Codex isn't added on this Mac yet. It can be added under Coding Agents in Kip's settings."
+            "Codex isn't added on this Mac yet. It can be added under Coding in Kip's settings."
         );
         assert!(!m.to_ascii_lowercase().contains("docker"), "{m}");
         let m = plain_start_refusal(

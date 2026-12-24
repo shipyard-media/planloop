@@ -1676,6 +1676,41 @@ impl Engine {
             .await
     }
 
+    /// `GET /v1/keys`: the model services that take an API key, and whether one is saved. Never
+    /// a key. A family member's space is refused by exeat: keys are the Mac owner's.
+    pub async fn model_keys(&self) -> Result<Value, ApiError> {
+        self.exeat_sign_in("GET", "/v1/keys", None).await
+    }
+
+    /// `PUT /v1/keys/{service}` `{"value": "…"}`: saves a service's key, with no coding agent
+    /// added or named (kip#195). Served like the sign-ins: the Mac's own door and the socket
+    /// only. The value is passed on and dropped; it is never logged or sent back.
+    pub async fn save_model_key(&self, service: &str, body: &Value) -> Result<Value, ApiError> {
+        if !valid_method(service) {
+            return Err(ApiError::new(404, "no such service"));
+        }
+        let value = match &body["value"] {
+            Value::String(v) if v.len() <= 4096 => v,
+            Value::String(_) => return Err(ApiError::new(400, "that's too long to be a key")),
+            _ => return Err(ApiError::new(400, "`value` is the key, as text")),
+        };
+        self.exeat_sign_in(
+            "PUT",
+            &format!("/v1/keys/{service}"),
+            Some(&json!({ "value": value })),
+        )
+        .await
+    }
+
+    /// `DELETE /v1/keys/{service}`: forgets a service's key, for chat and coding agents alike.
+    pub async fn remove_model_key(&self, service: &str) -> Result<Value, ApiError> {
+        if !valid_method(service) {
+            return Err(ApiError::new(404, "no such service"));
+        }
+        self.exeat_sign_in("DELETE", &format!("/v1/keys/{service}"), None)
+            .await
+    }
+
     async fn exeat_sign_in(
         &self,
         method: &str,
@@ -2171,18 +2206,60 @@ impl Engine {
         (providers, combined)
     }
 
-    /// Providers exeat's egress serves right now, asked only when config.yaml has a
-    /// `via: exeat` alias (one `GET /v1/health` on the exeat socket per message).
+    /// Providers exeat's egress serves right now. A saved key is enough: config.yaml needn't
+    /// name the service, and the one Kip writes on a new Mac names none (kip#195). When it
+    /// doesn't, a health answer from the last moments will do, so a message to a local model
+    /// waits for nothing new.
     pub(crate) async fn egress_providers(&self, cfg: &config::Config) -> Vec<String> {
-        if !cfg
+        let named = cfg
             .models
             .aliases
             .values()
-            .any(|a| a.egress_provider().is_some())
-        {
-            return vec![];
+            .any(|a| a.egress_provider().is_some());
+        if !named {
+            let sock = exeat::socket_path();
+            let fresh = lock(&self.exeat_cache)
+                .health_egress
+                .as_ref()
+                .filter(|e| e.socket_path == sock && e.fetched_at.elapsed() <= HEALTH_CACHE_TTL)
+                .map(|e| e.egress_providers.clone());
+            if let Some(providers) = fresh {
+                return providers;
+            }
         }
         self.live_egress_providers().await
+    }
+
+    /// Each provider's model list, from the cache while it's fresh.
+    async fn recent_egress_model_lists(
+        &self,
+        egress: &[String],
+    ) -> Vec<(String, Result<Vec<String>, model::EgressModelsError>)> {
+        let sock = exeat::socket_path();
+        let cached: HashMap<String, Result<Vec<String>, model::EgressModelsError>> = {
+            let cache = lock(&self.exeat_cache);
+            egress
+                .iter()
+                .filter_map(|p| {
+                    let e = cache.model_lists.get(p)?;
+                    (e.socket_path == sock && e.fetched_at.elapsed() <= MODEL_LIST_CACHE_TTL)
+                        .then(|| (p.clone(), e.models.clone()))
+                })
+                .collect()
+        };
+        let missing: Vec<String> = egress
+            .iter()
+            .filter(|p| !cached.contains_key(*p))
+            .cloned()
+            .collect();
+        let mut all = cached;
+        if !missing.is_empty() {
+            all.extend(self.fetch_egress_model_lists(&missing).await);
+        }
+        egress
+            .iter()
+            .filter_map(|p| all.remove(p).map(|list| (p.clone(), list)))
+            .collect()
     }
 
     /// Signed-in subscription coding agents (`claude`, `codex`, `grok`, `agy`) currently
@@ -2551,7 +2628,7 @@ impl Engine {
                 provider: settings::provider_label(a),
             })
             .collect();
-        let fetched = self.fetch_egress_model_lists(&egress).await;
+        let fetched = self.recent_egress_model_lists(&egress).await;
         for (p, res) in fetched {
             let upstream = match res {
                 Ok(ids) => Some(ids),

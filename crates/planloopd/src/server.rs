@@ -651,7 +651,26 @@ async fn sign_out_coding_agent(
     ok(e.sign_out_coding_agent(&id, &method, cancel_only).await?)
 }
 
-/// The sign-in routes alone: what the Mac's loopback door serves.
+async fn model_keys(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.model_keys().await?)
+}
+
+/// Takes a model service's key. The socket and the Mac's own door only, like a sign-in.
+async fn save_model_key(
+    State(e): State<Arc<Engine>>,
+    Path(service): Path<String>,
+    body: Bytes,
+) -> Api {
+    let v = parse_body(&body)?;
+    drop(body);
+    ok(e.save_model_key(&service, &v).await?)
+}
+
+async fn remove_model_key(State(e): State<Arc<Engine>>, Path(service): Path<String>) -> Api {
+    ok(e.remove_model_key(&service).await?)
+}
+
+/// The sign-in and key routes alone: what the Mac's loopback door serves.
 fn sign_in_routes(engine: Arc<Engine>) -> Router {
     Router::new()
         .route(
@@ -661,6 +680,11 @@ fn sign_in_routes(engine: Arc<Engine>) -> Router {
         .route(
             "/v1/coding-agents/{id}/sign-in/{method}",
             axum::routing::delete(sign_out_coding_agent),
+        )
+        .route("/v1/keys", get(model_keys))
+        .route(
+            "/v1/keys/{service}",
+            put(save_model_key).delete(remove_model_key),
         )
         .with_state(engine)
 }
