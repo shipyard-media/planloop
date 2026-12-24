@@ -378,6 +378,17 @@ pub fn person_header() -> Option<String> {
         .filter(|p| p != crate::people::OWNER && crate::people::valid_id(p))
 }
 
+/// Which of the Mac's signed-in coding agents run on a plan of the person this planloopd works
+/// for. Today exeat keeps one sign-in per agent, made by the owner, so a family member has
+/// none: nobody's messages are answered on somebody else's plan. When everybody can sign in to
+/// their own (shipyard-media/kip#137), this is the one place to change.
+pub fn own_plans(signed_in: Vec<SubscriptionAgentInfo>) -> Vec<SubscriptionAgentInfo> {
+    if person_header().is_some() {
+        return Vec::new();
+    }
+    signed_in
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub socket: PathBuf,

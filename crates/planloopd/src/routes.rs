@@ -220,13 +220,33 @@ pub async fn decide_among(
     in_project: bool,
     cancel: &CancellationToken,
 ) -> Option<Decision> {
+    decide_on(
+        routes,
+        &question(content, made_page, in_project),
+        helper,
+        http,
+        target,
+        cancel,
+    )
+    .await
+}
+
+/// [`decide_among`] with the question already put.
+pub async fn decide_on(
+    routes: &[Route],
+    question: &str,
+    helper: Option<&Path>,
+    http: &reqwest::Client,
+    target: Option<&Resolved>,
+    cancel: &CancellationToken,
+) -> Option<Decision> {
     let started = Instant::now();
     let (route, by) = ask(
         helper,
         http,
         target,
         &instructions(routes),
-        &question(content, made_page, in_project),
+        question,
         &names(routes),
         |answer| parse_answer(answer, routes),
         cancel,

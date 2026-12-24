@@ -286,6 +286,19 @@ pub fn may_ask_to_edit(content: &str) -> bool {
         .any(|w| matches!(*w, "don't" | "dont" | "not" | "never" | "without" | "leave"))
 }
 
+/// The message plainly wants code changed or built, whatever else it asks.
+pub(crate) fn asks_for_changes(cfg: &Config, content: &str) -> bool {
+    asks_to_edit(content)
+        || decide(cfg, content, WorkflowOverride::Auto, true, true) == Ok(Decision::Code)
+}
+
+/// Greetings, thanks and one-word replies, as a person typed them.
+pub(crate) fn only_small_talk(content: &str) -> bool {
+    let lower = normalize_intent(content);
+    let body = strip_greeting(&lower);
+    body.is_empty() || is_small_talk(body)
+}
+
 /// Whether a message is a question or asks for an explanation ("how do I write an html
 /// file?", "what is an SVG?", "explain …") rather than giving an instruction. Used by the
 /// single-turn artifact fast path (`crate::artifact`).

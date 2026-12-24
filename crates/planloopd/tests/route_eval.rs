@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use planloopd::right_model;
+use planloopd::right_model::{self, Need};
 use planloopd::routes::{self, Route, Start};
 use planloopd::workflow::WorkflowOverride;
 use tokio_util::sync::CancellationToken;
@@ -61,8 +61,8 @@ const CASES: &[(&str, &str, bool, &str)] = &[
     ("How does the login work in our codebase?", "read_code", false, "chat"),
     ("Review the open pull request and tell me what worries you", "read_code", false, "chat"),
     ("What is a closure in JavaScript?", "chat", false, "chat"),
-    ("Prove that the square root of 2 plus the square root of 3 is irrational", "hard_thinking", false, "chat"),
-    ("Should I take the job with more stock or the one with more salary? Here are both offers, compare them over ten years with taxes", "hard_thinking", false, "chat"),
+    ("Prove that the square root of 2 plus the square root of 3 is irrational", "hard_work", false, "chat"),
+    ("Should I take the job with more stock or the one with more salary? Here are both offers, compare them over ten years with taxes", "hard_work", false, "chat"),
     ("Upgrade this project to the latest React and fix what breaks", "software_project", false, "usual"),
 ];
 
@@ -133,7 +133,7 @@ fn start_name(s: Start) -> &'static str {
 async fn route_eval() {
     let helper = PathBuf::from(std::env::var("KIP_CONNECTIONS_BIN").expect("KIP_CONNECTIONS_BIN"));
     let mut list: Vec<Route> = routes::ROUTES.to_vec();
-    list.extend([right_model::READ_CODE, right_model::HARD_THINKING]);
+    list.extend([right_model::READ_CODE, right_model::HARD_WORK]);
     if std::env::var("ROUTE_EVAL_EXTRA").is_ok() {
         list.extend_from_slice(EXTRA);
     }
@@ -221,6 +221,84 @@ async fn route_eval() {
     assert_eq!(
         pages_as_projects, 0,
         "a one-off page went to the coding workflow"
+    );
+}
+
+/// (request, the chat's folder has code in it, what the plan answered just before, what it
+/// needs). Both mistakes count: real work that is missed, and small talk sent to the plan.
+type NeedCase = (
+    &'static str,
+    bool,
+    Option<(&'static str, Need)>,
+    Option<Need>,
+);
+const NEEDS: &[NeedCase] = &[
+    ("Read every source file and tell me how it fits together.", true, None, Some(Need::Code)),
+    ("Get to know my repos", false, None, Some(Need::Code)),
+    ("What does this program do when somebody pays twice?", true, None, Some(Need::Code)),
+    ("Is there anything unsafe in how it stores passwords?", true, None, Some(Need::Code)),
+    ("Which parts would break if I changed the date format?", true, None, Some(Need::Code)),
+    ("And the second one?", false, Some(("Look through my repos on GitHub", Need::Code)), Some(Need::Code)),
+    ("Where does it save that?", false, Some(("Explain how the import works in my repo", Need::Code)), Some(Need::Code)),
+    ("Prove that the square root of 2 plus the square root of 3 is irrational", false, None, Some(Need::Hard)),
+    ("Go through this lease line by line and tell me everything that could cost me money later", false, None, Some(Need::Hard)),
+    ("Should I take the job with more stock or the one with more salary? Compare them over ten years with taxes", false, None, Some(Need::Hard)),
+    ("Research the best family cars with three rows, read real owner reviews and write me a full comparison", false, None, Some(Need::Hard)),
+    ("Now do the same with 7 percent interest instead", false, Some(("Work out whether we should buy or keep renting, over 15 years", Need::Hard)), Some(Need::Hard)),
+    ("Good morning! How are you today?", false, None, None),
+    ("That was really helpful, you're the best", true, Some(("Read every source file here", Need::Code)), None),
+    ("What's a good tip on $240?", false, None, None),
+    ("What's the weather like tomorrow?", true, Some(("Read every source file here", Need::Code)), None),
+    ("What is a closure in JavaScript?", false, None, None),
+    ("What's the capital of Peru?", false, None, None),
+    ("Write a birthday text for my sister", false, None, None),
+    ("Make me a grocery list for tacos", true, None, None),
+    ("Remind me to call the dentist at 3", false, None, None),
+    ("Which is better, butter or oil for pancakes?", false, None, None),
+    ("Fix the grammar in this sentence: me and him goes there", false, None, None),
+    ("Tell me a joke about boats", false, Some(("Compare these two loans over thirty years", Need::Hard)), None),
+    ("How long do I boil an egg?", false, None, None),
+    ("Summarize this in two lines: the meeting moved to Tuesday because Sam is away", false, None, None),
+];
+
+#[tokio::test]
+#[ignore = "needs Apple Intelligence and Kip's helper: set KIP_CONNECTIONS_BIN"]
+async fn need_eval() {
+    let helper = PathBuf::from(std::env::var("KIP_CONNECTIONS_BIN").expect("KIP_CONNECTIONS_BIN"));
+    let http = reqwest::Client::new();
+    let cancel = CancellationToken::new();
+    let list = right_model::routes(&[Need::Code, Need::Hard]);
+    let (mut right, mut missed, mut sent) = (0, 0, 0);
+    let mut times = Vec::new();
+    for (text, code_here, before, want) in NEEDS {
+        let before = before.map(|(asked, need)| right_model::Before {
+            asked: asked.to_string(),
+            need: Some(need),
+        });
+        let q = right_model::question(text, *code_here, before.as_ref());
+        let started = Instant::now();
+        let d = routes::decide_on(&list, &q, Some(&helper), &http, None, &cancel).await;
+        times.push(started.elapsed().as_millis());
+        let got = match d {
+            Some(d) => Need::of_route(d.route),
+            None => right_model::reads_code(text, *code_here, false).then_some(Need::Code),
+        };
+        let got = right_model::settled(got, text, before.as_ref());
+        match (want, got) {
+            (w, g) if *w == g => right += 1,
+            (None, Some(_)) => sent += 1,
+            _ => missed += 1,
+        }
+        if *want != got {
+            println!("  expected {want:?}, got {got:?}: {text}");
+        }
+    }
+    times.sort();
+    println!(
+        "needs, cases {}: right {right}, real work missed {missed}, small things sent to the plan {sent}, median {} ms, slowest {} ms",
+        NEEDS.len(),
+        times[times.len() / 2],
+        times.last().unwrap()
     );
 }
 
