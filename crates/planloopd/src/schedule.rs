@@ -1073,6 +1073,24 @@ pub const TOOLS_UPDATING_NOTE: &str = "[Kip is updating the part of itself that 
 
 const READ_ONLY_CHAT_INSTRUCTION: &str = "\nThis turn is read-only. If the user asks for file changes, describe what you would change; planloop will switch to coding mode to apply edits. Never ask the user to grant file or /work permissions.";
 
+/// Chat turns with Kip's own shell in the conversation's own folder. The agent's own tools are
+/// off there too, but Kip's do the work and ask the person themselves, as they do for every other
+/// model. Told "this turn is read-only", Claude refused to install or run anything and spoke of
+/// a coding mode the person can't switch on.
+fn workspace_chat_instruction(shell: &str, install: Option<&str>, write: Option<&str>) -> String {
+    let mut out = format!(
+        "\nYour own shell and file tools are off in this chat; Kip's work instead, in this conversation's folder. When the user asks for something to be run, built, installed or made, do it yourself: {shell} runs commands"
+    );
+    if let Some(write) = write {
+        out.push_str(&format!(", {write} makes files"));
+    }
+    if let Some(install) = install {
+        out.push_str(&format!(", {install} installs software"));
+    }
+    out.push_str(". Kip asks the user when a step needs their OK, so just call the tool. Never say this chat is read-only or needs another mode, and never ask the user to grant permissions.");
+    out
+}
+
 const FILE_LINK_CHAT_INSTRUCTION: &str = "\nNever write file:// URLs or local file links (such as file:///Users/...) in replies; they do not open on the user's other devices. Refer to files by name or project-relative path in plain text or backticks.";
 
 pub fn subscription_preamble(
@@ -1168,7 +1186,7 @@ pub fn subscription_mcp_preamble(
     tool_names: &[String],
     instructions: &std::collections::BTreeMap<String, String>,
 ) -> String {
-    subscription_mcp_preamble_for(tz_name, now, tool_names, instructions, None, false)
+    subscription_mcp_preamble_for(tz_name, now, tool_names, instructions, None, false, false)
 }
 
 /// Like [subscription_mcp_preamble]; `chat` adds the chat-only instruction about file:// links,
@@ -1181,6 +1199,7 @@ pub fn subscription_mcp_preamble_for(
     instructions: &std::collections::BTreeMap<String, String>,
     skills: Option<&str>,
     chat: bool,
+    own_folder: bool,
 ) -> String {
     let clock = format_local_clock(tz_name, now);
     let mut out = format!(
@@ -1217,7 +1236,21 @@ Planloop MCP tools (server `planloop`):\n\
         }
     }
     if chat {
-        out.push_str(READ_ONLY_CHAT_INSTRUCTION);
+        // Kip's name for a tool, or the plain one a client without Kip's voice sees.
+        let named = |kip: &str, plain: &str| {
+            tool_names
+                .iter()
+                .find(|n| *n == kip || *n == plain)
+                .map(String::as_str)
+        };
+        match named("shell__exec", "exeat__exec") {
+            Some(shell) if own_folder => out.push_str(&workspace_chat_instruction(
+                shell,
+                named("software__install", "exeat__install"),
+                named("files__write", "exeat__write"),
+            )),
+            _ => out.push_str(READ_ONLY_CHAT_INSTRUCTION),
+        }
         out.push_str(FILE_LINK_CHAT_INSTRUCTION);
         out.push('\n');
         out.push_str(crate::voice::REPLY_SHAPES);
@@ -2469,7 +2502,8 @@ mod tests {
             "{}last skill",
             "s".repeat(crate::skills::MAX_PROMPT_BYTES - 10)
         );
-        let p = subscription_mcp_preamble_for("UTC", &now, &tools, &notes, Some(&skills), true);
+        let p =
+            subscription_mcp_preamble_for("UTC", &now, &tools, &notes, Some(&skills), true, false);
         assert!(p.contains("last skill"), "{p}");
         assert!(p.ends_with("[/Session context]"), "{p}");
         let room = MAX_SUBSCRIPTION_PREAMBLE_BYTES + crate::skills::MAX_PROMPT_BYTES + 3;
@@ -2513,15 +2547,55 @@ mod tests {
         let mut instr = std::collections::BTreeMap::new();
         instr.insert("GitHub".into(), "x".repeat(4000));
         instr.insert("memory".into(), "READ freely".into());
-        let p = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, None, true);
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, None, true, false);
         assert!(p.contains("Call memory__search before you say you don't know"));
         assert!(p.contains("find the note and call memory__delete."), "{p}");
         assert!(p.contains(READ_ONLY_CHAT_INSTRUCTION));
         assert!(p.contains(crate::voice::REPLY_SHAPES));
         assert!(p.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES, "{}", p.len());
         // No memory, no promise of one.
-        let p = subscription_mcp_preamble_for("UTC", &now, &tools[5..], &instr, None, true);
+        let p = subscription_mcp_preamble_for("UTC", &now, &tools[5..], &instr, None, true, false);
         assert!(!p.contains("remember, in any conversation"), "{p}");
+    }
+
+    #[test]
+    fn a_chat_with_kips_shell_in_its_own_folder_does_the_work() {
+        let now = at("2026-12-19T19:38:00");
+        // A long server note can't crowd it out.
+        let mut instr = std::collections::BTreeMap::new();
+        instr.insert("files".into(), "x".repeat(4000));
+        let mut tools: Vec<String> = [
+            "files__write",
+            "shell__exec",
+            "software__install",
+            "memory__search",
+            "memory__read",
+            "memory__write",
+            "memory__append",
+            "memory__delete",
+        ]
+        .map(String::from)
+        .to_vec();
+        tools.extend((0..45).map(|i| format!("reminders__tool_{i:02}")));
+        let preamble = |tools: &[String], own: bool| {
+            subscription_mcp_preamble_for("UTC", &now, tools, &instr, None, true, own)
+        };
+        let p = preamble(&tools, true);
+        for part in [
+            "shell__exec runs commands, files__write makes files, software__install installs software.",
+            "Never say this chat is read-only or needs another mode",
+            crate::voice::REPLY_SHAPES,
+        ] {
+            assert!(p.contains(part), "{part}: {p}");
+        }
+        assert!(!p.contains("This turn is read-only"), "{p}");
+        assert!(p.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES, "{}", p.len());
+        // A project folder, a chat whose edit was just declined, or no shell: as before.
+        assert!(preamble(&tools, false).contains(READ_ONLY_CHAT_INSTRUCTION));
+        assert!(preamble(&tools[3..], true).contains(READ_ONLY_CHAT_INSTRUCTION));
+        // Clients without Kip's voice see the plain names.
+        let plain = ["exeat__exec".to_string()];
+        assert!(preamble(&plain, true).contains("exeat__exec runs commands. Kip asks"));
     }
 
     #[test]
@@ -2532,7 +2606,7 @@ mod tests {
         let mut instr = std::collections::BTreeMap::new();
         instr.insert("exeat".into(), "x".repeat(4000));
         let tools = vec!["exeat__read".to_string()];
-        let mcp = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, None, true);
+        let mcp = subscription_mcp_preamble_for("UTC", &now, &tools, &instr, None, true, false);
         assert!(mcp.contains(line), "{mcp}");
         assert!(mcp.len() <= MAX_SUBSCRIPTION_PREAMBLE_BYTES);
         let plain =

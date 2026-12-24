@@ -3248,7 +3248,7 @@ pub fn detect_verify_commands(project_dir: &Path) -> Vec<String> {
         return vec!["go build ./... && go test ./...".to_string()];
     }
     if project_dir.join("pyproject.toml").is_file() {
-        return vec!["python -m pytest".to_string()];
+        return vec!["python3 -m pytest".to_string()];
     }
     for name in ["Makefile", "makefile"] {
         let path = project_dir.join(name);
@@ -5411,7 +5411,7 @@ Let me know once fixed.
         // pyproject.toml.
         let py = TempDir::new().unwrap();
         fs::write(py.path().join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
-        assert_eq!(detect_verify_commands(py.path()), vec!["python -m pytest"]);
+        assert_eq!(detect_verify_commands(py.path()), vec!["python3 -m pytest"]);
 
         // go.mod.
         let go = TempDir::new().unwrap();

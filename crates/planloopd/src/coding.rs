@@ -1316,6 +1316,7 @@ fn wrap_verify_command(cmd: &str, cwd: Option<&str>) -> String {
     if crate::verify_check::is_read_only_check(cmd) {
         return wrap_system_verify_command(cmd, cwd);
     }
+    let cmd = &with_project_python(cmd);
     let path_setup = r#"_root=$(pwd); for _d in "$_root/.kip-tools/bin" "$_root/.kip-tools"/*/bin "$_root/.kip-tools"/*/*/bin "$_root/tools/bin" "$_root/tools"/*/bin "$_root/tools"/*/*/bin /work/.kip-tools/bin /work/.kip-tools/*/bin /work/.kip-tools/*/*/bin /work/tools/bin /work/tools/*/bin /work/tools/*/*/bin; do [ -d "$_d" ] && PATH="$_d:$PATH"; done"#;
     let local_bin = format!(
         r#"{}; [ -d ./node_modules/.bin ] && PATH="$(pwd)/node_modules/.bin:$PATH"; export PATH"#,
@@ -1343,6 +1344,7 @@ fn wrap_verify_command(cmd: &str, cwd: Option<&str>) -> String {
 /// prefixes the whole wrapped command) cannot put any directory ahead of the system ones.
 fn wrap_system_verify_command(cmd: &str, cwd: Option<&str>) -> String {
     let path_setup = system_path_setup();
+    let cmd = &with_project_python(cmd);
     match cwd.map(str::trim).filter(|d| !d.is_empty()) {
         Some(dir) => format!(
             // `_root` is taken before `cd` so project directories above `cwd` are excluded too.
@@ -1354,6 +1356,39 @@ fn wrap_system_verify_command(cmd: &str, cwd: Option<&str>) -> String {
         None => format!("unset CDPATH; _root=$(pwd -P); {path_setup}; {cmd}\n"),
     }
 }
+
+/// Picks the Python a check runs with, for a command that names `python`, `python3` or `pytest`.
+///
+/// Debian has `python3` and no `python`, and what a project's tests need is in the virtual
+/// environment the coding agent made for it, so plain `python -m pytest` failed on finished work.
+/// Each call looks, from the folder it runs in, for the project's `.venv` or `venv`, then the
+/// installed Pythons, and takes the first that runs; for pytest, the first that has pytest.
+///
+/// This holds for commands that run without a person approving them too. The environment is a
+/// project file, but so are the tests such a command runs, in the same sandbox. A read-only
+/// check never gets here: it can't name any of these programs.
+const PROJECT_PYTHON: &str = r#"_pick_python() { for _p in .venv/bin/python venv/bin/python "$_root/.venv/bin/python" "$_root/venv/bin/python" python3 /toolbox/python/bin/python3 /usr/bin/python3 python; do command "$_p" -c "$1" </dev/null >/dev/null 2>&1 && { printf '%s' "$_p"; return 0; }; done; return 1; }
+_run_python() { case " $* " in *pytest*) _py=$(_pick_python 'import pytest') ;; *) _py= ;; esac; [ -n "$_py" ] || _py=$(_pick_python '') || _py=python3; command "$_py" "$@"; }
+python() { _run_python "$@"; }
+python3() { _run_python "$@"; }
+pytest() { if _py=$(_pick_python 'import pytest'); then command "$_py" -m pytest "$@"; else command pytest "$@"; fi; }"#;
+
+/// `cmd` with [`PROJECT_PYTHON`] in front when it names Python or pytest. The wrappers set
+/// `_root` first.
+fn with_project_python(cmd: &str) -> String {
+    let names_python = cmd
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')))
+        .any(|w| matches!(w, "python" | "python3" | "pytest"));
+    if names_python && !crate::verify_check::is_read_only_check(cmd) {
+        format!("{PROJECT_PYTHON}\n{cmd}")
+    } else {
+        cmd.to_string()
+    }
+}
+
+/// Said with a check that failed only because pytest isn't there, so the next try sets it up
+/// instead of changing code that may be fine.
+const NO_PYTEST: &str = "[verify] environment problem: pytest is not installed for this check. This is not a code failure; make a virtual environment at .venv in the project folder and install what the tests need there. The check uses it.";
 
 /// Shell that replaces `PATH` (never inheriting it) with `/usr/bin:/bin:/usr/sbin:/sbin`, then
 /// appends the existing [`STANDARD_RUNTIME_DIRS`] and the per-user runtime directories under
@@ -4830,6 +4865,9 @@ Do not modify any files in the repository during planning; output only the markd
                     raw_output = format!("{note}\n{raw_output}");
                 }
             }
+            if exit_code != 0 && raw_output.contains("No module named pytest") {
+                raw_output = format!("{NO_PYTEST}\n{raw_output}");
+            }
 
             let cmd_ms = cmd_t0.elapsed().as_millis() as u64;
             if exit_code != 0 {
@@ -7083,6 +7121,86 @@ mod project_git_scope_tests {
         assert!(approved.contains("tools/bin"), "{approved}");
         let out = run(&approved, home.path());
         assert!(String::from_utf8_lossy(&out.stdout).contains("HIJACK"));
+    }
+
+    #[test]
+    fn python_checks_use_the_projects_own_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        let script = |path: &Path, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let run = |shell: &str, dir: &Path, path: &str| {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(shell)
+                .current_dir(dir)
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // Only a `python3` on the PATH, without pytest, as in a fresh workspace.
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            &bin.path().join("python3"),
+            r#"case "$*" in *pytest*) exit 1 ;; "-c ") exit 0 ;; *) echo "plain $*" ;; esac"#,
+        );
+        let path = format!("{}:/usr/bin:/bin", bin.path().display());
+
+        let t = tempfile::tempdir().unwrap();
+        let app = t.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        // `python` is found though only `python3` is there.
+        for cmd in ["python hello.py", "python3 hello.py"] {
+            let got = run(&wrap_verify_command(cmd, Some("app")), t.path(), &path);
+            assert_eq!(got, "plain hello.py", "{cmd}");
+        }
+
+        // The project's environment has pytest: every way to name it uses that one, whether a
+        // person approved the command or it ran by itself, and from a folder above too.
+        script(
+            &app.join(".venv/bin/python"),
+            r#"case "$1" in -c) exit 0 ;; esac; echo "venv $*""#,
+        );
+        for (cmd, want) in [
+            (
+                "python -m pytest tests/test_a.py -v",
+                "venv -m pytest tests/test_a.py -v",
+            ),
+            ("python3 -m pytest", "venv -m pytest"),
+            ("pytest -q", "venv -m pytest -q"),
+            ("python hello.py", "venv hello.py"),
+        ] {
+            assert!(planner_command_auto_runs(cmd, true, true), "{cmd}");
+            for auto in [true, false] {
+                let shell = wrap_planner_or_configured_command(cmd, Some("app"), auto);
+                assert_eq!(run(&shell, t.path(), &path), want, "{cmd}, auto {auto}");
+            }
+            let from_above =
+                wrap_planner_or_configured_command(&format!("cd app && {cmd}"), None, true);
+            assert_eq!(run(&from_above, t.path(), &path), want, "cd app && {cmd}");
+        }
+
+        // An environment that doesn't run (made for another system) is passed over.
+        script(&app.join(".venv/bin/python"), "exit 126");
+        let got = run(
+            &wrap_verify_command("python hello.py", Some("app")),
+            t.path(),
+            &path,
+        );
+        assert_eq!(got, "plain hello.py");
+
+        // Anything else is wrapped as it was.
+        for cmd in [
+            "cargo test",
+            "npm test",
+            "grep -q python README.md",
+            "cat pytest.ini",
+        ] {
+            assert_eq!(with_project_python(cmd), cmd);
+        }
     }
 
     #[test]
