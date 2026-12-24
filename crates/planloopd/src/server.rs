@@ -629,15 +629,11 @@ async fn sign_in_coding_agent(
     }
 }
 
-async fn sign_out_coding_agent(
-    State(e): State<Arc<Engine>>,
-    Path((id, method)): Path<(String, String)>,
-    RawQuery(raw): RawQuery,
-) -> Api {
-    // `?cancel_only=true` stops a sign-in that is waiting without signing the agent out. Any
-    // other `cancel_only` value is refused rather than read as a full sign-out.
+/// `?cancel_only=true` stops a sign-in that is waiting without signing the agent out. Any other
+/// `cancel_only` value is refused rather than read as a full sign-out.
+fn cancel_only(raw: Option<&str>) -> Result<bool, ApiError> {
     let mut cancel_only = false;
-    for pair in raw.as_deref().unwrap_or("").split('&') {
+    for pair in raw.unwrap_or("").split('&') {
         if let Some(value) = pair.strip_prefix("cancel_only=") {
             match value {
                 "true" | "1" => cancel_only = true,
@@ -648,6 +644,15 @@ async fn sign_out_coding_agent(
             return Err(ApiError(400, "`cancel_only` is true or false".into()));
         }
     }
+    Ok(cancel_only)
+}
+
+async fn sign_out_coding_agent(
+    State(e): State<Arc<Engine>>,
+    Path((id, method)): Path<(String, String)>,
+    RawQuery(raw): RawQuery,
+) -> Api {
+    let cancel_only = cancel_only(raw.as_deref())?;
     ok(e.sign_out_coding_agent(&id, &method, cancel_only).await?)
 }
 
@@ -696,6 +701,36 @@ fn sign_in_routes(engine: Arc<Engine>) -> Router {
             put(save_model_key).delete(remove_model_key),
         )
         .with_state(engine)
+}
+
+async fn plans(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.plans().await?)
+}
+
+async fn plan_sign_in(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.plan_sign_in(&id).await?)
+}
+
+async fn start_plan_sign_in(
+    State(e): State<Arc<Engine>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Api {
+    let v = if body.is_empty() {
+        json!({})
+    } else {
+        parse_body(&body)?
+    };
+    ok(e.start_plan_sign_in(&id, &v).await?)
+}
+
+async fn end_plan_sign_in(
+    State(e): State<Arc<Engine>>,
+    Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Api {
+    ok(e.end_plan_sign_in(&id, cancel_only(raw.as_deref())?)
+        .await?)
 }
 
 async fn models(State(e): State<Arc<Engine>>) -> Api {
@@ -1088,6 +1123,13 @@ pub fn router(engine: Arc<Engine>) -> Router {
             axum::routing::delete(remove_coding_agent),
         )
         .route("/v1/coding-agents/{id}/update", post(update_coding_agent))
+        .route("/v1/plans", get(plans))
+        .route(
+            "/v1/plans/{id}/sign-in",
+            get(plan_sign_in)
+                .post(start_plan_sign_in)
+                .delete(end_plan_sign_in),
+        )
         .route("/v1/models", get(models))
         .route("/v1/models/default", axum::routing::put(set_default_model))
         .route("/v1/web-search", get(web_search).put(set_web_search))
@@ -1571,7 +1613,8 @@ async fn rename_person(
     }
 }
 
-/// `DELETE /v1/people/{id}`: their devices stop working at once and their space stops. Their
+/// `DELETE /v1/people/{id}`: their devices stop working at once, their space stops, and their
+/// plans are signed out on this Mac (`plans`). Their
 /// conversations, memory and files stay on the Mac, in their space's folder.
 async fn remove_person(
     State(s): State<DeviceState>,
@@ -1584,16 +1627,23 @@ async fn remove_person(
     if id == crate::people::OWNER {
         return ApiError(409, "the Mac's owner can't be removed".into()).into_response();
     }
-    match s.people.remove(&id) {
-        Ok(true) => {}
-        Ok(false) => return ApiError(404, format!("no person {id}")).into_response(),
-        Err(e) => return ApiError(500, e).into_response(),
+    if !s.people.exists(&id) {
+        return ApiError(404, format!("no person {id}")).into_response();
     }
     if let Err(e) = s.devices.remove_person(&id) {
         return ApiError(500, e).into_response();
     }
     if let Some(spaces) = &s.spaces {
         spaces.stop(&id);
+    }
+    // Before the name goes: if this fails they are still listed, to be removed again.
+    if let Err(e) = s.engine.forget_plans_of(&id).await {
+        return ApiError(e.0, e.1).into_response();
+    }
+    match s.people.remove(&id) {
+        Ok(true) => {}
+        Ok(false) => return ApiError(404, format!("no person {id}")).into_response(),
+        Err(e) => return ApiError(500, e).into_response(),
     }
     StatusCode::NO_CONTENT.into_response()
 }

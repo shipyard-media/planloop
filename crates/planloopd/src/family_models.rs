@@ -1,10 +1,12 @@
 //! The model a family member's Kip answers with (kip#202).
 //!
-//! The owner's plan is only for the owner, so a family member uses a model behind one of the
+//! A plan is only for the person who signed in to it. A family member with one of their own
+//! (`plans`) chats on it once they've signed in; everyone else uses a model behind one of the
 //! household's keys. The owner's `config.yaml` names a local model by default, and on most Macs
 //! nothing serves it: left at that, someone just added would write a first message to a model
 //! that isn't there. So the default of a family member's space is, in order:
 //!
+//! 0. a model on their own plan, once they picked one or signed in, until they sign out
 //! 1. what was picked for them, or by them, while a saved key or a local model serves it
 //! 2. the owner's own Default Model, when it isn't from a plan and can answer
 //! 3. `config.yaml`'s default, when a saved key serves it
@@ -58,6 +60,9 @@ impl Engine {
     pub(crate) async fn default_alias(&self, cfg: &Config, egress: &[String]) -> String {
         match spaces::owner_config() {
             Some(owner) => {
+                if let Some(a) = settings::plan_choice(&settings::settings_path(&self.paths)) {
+                    return a;
+                }
                 self.member_default(
                     cfg,
                     Some(&settings::settings_path(&self.paths)),
@@ -138,6 +143,10 @@ impl Engine {
 
     async fn family_model(&self, cfg: &Config, id: Option<&str>, egress: &[String]) -> Value {
         let member = id.map(|id| settings::settings_path(&spaces::member_paths(&self.paths, id)));
+        if member.as_deref().and_then(settings::plan_choice).is_some() {
+            // Which plan is theirs to know.
+            return json!({"alias": null, "can_chat": true, "own_plan": true});
+        }
         let alias = self
             .member_default(
                 cfg,
@@ -174,10 +183,13 @@ impl Engine {
         let Ok(cfg) = self.load_config() else {
             return false;
         };
+        let member = settings::settings_path(&spaces::member_paths(&self.paths, person));
+        if settings::plan_choice(&member).is_some() {
+            return true;
+        }
         if !self.egress_providers(&cfg).await.is_empty() {
             return true;
         }
-        let member = settings::settings_path(&spaces::member_paths(&self.paths, person));
         let alias = self
             .member_default(
                 &cfg,
@@ -207,6 +219,12 @@ impl Engine {
         model: Option<(&str, &str)>,
     ) -> Result<(), ApiError> {
         let paths = spaces::member_paths(&self.paths, person);
+        if settings::plan_choice(&settings::settings_path(&paths)).is_some() {
+            return Err(ApiError::new(
+                409,
+                "Their Kip answers with a plan of their own. Only they can change that.",
+            ));
+        }
         spaces::prepare(&paths)
             .and_then(|()| {
                 settings::set_default_with_source(&paths, model.map(|m| m.0), model.map(|m| m.1))

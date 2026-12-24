@@ -367,8 +367,8 @@ fn selection_valid(
         return false;
     }
     if crate::config::parse_subscription_model_alias(alias).is_some() {
-        // The owner's plan is only for the owner.
-        return !crate::spaces::is_member();
+        // One this person signed in to: `choosable` takes no other.
+        return true;
     }
     if let Some((provider, model_id)) = crate::config::parse_discovered_alias(alias) {
         if !crate::model::is_usable_chat_model(provider, model_id) {
@@ -418,6 +418,17 @@ pub fn family_choice(file: &Path, cfg: &Config, egress: &[String]) -> Option<Str
         }
     };
     usable.then(|| alias.to_string())
+}
+
+/// The plan model someone picked in `file`, their `settings.json` (`agent/claude`, say). It
+/// stands until they pick another or sign out: when the plan can't answer, Kip says so instead
+/// of moving to a key someone pays for.
+pub fn plan_choice(file: &Path) -> Option<String> {
+    let v = read_json(file);
+    let alias = v["default_alias"].as_str()?;
+    (v["default_source"] == "subscription"
+        && crate::config::parse_subscription_model_alias(alias).is_some())
+    .then(|| alias.to_string())
 }
 
 /// A conversation's own model while config.yaml still has it or it names a valid auto-discovered

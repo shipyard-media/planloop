@@ -10,6 +10,11 @@ added when it is tagged.
 
 ### Added
 
+- Each person signs in to their own plan, from their own iPhone or Mac (shipyard-media/kip#137):
+  `GET /v1/plans` and `/v1/plans/{id}/sign-in`. A family member then chats and codes on it, never
+  on anyone else's, and nobody else sees which it is. The owner's sign-ins and a Kip with one
+  person in it are as they were. Needs an exeat with `person_sign_in`; with an older one a family
+  member has no plans, as before.
 - A family member answers with a model behind one of the household's keys from their first message
   (shipyard-media/kip#202). Before, a new space took `models.default` from the owner's
   `config.yaml`, on most Macs a local model that nothing serves. `POST /v1/people` takes an

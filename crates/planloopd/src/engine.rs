@@ -304,12 +304,21 @@ async fn note_title(toolbox: &mut Toolbox, server: &str, args: &Value) -> Option
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError(pub u16, pub String);
 
-/// What a family member hears when a message names a model from the owner's plan (kip#202).
+/// What a family member hears when a message names a model from a plan, on a Mac whose exeat
+/// keeps only the owner's (kip#202).
 const FAMILY_PLAN_REFUSAL: &str =
     "This model uses the plan of the person who set up Kip, which is only for them. Pick another model.";
 
+/// The same when this Mac can keep a plan of their own and they aren't signed in to one.
+fn own_plan_refusal(agent: &str) -> String {
+    format!(
+        "You aren't signed in to {}. Sign in with your own account, or pick another model.",
+        config::subscription_provider_label(agent)
+    )
+}
+
 /// What the app shows when the coding agents can't be reached.
-const AGENTS_DOWN: &str =
+pub(crate) const AGENTS_DOWN: &str =
     "Coding agents aren't available right now: the sandbox on this Mac isn't running";
 
 impl ApiError {
@@ -537,6 +546,7 @@ struct CachedSubAgents {
     /// The subscription agents a person may use that aren't ready, and why.
     gaps: Vec<(String, exeat::SubscriptionGap)>,
     outdated: Vec<exeat::OutdatedAgent>,
+    plans: Vec<exeat::PlanRow>,
     #[allow(dead_code)]
     agy_disabled_by_setup: bool,
     fetched_at: Instant,
@@ -626,6 +636,8 @@ pub struct Engine {
     queued: Mutex<HashMap<String, VecDeque<QueuedMessage>>>,
     /// Runs whose person just said no to changing files, so their chat answer changes none.
     edit_declined: Mutex<HashSet<String>>,
+    /// Plans whose sign-in was started here and hasn't ended yet (`plans`).
+    plan_sign_ins: Mutex<HashSet<String>>,
     traces: Mutex<HashMap<String, Arc<Mutex<TraceFile>>>>,
     conv_states: Mutex<HashMap<String, ConvState>>,
     config_cache: Mutex<Option<ConfigCacheEntry>>,
@@ -938,6 +950,7 @@ impl Engine {
             active: Mutex::new(HashMap::new()),
             queued: Mutex::new(HashMap::new()),
             edit_declined: Mutex::new(HashSet::new()),
+            plan_sign_ins: Mutex::new(HashSet::new()),
             traces: Mutex::new(HashMap::new()),
             conv_states: Mutex::new(HashMap::new()),
             config_cache: Mutex::new(None),
@@ -1949,10 +1962,6 @@ impl Engine {
         &self,
         must_know: bool,
     ) -> Vec<exeat::SubscriptionAgentInfo> {
-        // exeat reports the owner's sign-ins, which nobody else can use (kip#202).
-        if crate::spaces::is_member() {
-            return Vec::new();
-        }
         let generation = lock(&self.exeat_cache).generation;
         let sock = exeat::socket_path();
         let Some(client) = sock
@@ -1968,6 +1977,7 @@ impl Engine {
                     agents: Vec::new(),
                     gaps: Vec::new(),
                     outdated: Vec::new(),
+                    plans: Vec::new(),
                     agy_disabled_by_setup: false,
                     fetched_at: Instant::now(),
                 });
@@ -1984,11 +1994,15 @@ impl Engine {
             SUB_AGENTS_PATIENT_PROBE
         };
         let probe = client.subscription_agents_probe_uncached(limit).await;
-        self.update_outdated_agents(&client, &probe).await;
+        // Updating an agent is the owner's, and their planloopd does it.
+        if !crate::spaces::is_member() {
+            self.update_outdated_agents(&client, &probe).await;
+        }
         let exeat::SubscriptionProbe {
             agents,
             gaps,
             outdated,
+            plans,
             agy_disabled_by_setup,
             answered: probe_ok,
         } = probe;
@@ -2001,6 +2015,7 @@ impl Engine {
                     agents: agents.clone(),
                     gaps,
                     outdated,
+                    plans,
                     agy_disabled_by_setup,
                     fetched_at: Instant::now(),
                 });
@@ -2117,12 +2132,13 @@ impl Engine {
 
     fn cached_sub_agents_nonblocking(self: &Arc<Self>) -> Option<CachedSubAgents> {
         let sock = exeat::socket_path();
-        if crate::spaces::is_member() || sock.as_ref().is_none_or(|p| !p.exists()) {
+        if sock.as_ref().is_none_or(|p| !p.exists()) {
             return Some(CachedSubAgents {
                 socket_path: sock,
                 agents: Vec::new(),
                 gaps: Vec::new(),
                 outdated: Vec::new(),
+                plans: Vec::new(),
                 agy_disabled_by_setup: false,
                 fetched_at: Instant::now(),
             });
@@ -2328,6 +2344,30 @@ impl Engine {
         self.refresh_sub_agents_live().await
     }
 
+    /// [`Self::subscription_agents`] from the last look, for `plans`.
+    pub(crate) fn cached_plans(self: &Arc<Self>) -> Option<Vec<exeat::SubscriptionAgentInfo>> {
+        self.cached_sub_agents_nonblocking().map(|s| s.agents)
+    }
+
+    /// Every plan and where it stands for this person, looked up now. `None` when exeat didn't
+    /// answer and nothing was known.
+    pub(crate) async fn plan_rows(&self) -> Option<Vec<exeat::PlanRow>> {
+        self.refresh_sub_agents_within(true).await;
+        lock(&self.exeat_cache)
+            .sub_agents
+            .as_ref()
+            .map(|e| e.plans.clone())
+    }
+
+    /// Remembers that `plan` is being signed in to, so its end is acted on once.
+    pub(crate) fn note_plan_sign_in(&self, plan: &str) {
+        lock(&self.plan_sign_ins).insert(plan.to_string());
+    }
+
+    pub(crate) fn plan_sign_in_noted(&self, plan: &str) -> bool {
+        lock(&self.plan_sign_ins).remove(plan)
+    }
+
     /// The subscription agents a person may use that aren't ready, and why, from the last
     /// `subscription_agents()` probe. Empty when exeat isn't reachable: then nothing is known.
     pub(crate) fn subscription_gaps(&self) -> Vec<(String, exeat::SubscriptionGap)> {
@@ -2343,7 +2383,15 @@ impl Engine {
     /// Why `agent` can't take a message right now, from the last probe.
     fn subscription_refusal(&self, agent: &str) -> String {
         if crate::spaces::is_member() {
-            return FAMILY_PLAN_REFUSAL.to_string();
+            let gap = self
+                .subscription_gaps()
+                .into_iter()
+                .find(|(a, _)| a == agent);
+            return match gap {
+                Some((_, exeat::SubscriptionGap::NotSignedIn)) => own_plan_refusal(agent),
+                Some((_, gap)) => config::subscription_refusal(agent, Some(gap)),
+                None => FAMILY_PLAN_REFUSAL.to_string(),
+            };
         }
         // With no exeat on this Mac at all, there is no sign-in either.
         let gap = if exeat::socket_path().is_none_or(|p| !p.exists()) {
@@ -2532,8 +2580,14 @@ impl Engine {
 
         // Every subscription a person may use is listed, ready or not (planloop#127): one that
         // isn't signed in, or isn't added on this Mac, is a single unavailable row with the
-        // reason in plain words, so an app can offer Sign In instead of hiding it.
-        for (agent, gap) in self.subscription_gaps() {
+        // reason in plain words, so an app can offer Sign In instead of hiding it. A family
+        // member's are in `GET /v1/plans`: these words are about the owner's Mac.
+        let gaps = if crate::spaces::is_member() {
+            Vec::new()
+        } else {
+            self.subscription_gaps()
+        };
+        for (agent, gap) in gaps {
             let id = format!("agent/{agent}");
             let label = config::subscription_provider_label(&agent);
             let (why, needs) = config::subscription_gap_words(&agent, gap);
@@ -2909,6 +2963,11 @@ impl Engine {
         };
         settings::set_default_with_source(&self.paths, alias, source)
             .map_err(|e| ApiError::new(500, e))?;
+        self.default_changed().await
+    }
+
+    /// The default was stored: every app hears which model is in effect now.
+    pub(crate) async fn default_changed(&self) -> Result<Value, ApiError> {
         self.invalidate_config_cache();
         self.invalidate_exeat_cache();
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
@@ -10070,9 +10129,7 @@ impl Engine {
         // Claude Code searches the web with a tool of its own, on Anthropic's side and as part of
         // the plan, so nobody with a plan needs a search service's key (kip#201). It gets that
         // tool where Kip's own search would run without asking, and in its place.
-        // Never for a family member, who can't use the owner's plan.
         let own_search = agent == "claude"
-            && !crate::spaces::is_member()
             && toolbox.has(crate::web_search::NAME)
             && cfg.is_none_or(|c| c.tools.policy(crate::web_search::NAME) == config::Policy::Allow);
         if own_search {
@@ -10284,8 +10341,12 @@ impl Engine {
                 "prompt": prompt,
             });
             // Older exeat daemons reject "auth": "subscription" with 400, so send it only
-            // when exeat advertises subscription/bridge support (#101).
-            if container_subscription && exeat_caps.subscription_auth {
+            // when exeat advertises subscription/bridge support (#101). A family member's turn
+            // always says it: without a sign-in of their own exeat then refuses the run, where
+            // it would otherwise use a key (kip#137).
+            if (container_subscription || crate::spaces::is_member())
+                && exeat_caps.subscription_auth
+            {
                 body["auth"] = json!("subscription");
             }
             if container_subscription && use_mcp_bridge {
