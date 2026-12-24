@@ -305,6 +305,7 @@ struct WorkflowCtx {
     /// not change it at verify time.
     standalone_web_latched: Option<bool>,
     limit_hit: Option<Value>,
+    early_stop: Option<Value>,
     final_error: Option<String>,
 }
 
@@ -3600,6 +3601,7 @@ impl Engine {
             auto_approved_planner_cmds: BTreeSet::new(),
             standalone_web_latched: None,
             limit_hit: None,
+            early_stop: None,
             final_error: None,
         };
 
@@ -3641,6 +3643,10 @@ impl Engine {
                 {
                     ctx.limit_hit = Some(usage::limit_hit(code, limit, used, resets_at));
                     ctx.final_error = Some(redact_secrets(&e.to_string()));
+                    WorkflowStatus::Stopped
+                } else if let ModelError::Stopped(stop) = &e {
+                    ctx.early_stop = Some(stop.json());
+                    ctx.final_error = Some(e.to_string());
                     WorkflowStatus::Stopped
                 } else {
                     ctx.final_error = Some(redact_secrets(&e.to_string()));
@@ -3710,7 +3716,7 @@ impl Engine {
                     }
                     let _ = self.append(&ctx.conv, &ctx.run, "message", note);
                 }
-                let st = if ctx.limit_hit.is_some() {
+                let st = if ctx.limit_hit.is_some() || ctx.early_stop.is_some() {
                     "error"
                 } else {
                     "success"
@@ -3722,6 +3728,9 @@ impl Engine {
                 });
                 if let Some(lim) = &ctx.limit_hit {
                     end["limit"] = lim.clone();
+                }
+                if let Some(why) = &ctx.early_stop {
+                    end["early_stop"] = why.clone();
                 }
                 let _ = self.append_run_end(&ctx.conv, &ctx.run, end);
                 self.write_summary(
@@ -3783,6 +3792,7 @@ impl Engine {
             r.ended = Some(now_ts());
             r.error = run_error.map(|e| r.voice.words(&e));
             r.limit = ctx.limit_hit.clone();
+            r.early_stop = ctx.early_stop.clone();
             r.clone()
         };
         {

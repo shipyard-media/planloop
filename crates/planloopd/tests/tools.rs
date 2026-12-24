@@ -32,6 +32,8 @@ enum Turn {
     Text(&'static str),
     /// (function name, arguments as JSON text)
     Calls(Vec<(String, String)>),
+    /// The server turns the request down with a 400 and this message.
+    Refused(&'static str),
 }
 
 fn call(name: &str, args: Value) -> Turn {
@@ -75,8 +77,12 @@ async fn completions(State(st): State<ModelState>, body: Bytes) -> Response {
             None => Turn::Text("Done."),
         },
     };
+    if let Turn::Refused(why) = turn {
+        return (StatusCode::BAD_REQUEST, why).into_response();
+    }
     let mut chunks = Vec::new();
     let finish = match turn {
+        Turn::Refused(_) => unreachable!(),
         Turn::Text(t) => {
             chunks.push(data(json!({"choices":[{"index":0,"delta":{"content":t}}]})));
             "stop"
@@ -553,10 +559,142 @@ async fn max_steps_stops_a_tool_loop() {
     let c = d.client();
     let r = blocking(move || c.chat(None, None, "loop forever", |_| {}).unwrap()).await;
     assert_eq!(r.state, "error");
-    assert!(r.error.unwrap().contains("max_steps"));
-    assert_eq!(model.requests().len(), 3);
+    assert!(r.error.unwrap().contains("most model calls"));
+    // Three calls, and one for the closing answer. That one asked for a tool again, which
+    // isn't run.
+    assert_eq!(model.requests().len(), 4);
     assert_eq!(mcp_log(&log).len(), 3);
-    trace(&root, &r.conv);
+    let evs = trace(&root, &r.conv);
+    assert_eq!(of_type(&evs, "run.end")[0]["early_stop"]["why"], "steps");
+    d.stop().await;
+}
+
+fn memory_config(root: &Path, model: &Model, more: &str) -> PathBuf {
+    let (script, log) = mock_mcp(root);
+    write_config(root, model, &format!(
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n{more}",
+        script.display(), log.display()
+    ));
+    log
+}
+
+fn search(q: &str) -> Turn {
+    call("musterbook__memory__search", json!({"query": q}))
+}
+
+/// kip#219: an old default in someone's config doesn't stop a long job, and neither does any
+/// other number of calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_job_runs_past_the_old_step_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    let log = memory_config(&root, &model, "  max_steps: 25\n");
+    for i in 0..110 {
+        model.push(search(&format!("part {i}")));
+    }
+    model.push(Turn::Text("All 110 parts read."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "read all of it", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(mcp_log(&log).len(), 110);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_repeats_itself_stops_with_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    let log = memory_config(&root, &model, "");
+    for _ in 0..11 {
+        model.push(search("again"));
+    }
+    model.push(Turn::Text("The notes say June. The rest is still to do."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "look it up", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "error");
+    assert_eq!(mcp_log(&log).len(), 11, "one new result, then ten the same");
+    // It's told before it is stopped.
+    let requests = model.requests();
+    let told = |r: &Value| r.to_string().contains("brought nothing new");
+    assert!(!told(&requests[4]) && told(&requests[5]));
+
+    let evs = trace(&root, &r.conv);
+    let end = of_type(&evs, "run.end")[0];
+    assert_eq!(end["early_stop"], json!({"why": "repeating"}));
+    let c = d.client();
+    let conv = r.conv.clone();
+    let history = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{conv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let last = history["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "assistant");
+    assert_eq!(
+        last["content"],
+        "The notes say June. The rest is still to do."
+    );
+    assert_eq!(history["runs"][0]["early_stop"]["why"], "repeating");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_model_gets_notes_on_its_older_work_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    memory_config(&root, &model, "");
+    let big = |q: &str| search(&format!("{q} {}", "x".repeat(4_000)));
+    for q in ["first", "second", "third"] {
+        model.push(big(q));
+    }
+    // Sent once more without stream options, as after any 400.
+    for _ in 0..2 {
+        model.push(Turn::Refused(
+            "This model's maximum context length is 8192 tokens.",
+        ));
+    }
+    model.push(Turn::Text(
+        "Notes: the first and second searches found June.",
+    ));
+    model.push(Turn::Text("It was June."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "when was it?", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let requests = model.requests();
+    let after = requests[6].to_string();
+    assert!(after.contains("searches found June"), "{after}");
+    assert!(
+        !after.contains("\\\"first x"),
+        "the older work is gone: {after}"
+    );
+    assert!(after.contains("third x"), "the newest round stays whole");
+    assert!(after.contains("when was it?"));
+    d.stop().await;
+}
+
+/// No room and nothing to make shorter: it ends with a reason an app can offer a way out of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_too_long_from_the_start_says_there_is_no_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    memory_config(&root, &model, "");
+    // Sent once more without stream options, as after any 400.
+    for _ in 0..2 {
+        model.push(Turn::Refused("prompt is too long"));
+    }
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || c.chat(None, None, "hello", |_| {}).unwrap()).await;
+    assert_eq!(r.state, "error");
+    let evs = trace(&root, &r.conv);
+    assert_eq!(of_type(&evs, "run.end")[0]["early_stop"]["why"], "memory");
     d.stop().await;
 }
 

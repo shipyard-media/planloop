@@ -33,6 +33,8 @@ struct Exeat {
     calls: Arc<Mutex<Vec<Call>>>,
     /// Bodies sent to the usage routes, in order.
     usage_calls: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Tokens used today of the 200,000, when not all of them.
+    used: Arc<Mutex<Option<u64>>>,
 }
 
 fn allowed(provider: &str, path: &str) -> bool {
@@ -211,8 +213,12 @@ fn exeat_usage(limit: u64) -> Value {
     })
 }
 
-async fn usage_get() -> Response {
-    axum::Json(exeat_usage(200_000)).into_response()
+async fn usage_get(State(st): State<Exeat>) -> Response {
+    let mut v = exeat_usage(200_000);
+    if let Some(used) = *st.used.lock().unwrap() {
+        v["clients"]["planloopd"]["tokens"] = json!(used);
+    }
+    axum::Json(v).into_response()
 }
 
 async fn usage_limit(State(st): State<Exeat>, body: Bytes) -> Response {
@@ -428,6 +434,7 @@ async fn frontier_aliases_through_exeat_egress() {
         mcp.display()
     ));
     std::fs::write(root.join("config.yaml"), &cfg2).unwrap();
+    *ex.used.lock().unwrap() = Some(1_000);
     let r = chat(&d, "frontier/claude", "where do I surf?")
         .await
         .unwrap();
@@ -476,6 +483,24 @@ async fn frontier_aliases_through_exeat_egress() {
         ),
         (Some(21), Some(17))
     );
+
+    // 3b. Today's limit is nearly used up in the middle of a run: it ends with what it did so
+    // far and what an app needs to offer more, and asks for no more tokens (kip#219).
+    *ex.used.lock().unwrap() = Some(199_900);
+    let before = ex.calls.lock().unwrap().len();
+    let r = chat(&d, "frontier/claude", "where do I surf?")
+        .await
+        .unwrap();
+    assert_eq!(r.state, "error");
+    assert!(r.content.contains("I had to stop"), "{}", r.content);
+    assert!(r.content.contains("Let me look."), "{}", r.content);
+    assert_eq!(ex.calls.lock().unwrap().len(), before + 1);
+    let evs = trace(&root, &r.conv);
+    let end = evs.iter().find(|e| e["type"] == "run.end").unwrap();
+    assert_eq!(end["early_stop"]["why"], "usage");
+    assert_eq!(end["limit"]["limit"], 200000.0);
+    assert_eq!(end["limit"]["used"], 199900.0);
+    *ex.used.lock().unwrap() = None;
     std::fs::write(root.join("config.yaml"), &cfg).unwrap();
 
     // 4. 403 model_not_allowed: an error with a reason, never retried
