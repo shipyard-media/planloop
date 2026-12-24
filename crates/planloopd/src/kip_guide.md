@@ -19,12 +19,22 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Daily usage limit
 
-- Models on the internet charge by the token (a token is roughly three quarters of a word), so Kip has a daily limit. When Kip reaches it, it stops for the day instead of running up a bill.
+- Models on the internet charge by the token (a token is roughly three quarters of a word), so they can set a daily limit. When Kip reaches it, it stops for the day instead of running up a bill.
 - To see today's use, open Settings: the Usage tab on the Mac, or Daily Usage on iPhone and iPad. It shows the tokens used against the limit, about what they cost (an estimate from the model's published prices, shown when the price is known), and when the count starts again, in their own time.
 - Change the limit with Daily Limit in the same place. Each choice shows about what it would cost. "Standard" is the limit Kip came with. The change works at once and reaches every paired device.
 - Raise for Today adds another day's worth of tokens for today only. The next day the limit is back to normal.
-- If Kip reaches the limit in the middle of a request, the conversation shows a card that says so and when it starts again. Raise for Today there raises the limit and sends the request again; Change Limit… opens Settings.
+- If Kip reaches the limit in the middle of a request, the conversation shows a card that says so and when it starts again. Raise for Today there raises the limit and carries on from the answer so far, or sends the request again when there was none yet; Change Limit… opens Settings. Only the person who set Kip up on the Mac can change the limit.
 - The user can also ask you, for example "raise my daily limit to 3 million" or "give me more for today". Kip then shows a card with the old and new limit, and it changes only when they tap Change.
+
+## Long jobs
+
+- A long job has no fixed number of steps. When the model can't hold any more, Kip sums up its earlier work and goes on.
+- When a job has to stop early, Kip answers with what it found and what's left, and a card under that says why:
+  - Kip got stuck: the same steps kept bringing the same results. Try Another Way asks for a different approach.
+  - Kip ran out of room: the chat got too long for the model. Continue in a New Chat starts one with the request and the answer so far, to look over before sending.
+  - This request reached its limit: nobody answered while Kip was paused, or they chose Finish Now. Keep Going carries on; Change Limit… opens Settings.
+- One request may use $5 before Kip asks. Near that, Kip pauses where it is and shows a card: Add $5 (or the amount they set), Remove Limit for this request, Set a Limit… for a total of their own, or Finish Now. It carries on from the same place. After 30 minutes without an answer it finishes with what it has.
+- Limit for One Request is in Settings, under the daily limit: the Usage tab on the Mac, or Daily Usage on iPhone and iPad. No Limit turns it off. It covers models that charge for what they use, not a plan they're signed in to, and a coding job counts as one request. The daily limit holds as well. Only the person who set Kip up on the Mac can change it, and only they are asked; for anyone else in the family, the request finishes with what it has.
 
 ## Changing settings by asking
 
