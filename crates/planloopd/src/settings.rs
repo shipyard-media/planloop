@@ -536,21 +536,26 @@ pub fn display_name(a: &Alias) -> String {
 
 /// Who serves a model, in plain words: "Anthropic", or "On This Mac" for a local model.
 pub fn provider_label(a: &Alias) -> String {
-    match a.egress_provider() {
-        Some("anthropic") => "Anthropic".into(),
-        Some("openai") => "OpenAI".into(),
-        Some("xai") => "xAI".into(),
-        Some("google") | Some("gemini") => "Gemini".into(),
-        Some("groq") => "Groq".into(),
-        Some("openrouter") => "OpenRouter".into(),
-        Some(p) => {
+    a.egress_provider()
+        .map_or_else(|| "On This Mac".into(), service_name)
+}
+
+/// A model service by the name people know it by.
+pub fn service_name(provider: &str) -> String {
+    match provider {
+        "anthropic" => "Anthropic".into(),
+        "openai" => "OpenAI".into(),
+        "xai" => "xAI".into(),
+        "google" | "gemini" => "Gemini".into(),
+        "groq" => "Groq".into(),
+        "openrouter" => "OpenRouter".into(),
+        p => {
             let mut c = p.chars();
             match c.next() {
                 Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
                 None => String::new(),
             }
         }
-        None => "On This Mac".into(),
     }
 }
 

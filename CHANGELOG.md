@@ -17,10 +17,14 @@ added when it is tagged.
   The owner sees that someone has a plan (`own_plan`) and not which. A family member with no plan
   is offered one of their own after a job that would suit it (`plans.offer`, until
   `POST /v1/plans/offer/dismiss`). A sign-in that ended is said once (`plans.sign_in_ended`) and
-  gets no jobs until they sign in again. When a family member's plan is at its limit the run stops
-  and says so. `GET /v1/people` gives each person's number of `devices`. The owner's sign-ins and a
+  gets no jobs until they sign in again. `GET /v1/people` gives each person's number of `devices`. The owner's sign-ins and a
   Kip with one person in it are as they were. Needs an exeat with `person_sign_in`; with an older
   one a family member has no plans, as before.
+- When someone's own plan reaches its limit, Kip carries on: with another plan of theirs, or else
+  with the saved key or the model on the Mac. It says so once, with the time the plan is ready again
+  when the plan says one (`plans.at_limit`), and leaves the plan alone until then. Before, a chat on
+  a plan stopped, and a job handed to one came back without a word. With nothing else to answer,
+  `POST /v1/plans/{id}/later` does the request when the plan is ready.
 - A family member answers with a model behind one of the household's keys from their first message
   (shipyard-media/kip#202). Before, a new space took `models.default` from the owner's
   `config.yaml`, on most Macs a local model that nothing serves. `POST /v1/people` takes an

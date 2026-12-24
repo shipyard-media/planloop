@@ -714,6 +714,11 @@ async fn add_plan_tool(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> 
     }
 }
 
+async fn do_it_later(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    ok(e.do_it_later(&id, &v)?)
+}
+
 async fn answer_plan_offer(State(e): State<Arc<Engine>>) -> Api {
     ok(e.answer_plan_offer()?)
 }
@@ -1149,6 +1154,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/plans", get(plans))
         .route("/v1/plans/offer/dismiss", post(answer_plan_offer))
         .route("/v1/plans/{id}/tool", post(add_plan_tool))
+        .route("/v1/plans/{id}/later", post(do_it_later))
         .route(
             "/v1/plans/{id}/sign-in",
             get(plan_sign_in)

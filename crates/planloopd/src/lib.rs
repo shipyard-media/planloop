@@ -33,6 +33,7 @@ pub mod people;
 pub mod spaces;
 pub use planloop_contract::paths;
 pub mod plan;
+pub mod plan_limits;
 pub mod plans;
 pub mod preview;
 mod profile;

@@ -97,31 +97,6 @@ fn progress(account: &Value) -> Value {
     })
 }
 
-/// Whether a failed run's error says that the plan has reached its own limit.
-pub(crate) fn at_its_limit(error: &str) -> bool {
-    let l = error.to_ascii_lowercase();
-    [
-        "usage limit",
-        "hit your limit",
-        "limit reached",
-        "rate limit",
-        "too many requests",
-        "quota",
-        "429",
-    ]
-    .iter()
-    .any(|w| l.contains(w))
-}
-
-/// Whether the chat's own model may answer a job in the place of a plan that failed.
-///
-/// **What happens when a family member's plan runs out is not decided yet** (kip#137): wait for
-/// it, or go on with the family's key. This is the one place that says. Until then the run stops
-/// and says why, so nobody spends the owner's money without a word about it.
-pub(crate) fn chat_model_may_answer(error: &str, family_member: bool) -> bool {
-    !(family_member && at_its_limit(error))
-}
-
 impl Engine {
     /// The plans this person is signed in to and can use now, never anyone else's.
     pub async fn my_plans(&self) -> Vec<SubscriptionAgentInfo> {
@@ -306,6 +281,9 @@ impl Engine {
     /// member who hasn't answered yet. The owner was asked the first time Kip opened.
     pub(crate) fn may_offer_a_plan(&self) -> bool {
         spaces::is_member()
+            // Someone whose plan rests or needs a new sign-in has one.
+            && self.ended_plans().is_empty()
+            && self.limited_plans().is_empty()
             && settings::read_value(&self.paths, OFFER_ANSWERED).as_bool() != Some(true)
     }
 

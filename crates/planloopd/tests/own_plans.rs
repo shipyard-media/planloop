@@ -36,6 +36,12 @@ struct Exeat {
     keeps_sign_ins: Arc<Mutex<bool>>,
     /// Why a sandbox doesn't start.
     refusal: Arc<Mutex<&'static str>>,
+    no_key: Arc<Mutex<bool>>,
+}
+
+/// Who has ChatGPT signed in too.
+fn chatgpt(me: &str) -> String {
+    format!("{me}+codex")
 }
 
 fn who(h: &HeaderMap) -> String {
@@ -51,31 +57,38 @@ fn named(mut v: Value, me: &str) -> Response {
     axum::Json(v).into_response()
 }
 
-async fn health() -> Response {
+async fn health(State(st): State<Exeat>) -> Response {
+    let keys: &[&str] = if *st.no_key.lock().unwrap() {
+        &[]
+    } else {
+        &["openrouter"]
+    };
     axum::Json(json!({
         "ok": true, "name": "exeat", "session": "ses_1",
         "capabilities": ["egress.v1", "mcp_bridge", "person_sign_in"],
-        "egress": {"providers": ["openrouter"]}
+        "egress": {"providers": keys}
     }))
     .into_response()
 }
 
 async fn setup(State(st): State<Exeat>, h: HeaderMap) -> Response {
     let me = who(&h);
+    let codex = st.signed_in.lock().unwrap().contains(&chatgpt(&me));
     let claude = st.signed_in.lock().unwrap().contains(&me);
     let v = json!({"agents": [
         {"name": "claude", "available": true, "auth": "api-key", "subscription_signed_in": claude},
-        {"name": "codex", "available": true, "auth": "api-key", "subscription_signed_in": false},
+        {"name": "codex", "available": true, "auth": "api-key", "subscription_signed_in": codex},
     ]});
     named(v, &me)
 }
 
 async fn addons(State(st): State<Exeat>, h: HeaderMap) -> Response {
     let me = who(&h);
+    let codex = st.signed_in.lock().unwrap().contains(&chatgpt(&me));
     let claude = st.signed_in.lock().unwrap().contains(&me);
     let v = json!({"agents": [
         {"name": "claude", "installed": true, "can_sign_in": true, "subscription_signed_in": claude},
-        {"name": "codex", "installed": false, "can_sign_in": true, "subscription_signed_in": false},
+        {"name": "codex", "installed": codex, "can_sign_in": true, "subscription_signed_in": codex},
     ]});
     named(v, &me)
 }
@@ -156,13 +169,13 @@ async fn person(
 }
 
 async fn session(State(st): State<Exeat>, h: HeaderMap, body: Bytes) -> Response {
-    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let error = match body["agent"].as_str() {
+        Some("codex") => "no containers in this test",
+        _ => *st.refusal.lock().unwrap(),
+    };
     st.sessions.lock().unwrap().push((who(&h), body));
-    (
-        StatusCode::CONFLICT,
-        axum::Json(json!({"error": *st.refusal.lock().unwrap()})),
-    )
-        .into_response()
+    (StatusCode::CONFLICT, axum::Json(json!({"error": error}))).into_response()
 }
 
 async fn events() -> Response {
@@ -315,6 +328,7 @@ async fn everyone_answers_on_their_own_plan_and_one_person_notices_nothing() {
         sessions: Arc::default(),
         asked: Arc::default(),
         keeps_sign_ins: Arc::default(),
+        no_key: Arc::default(),
         refusal: Arc::new(Mutex::new("no containers in this test")),
     };
     let sock = root.join("exeat.sock");
@@ -494,17 +508,70 @@ async fn everyone_answers_on_their_own_plan_and_one_person_notices_nothing() {
     );
     hears(&sam_hears, "\"success\"").await;
 
-    // The plan is at its limit: nothing goes to the owner's key without a word.
-    *st.refusal.lock().unwrap() = "Claude usage limit reached";
-    let keyed = st.asked.lock().unwrap().len();
+    // The plan is at its limit: the family's key answers, and Kip says so once with the time.
+    let ready = jiff::Timestamp::now().as_second() / 60 * 60 + 7200;
+    let limit: &'static str = format!("Claude usage limit reached|{ready}").leak();
+    *st.refusal.lock().unwrap() = limit;
+    let agents = |st: &Exeat| -> Vec<String> {
+        let all = st.sessions.lock().unwrap();
+        all.iter()
+            .map(|(_, b)| b["agent"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (keyed, started) = (st.asked.lock().unwrap().len(), agents(&st).len());
     let sam_hears = kip.listen(&sam).await;
     kip.say(&sam, code.clone()).await;
-    hears(&sam_hears, "Claude usage limit reached").await;
-    hears(&sam_hears, "\"state\":\"error\"").await;
-    assert_eq!(st.asked.lock().unwrap().len(), keyed);
+    let said = hears(&sam_hears, "plans.at_limit").await;
+    for part in [
+        "\"plan\":\"claude\"",
+        "\"answers_with\":\"key\"",
+        "\"provider_name\":\"OpenRouter\"",
+        "\"stopped\":false",
+        &jiff::Timestamp::from_second(ready).unwrap().to_string(),
+    ] {
+        assert!(said.contains(part), "{part} in {said}");
+    }
+    more_than(&st.asked, keyed).await;
+    hears(&sam_hears, "\"success\"").await;
+    let sam_hears = kip.listen(&sam).await;
+    kip.say(&sam, code.clone()).await;
+    hears(&sam_hears, "\"success\"").await;
+    assert!(!format!("{:?}", sam_hears.lock().unwrap()).contains("at_limit"));
+    assert_eq!(
+        agents(&st).len(),
+        started + 1,
+        "a resting plan is left alone"
+    );
+
+    // Sam's other plan goes first.
+    st.signed_in.lock().unwrap().insert(chatgpt(&sam_id));
+    assert_eq!(kip.plans(&sam).await["codex"], "ready");
+    kip.say(&sam, code.clone()).await;
+    more_than(&st.sessions, started + 1).await;
+    assert_eq!(agents(&st).last().unwrap(), "codex");
+    st.signed_in.lock().unwrap().remove(&chatgpt(&sam_id));
+    kip.plans(&sam).await;
+
+    // The owner's own chat is on the plan: it carries on with the key as well.
+    let keyed = st.asked.lock().unwrap().len();
+    let mac_hears_limit = kip.listen(&mac).await;
+    let hello = json!({"content": "Hi", "client": "kip"});
+    kip.say(&mac, hello.clone()).await;
+    let said = hears(&mac_hears_limit, "plans.at_limit").await;
+    assert!(said.contains("OpenRouter"), "{said}");
+    more_than(&st.asked, keyed).await;
+    assert_eq!(st.asked.lock().unwrap().last().unwrap(), OWNER);
+    hears(&mac_hears_limit, "\"success\"").await;
+
+    // Ready again: Sam's plan takes the job.
+    let file = root.join("people").join(&sam_id).join("settings.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    v["plans_limited"]["claude"]["until"] = json!("2026-01-01T00:00:00Z");
+    std::fs::write(&file, v.to_string()).unwrap();
 
     // The sign-in ended: said once, with the answer. Until Sam signs in again it gets no jobs.
     *st.refusal.lock().unwrap() = "claude: not signed in";
+    let keyed = st.asked.lock().unwrap().len();
     let sam_hears = kip.listen(&sam).await;
     kip.say(&sam, code.clone()).await;
     let ended = hears(&sam_hears, "plans.sign_in_ended").await;
@@ -522,7 +589,7 @@ async fn everyone_answers_on_their_own_plan_and_one_person_notices_nothing() {
     kip.call(&sam, Method::POST, path, json!({"code": "right"}))
         .await;
     assert_eq!(kip.plans(&sam).await["claude"], "ready");
-    assert!(!format!("{:?}", mac_hears.lock().unwrap()).contains("plans."));
+    assert!(!format!("{:?}", mac_hears.lock().unwrap()).contains("plans.offer"));
 
     // It is Sam's alone: Ana still uses the key, and the owner learns only that Sam has one.
     assert_eq!(kip.plans(&ana).await["claude"], "sign_in");
@@ -584,6 +651,34 @@ async fn everyone_answers_on_their_own_plan_and_one_person_notices_nothing() {
     assert!(st.signed_in.lock().unwrap().contains(OWNER));
     let last = st.seen.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last, (OWNER.to_string(), format!("DELETE {gone}")));
+
+    // With no key nobody else can answer. Kip can do it when the plan is ready again.
+    *st.no_key.lock().unwrap() = true;
+    *st.refusal.lock().unwrap() = limit;
+    let heard = kip.listen(&mac).await;
+    let (_, sent) = kip.say(&mac, hello.clone()).await;
+    let said = hears(&heard, "plans.at_limit").await;
+    assert!(said.contains("\"stopped\":true"), "{said}");
+    assert!(said.contains("\"answers_with\":null"), "{said}");
+    let event: Value = serde_json::from_str(
+        said.lines()
+            .find(|l| l.contains("plans.at_limit"))
+            .unwrap()
+            .trim_start_matches("data: "),
+    )
+    .unwrap();
+    let body = json!({"conv": event["conv"], "run": sent["run"]});
+    let (s, v) = kip
+        .call(&mac, Method::POST, "/v1/plans/claude/later", body)
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let waiting = kip.get(&mac, "/v1/schedule").await.to_string();
+    assert!(waiting.contains("\"text\":\"Hi\""), "{waiting}");
+    let conv = event["conv"].as_str().unwrap();
+    let again = kip
+        .get(&mac, &format!("/v1/conversations/{conv}/messages"))
+        .await;
+    assert_eq!(again["plan_limits"][0]["stopped"], json!(true), "{again}");
 
     let _ = stop.send(());
     tokio::time::timeout(Duration::from_secs(30), handle)

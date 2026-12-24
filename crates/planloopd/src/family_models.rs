@@ -84,6 +84,24 @@ impl Engine {
         }
     }
 
+    /// A model that answers without a plan: what someone with none of their own gets, when it can
+    /// answer. For whoever this planloopd serves.
+    pub(crate) async fn model_without_a_plan(
+        &self,
+        cfg: &Config,
+        egress: &[String],
+    ) -> Option<String> {
+        let mine = settings::settings_path(&self.paths);
+        let (member, owner) = match spaces::owner_config() {
+            Some(c) => (Some(mine.as_path()), c.with_file_name("settings.json")),
+            None => (None, mine.clone()),
+        };
+        let alias = self.member_default(cfg, member, &owner, egress).await;
+        shared_model_answers(cfg, &alias, egress)
+            .await
+            .then_some(alias)
+    }
+
     /// See the module's list. `member` is their `settings.json`, and `owner` the owner's.
     async fn member_default(
         &self,

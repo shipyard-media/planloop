@@ -4104,6 +4104,13 @@ impl Engine {
         if !ended.is_empty() {
             out["runs"] = json!(ended);
         }
+        let limits: Vec<&Value> = trace
+            .iter()
+            .filter(|e| e["type"] == crate::plan_limits::EVENT)
+            .collect();
+        if !limits.is_empty() {
+            out["plan_limits"] = json!(limits);
+        }
         if let Some(offer) = crate::right_model::open_card(&self.paths, conv, &trace) {
             out["model_offer"] = offer;
         }
@@ -4331,6 +4338,42 @@ impl Engine {
         );
     }
 
+    /// Records something just scheduled in its conversation, where the apps show its card.
+    fn note_scheduled(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        item: &crate::schedule::Item,
+    ) -> Value {
+        let view = item.view();
+        let _ = self.append(
+            conv,
+            run,
+            "schedule.added",
+            json!({"tc": tc, "id": item.id, "item": view}),
+        );
+        self.emit_schedule("added", item, run);
+        view
+    }
+
+    /// Schedules something the person chose in an app rather than in words.
+    pub(crate) fn add_scheduled(
+        &self,
+        conv: &str,
+        run: &str,
+        request: crate::schedule::Request,
+        zone: &str,
+    ) -> Result<Value, String> {
+        let client = lock(&self.runs).get(run).and_then(|r| r.voice.client());
+        let item = self.schedule.add(conv, request, zone, client)?;
+        Ok(self.note_scheduled(conv, run, &new_id("tc_"), &item))
+    }
+
+    pub(crate) fn has_conversation(&self, conv: &str) -> bool {
+        valid_id("conv_", conv) && self.paths.conv_dir(conv).is_dir()
+    }
+
     /// `schedule.add`, `schedule.list`, `schedule.cancel`: (ok, summary, text for the model).
     fn schedule_tool(
         &self,
@@ -4355,14 +4398,7 @@ impl Engine {
                 Ok(i) => i,
                 Err(e) => return (false, e.clone(), format!("Error: {e}")),
             };
-            let view = item.view();
-            let _ = self.append(
-                conv,
-                run,
-                "schedule.added",
-                json!({"tc": tc, "id": item.id, "item": view}),
-            );
-            self.emit_schedule("added", &item, run);
+            let view = self.note_scheduled(conv, run, tc, &item);
             let when = view["repeats"]
                 .as_str()
                 .or(view["when"].as_str())
@@ -6778,6 +6814,9 @@ impl Engine {
                 return;
             }
         };
+        if msg.voice.is_product() {
+            chain = self.past_a_limited_plan(&cfg, chain).await;
+        }
         // What the message needs, and who gives it: the person's own plan takes it for this one
         // reply, or a switch that costs something is suggested once the answer is there. The
         // conversation keeps its model either way.
@@ -6962,10 +7001,17 @@ impl Engine {
             && cfg.tools.policy(KIP_SWITCH_MODEL) != config::Policy::Deny
             && !rm::had_card(&past)
         {
+            // A plan at its limit is still theirs: nothing that costs money is offered instead.
+            let resting = self.limited_plans();
+            let theirs: Vec<String> = plans
+                .iter()
+                .cloned()
+                .chain(resting.keys().map(|p| format!("agent/{p}")))
+                .collect();
             fit.cards = needs
                 .iter()
                 .copied()
-                .filter(|n| rm::may_need_card(*n, &chat, &plans))
+                .filter(|n| rm::may_need_card(*n, &chat, &theirs))
                 .collect();
         }
         fit
@@ -6973,16 +7019,17 @@ impl Engine {
 
     /// The plans of the person this answers, each as its default model's alias
     /// (`agent/claude/<model>`), the coding agent they prefer first.
-    async fn own_plans(self: &Arc<Self>, cfg: &config::Config) -> Vec<String> {
+    pub(crate) async fn own_plans(self: &Arc<Self>, cfg: &config::Config) -> Vec<String> {
         let signed_in = match self.cached_sub_agents_nonblocking() {
             Some(s) => s.agents,
             // Not looked at for a while, such as the first message of the day.
             None => self.refresh_sub_agents_within(false).await,
         };
-        // One whose sign-in ended gets no jobs until they sign in again.
-        let ended = self.ended_plans();
+        // One whose sign-in ended gets no jobs until they sign in again, and one at its limit
+        // none until it is ready.
+        let (ended, limited) = (self.ended_plans(), self.limited_plans());
         let mut agents = signed_in;
-        agents.retain(|a| !ended.contains(&a.id));
+        agents.retain(|a| !ended.contains(&a.id) && !limited.contains_key(&a.id));
         let order = crate::workflow::agent_coder_order(cfg);
         agents.sort_by_key(|a| order.iter().position(|o| *o == format!("agent/{}", a.id)));
         agents
@@ -7078,25 +7125,6 @@ impl Engine {
         out
     }
 
-    /// Keeps track of whether the plan behind `alias` is still signed in, from how a run on it
-    /// went. Returns the plan when its sign-in turns out to have ended.
-    fn note_plan_outcome(
-        &self,
-        alias: &str,
-        outcome: &Result<(String, String), ModelError>,
-    ) -> Option<String> {
-        let (plan, _) = config::parse_subscription_model_alias(alias)?;
-        let ended = match outcome {
-            Ok(_) => false,
-            Err(e) if crate::tools::is_sign_in_refusal(&e.to_string()) => true,
-            Err(_) => return None,
-        };
-        if let Err(e) = self.set_ended(plan, ended) {
-            eprintln!("planloopd: couldn't note {plan}'s sign-in: {}", e.1);
-        }
-        ended.then(|| plan.to_string())
-    }
-
     /// Offers a family member a plan of their own under an answer that would have suited one.
     fn offer_plan(&self, conv: &str, run: &str) {
         if lock(&self.plan_offers).remove(run) && self.may_offer_a_plan() {
@@ -7108,52 +7136,15 @@ impl Engine {
         }
     }
 
-    /// The coding agent a job was handed to failed before doing anything (its plan's limit, a
-    /// sign-in that ended): the chat's own model answers instead, as it would have.
-    fn takes_job_back(
-        &self,
-        conv: &str,
-        run: &str,
-        chain: &[Resolved],
-        outcome: &Result<(String, String), ModelError>,
-    ) -> bool {
-        let Err(e) = outcome else { return false };
-        if chain.len() < 2
-            || matches!(e, ModelError::Cancelled | ModelError::CapReached { .. })
-            || read_trace(&self.paths, conv).iter().any(|e| {
-                e["run"] == run
-                    && matches!(
-                        e["type"].as_str(),
-                        Some("tool.call" | crate::run_steps::TOOL_EVENT)
-                    )
-            })
-        {
-            return false;
-        }
-        if !crate::plans::chat_model_may_answer(&e.to_string(), crate::spaces::is_member()) {
-            return false;
-        }
-        let own = &chain[1].alias;
-        eprintln!(
-            "planloopd: {} couldn't take {run} ({}), so {own} answers",
-            chain[0].alias,
-            redact_secrets(&e.to_string())
-        );
-        let _ = self.append(
-            conv,
-            run,
-            crate::right_model::HANDOVER_EVENT,
-            json!({"state": "returned", "to": own}),
-        );
-        self.set_active_backend(conv, run, ActiveBackend::DirectToolLoop);
+    /// Another model answers `run` than the one it started on.
+    pub(crate) fn run_moved_to(&self, conv: &str, run: &str, alias: &str) {
         let info = lock(&self.runs).get_mut(run).map(|r| {
-            r.alias = own.clone();
+            r.alias = alias.to_string();
             r.clone()
         });
         if let Some(info) = info {
             self.emit(conv, run, json!({"type": "run", "run": info}));
         }
-        true
     }
 
     /// Shows the Switch card for a better model under the answer, when there is one.
@@ -7727,71 +7718,104 @@ impl Engine {
                     crate::artifact::add_note(&mut history, crate::right_model::NO_CODE_NOTE);
                 }
 
-                let from_agent = if let Some(agent) = chain[0].subscription_agent.clone() {
-                    let schedule_caps = subscription_schedule_caps(cfg.as_ref());
-                    // The conversation's own folder, where its attachment placeholders were reserved
-                    // (an isolated workspace has no `exeat.project_folder()`).
-                    let project_dir = self.conv_folder(&conv);
-                    let mut total_tool_calls = 0u64;
-                    let mut cli_round = 0usize;
-                    let cli_outcome = loop {
-                        cli_round += 1;
-                        let plan_view = Some(PlanView::new(&plan_rel, &step));
-                        match self
-                            .run_subscription_agent_turn(
-                                &conv,
-                                &run,
-                                &agent,
-                                &chain[0].alias,
-                                chain[0].subscription_model.as_deref(),
-                                &history,
-                                compaction_block.as_deref(),
-                                cfg.as_ref(),
-                                &mut toolbox,
-                                plan_view,
-                                schedule_caps,
-                                sub_mode,
-                                &cancel,
-                            )
-                            .await
-                        {
-                            Ok((reply, used_alias, tool_calls)) => {
-                                total_tool_calls += tool_calls;
-                                let steers = if !cancel.is_cancelled() && cli_round < 5 {
-                                    self.drain_active_steers(&conv, &run)
-                                } else {
-                                    Vec::new()
-                                };
-                                if steers.is_empty() {
-                                    break Ok((reply, used_alias));
-                                }
-                                if steers
-                                    .iter()
-                                    .all(|item| steers_in_history.contains(&item.steer_id))
-                                {
-                                    // Every drained steer was already in this turn's prompt.
-                                    for item in &steers {
-                                        self.emit_steer_applied(
+                let from_agent = loop {
+                    break if let Some(agent) = chain[0].subscription_agent.clone() {
+                        let schedule_caps = subscription_schedule_caps(cfg.as_ref());
+                        // The conversation's own folder, where its attachment placeholders were reserved
+                        // (an isolated workspace has no `exeat.project_folder()`).
+                        let project_dir = self.conv_folder(&conv);
+                        let mut total_tool_calls = 0u64;
+                        let mut cli_round = 0usize;
+                        let cli_outcome = loop {
+                            cli_round += 1;
+                            let plan_view = Some(PlanView::new(&plan_rel, &step));
+                            match self
+                                .run_subscription_agent_turn(
+                                    &conv,
+                                    &run,
+                                    &agent,
+                                    &chain[0].alias,
+                                    chain[0].subscription_model.as_deref(),
+                                    &history,
+                                    compaction_block.as_deref(),
+                                    cfg.as_ref(),
+                                    &mut toolbox,
+                                    plan_view,
+                                    schedule_caps,
+                                    sub_mode,
+                                    &cancel,
+                                )
+                                .await
+                            {
+                                Ok((reply, used_alias, tool_calls)) => {
+                                    total_tool_calls += tool_calls;
+                                    let steers = if !cancel.is_cancelled() && cli_round < 5 {
+                                        self.drain_active_steers(&conv, &run)
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    if steers.is_empty() {
+                                        break Ok((reply, used_alias));
+                                    }
+                                    if steers
+                                        .iter()
+                                        .all(|item| steers_in_history.contains(&item.steer_id))
+                                    {
+                                        // Every drained steer was already in this turn's prompt.
+                                        for item in &steers {
+                                            self.emit_steer_applied(
+                                                &conv,
+                                                &run,
+                                                item,
+                                                "after_cli_turn",
+                                                None,
+                                            );
+                                        }
+                                        break Ok((reply, used_alias));
+                                    }
+                                    if !reply.trim().is_empty() {
+                                        let _ = self.append(
                                             &conv,
                                             &run,
-                                            item,
-                                            "after_cli_turn",
-                                            None,
+                                            "message",
+                                            json!({"role": "assistant", "content": reply}),
                                         );
+                                        history
+                                            .push(json!({"role": "assistant", "content": reply}));
                                     }
-                                    break Ok((reply, used_alias));
-                                }
-                                if !reply.trim().is_empty() {
-                                    let _ = self.append(
-                                        &conv,
-                                        &run,
-                                        "message",
-                                        json!({"role": "assistant", "content": reply}),
-                                    );
-                                    history.push(json!({"role": "assistant", "content": reply}));
-                                }
-                                for item in steers {
-                                    if steers_in_history.contains(&item.steer_id) {
+                                    for item in steers {
+                                        if steers_in_history.contains(&item.steer_id) {
+                                            self.emit_steer_applied(
+                                                &conv,
+                                                &run,
+                                                &item,
+                                                "after_cli_turn",
+                                                None,
+                                            );
+                                            continue;
+                                        }
+                                        let copied_atts = self
+                                            .copy_steer_attachments(
+                                                &conv,
+                                                item.atts.clone(),
+                                                project_dir.clone(),
+                                            )
+                                            .await;
+                                        let msg_val = if copied_atts.is_empty() {
+                                            json!({"role": "user", "content": item.content})
+                                        } else {
+                                            let pub_atts: Vec<Value> = copied_atts
+                                                .iter()
+                                                .map(attachments::Meta::public)
+                                                .collect();
+                                            attachments::model_message(
+                                                &self.paths,
+                                                &conv,
+                                                &item.content,
+                                                &pub_atts,
+                                            )
+                                        };
+                                        history.push(msg_val);
                                         self.emit_steer_applied(
                                             &conv,
                                             &run,
@@ -7799,63 +7823,30 @@ impl Engine {
                                             "after_cli_turn",
                                             None,
                                         );
-                                        continue;
                                     }
-                                    let copied_atts = self
-                                        .copy_steer_attachments(
-                                            &conv,
-                                            item.atts.clone(),
-                                            project_dir.clone(),
-                                        )
-                                        .await;
-                                    let msg_val = if copied_atts.is_empty() {
-                                        json!({"role": "user", "content": item.content})
-                                    } else {
-                                        let pub_atts: Vec<Value> = copied_atts
-                                            .iter()
-                                            .map(attachments::Meta::public)
-                                            .collect();
-                                        attachments::model_message(
-                                            &self.paths,
-                                            &conv,
-                                            &item.content,
-                                            &pub_atts,
-                                        )
-                                    };
-                                    history.push(msg_val);
-                                    self.emit_steer_applied(
-                                        &conv,
-                                        &run,
-                                        &item,
-                                        "after_cli_turn",
-                                        None,
-                                    );
                                 }
+                                Err(e) => break Err(e),
                             }
-                            Err(e) => break Err(e),
+                        };
+                        let totals = Totals {
+                            tool_calls: total_tool_calls,
+                            ..Default::default()
+                        };
+                        if self
+                            .carry_on(cfg.as_ref(), &conv, &run, &mut chain, &cli_outcome)
+                            .await
+                        {
+                            // Another plan of theirs, or else a model that runs the tool loop.
+                            if chain[0].subscription_agent.is_some() {
+                                continue;
+                            }
+                            None
+                        } else {
+                            Some((cli_outcome, totals, Vec::new(), HashSet::new(), None))
                         }
-                    };
-                    let totals = Totals {
-                        tool_calls: total_tool_calls,
-                        ..Default::default()
-                    };
-                    let ended = self.note_plan_outcome(&chain[0].alias, &cli_outcome);
-                    if self.takes_job_back(&conv, &run, &chain, &cli_outcome) {
-                        if let Some(plan) = ended {
-                            // Said once, where it happened: this answer comes without the plan.
-                            self.emit(
-                                &conv,
-                                &run,
-                                json!({"type": "plans.sign_in_ended", "conv": conv, "run": run, "plan": plan}),
-                            );
-                        }
-                        chain.remove(0);
-                        None
                     } else {
-                        Some((cli_outcome, totals, Vec::new(), HashSet::new(), None))
-                    }
-                } else {
-                    None
+                        None
+                    };
                 };
                 if let Some(done) = from_agent {
                     done
