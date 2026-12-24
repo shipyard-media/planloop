@@ -304,6 +304,10 @@ async fn note_title(toolbox: &mut Toolbox, server: &str, args: &Value) -> Option
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError(pub u16, pub String);
 
+/// What a family member hears when a message names a model from the owner's plan (kip#202).
+const FAMILY_PLAN_REFUSAL: &str =
+    "This model uses the plan of the person who set up Kip, which is only for them. Pick another model.";
+
 /// What the app shows when the coding agents can't be reached.
 const AGENTS_DOWN: &str =
     "Coding agents aren't available right now: the sandbox on this Mac isn't running";
@@ -1744,7 +1748,7 @@ impl Engine {
     /// `PUT /v1/web-search` `{"provider": "exa"}`: searches go through that service from the
     /// next one on (kip#201). The Mac owner's choice, for everyone who uses this Mac's Kip.
     pub fn set_web_search(&self, body: &Value) -> Result<Value, ApiError> {
-        if std::env::var_os(crate::spaces::OWNER_CONFIG_ENV).is_some() {
+        if crate::spaces::is_member() {
             return Err(ApiError::new(
                 403,
                 "only the person who set up Kip can change its web search",
@@ -1945,6 +1949,10 @@ impl Engine {
         &self,
         must_know: bool,
     ) -> Vec<exeat::SubscriptionAgentInfo> {
+        // exeat reports the owner's sign-ins, which nobody else can use (kip#202).
+        if crate::spaces::is_member() {
+            return Vec::new();
+        }
         let generation = lock(&self.exeat_cache).generation;
         let sock = exeat::socket_path();
         let Some(client) = sock
@@ -2109,7 +2117,7 @@ impl Engine {
 
     fn cached_sub_agents_nonblocking(self: &Arc<Self>) -> Option<CachedSubAgents> {
         let sock = exeat::socket_path();
-        if sock.as_ref().is_none_or(|p| !p.exists()) {
+        if crate::spaces::is_member() || sock.as_ref().is_none_or(|p| !p.exists()) {
             return Some(CachedSubAgents {
                 socket_path: sock,
                 agents: Vec::new(),
@@ -2282,7 +2290,7 @@ impl Engine {
     }
 
     /// Each provider's model list, from the cache while it's fresh.
-    async fn recent_egress_model_lists(
+    pub(crate) async fn recent_egress_model_lists(
         &self,
         egress: &[String],
     ) -> Vec<(String, Result<Vec<String>, model::EgressModelsError>)> {
@@ -2334,6 +2342,9 @@ impl Engine {
 
     /// Why `agent` can't take a message right now, from the last probe.
     fn subscription_refusal(&self, agent: &str) -> String {
+        if crate::spaces::is_member() {
+            return FAMILY_PLAN_REFUSAL.to_string();
+        }
         // With no exeat on this Mac at all, there is no sign-in either.
         let gap = if exeat::socket_path().is_none_or(|p| !p.exists()) {
             Some(exeat::SubscriptionGap::NotSignedIn)
@@ -2360,7 +2371,7 @@ impl Engine {
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let (egress, sub_agents) =
             tokio::join!(self.egress_providers(&cfg), self.subscription_agents());
-        let default = settings::effective_default_for_egress(&self.paths, &cfg, &egress);
+        let default = self.default_alias(&cfg, &egress).await;
         let mut aliases = Vec::new();
         let mut configured_pairs: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
@@ -2731,7 +2742,7 @@ impl Engine {
     /// The model choices a person may make in an app: a known config alias or an
     /// auto-discovered `{provider}/{model}` from an active exeat egress provider.
     /// Returns the selection's source (`"config"` or `"discovered"`).
-    async fn choosable(&self, alias: &str) -> Result<&'static str, ApiError> {
+    pub(crate) async fn choosable(&self, alias: &str) -> Result<&'static str, ApiError> {
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let egress = self.egress_providers(&cfg).await;
         if let Some(a) = cfg.models.aliases.get(alias) {
@@ -2785,7 +2796,7 @@ impl Engine {
     pub(crate) fn load_config(&self) -> Result<config::Config, String> {
         // A family member's space reads the owner's config.yaml, with their own memory and
         // folders put in (`spaces::member_config`).
-        let owner_config = std::env::var_os(crate::spaces::OWNER_CONFIG_ENV).map(PathBuf::from);
+        let owner_config = crate::spaces::owner_config();
         let member = owner_config.is_some();
         let cfg_path = owner_config.unwrap_or_else(|| self.paths.config());
         let settings_path = settings::settings_path(&self.paths);
@@ -2902,7 +2913,7 @@ impl Engine {
         self.invalidate_exeat_cache();
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let egress = self.egress_providers(&cfg).await;
-        let default = settings::effective_default_for_egress(&self.paths, &cfg, &egress);
+        let default = self.default_alias(&cfg, &egress).await;
         self.emit(
             "",
             "",
@@ -6524,7 +6535,9 @@ impl Engine {
             .aliases
             .values()
             .any(|a| a.egress_provider().is_some())
-            || config::parse_discovered_alias(&selected_alias).is_some();
+            || config::parse_discovered_alias(&selected_alias).is_some()
+            // Which model a family member gets depends on the keys that are saved.
+            || crate::spaces::is_member();
         let egress = if need_egress {
             match self.cached_health_egress_nonblocking() {
                 Some(h) if h.fetched_at.elapsed() <= HEALTH_CACHE_TTL => h.egress_providers,
@@ -6533,8 +6546,14 @@ impl Engine {
         } else {
             Vec::new()
         };
-        let alias =
-            settings::alias_for_egress(&self.paths, &cfg, &conv, msg.alias.as_deref(), &egress);
+        let alias = match msg
+            .alias
+            .clone()
+            .or_else(|| settings::conv_alias_for_egress(&self.paths, &cfg, &conv, &egress))
+        {
+            Some(a) => a,
+            None => self.default_alias(&cfg, &egress).await,
+        };
         let chain_res = if !cfg.models.aliases.contains_key(&alias)
             && config::parse_subscription_model_alias(&alias).is_some()
         {
@@ -10051,7 +10070,9 @@ impl Engine {
         // Claude Code searches the web with a tool of its own, on Anthropic's side and as part of
         // the plan, so nobody with a plan needs a search service's key (kip#201). It gets that
         // tool where Kip's own search would run without asking, and in its place.
+        // Never for a family member, who can't use the owner's plan.
         let own_search = agent == "claude"
+            && !crate::spaces::is_member()
             && toolbox.has(crate::web_search::NAME)
             && cfg.is_none_or(|c| c.tools.policy(crate::web_search::NAME) == config::Policy::Allow);
         if own_search {

@@ -51,6 +51,17 @@ pub fn this_person() -> String {
         .unwrap_or_else(|| OWNER.to_string())
 }
 
+/// The owner's `config.yaml` when this process is a family member's space, else `None`.
+pub fn owner_config() -> Option<PathBuf> {
+    std::env::var_os(OWNER_CONFIG_ENV).map(PathBuf::from)
+}
+
+/// Whether this process is a family member's space. A plan the owner signed in to is only for
+/// the owner, so a space never offers or uses one (kip#202).
+pub fn is_member() -> bool {
+    std::env::var_os(OWNER_CONFIG_ENV).is_some()
+}
+
 /// Where `person`'s space lives, given the owner's paths.
 pub fn member_paths(owner: &Paths, person: &str) -> Paths {
     Paths {

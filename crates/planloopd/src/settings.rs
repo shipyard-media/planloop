@@ -142,8 +142,8 @@ const WEB_SEARCH: &str = "web_search_provider";
 /// in the family searches with the owner's, since the key is the owner's, so a member's space
 /// reads the owner's `settings.json`. Read for each search, so a change counts at once.
 pub fn web_search_provider(paths: &Paths, cfg: Option<&Config>) -> crate::web_search::Provider {
-    let file = std::env::var_os(crate::spaces::OWNER_CONFIG_ENV)
-        .map(|config| PathBuf::from(config).with_file_name("settings.json"))
+    let file = crate::spaces::owner_config()
+        .map(|config| config.with_file_name("settings.json"))
         .unwrap_or_else(|| settings_path(paths));
     read_json(&file)[WEB_SEARCH]
         .as_str()
@@ -367,7 +367,8 @@ fn selection_valid(
         return false;
     }
     if crate::config::parse_subscription_model_alias(alias).is_some() {
-        return true;
+        // The owner's plan is only for the owner.
+        return !crate::spaces::is_member();
     }
     if let Some((provider, model_id)) = crate::config::parse_discovered_alias(alias) {
         if !crate::model::is_usable_chat_model(provider, model_id) {
@@ -398,6 +399,25 @@ pub fn effective_default_for_egress(paths: &Paths, cfg: &Config, egress: &[Strin
     stored_default(paths)
         .filter(|a| selection_valid(cfg, Some(egress), a, source.as_deref()))
         .unwrap_or_else(|| cfg.models.default.clone())
+}
+
+/// The default stored in the `settings.json` at `file`, when a family member can use it: a
+/// model behind a key that is saved now, or a local model. Never one from a plan, which is only
+/// for the person who signed in to it (kip#202).
+pub fn family_choice(file: &Path, cfg: &Config, egress: &[String]) -> Option<String> {
+    let v = read_json(file);
+    let alias = v["default_alias"].as_str()?;
+    let usable = match cfg.models.aliases.get(alias) {
+        Some(a) => match a.egress_provider() {
+            Some(p) => egress.iter().any(|e| e == p),
+            None => a.is_local(),
+        },
+        None => {
+            crate::config::parse_subscription_model_alias(alias).is_none()
+                && selection_valid(cfg, Some(egress), alias, v["default_source"].as_str())
+        }
+    };
+    usable.then(|| alias.to_string())
 }
 
 /// A conversation's own model while config.yaml still has it or it names a valid auto-discovered

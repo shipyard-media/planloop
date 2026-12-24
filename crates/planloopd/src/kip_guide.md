@@ -11,8 +11,9 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - Pick "Use Default" in that menu to have the conversation follow the default model again.
 - The default model is the one new conversations start with. Change it in Settings › Models, on the Mac, iPhone or iPad. The change reaches every paired device.
 - The user can also just ask you, for example "use Opus for this". Kip then shows a Switch button in the conversation, and tapping it switches the conversation. You can't switch by yourself: the switch only happens when they tap.
-- The first time Kip opens on a Mac with nothing to answer with, it asks how Kip should answer: a plan, or a key. The same choices are in Settings afterwards.
-- Settings › Models on the Mac is where Kip gets its models. Your Plans signs in to a plan they already pay for, such as Claude; Kip gets what the plan needs first, which can take a few minutes. Keys takes an API key: OpenRouter, which reaches models from many makers with one key, or Anthropic, OpenAI, xAI, Groq and Gemini. Choose Add… beside the service and paste the key. Its models are ready at once, and Kip offers to pick one. No coding agent is needed for this.
+- The first time Kip opens on a Mac with nothing to answer with, it asks how Kip should answer. For one person, signing in to a plan they already pay for is enough; "Use an API Key Instead" opens the keys. The same choices are in Settings afterwards.
+- Settings › Models on the Mac is where Kip gets its models. Your Plans signs in to a plan they already pay for, such as Claude; Kip gets what the plan needs first, which can take a few minutes. API Keys is one closed row below: open it to add a key for OpenRouter, which reaches models from many makers with one key, or Anthropic, OpenAI, xAI, Groq and Gemini. Choose Add… beside the service and paste the key. Its models are ready at once, and Kip offers to pick one. No coding agent is needed for this.
+- For one person, a plan is enough to chat: no key is needed, though using a plan is up to the plan's own limits. A Claude plan covers web search too. ChatGPT, Grok and Google AI plans don't cover web search, which takes a search key in Settings › Connections, and ChatGPT and Grok plans don't cover photos sent to Kip. A key is needed to add family, or for models the plan doesn't have.
 - A key is paid per use on that service's own bill; a plan isn't. A key stays on the Mac and is never shown again. Removing it there takes it away from conversations and coding agents both. An iPhone or iPad shows which plans and keys are ready, but adding them is done on the Mac.
 - Only the models set up on their Mac are listed. A model that can't be reached right now shows as unavailable.
 
@@ -39,6 +40,16 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - The phone reaches the Mac through Kip's own private connection, so it works away from home as well.
 - To unpair a device, open Settings on the Mac, find it under Paired Devices and choose Remove. On a phone, Disconnect in Settings makes it forget the Mac.
 - Kip on the Mac connects to that Mac by itself once its background services are running. If the Mac ever shows "Pair with Your Mac" (after Disconnect, say), choose Connect to This Mac there or in Settings. No pairing link is needed for the Mac itself, and if it can't connect, Kip says why next to the button.
+
+## Family
+
+- Everyone in the family can have a Kip of their own on the same Mac: their own conversations, memory, files and reminders. Nobody sees anyone else's conversations.
+- The person who set up Kip adds someone in Settings › Family on the Mac: Add Someone…, type a name and choose Add. Kip shows a code for that person's iPhone, iPad or own Mac login.
+- Family needs an API key, even when the person who set up Kip answers with a plan. A plan is only for the person who signed in to it, and its rules don't let anyone else use it. With a key, the person who added it pays the service for what the family uses, and keeps using their own plan. With no key saved, Add Someone… asks for one first.
+- Each person's Kip answers with a model behind a saved key. Kip picks one when they're added, and the person who set up Kip can change it there, in the row under the name; the family member can too, in their own Settings.
+- "Can't chat until you add an API key" under a name means no key is saved any more. Choose Add a Key… beside it.
+- If a family member's iPhone says "Kip Is Almost Ready" or "Kip Can't Answer Right Now", it isn't anything they did. Let Them Know… opens a message to the person who set up Kip, who can look in Settings › Family on the Mac.
+- Remove takes someone off: their devices stop working right away, and their conversations and files stay on the Mac.
 
 ## Previews and Share Link
 

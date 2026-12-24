@@ -10,6 +10,11 @@ added when it is tagged.
 
 ### Added
 
+- A family member answers with a model behind one of the household's keys from their first message
+  (shipyard-media/kip#202). Before, a new space took `models.default` from the owner's
+  `config.yaml`, on most Macs a local model that nothing serves. `POST /v1/people` takes an
+  `alias`, `PUT /v1/people/{id}/model` changes it, `GET /v1/people` says which model each person
+  gets and what someone new would, and `GET /v1/me` says whether a family member's Kip `can_chat`.
 - `coding_agents.offer` on the event stream when coding work starts on a Mac with no coding agent
   (shipyard-media/kip#195), so an app can offer one then instead of at first launch.
 - The web search service can be picked in an app (shipyard-media/kip#201). `GET` and
@@ -135,6 +140,8 @@ added when it is tagged.
 
 ### Fixed
 
+- A family member's space no longer lists or offers the models of the plan the owner signed in to
+  (shipyard-media/kip#202). They were shown as ready, and using one was refused.
 - A chat on a Claude plan installs, runs and makes things in the conversation's own folder. It has
   had Kip's tools for that all along, but its notes said the turn was read-only and that a coding
   mode would do the work, so it refused. Now they name the tools and say Kip asks when a step needs

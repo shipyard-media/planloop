@@ -1326,6 +1326,8 @@ async fn forward_to_space(
 /// points at.
 #[derive(Clone)]
 struct DeviceState {
+    /// The owner's engine, which knows the keys and models a family member can use.
+    engine: Arc<Engine>,
     devices: Arc<Devices>,
     /// The people on this Mac besides the owner, and the planloopd that serves each one's space.
     people: Arc<crate::people::People>,
@@ -1400,6 +1402,10 @@ fn device_router(state: DeviceState) -> Router {
             axum::routing::patch(rename_person).delete(remove_person),
         )
         .route("/v1/people/{id}/pairing", post(person_pairing_code))
+        .route(
+            "/v1/people/{id}/model",
+            axum::routing::put(set_person_model),
+        )
         .with_state(state)
 }
 
@@ -1446,7 +1452,15 @@ async fn me(State(s): State<DeviceState>, caller: CallerExt) -> Api {
     } else {
         s.people.get(&person).map(|p| p.name)
     };
+    // Whether Kip can answer this family member at all: until a key is saved, only the person
+    // who set Kip up can change that (kip#202).
+    let can_chat = if owner {
+        Value::Null
+    } else {
+        json!(s.engine.family_can_chat(&person).await)
+    };
     ok(json!({
+        "can_chat": can_chat,
         "person": {"id": person, "name": name, "owner": owner},
         "device": caller.as_ref().map(|c| json!({"id": c.0.id, "admin": c.0.admin})),
         "manages_people": manages_people(&caller),
@@ -1454,29 +1468,55 @@ async fn me(State(s): State<DeviceState>, caller: CallerExt) -> Api {
 }
 
 /// `GET /v1/people`: the owner and everyone else with a space here, by name, so sharing can
-/// offer them. Never anything of their spaces.
+/// offer them. Never anything of their spaces, but for the model each one's Kip answers with,
+/// which only those who manage people see: `model` on each person, and on `new_person` what
+/// someone added now would get (`null` alias and `can_chat: false` while no key is saved).
 async fn list_people(State(s): State<DeviceState>, caller: CallerExt) -> Api {
     let me = person_of(&caller);
     let mut out = vec![
         json!({"id": crate::people::OWNER, "name": null, "owner": true, "me": me == crate::people::OWNER}),
     ];
-    for p in s.people.list().map_err(|e| ApiError(500, e))? {
-        let mut v = person_json(&p);
+    let family = s.people.list().map_err(|e| ApiError(500, e))?;
+    let models = if manages_people(&caller) {
+        let ids: Vec<&str> = family.iter().map(|p| p.id.as_str()).collect();
+        Some(s.engine.family_models(&ids).await)
+    } else {
+        None
+    };
+    for (i, p) in family.iter().enumerate() {
+        let mut v = person_json(p);
         v["me"] = json!(p.id == me);
+        if let Some((each, _)) = &models {
+            v["model"] = each[i].clone();
+        }
         out.push(v);
     }
-    ok(json!({ "people": out }))
+    let mut body = json!({ "people": out });
+    if let Some((_, new_person)) = models {
+        body["new_person"] = json!({ "model": new_person });
+    }
+    ok(body)
 }
 
 /// `POST /v1/people` `{"name": "Sam"}`: someone new gets a space, and a pairing code for their
 /// first device (Kip in their own Mac login, or their phone). Only the person who set up Kip.
+/// `alias` is the model their Kip answers with from the first message: one behind a saved key or
+/// a local one, never one from the owner's plan. Without it, Kip picks one (`family_models`).
 async fn add_person(State(s): State<DeviceState>, caller: CallerExt, body: Bytes) -> Api {
     if !manages_people(&caller) {
         return Err(owner_only());
     }
     let v = parse_body(&body)?;
     let name = v["name"].as_str().unwrap_or("");
+    let model = match v["alias"].as_str() {
+        Some(a) => Some((a, s.engine.family_choosable(a).await?)),
+        None => None,
+    };
     let person = s.people.add(name).map_err(|e| ApiError(400, e))?;
+    if let Some((alias, source)) = model {
+        s.engine
+            .set_family_model(&person.id, Some((alias, source)))?;
+    }
     if let Some(spaces) = &s.spaces {
         spaces.start(&person.id).map_err(|e| ApiError(500, e))?;
     }
@@ -1484,6 +1524,31 @@ async fn add_person(State(s): State<DeviceState>, caller: CallerExt, body: Bytes
     let mut out = person_json(&person);
     out["pairing"] = pairing;
     Ok((StatusCode::CREATED, Json(json!({ "person": out }))))
+}
+
+/// `PUT /v1/people/{id}/model` `{"alias": "…"}`: the model a family member's Kip answers with,
+/// under the same rule as `add_person`'s. `{"alias": null}` lets Kip pick one again.
+async fn set_person_model(
+    State(s): State<DeviceState>,
+    caller: CallerExt,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Api {
+    if !manages_people(&caller) {
+        return Err(owner_only());
+    }
+    if id == crate::people::OWNER || !s.people.exists(&id) {
+        return Err(ApiError(404, format!("no person {id}")));
+    }
+    let v = parse_body(&body)?;
+    let model = match &v["alias"] {
+        Value::String(a) => Some((a.as_str(), s.engine.family_choosable(a).await?)),
+        Value::Null if v.get("alias").is_some() => None,
+        _ => return Err(ApiError(400, "`alias` is a model, or null".into())),
+    };
+    s.engine.set_family_model(&id, model)?;
+    let (mut each, _) = s.engine.family_models(&[&id]).await;
+    ok(json!({ "model": each.remove(0) }))
 }
 
 async fn rename_person(
@@ -1857,6 +1922,7 @@ pub async fn serve_with(
         spaces
     });
     let dev_state = DeviceState {
+        engine: engine.clone(),
         people: people.clone(),
         spaces: spaces.clone(),
         devices: devices.clone(),

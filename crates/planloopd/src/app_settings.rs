@@ -718,11 +718,7 @@ impl Engine {
         let default_alias = match &cfg {
             Some(c) => {
                 let egress = self.egress_providers(c).await;
-                Some(crate::settings::effective_default_for_egress(
-                    &self.paths,
-                    c,
-                    &egress,
-                ))
+                Some(self.default_alias(c, &egress).await)
             }
             None => None,
         };
