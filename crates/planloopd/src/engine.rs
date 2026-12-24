@@ -1570,6 +1570,25 @@ impl Engine {
         ))
     }
 
+    /// Someone asked Kip to build something. When this Mac has no coding agent, the apps hear
+    /// `coding_agents.offer` and can offer one (kip#195). In the background: the work itself
+    /// goes on with what there is.
+    fn offer_coding_agent(self: &Arc<Self>, conv: &str, run: &str) {
+        let (me, conv, run) = (self.clone(), conv.to_string(), run.to_string());
+        tokio::spawn(async move {
+            let Ok(list) = me.coding_agents().await else {
+                return;
+            };
+            if crate::tools::no_coding_agent_yet(&list) {
+                me.emit(
+                    &conv,
+                    &run,
+                    json!({"type": "coding_agents.offer", "conv": conv, "run": run}),
+                );
+            }
+        });
+    }
+
     /// `POST /v1/coding-agents`: `{"id": "opencode"}` adds one of the agents listed, and
     /// `{"recipe": "...", "unchecked": true}` adds one from a recipe nobody has checked. The
     /// download runs in the background; `GET /v1/coding-agents` shows when it's done.
@@ -6373,6 +6392,9 @@ impl Engine {
             None
         };
 
+        if route.is_some() {
+            self.offer_coding_agent(&conv, &run);
+        }
         if let Some(needs_ok) = route {
             let reachable = match self.cached_health_egress_nonblocking() {
                 Some(h) if h.fetched_at.elapsed() <= HEALTH_CACHE_TTL => h.reachable,

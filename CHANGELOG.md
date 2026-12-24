@@ -10,6 +10,8 @@ added when it is tagged.
 
 ### Added
 
+- `coding_agents.offer` on the event stream when coding work starts on a Mac with no coding agent
+  (shipyard-media/kip#195), so an app can offer one then instead of at first launch.
 - Model keys by service (shipyard-media/kip#195). `GET /v1/keys` says which model services have an
   API key; `PUT` and `DELETE /v1/keys/{id}` save and forget one, with no coding agent added. The two
   changes go only through the socket and the Mac's own door, like sign-ins. A saved key now brings

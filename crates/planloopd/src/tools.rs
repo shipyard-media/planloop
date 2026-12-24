@@ -256,6 +256,17 @@ pub fn choose_exeat_agent_with_addons(
     }
 }
 
+/// Whether this Mac has coding agents to offer and none of them is there yet, or on its way
+/// (`list` is `coding_agents_json`). An empty list says nothing.
+pub fn no_coding_agent_yet(list: &Value) -> bool {
+    list["agents"].as_array().is_some_and(|rows| {
+        !rows.is_empty()
+            && !rows
+                .iter()
+                .any(|r| matches!(r["state"].as_str(), Some("added" | "adding")))
+    })
+}
+
 /// `GET /v1/coding-agents` from exeat's `GET /v1/addons`: one list, exeat's own agents first
 /// (Grok Build leads), then add-ons. `state` is `added`, `adding`, `failed` or `not_added`.
 pub fn coding_agents_json(addons: &Value, default_agent: &str) -> Value {
@@ -1575,6 +1586,23 @@ mod tests {
             choose_exeat_agent("codex", Some(&no_key)).unwrap().agent,
             "codex"
         );
+    }
+
+    #[test]
+    fn a_coding_agent_is_offered_only_when_the_mac_has_none() {
+        let list = |claude: Value, opencode: Value| {
+            coding_agents_json(&json!({"agents": [claude], "addons": [opencode]}), "claude")
+        };
+        let none = json!({"name": "claude", "installed": false});
+        let open = json!({"name": "opencode", "installed": false});
+        assert!(no_coding_agent_yet(&list(none.clone(), open.clone())));
+        let there = json!({"name": "claude", "installed": true});
+        assert!(!no_coding_agent_yet(&list(there, open.clone())));
+        let coming = json!({"name": "claude", "installed": false, "build": {"state": "building"}});
+        assert!(!no_coding_agent_yet(&list(coming, open)));
+        let added = json!({"name": "opencode", "installed": true, "image_present": true});
+        assert!(!no_coding_agent_yet(&list(none, added)));
+        assert!(!no_coding_agent_yet(&json!({"agents": []})));
     }
 
     #[test]

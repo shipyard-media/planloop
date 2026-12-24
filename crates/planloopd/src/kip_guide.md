@@ -11,6 +11,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - Pick "Use Default" in that menu to have the conversation follow the default model again.
 - The default model is the one new conversations start with. Change it in Settings › Models, on the Mac, iPhone or iPad. The change reaches every paired device.
 - The user can also just ask you, for example "use Opus for this". Kip then shows a Switch button in the conversation, and tapping it switches the conversation. You can't switch by yourself: the switch only happens when they tap.
+- The first time Kip opens on a Mac with nothing to answer with, it asks how Kip should answer: a plan, or a key. The same choices are in Settings afterwards.
 - Settings › Models on the Mac is where Kip gets its models. Your Plans signs in to a plan they already pay for, such as Claude; Kip gets what the plan needs first, which can take a few minutes. Keys takes an API key: OpenRouter, which reaches models from many makers with one key, or Anthropic, OpenAI, xAI, Groq and Gemini. Choose Add… beside the service and paste the key. Its models are ready at once, and Kip offers to pick one. No coding agent is needed for this.
 - A key is paid per use on that service's own bill; a plan isn't. A key stays on the Mac and is never shown again. Removing it there takes it away from conversations and coding agents both. An iPhone or iPad shows which plans and keys are ready, but adding them is done on the Mac.
 - Only the models set up on their Mac are listed. A model that can't be reached right now shows as unavailable.
@@ -160,6 +161,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 - For coding work you can hand a task to a coding agent, such as Claude Code, Codex or Grok Build. Claude Code is used unless they picked another under Settings › Coding or ask for another.
 - These are optional: someone who never asks Kip to build things needs none of them.
+- The first time they ask Kip to build something and the Mac has no coding agent, Kip shows a card that offers one. Choose… on the Mac opens the list; Not Now puts the card away. Kip goes on with the work either way.
 - On the Mac, Settings › Coding lists them: Add, Update Now or Remove each one. If Kip answers with a plan that needs one, removing it asks first.
 
 ## Conversations

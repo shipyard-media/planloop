@@ -245,6 +245,7 @@ struct MockExeat {
     egress_requests: Arc<Mutex<Vec<(String, String, Value)>>>,
     sub_run_requests: Arc<Mutex<Vec<Value>>>,
     sub_run_reply: Arc<Mutex<String>>,
+    addons: Arc<Mutex<Value>>,
     sessions: Arc<Mutex<Vec<MockSubSession>>>,
     events: tokio::sync::broadcast::Sender<Value>,
 }
@@ -272,8 +273,8 @@ async fn exeat_setup(State(st): State<MockExeat>) -> Response {
     axum::Json(json!({"ready": true, "agents": agents})).into_response()
 }
 
-async fn exeat_addons() -> Response {
-    axum::Json(json!({"agents": [], "addons": []})).into_response()
+async fn exeat_addons(State(st): State<MockExeat>) -> Response {
+    axum::Json(st.addons.lock().unwrap().clone()).into_response()
 }
 
 async fn exeat_events(State(st): State<MockExeat>) -> Response {
@@ -487,6 +488,7 @@ async fn start_mock_exeat_with_agents(
         egress_requests: Default::default(),
         sub_run_requests: Default::default(),
         sub_run_reply: Arc::new(Mutex::new(String::new())),
+        addons: Arc::new(Mutex::new(json!({"agents": [], "addons": []}))),
         sessions: Default::default(),
         events,
     };
@@ -777,7 +779,10 @@ async fn coding_workflow_happy_path_approves_and_validates_trace() {
     std::fs::create_dir_all(&root).unwrap();
     let base_sha = init_git_repo(&proj);
     let mcp = write_mock_exeat_mcp(tmp.path());
-    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    let (_exeat_guard, exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+    // No coding agent on this Mac yet: the apps are told, and the work goes on without one.
+    *exeat.addons.lock().unwrap() =
+        json!({"agents": [{"name": "claude", "installed": false}], "addons": []});
 
     let planner = start_local_model().await;
     let coder = start_local_model().await;
@@ -837,6 +842,16 @@ workflows:
     let project = cfg_project(&root);
     let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
 
+    let c_sse = daemon.client();
+    let offered = std::thread::spawn(move || {
+        c_sse
+            .events("")
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| e["type"] == "coding_agents.offer")
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
     let c2 = daemon.client();
     let conv2 = conv.clone();
     let posted = blocking(move || {
@@ -877,6 +892,8 @@ workflows:
     assert_eq!(fm["base"], base_sha);
     assert_eq!(fm["status"], "done");
 
+    let offer = blocking(move || offered.join().unwrap()).await.unwrap();
+    assert_eq!(offer["conv"], conv.as_str());
     daemon.stop().await;
 }
 
