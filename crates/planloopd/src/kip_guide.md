@@ -145,7 +145,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - If Kip read a web page, an email or a file before it asked, the card says so. If the command isn't something they wanted, choose Don't Allow.
 - It works when Kip is open on their Mac, in their own login. If it's closed or the Mac is asleep, Kip says so: open Kip there and ask again.
 - In a family, each person's commands run in their own Mac login or on a Mac of their own, and only they can allow them. Someone who has Kip only on an iPhone or iPad has no Mac to run one on.
-- On the Mac that Kip runs on, the person who set up Kip can also tap Allow on their iPhone or iPad. For any other Mac, link the iPhone once: on that Mac, Settings › General › Commands on This Mac › Allow from iPhone or iPad…, then scan the code with Scan Code in Kip's Settings on the iPhone. Until then, allow it on that Mac.
+- On the Mac that Kip runs on, the person who set up Kip can also tap Allow on their iPhone or iPad. For any other Mac, link the iPhone once: on that Mac, Settings › General › Commands on This Mac › Allow from iPhone or iPad…, then scan the code on the iPhone with Settings › Devices › Allow Commands on a Mac › Scan Code. Until then, allow it on that Mac.
 - Kip doesn't run administrator commands (sudo), and nobody can type into a command. One ends after 5 minutes, and Stop ends it sooner. Stopping doesn't undo what it already did.
 - A command they allow can do what they can do on that Mac, such as change or delete their files. Kip's own keys, sign-ins and chats are closed to it.
 - Commands aren't for scheduled tasks, since nobody is there to allow them.
