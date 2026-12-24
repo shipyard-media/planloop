@@ -774,8 +774,7 @@ async fn subscription_directive_with_closing_brackets_in_text_never_leaks_live()
     std::env::remove_var("EXEAT_SOCKET");
 }
 
-/// A plain subscription chat with no other tools now offers web.search, which turns on the MCP
-/// bridge when exeat advertises it. The bridge turns off the `[[planloop:schedule.*]]`
+/// A plain subscription chat has the MCP bridge on when exeat advertises it. The bridge turns off the `[[planloop:schedule.*]]`
 /// directives, so the schedule tools must be offered over MCP or reminders stop working.
 #[tokio::test]
 async fn subscription_plain_chat_with_mcp_bridge_still_offers_schedule_tools() {
@@ -815,7 +814,9 @@ async fn subscription_plain_chat_with_mcp_bridge_still_offers_schedule_tools() {
         reqs[0]
     );
     let prompt = reqs[0]["prompt"].as_str().unwrap();
-    assert!(prompt.contains("web__search"), "{prompt}");
+    // Claude's plan brings its own search, in place of web.search (kip#201).
+    assert!(!prompt.contains("web__search"), "{prompt}");
+    assert!(reqs[0].to_string().contains("WebSearch"), "{}", reqs[0]);
     for tool in ["schedule__add", "schedule__list", "schedule__cancel"] {
         assert!(
             prompt.contains(tool),
