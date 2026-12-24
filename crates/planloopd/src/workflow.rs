@@ -38,7 +38,7 @@ const DEFAULT_AGENT_CODERS: &[&str] = &["agent/claude", "agent/grok", "agent/cod
 
 /// The subscription coding agents in the order the coding workflow tries them: the person's
 /// default coding agent first, then `DEFAULT_AGENT_CODERS`.
-fn agent_coder_order(cfg: &Config) -> Vec<String> {
+pub(crate) fn agent_coder_order(cfg: &Config) -> Vec<String> {
     let mut order = Vec::new();
     let preferred = cfg.exeat.default_agent();
     if config::SUBSCRIPTION_AGENTS.contains(&preferred) {
@@ -284,6 +284,19 @@ pub fn may_ask_to_edit(content: &str) -> bool {
     !words
         .iter()
         .any(|w| matches!(*w, "don't" | "dont" | "not" | "never" | "without" | "leave"))
+}
+
+/// The message plainly wants code changed or built, whatever else it asks.
+pub(crate) fn asks_for_changes(cfg: &Config, content: &str) -> bool {
+    asks_to_edit(content)
+        || decide(cfg, content, WorkflowOverride::Auto, true, true) == Ok(Decision::Code)
+}
+
+/// Greetings, thanks and one-word replies, as a person typed them.
+pub(crate) fn only_small_talk(content: &str) -> bool {
+    let lower = normalize_intent(content);
+    let body = strip_greeting(&lower);
+    body.is_empty() || is_small_talk(body)
 }
 
 /// Whether a message is a question or asks for an explanation ("how do I write an html
@@ -1869,6 +1882,20 @@ pub fn looks_like_coding(content: &str) -> bool {
     }
     scan.end_clause(true);
     scan.decide()
+}
+
+/// "Remind me to …": about the reminder, whatever it is for.
+pub(crate) fn asks_for_reminder(content: &str) -> bool {
+    let lower = content.to_lowercase().replace('\u{2019}', "'");
+    REMINDER_PHRASES.iter().any(|p| lower.contains(p))
+}
+
+/// One of these lowercase words names something in code ("function", "tests").
+pub(crate) fn names_code(words: &[String]) -> bool {
+    words.iter().any(|w| {
+        let w = w.as_str();
+        CODE_NOUNS.contains(&w) || w.strip_suffix('s').is_some_and(|w| CODE_NOUNS.contains(&w))
+    })
 }
 
 /// Model vendor / training family used to enforce cross-family review independence.

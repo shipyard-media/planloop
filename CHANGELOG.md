@@ -11,10 +11,16 @@ added when it is tagged.
 ### Added
 
 - Each person signs in to their own plan, from their own iPhone or Mac (shipyard-media/kip#137):
-  `GET /v1/plans` and `/v1/plans/{id}/sign-in`. A family member then chats and codes on it, never
-  on anyone else's, and nobody else sees which it is. The owner's sign-ins and a Kip with one
-  person in it are as they were. Needs an exeat with `person_sign_in`; with an older one a family
-  member has no plans, as before.
+  `GET /v1/plans`, `/v1/plans/{id}/sign-in` and `POST /v1/plans/{id}/tool`, which adds what a plan
+  signs in with. A family member's plan takes the jobs that suit it, never anyone else's, and
+  answers everything when no key is saved; quick questions keep the model behind the family's key.
+  The owner sees that someone has a plan (`own_plan`) and not which. A family member with no plan
+  is offered one of their own after a job that would suit it (`plans.offer`, until
+  `POST /v1/plans/offer/dismiss`). A sign-in that ended is said once (`plans.sign_in_ended`) and
+  gets no jobs until they sign in again. When a family member's plan is at its limit the run stops
+  and says so. `GET /v1/people` gives each person's number of `devices`. The owner's sign-ins and a
+  Kip with one person in it are as they were. Needs an exeat with `person_sign_in`; with an older
+  one a family member has no plans, as before.
 - A family member answers with a model behind one of the household's keys from their first message
   (shipyard-media/kip#202). Before, a new space took `models.default` from the owner's
   `config.yaml`, on most Macs a local model that nothing serves. `POST /v1/people` takes an
@@ -47,6 +53,22 @@ added when it is tagged.
   Sums that are off are sent back, never made to fit. A receipt photo with "split this bill" goes
   straight to the skill, without the decision step and never to the coding workflow. With the skill
   off, the request takes the same path as before.
+- The right model for each request, in Kip runs (shipyard-media/kip#220). In a conversation on an API
+  model, a request to read code, long or hard work the model isn't known to be strong at, and photos
+  it can't see are answered on the person's own plan, for that one reply. No project folder is
+  needed. The conversation keeps its model, and answers itself when the plan's agent fails before
+  doing anything. A small model judges what a message needs: two more routes in the decision step,
+  or the same kind of question on its own when the chat's folder has files or it works in a project;
+  nothing is asked for small talk, when the words already say it, or when the answer could change
+  nothing. A model picked for the conversation or the message stays, except for photos. A request
+  about code with none in reach (no source files in the folder, no link, GitHub not connected) is
+  answered by asking for it. The trace says who took over with `model.handover` (`why`: `code`,
+  `hard` or `pictures`), and a run in `runs` and the `run.time` step event carries `by`
+  ("Claude Code"). A switch that costs more or goes online is only suggested, after the answer, with
+  a `model.offer` that has `suggested`, `why`, `on_plan`, `costs_more` and `goes_online`: once per
+  conversation, and not again for a week when it isn't taken. It is in the conversation's messages
+  as `model_offer` until `POST /v1/conversations/{id}/model-offers/{tc}/dismiss`. Whose plans count
+  is asked in one place, `Engine::own_plans`.
 - Forgetting: a memory server's `memory.delete` always waits for the person's OK, like
   `memory.write`, and the card names the note by its title. Kip's guide says how remembering and
   forgetting work, and a chat on a subscription is told to look in memory before it says it doesn't

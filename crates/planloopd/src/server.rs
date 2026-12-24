@@ -707,6 +707,17 @@ async fn plans(State(e): State<Arc<Engine>>) -> Api {
     ok(e.plans().await?)
 }
 
+async fn add_plan_tool(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Response {
+    match e.add_plan_tool(&id).await {
+        Ok(v) => (StatusCode::ACCEPTED, Json(v)).into_response(),
+        Err(err) => ApiError(err.0, err.1).into_response(),
+    }
+}
+
+async fn answer_plan_offer(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.answer_plan_offer()?)
+}
+
 async fn plan_sign_in(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
     ok(e.plan_sign_in(&id).await?)
 }
@@ -800,6 +811,14 @@ async fn dismiss_settings_offer(
     Path((conv, tc)): Path<(String, String)>,
 ) -> Api {
     ok(e.dismiss_settings_offer(&conv, &tc).await?)
+}
+
+/// Not Now on the card of a model Kip suggested (kip#220).
+async fn dismiss_model_offer(
+    State(e): State<Arc<Engine>>,
+    Path((conv, tc)): Path<(String, String)>,
+) -> Api {
+    ok(e.dismiss_model_offer(&conv, &tc)?)
 }
 
 async fn apple_connections(State(e): State<Arc<Engine>>) -> Api {
@@ -1113,6 +1132,10 @@ pub fn router(engine: Arc<Engine>) -> Router {
             "/v1/conversations/{id}/settings-offers/{tc}/dismiss",
             post(dismiss_settings_offer),
         )
+        .route(
+            "/v1/conversations/{id}/model-offers/{tc}/dismiss",
+            post(dismiss_model_offer),
+        )
         .route("/v1/tools", get(tools))
         .route(
             "/v1/coding-agents",
@@ -1124,6 +1147,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         )
         .route("/v1/coding-agents/{id}/update", post(update_coding_agent))
         .route("/v1/plans", get(plans))
+        .route("/v1/plans/offer/dismiss", post(answer_plan_offer))
+        .route("/v1/plans/{id}/tool", post(add_plan_tool))
         .route(
             "/v1/plans/{id}/sign-in",
             get(plan_sign_in)
@@ -1525,11 +1550,14 @@ async fn list_people(State(s): State<DeviceState>, caller: CallerExt) -> Api {
     } else {
         None
     };
+    let devices = s.devices.list().unwrap_or_default();
     for (i, p) in family.iter().enumerate() {
         let mut v = person_json(p);
         v["me"] = json!(p.id == me);
         if let Some((each, _)) = &models {
             v["model"] = each[i].clone();
+            // How many devices they use Kip on, so an app sees a new one join.
+            v["devices"] = json!(devices.iter().filter(|d| d.person == p.id).count());
         }
         out.push(v);
     }

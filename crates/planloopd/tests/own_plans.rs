@@ -34,6 +34,8 @@ struct Exeat {
     sessions: Arc<Mutex<Vec<(String, Value)>>>,
     asked: Arc<Mutex<Vec<String>>>,
     keeps_sign_ins: Arc<Mutex<bool>>,
+    /// Why a sandbox doesn't start.
+    refusal: Arc<Mutex<&'static str>>,
 }
 
 fn who(h: &HeaderMap) -> String {
@@ -78,6 +80,19 @@ async fn addons(State(st): State<Exeat>, h: HeaderMap) -> Response {
     named(v, &me)
 }
 
+async fn add_tool(State(st): State<Exeat>, h: HeaderMap, body: Bytes) -> Response {
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    st.seen
+        .lock()
+        .unwrap()
+        .push((who(&h), format!("POST /v1/addons {}", body["name"])));
+    (
+        StatusCode::ACCEPTED,
+        axum::Json(json!({"agent": body["name"], "building": true})),
+    )
+        .into_response()
+}
+
 async fn sign_in(
     State(st): State<Exeat>,
     method: Method,
@@ -112,7 +127,7 @@ async fn sign_in(
         _ => {}
     }
     if waiting.contains(&me) {
-        account = json!({"status": "needs_code", "url": "https://claude.ai/oauth?x=1", "user_code": null, "needs_code": true, "error": null});
+        account = json!({"status": "needs_code", "url": "https://claude.ai/oauth?x=1", "user_code": null, "needs_code": true, "error": null, "expires_in": 840});
     }
     let v = json!({
         "agent": "claude",
@@ -145,7 +160,7 @@ async fn session(State(st): State<Exeat>, h: HeaderMap, body: Bytes) -> Response
     st.sessions.lock().unwrap().push((who(&h), body));
     (
         StatusCode::CONFLICT,
-        axum::Json(json!({"error": "no containers in this test"})),
+        axum::Json(json!({"error": *st.refusal.lock().unwrap()})),
     )
         .into_response()
 }
@@ -223,6 +238,26 @@ impl Kip {
         )
     }
 
+    /// Everything the device hears from now on.
+    async fn listen(&self, token: &str) -> Arc<Mutex<Vec<String>>> {
+        let mut r = reqwest::Client::new()
+            .get(format!("{}/v1/events", self.base))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let list = heard.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(b)) = r.chunk().await {
+                list.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&b).to_string());
+            }
+        });
+        heard
+    }
+
     async fn say(&self, token: &str, body: Value) -> (u16, Value) {
         let (_, conv) = self
             .call(token, Method::POST, "/v1/conversations", json!({}))
@@ -247,6 +282,17 @@ impl Kip {
     }
 }
 
+/// Waits until `heard` has an event with `word` in it.
+async fn hears(heard: &Arc<Mutex<Vec<String>>>, word: &str) -> String {
+    for _ in 0..400 {
+        if let Some(e) = heard.lock().unwrap().iter().find(|e| e.contains(word)) {
+            return e.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no {word} in {:?}", heard.lock().unwrap());
+}
+
 /// Waits until `list` holds more than `n` things.
 async fn more_than<T>(list: &Arc<Mutex<Vec<T>>>, n: usize) {
     for _ in 0..400 {
@@ -269,12 +315,13 @@ async fn everyone_answers_on_their_own_plan_and_one_person_notices_nothing() {
         sessions: Arc::default(),
         asked: Arc::default(),
         keeps_sign_ins: Arc::default(),
+        refusal: Arc::new(Mutex::new("no containers in this test")),
     };
     let sock = root.join("exeat.sock");
     let app = Router::new()
         .route("/v1/health", get(health))
         .route("/v1/setup", get(setup))
-        .route("/v1/addons", get(addons))
+        .route("/v1/addons", get(addons).post(add_tool))
         .route("/v1/events", get(events))
         .route("/v1/sign-in/{*rest}", any(sign_in))
         .route("/v1/people/{id}", any(person))
@@ -376,6 +423,36 @@ async fn everyone_answers_on_their_own_plan_and_one_person_notices_nothing() {
     assert_eq!(s, 409);
     assert!(v["error"].as_str().unwrap().contains("own account"), "{v}");
 
+    // A job a plan suits: Sam is offered one of their own under the answer, until they answer.
+    // The owner never is.
+    let code = json!({"content": "Read every source file here:\n```js\nlet a = 1\n```\nand explain the code.", "client": "kip"});
+    let sam_hears = kip.listen(&sam).await;
+    let mac_hears = kip.listen(&mac).await;
+    kip.say(&sam, code.clone()).await;
+    hears(&sam_hears, "plans.offer").await;
+    let answered = "/v1/plans/offer/dismiss";
+    let (s, _) = kip.call(&sam, Method::POST, answered, json!({})).await;
+    assert_eq!(s, 200);
+    hears(&sam_hears, "plans.offer_answered").await;
+    let n = st.asked.lock().unwrap().len();
+    let heard = kip.listen(&sam).await;
+    kip.say(&sam, code.clone()).await;
+    more_than(&st.asked, n).await;
+    hears(&heard, "\"success\"").await;
+    assert!(!format!("{:?}", heard.lock().unwrap()).contains("plans.offer"));
+
+    // What a plan needs can be added from the iPhone, but Grok only on the Mac.
+    let (s, _) = kip
+        .call(&sam, Method::POST, "/v1/plans/codex/tool", json!({}))
+        .await;
+    assert_eq!(s, 202);
+    let added = (sam_id.clone(), "POST /v1/addons \"codex\"".to_string());
+    assert_eq!(std::mem::take(&mut *st.seen.lock().unwrap()), [added]);
+    let (s, _) = kip
+        .call(&sam, Method::POST, "/v1/plans/grok/tool", json!({}))
+        .await;
+    assert_eq!(s, 409);
+
     // Sam signs in from the iPhone. A key never goes that way.
     let path = "/v1/plans/claude/sign-in";
     let key = json!({"value": "sk-ant-x"});
@@ -390,6 +467,7 @@ async fn everyone_answers_on_their_own_plan_and_one_person_notices_nothing() {
     assert_eq!(v["sign_in"]["state"], "waiting");
     assert_eq!(v["sign_in"]["url"], "https://claude.ai/oauth?x=1");
     assert_eq!(v["sign_in"]["paste_code"], json!(true));
+    assert_eq!(v["sign_in"]["expires_in"], json!(840));
     // Nobody else sees it.
     assert_eq!(kip.get(&ana, path).await["sign_in"], Value::Null);
     let (_, v) = kip
@@ -398,27 +476,69 @@ async fn everyone_answers_on_their_own_plan_and_one_person_notices_nothing() {
     assert_eq!(v["signed_in"], json!(true), "{v}");
     assert_eq!(v["sign_in"]["state"], "done");
 
-    // From the next message on, Sam is answered on that plan and the key isn't used.
+    // Quick questions stay as they are, and a job that suits the plan goes to it.
     let list = kip.get(&sam, "/v1/models").await;
-    assert_eq!(list["default"], json!("agent/claude"), "{list}");
-    let (sandboxes, by_key) = (
-        st.sessions.lock().unwrap().len(),
-        st.asked.lock().unwrap().len(),
-    );
-    let (s, v) = kip.say(&sam, json!({"content": "Hi again"})).await;
-    assert_eq!(s, 202, "{v}");
+    assert_eq!(list["default"], key_model, "{list}");
+    let sandboxes = st.sessions.lock().unwrap().len();
+    kip.say(&sam, json!({"content": "Hi again", "client": "kip"}))
+        .await;
+    more_than(&st.asked, 2).await;
+    assert_eq!(st.sessions.lock().unwrap().len(), sandboxes);
+    let sam_hears = kip.listen(&sam).await;
+    kip.say(&sam, code.clone()).await;
     more_than(&st.sessions, sandboxes).await;
     let (person, body) = st.sessions.lock().unwrap().last().unwrap().clone();
     assert_eq!(
         (person, &body["auth"]),
         (sam_id.clone(), &json!("subscription"))
     );
-    assert_eq!(st.asked.lock().unwrap().len(), by_key);
+    hears(&sam_hears, "\"success\"").await;
+
+    // The plan is at its limit: nothing goes to the owner's key without a word.
+    *st.refusal.lock().unwrap() = "Claude usage limit reached";
+    let keyed = st.asked.lock().unwrap().len();
+    let sam_hears = kip.listen(&sam).await;
+    kip.say(&sam, code.clone()).await;
+    hears(&sam_hears, "Claude usage limit reached").await;
+    hears(&sam_hears, "\"state\":\"error\"").await;
+    assert_eq!(st.asked.lock().unwrap().len(), keyed);
+
+    // The sign-in ended: said once, with the answer. Until Sam signs in again it gets no jobs.
+    *st.refusal.lock().unwrap() = "claude: not signed in";
+    let sam_hears = kip.listen(&sam).await;
+    kip.say(&sam, code.clone()).await;
+    let ended = hears(&sam_hears, "plans.sign_in_ended").await;
+    assert!(ended.contains("\"plan\":\"claude\""), "{ended}");
+    more_than(&st.asked, keyed).await;
+    assert_eq!(kip.plans(&sam).await["claude"], "sign_in_again");
+    let (sandboxes, keyed) = (
+        st.sessions.lock().unwrap().len(),
+        st.asked.lock().unwrap().len(),
+    );
+    kip.say(&sam, code.clone()).await;
+    more_than(&st.asked, keyed).await;
+    assert_eq!(st.sessions.lock().unwrap().len(), sandboxes);
+    kip.call(&sam, Method::POST, path, json!({})).await;
+    kip.call(&sam, Method::POST, path, json!({"code": "right"}))
+        .await;
+    assert_eq!(kip.plans(&sam).await["claude"], "ready");
+    assert!(!format!("{:?}", mac_hears.lock().unwrap()).contains("plans."));
 
     // It is Sam's alone: Ana still uses the key, and the owner learns only that Sam has one.
     assert_eq!(kip.plans(&ana).await["claude"], "sign_in");
     assert_eq!(kip.get(&ana, "/v1/models").await["default"], key_model);
     assert_eq!(kip.say(&ana, hi).await.0, 409);
+    let people = kip.get(&mac, "/v1/people").await;
+    let sams = &people["people"][1];
+    assert_eq!(sams["model"]["own_plan"], json!(true), "{sams}");
+    assert_eq!(sams["model"]["alias"], key_model);
+    assert_eq!(sams["devices"], json!(1));
+    assert!(!sams.to_string().contains("agent/"), "{sams}");
+    assert_eq!(people["people"][2]["model"]["own_plan"], json!(false));
+    // Once Sam picks the plan for everything, that is theirs alone to change.
+    let mine = json!({"alias": "agent/claude"});
+    let set = "/v1/models/default";
+    assert_eq!(kip.call(&sam, Method::PUT, set, mine).await.0, 200);
     let people = kip.get(&mac, "/v1/people").await;
     let sams = json!({"alias": null, "can_chat": true, "own_plan": true});
     assert_eq!(people["people"][1]["model"], sams);
@@ -431,6 +551,8 @@ async fn everyone_answers_on_their_own_plan_and_one_person_notices_nothing() {
     assert_eq!((s, &v["signed_in"]), (200, &json!(false)), "{v}");
     assert_eq!(kip.get(&sam, "/v1/models").await["default"], key_model);
     assert_eq!(kip.plans(&mac).await["claude"], "ready");
+    let people = kip.get(&mac, "/v1/people").await;
+    assert_eq!(people["people"][1]["model"]["own_plan"], json!(false));
 
     // Ana signs in, then leaves: exeat is told to forget Ana's sign-ins, and if it can't, Ana
     // stays listed to be removed again.

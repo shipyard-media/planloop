@@ -66,6 +66,11 @@ pub(crate) fn read_value(paths: &Paths, key: &str) -> Value {
     read_json(&settings_path(paths))[key].clone()
 }
 
+/// [`read_value`] in another person's `settings.json`, for the owner's planloopd.
+pub(crate) fn read_value_in(file: &Path, key: &str) -> Value {
+    read_json(file)[key].clone()
+}
+
 /// Sets `key` in `settings.json` to any JSON value (`None` removes it), keeping every other field.
 pub(crate) fn write_value(paths: &Paths, key: &str, value: Option<Value>) -> Result<(), String> {
     let path = settings_path(paths);

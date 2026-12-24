@@ -386,6 +386,77 @@ struct PreparedMessage {
     plan_reserved: bool,
 }
 
+/// What is known, before a message is answered, about which model it needs
+/// (`crate::right_model`).
+#[derive(Default)]
+struct ModelFit {
+    /// The words of the message plainly ask to read code.
+    reads_code: bool,
+    /// The chat works in a project, or its folder holds source files.
+    code_here: bool,
+    /// The message and the reply before it.
+    before: Option<crate::right_model::Before>,
+    /// Who would take each need on the person's own plan, without asking.
+    takers: Vec<(crate::right_model::Need, String)>,
+    /// The agents that are signed in, to resolve a taker.
+    agents: Vec<String>,
+    /// What a better model could be suggested for, on a card.
+    cards: Vec<crate::right_model::Need>,
+    /// For a family member with no plan: the jobs that one of their own would take.
+    offers_plan: Vec<crate::right_model::Need>,
+    /// Kip is asked, so it can ask back for code that isn't there.
+    for_kip: bool,
+}
+
+impl ModelFit {
+    fn taker(&self, need: crate::right_model::Need) -> Option<&str> {
+        self.takers
+            .iter()
+            .find(|(n, _)| *n == need)
+            .map(|(_, a)| a.as_str())
+    }
+
+    /// Something would come of knowing that a message has this need.
+    fn matters(&self, need: crate::right_model::Need) -> bool {
+        self.taker(need).is_some() || self.cards.contains(&need) || self.offers_plan.contains(&need)
+    }
+
+    /// The needs a small model is asked about: none when no answer could change anything.
+    fn open(&self) -> Vec<crate::right_model::Need> {
+        use crate::right_model::Need;
+        [Need::Code, Need::Hard]
+            .into_iter()
+            .filter(|n| self.matters(*n))
+            .collect()
+    }
+
+    /// The need, when nobody has to be asked: `Some(None)` is an ordinary message.
+    fn at_a_glance(&self, msg: &PreparedMessage) -> Option<Option<crate::right_model::Need>> {
+        use crate::right_model::{carries_on, Need};
+        if self.reads_code {
+            return Some(Some(Need::Code));
+        }
+        if msg.atts.iter().any(attachments::Meta::is_image) && self.matters(Need::Pictures) {
+            return Some(Some(Need::Pictures));
+        }
+        let going_on = self.before.as_ref().and_then(|b| b.need);
+        if going_on.is_some() && carries_on(&msg.content) {
+            return Some(going_on);
+        }
+        (crate::workflow::only_small_talk(&msg.content) || self.open().is_empty()).then_some(None)
+    }
+
+    /// The need when no small model answered in time: only what the words still say.
+    fn by_words(&self, msg: &PreparedMessage) -> Option<crate::right_model::Need> {
+        use crate::right_model::{reads_code, Need};
+        let after_code = self
+            .before
+            .as_ref()
+            .is_some_and(|b| b.need == Some(Need::Code));
+        reads_code(&msg.content, self.code_here, after_code).then_some(Need::Code)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SteerItem {
     pub(crate) steer_id: String,
@@ -638,6 +709,15 @@ pub struct Engine {
     edit_declined: Mutex<HashSet<String>>,
     /// Plans whose sign-in was started here and hasn't ended yet (`plans`).
     plan_sign_ins: Mutex<HashSet<String>>,
+    /// Runs after whose answer a plan of their own is offered to a family member (`plans`).
+    plan_offers: Mutex<HashSet<String>>,
+    /// What a running reply needs that another model is better at (`crate::right_model`): its
+    /// card comes after the answer.
+    better_for: Mutex<HashMap<String, crate::right_model::Need>>,
+    /// Runs about code when none is within reach: Kip asks for it instead of guessing.
+    code_missing: Mutex<HashSet<String>>,
+    /// A run's GitHub connection when it was already looked up, so exeat is asked once a turn.
+    github_known: Mutex<HashMap<String, Option<crate::github::Connection>>>,
     traces: Mutex<HashMap<String, Arc<Mutex<TraceFile>>>>,
     conv_states: Mutex<HashMap<String, ConvState>>,
     config_cache: Mutex<Option<ConfigCacheEntry>>,
@@ -951,6 +1031,10 @@ impl Engine {
             queued: Mutex::new(HashMap::new()),
             edit_declined: Mutex::new(HashSet::new()),
             plan_sign_ins: Mutex::new(HashSet::new()),
+            plan_offers: Mutex::new(HashSet::new()),
+            better_for: Mutex::new(HashMap::new()),
+            code_missing: Mutex::new(HashSet::new()),
+            github_known: Mutex::new(HashMap::new()),
             traces: Mutex::new(HashMap::new()),
             conv_states: Mutex::new(HashMap::new()),
             config_cache: Mutex::new(None),
@@ -1588,11 +1672,20 @@ impl Engine {
     }
 
     /// Someone asked Kip to build something. When this Mac has no coding agent, the apps hear
-    /// `coding_agents.offer` and can offer one (kip#195). In the background: the work itself
+    /// `coding_agents.offer` and can offer one (kip#195); a family member with no plan is offered
+    /// their own (`plans.offer`, kip#137). In the background: the work itself
     /// goes on with what there is.
     fn offer_coding_agent(self: &Arc<Self>, conv: &str, run: &str) {
         let (me, conv, run) = (self.clone(), conv.to_string(), run.to_string());
         tokio::spawn(async move {
+            // A family member can't add one, but a plan of their own does this work.
+            if crate::spaces::is_member() {
+                if me.my_plans().await.is_empty() {
+                    lock(&me.plan_offers).insert(run.clone());
+                    me.offer_plan(&conv, &run);
+                }
+                return;
+            }
             let Ok(list) = me.coding_agents().await else {
                 return;
             };
@@ -4011,6 +4104,9 @@ impl Engine {
         if !ended.is_empty() {
             out["runs"] = json!(ended);
         }
+        if let Some(offer) = crate::right_model::open_card(&self.paths, conv, &trace) {
+            out["model_offer"] = offer;
+        }
         let ticks = crate::ticks::view(&crate::ticks::read(&self.paths, conv));
         if !ticks.is_empty() {
             out["ticks"] = json!(ticks);
@@ -6309,11 +6405,22 @@ impl Engine {
 
         // Resolve exeat / model choices asynchronously using cached probes where warm,
         // or probing live off the HTTP thread when cold.
-        let selected_alias = msg
+        let picked_alias = msg
             .alias
             .clone()
-            .or_else(|| settings::conv_alias(&self.paths, &cfg, &conv))
-            .unwrap_or_else(|| settings::effective_default(&self.paths, &cfg));
+            .or_else(|| settings::conv_alias(&self.paths, &cfg, &conv));
+        let selected_alias = match picked_alias {
+            Some(a) => a,
+            // A family member's depends on the keys that are saved, and on their plan.
+            None if crate::spaces::is_member() => {
+                let egress = match self.cached_health_egress_nonblocking() {
+                    Some(h) if h.fetched_at.elapsed() <= HEALTH_CACHE_TTL => h.egress_providers,
+                    _ => self.live_egress_providers().await,
+                };
+                self.default_alias(&cfg, &egress).await
+            }
+            None => settings::effective_default(&self.paths, &cfg),
+        };
 
         // A clearly standalone one-off file ("Make me a quick html file …") is one ordinary
         // turn that may write in the workspace, never the four-stage coding workflow. An
@@ -6359,9 +6466,23 @@ impl Engine {
             (Some(_), crate::routes::Start::Usual) => crate::routes::Start::Chat,
             (_, rules) => rules,
         };
+        // Whether another model could be the right one for this message (`crate::right_model`).
+        let fit = self
+            .model_fit(
+                &cfg,
+                &conv,
+                &run,
+                &selected_alias,
+                &msg,
+                project_dir.as_deref(),
+                own_folder,
+            )
+            .await;
+        let glance = fit.at_a_glance(&msg);
         // The decision step (`crate::routes`): in a fresh chat's own folder, Apple's model or
         // else the chat's own API model picks the starting route; the fixed rules stand when
         // neither answers in time.
+        let mut asked_first = false;
         let decided = if msg.workflow == crate::workflow::WorkflowOverride::Auto
             && own_folder
             && skill.is_none()
@@ -6380,16 +6501,26 @@ impl Engine {
                 .ok()
                 .and_then(|c| c.into_iter().next());
             let helper = crate::apple::helper_path();
-            let d = crate::routes::decide(
+            let mut routes = crate::routes::ROUTES.to_vec();
+            let mut question = crate::routes::question(&msg.content, false, false);
+            if glance.is_none() {
+                routes.extend(crate::right_model::extra_routes(&fit.open()));
+                // "And the second one?" means nothing without what the plan just answered.
+                if fit.before.as_ref().is_some_and(|b| b.need.is_some()) {
+                    let about = crate::right_model::about_before(fit.before.as_ref());
+                    question = question.replacen("Message: ", &format!("{about}Message: "), 1);
+                }
+            }
+            let d = crate::routes::decide_on(
+                &routes,
+                &question,
                 helper.as_deref(),
                 &self.http,
                 target.as_ref(),
-                &msg.content,
-                false,
-                false,
                 &msg.cancel,
             )
             .await;
+            asked_first = true;
             match &d {
                 Some(d) => eprintln!(
                     "planloopd: route for {run}: {} by {:?} in {} ms",
@@ -6401,9 +6532,17 @@ impl Engine {
         } else {
             None
         };
-        let start = crate::routes::combine(rules, decided.as_ref().map(|d| d.route));
+        let start = crate::routes::combine(
+            rules,
+            decided
+                .as_ref()
+                .map(|d| crate::right_model::start_route(d.route)),
+        );
         let artifact_turn = start == crate::routes::Start::OneOff;
+        // "Read every source file and explain it" is about a project, but builds nothing.
+        let only_reads = fit.reads_code && !crate::workflow::asks_for_changes(&cfg, &msg.content);
         let project_decided = start == crate::routes::Start::Usual
+            && !only_reads
             && decided
                 .as_ref()
                 .is_some_and(|d| d.route == "software_project");
@@ -6632,13 +6771,44 @@ impl Engine {
         } else {
             cfg.resolve(Some(&alias), &egress)
         };
-        let chain = match chain_res {
+        let mut chain = match chain_res {
             Ok(c) => c,
             Err(e) => {
                 fail_run(&self, e, None);
                 return;
             }
         };
+        // What the message needs, and who gives it: the person's own plan takes it for this one
+        // reply, or a switch that costs something is suggested once the answer is there. The
+        // conversation keeps its model either way.
+        if edit_gate.is_none() && !artifact_turn && skill.is_none() {
+            use crate::right_model::Need;
+            let need = match glance {
+                Some(need) => need,
+                None if asked_first => match &decided {
+                    Some(d) => Need::of_route(d.route),
+                    None => fit.by_words(&msg),
+                },
+                None if !cfg.conversations.route_decider() => fit.by_words(&msg),
+                None => self.judge_need(&run, &fit, &msg, &chain[0]).await,
+            };
+            let need = crate::right_model::settled(need, &msg.content, fit.before.as_ref());
+            match need {
+                Some(Need::Code) if fit.for_kip && !self.code_in_reach(&run, &fit, &msg).await => {
+                    lock(&self.code_missing).insert(run.clone());
+                }
+                Some(need) if fit.taker(need).is_some() => {
+                    chain = self.hand_over(&cfg, &conv, &run, &fit, need, chain);
+                }
+                Some(need) if fit.offers_plan.contains(&need) => {
+                    lock(&self.plan_offers).insert(run.clone());
+                }
+                Some(need) if fit.cards.contains(&need) => {
+                    lock(&self.better_for).insert(run.clone(), need);
+                }
+                _ => {}
+            }
+        }
 
         let resolved_alias = chain[0].alias.clone();
         let updated_info = {
@@ -6703,6 +6873,348 @@ impl Engine {
             )
             .await;
         lock(&self.edit_declined).remove(&this_run);
+        lock(&self.better_for).remove(&this_run);
+        lock(&self.plan_offers).remove(&this_run);
+        lock(&self.code_missing).remove(&this_run);
+        lock(&self.github_known).remove(&this_run);
+    }
+
+    /// What `crate::right_model` may do for one message of the person's own to Kip: nothing for
+    /// a schedule's, and nothing for another client's. `own_folder`: `dir` is the chat's own
+    /// folder, rather than a project it works in.
+    #[allow(clippy::too_many_arguments)]
+    async fn model_fit(
+        self: &Arc<Self>,
+        cfg: &config::Config,
+        conv: &str,
+        run: &str,
+        alias: &str,
+        msg: &PreparedMessage,
+        dir: Option<&std::path::Path>,
+        own_folder: bool,
+    ) -> ModelFit {
+        use crate::right_model as rm;
+        let mut fit = ModelFit::default();
+        let past = read_trace(&self.paths, conv);
+        if !msg.voice.is_product()
+            || msg.workflow == crate::workflow::WorkflowOverride::Code
+            || rm::is_scheduled(&past, run)
+        {
+            return fit;
+        }
+        let egress = self
+            .cached_health_egress_nonblocking()
+            .map(|h| h.egress_providers)
+            .unwrap_or_default();
+        let known: Vec<String> = config::SUBSCRIPTION_AGENTS
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        let Some(chat) = cfg
+            .resolve_with_agents(Some(alias), &egress, &known)
+            .ok()
+            .and_then(|c| c.into_iter().next())
+        else {
+            return fit;
+        };
+        fit.for_kip = msg.voice == Voice::Kip;
+        fit.code_here = dir.is_some_and(|d| {
+            !own_folder || rm::has_code(d) || rm::has_code(&d.join(attachments::UPLOAD_DIR))
+        });
+        fit.reads_code = rm::reads_code(&msg.content, fit.code_here, false);
+        fit.before = rm::before(&past, run);
+        // A plan answers for itself, and small talk is worth no look at the plans.
+        let goes_on =
+            fit.before.as_ref().is_some_and(|b| b.need.is_some()) && rm::carries_on(&msg.content);
+        let small_talk = !goes_on && crate::workflow::only_small_talk(&msg.content);
+        if chat.subscription_agent.is_some() || small_talk {
+            return fit;
+        }
+        let plans = self.own_plans(cfg).await;
+        fit.agents = plans
+            .iter()
+            .filter_map(|p| config::parse_subscription_model_alias(p))
+            .map(|(agent, _)| agent.to_string())
+            .collect();
+        // A model picked for this conversation or message is the person's choice: only photos
+        // it can't see at all go elsewhere.
+        let picked = msg.alias.is_some() || settings::conv_alias(&self.paths, cfg, conv).is_some();
+        let needs: &[rm::Need] = if picked {
+            &[rm::Need::Pictures]
+        } else {
+            &[rm::Need::Code, rm::Need::Hard, rm::Need::Pictures]
+        };
+        if fit.for_kip && !picked && plans.is_empty() && self.may_offer_a_plan() {
+            // Only for jobs Kip would really give to a plan.
+            let theirs = ["agent/claude".to_string()];
+            fit.offers_plan = [rm::Need::Code, rm::Need::Hard]
+                .into_iter()
+                .filter(|n| rm::taker(cfg, *n, &chat, &theirs).is_some())
+                .collect();
+        }
+        if !rm::agent_rests(&past, jiff::Timestamp::now().as_second()) {
+            fit.takers = needs
+                .iter()
+                .filter_map(|n| Some((*n, rm::taker(cfg, *n, &chat, &plans)?)))
+                .collect();
+        }
+        if fit.for_kip
+            && cfg.tools.policy(KIP_SWITCH_MODEL) != config::Policy::Deny
+            && !rm::had_card(&past)
+        {
+            fit.cards = needs
+                .iter()
+                .copied()
+                .filter(|n| rm::may_need_card(*n, &chat, &plans))
+                .collect();
+        }
+        fit
+    }
+
+    /// The plans of the person this answers, each as its default model's alias
+    /// (`agent/claude/<model>`), the coding agent they prefer first.
+    async fn own_plans(self: &Arc<Self>, cfg: &config::Config) -> Vec<String> {
+        let signed_in = match self.cached_sub_agents_nonblocking() {
+            Some(s) => s.agents,
+            // Not looked at for a while, such as the first message of the day.
+            None => self.refresh_sub_agents_within(false).await,
+        };
+        // One whose sign-in ended gets no jobs until they sign in again.
+        let ended = self.ended_plans();
+        let mut agents = signed_in;
+        agents.retain(|a| !ended.contains(&a.id));
+        let order = crate::workflow::agent_coder_order(cfg);
+        agents.sort_by_key(|a| order.iter().position(|o| *o == format!("agent/{}", a.id)));
+        agents
+            .iter()
+            .map(
+                |a| match subscription_models_for(a).iter().find(|m| m.agent_default) {
+                    Some(m) => config::subscription_model_alias(&a.id, &m.id),
+                    None => format!("agent/{}", a.id),
+                },
+            )
+            .collect()
+    }
+
+    /// Whether there is code to read for a message about code: in the chat's folder, in what the
+    /// person sent, where the plan just read it, or in their GitHub.
+    async fn code_in_reach(&self, run: &str, fit: &ModelFit, msg: &PreparedMessage) -> bool {
+        use crate::right_model as rm;
+        if fit.code_here
+            || rm::brings_code(&msg.content)
+            || msg.atts.iter().any(|a| !a.is_image())
+            || fit
+                .before
+                .as_ref()
+                .is_some_and(|b| b.need == Some(rm::Need::Code))
+        {
+            return true;
+        }
+        let github = crate::github::connection().await;
+        let connected = github.is_some();
+        lock(&self.github_known).insert(run.to_string(), github);
+        connected
+    }
+
+    /// Asks a small model what a message needs, when the decision step wasn't asked: the chat's
+    /// folder already has files, or it works in a project.
+    async fn judge_need(
+        &self,
+        run: &str,
+        fit: &ModelFit,
+        msg: &PreparedMessage,
+        chat: &Resolved,
+    ) -> Option<crate::right_model::Need> {
+        use crate::right_model as rm;
+        let helper = crate::apple::helper_path();
+        let d = crate::routes::decide_on(
+            &rm::routes(&fit.open()),
+            &rm::question(&msg.content, fit.code_here, fit.before.as_ref()),
+            helper.as_deref(),
+            &self.http,
+            Some(chat),
+            &msg.cancel,
+        )
+        .await;
+        match d {
+            Some(d) => {
+                eprintln!(
+                    "planloopd: {run} needs {} by {:?} in {} ms",
+                    d.route, d.by, d.ms
+                );
+                rm::Need::of_route(d.route)
+            }
+            None => fit.by_words(msg),
+        }
+    }
+
+    /// Puts the agent on the person's plan in front of the chat's own models for this run, and
+    /// says so in the trace. The chat's models stay behind it, for when it can't take the job.
+    fn hand_over(
+        &self,
+        cfg: &config::Config,
+        conv: &str,
+        run: &str,
+        fit: &ModelFit,
+        need: crate::right_model::Need,
+        chain: Vec<Resolved>,
+    ) -> Vec<Resolved> {
+        let resolved = fit
+            .taker(need)
+            .and_then(|a| cfg.resolve_with_agents(Some(a), &[], &fit.agents).ok());
+        let Some(mut out) = resolved else {
+            return chain;
+        };
+        let to = &out[0].alias;
+        let name = crate::right_model::agent_name(to);
+        eprintln!("planloopd: {run} needs {}: {to} takes it", need.as_str());
+        let _ = self.append(
+            conv,
+            run,
+            crate::right_model::HANDOVER_EVENT,
+            json!({"from": chain[0].alias, "to": to, "name": name, "why": need.as_str()}),
+        );
+        out.extend(chain);
+        out
+    }
+
+    /// Keeps track of whether the plan behind `alias` is still signed in, from how a run on it
+    /// went. Returns the plan when its sign-in turns out to have ended.
+    fn note_plan_outcome(
+        &self,
+        alias: &str,
+        outcome: &Result<(String, String), ModelError>,
+    ) -> Option<String> {
+        let (plan, _) = config::parse_subscription_model_alias(alias)?;
+        let ended = match outcome {
+            Ok(_) => false,
+            Err(e) if crate::tools::is_sign_in_refusal(&e.to_string()) => true,
+            Err(_) => return None,
+        };
+        if let Err(e) = self.set_ended(plan, ended) {
+            eprintln!("planloopd: couldn't note {plan}'s sign-in: {}", e.1);
+        }
+        ended.then(|| plan.to_string())
+    }
+
+    /// Offers a family member a plan of their own under an answer that would have suited one.
+    fn offer_plan(&self, conv: &str, run: &str) {
+        if lock(&self.plan_offers).remove(run) && self.may_offer_a_plan() {
+            self.emit(
+                conv,
+                run,
+                json!({"type": "plans.offer", "conv": conv, "run": run}),
+            );
+        }
+    }
+
+    /// The coding agent a job was handed to failed before doing anything (its plan's limit, a
+    /// sign-in that ended): the chat's own model answers instead, as it would have.
+    fn takes_job_back(
+        &self,
+        conv: &str,
+        run: &str,
+        chain: &[Resolved],
+        outcome: &Result<(String, String), ModelError>,
+    ) -> bool {
+        let Err(e) = outcome else { return false };
+        if chain.len() < 2
+            || matches!(e, ModelError::Cancelled | ModelError::CapReached { .. })
+            || read_trace(&self.paths, conv).iter().any(|e| {
+                e["run"] == run
+                    && matches!(
+                        e["type"].as_str(),
+                        Some("tool.call" | crate::run_steps::TOOL_EVENT)
+                    )
+            })
+        {
+            return false;
+        }
+        if !crate::plans::chat_model_may_answer(&e.to_string(), crate::spaces::is_member()) {
+            return false;
+        }
+        let own = &chain[1].alias;
+        eprintln!(
+            "planloopd: {} couldn't take {run} ({}), so {own} answers",
+            chain[0].alias,
+            redact_secrets(&e.to_string())
+        );
+        let _ = self.append(
+            conv,
+            run,
+            crate::right_model::HANDOVER_EVENT,
+            json!({"state": "returned", "to": own}),
+        );
+        self.set_active_backend(conv, run, ActiveBackend::DirectToolLoop);
+        let info = lock(&self.runs).get_mut(run).map(|r| {
+            r.alias = own.clone();
+            r.clone()
+        });
+        if let Some(info) = info {
+            self.emit(conv, run, json!({"type": "run", "run": info}));
+        }
+        true
+    }
+
+    /// Shows the Switch card for a better model under the answer, when there is one.
+    async fn suggest_better(
+        self: &Arc<Self>,
+        conv: &str,
+        run: &str,
+        cfg: Option<&config::Config>,
+        chat: &Resolved,
+        models: &[crate::tools::ModelChoice],
+    ) {
+        use crate::right_model as rm;
+        let (Some(need), Some(cfg)) = (lock(&self.better_for).remove(run), cfg) else {
+            return;
+        };
+        // The model may have shown a card itself, when it was asked for one.
+        if rm::had_card(&read_trace(&self.paths, conv)) {
+            return;
+        }
+        let plans = self.own_plans(cfg).await;
+        let Some(best) = rm::better_choice(cfg, need, chat, models, &plans) else {
+            return;
+        };
+        let alias = &best.model.alias;
+        if rm::is_quiet(&self.paths, alias, jiff::Timestamp::now().as_second()) {
+            return;
+        }
+        // Kept first: a card that can't be remembered could come again and again.
+        let tc = new_id("tc_");
+        if let Err(e) = rm::remember(&self.paths, conv, &tc, alias, &now_ts()) {
+            eprintln!("planloopd: no model suggested in {conv}: {e}");
+            return;
+        }
+        let fields = best.json(&tc);
+        if self
+            .append(conv, run, "model.offer", fields.clone())
+            .is_err()
+        {
+            return;
+        }
+        let mut ev = json!({"type": "model.offer", "conv": conv, "run": run});
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            ev[k] = v.clone();
+        }
+        self.emit(conv, run, ev);
+    }
+
+    /// `POST /v1/conversations/{id}/model-offers/{tc}/dismiss`: Not Now on a suggested model,
+    /// on every device.
+    pub fn dismiss_model_offer(&self, conv: &str, tc: &str) -> Result<Value, ApiError> {
+        if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
+            return Err(ApiError::new(404, format!("unknown conversation {conv}")));
+        }
+        if crate::right_model::put_away(&self.paths, conv, tc).map_err(|e| ApiError::new(500, e))? {
+            self.emit(
+                conv,
+                "",
+                json!({"type": "model.dismissed", "conv": conv, "tc": tc}),
+            );
+        }
+        Ok(json!({"tc": tc, "dismissed": true}))
     }
 
     /// An isolated folder becomes a git repository right before the coding workflow first
@@ -7035,7 +7547,7 @@ impl Engine {
         run: String,
         plan_rel: String,
         step: String,
-        chain: Vec<Resolved>,
+        mut chain: Vec<Resolved>,
         toolsets: Option<Vec<String>>,
         voice: Voice,
         cancel: CancellationToken,
@@ -7097,12 +7609,14 @@ impl Engine {
                     );
                 }
                 // The person's connected GitHub (asked of exeat once per turn), likewise.
-                let github = match &cfg {
-                    Some(_) => tokio::select! {
+                let known = lock(&self.github_known).remove(&run);
+                let github = match (&cfg, known) {
+                    (Some(_), Some(known)) => known,
+                    (Some(_), None) => tokio::select! {
                         g = crate::github::connection() => g,
                         _ = cancel.cancelled() => None,
                     },
-                    None => None,
+                    (None, _) => None,
                 };
                 if let (Some(c), Some(_)) = (&cfg, &github) {
                     crate::github::add_tools(&mut toolbox, c);
@@ -7209,8 +7723,11 @@ impl Engine {
                 } else if writes {
                     crate::artifact::add_instruction(&mut history);
                 }
+                if lock(&self.code_missing).contains(&run) {
+                    crate::artifact::add_note(&mut history, crate::right_model::NO_CODE_NOTE);
+                }
 
-                if let Some(agent) = chain[0].subscription_agent.clone() {
+                let from_agent = if let Some(agent) = chain[0].subscription_agent.clone() {
                     let schedule_caps = subscription_schedule_caps(cfg.as_ref());
                     // The conversation's own folder, where its attachment placeholders were reserved
                     // (an isolated workspace has no `exeat.project_folder()`).
@@ -7322,7 +7839,26 @@ impl Engine {
                         tool_calls: total_tool_calls,
                         ..Default::default()
                     };
-                    (cli_outcome, totals, Vec::new(), HashSet::new(), None)
+                    let ended = self.note_plan_outcome(&chain[0].alias, &cli_outcome);
+                    if self.takes_job_back(&conv, &run, &chain, &cli_outcome) {
+                        if let Some(plan) = ended {
+                            // Said once, where it happened: this answer comes without the plan.
+                            self.emit(
+                                &conv,
+                                &run,
+                                json!({"type": "plans.sign_in_ended", "conv": conv, "run": run, "plan": plan}),
+                            );
+                        }
+                        chain.remove(0);
+                        None
+                    } else {
+                        Some((cli_outcome, totals, Vec::new(), HashSet::new(), None))
+                    }
+                } else {
+                    None
+                };
+                if let Some(done) = from_agent {
+                    done
                 } else {
                     // The enforced plan loop runs only when config turns it on (tools.plan_steps,
                     // default off) and there are tools to step through. Otherwise plain tool loop.
@@ -7383,6 +7919,7 @@ impl Engine {
             .map(|(_, text)| text.clone())
             .collect();
         let open_steps = open_texts.len();
+        let kip_models = std::mem::take(&mut toolbox.kip_models);
         toolbox.stop().await;
 
         let ms = t0.elapsed().as_millis() as u64;
@@ -7440,6 +7977,9 @@ impl Engine {
                 } else {
                     self.finish_plan(&conv, &run, &plan_rel, &step, "done");
                 }
+                self.offer_plan(&conv, &run);
+                self.suggest_better(&conv, &run, cfg.as_ref(), &chain[0], &kip_models)
+                    .await;
                 // The reply is kept, but a run with an unproven step or uncovered goal did not succeed.
                 let end_status = if unproven.is_some() {
                     "error"

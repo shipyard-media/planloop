@@ -59,4 +59,6 @@ mod web_search;
 pub mod workflow;
 pub mod workspace;
 
+pub mod right_model;
+
 pub use server::{serve, serve_with, Reach, RemoteListener, ServeOptions};
