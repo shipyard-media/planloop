@@ -9014,7 +9014,7 @@ impl Engine {
     }
 
     /// Says the line before long work when the agent went to work without one
-    /// (`crate::first_line`). True once there is nothing left to do about it in this run.
+    /// (`crate::opening_line`). True once there is nothing left to do about it in this run.
     fn say_line_if_silent(&self, conv: &str, run: &str, coding: bool) -> bool {
         if !self.voice_of(run).is_product() {
             return true;
@@ -9030,7 +9030,7 @@ impl Engine {
             .ok()
             .and_then(|t| jiff::Timestamp::now().duration_since(t).try_into().ok())
             .unwrap_or_default();
-        if !crate::first_line::is_due(steps, waited) {
+        if !crate::opening_line::is_due(steps, waited) {
             return false;
         }
         self.say_own_line(conv, run, &tool, coding);
@@ -9053,7 +9053,7 @@ impl Engine {
             .rfind(|e| e["type"] == "message" && e["role"] == "user" && e["run"] == run)
             .map(text_of)
             .unwrap_or_default();
-        match crate::first_line::line(&request, tool, coding) {
+        match crate::opening_line::line(&request, tool, coding) {
             Some(line) => {
                 eprintln!(
                     "planloopd: first line for {run}: the agent wrote none, so planloopd said it"
