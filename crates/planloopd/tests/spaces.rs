@@ -376,6 +376,21 @@ async fn a_family_member_gets_a_space_of_their_own() {
         .await;
     assert_eq!(s, 403, "a phone never makes an admin device");
 
+    // Connectors, and signing in to one, are the owner's alone. The owner's phone gets as far as
+    // exeat, which isn't running here.
+    let back = json!({"redirect_uri": "http://localhost:50000/callback"});
+    for (method, path) in [
+        (Method::GET, "/v1/connections/mcp"),
+        (Method::POST, "/v1/connections/mcp/notion/sign-in"),
+        (Method::POST, "/v1/connections/mcp/notion/sign-in/finish"),
+        (Method::DELETE, "/v1/connections/mcp/notion"),
+    ] {
+        let (s, v) = d.json(&sam, method.clone(), path, back.clone()).await;
+        assert_eq!(s, 403, "{method} {path}: {v}");
+        let (s, v) = d.json(&phone, method.clone(), path, back.clone()).await;
+        assert_eq!(s, 503, "{method} {path}: {v}");
+    }
+
     // Everyone can see who's on the Mac, by name.
     let (_, people) = d.json(&sam, Method::GET, "/v1/people", Value::Null).await;
     assert_eq!(people["people"].as_array().unwrap().len(), 2);

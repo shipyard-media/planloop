@@ -245,6 +245,37 @@ fn approval_label(tool: &str, args: &Value) -> String {
     squash(&format!("{tool}: {hint}"), 160)
 }
 
+/// The same for an online service's tool: the person has to see which service it is, since a
+/// bare "search" could be anything. Its own name for the action follows, as plain words.
+fn service_approval_label(tool: &str, args: &Value) -> String {
+    let (service, action) = tool.split_once('.').unwrap_or((tool, ""));
+    let title = if service == "clickup" {
+        "ClickUp".to_string()
+    } else {
+        service
+            .split('_')
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let (first, rest) = w.split_at(1);
+                first.to_ascii_uppercase() + rest
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    // `notion-create-pages` is `create pages` once Notion is named.
+    let action = action
+        .strip_prefix(service)
+        .filter(|rest| rest.starts_with(['-', '_', '.']))
+        .unwrap_or(action)
+        .replace(['-', '_', '.'], " ");
+    let hint = ["title", "name", "query", "q", "url", "id"]
+        .iter()
+        .find_map(|k| args[*k].as_str())
+        .map(|h| format!(" ({h})"))
+        .unwrap_or_default();
+    squash(&format!("Use {title}: {}{hint}", action.trim()), 160)
+}
+
 /// The title of the note a memory call names by `id` alone, from the memory server itself.
 /// None when it can't be read; a remote server is never asked before the person has.
 async fn note_title(toolbox: &mut Toolbox, server: &str, args: &Value) -> Option<String> {
@@ -9052,6 +9083,7 @@ impl Engine {
                 };
                 let label = match note {
                     Some(title) => squash(&format!("{tool}: {title}"), 160),
+                    None if toolbox.is_remote_tool(&tool) => service_approval_label(&tool, &args),
                     None => approval_label(&tool, &args),
                 };
                 let (approved, by) = self
