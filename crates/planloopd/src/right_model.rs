@@ -90,7 +90,7 @@ impl Need {
     }
 
     /// The need a handover was for. One that doesn't say was for code.
-    fn of_handover(why: &Value) -> Need {
+    pub(crate) fn of_handover(why: &Value) -> Need {
         match why.as_str() {
             Some("hard") => Need::Hard,
             Some("pictures") => Need::Pictures,
@@ -403,7 +403,7 @@ pub fn settled(need: Option<Need>, content: &str, before: Option<&Before>) -> Op
 // Who takes the job.
 
 /// Whether the plan `alias` runs on is clearly good at `need`.
-fn plan_suits(need: Need, alias: &str) -> bool {
+pub(crate) fn plan_suits(need: Need, alias: &str) -> bool {
     match config::parse_subscription_model_alias(alias) {
         Some((agent, model)) => match need {
             Need::Pictures => plan_sees_pictures(agent),

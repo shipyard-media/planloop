@@ -5,6 +5,7 @@
 //! recovery of interrupted runs (M2); host MCP tools such as Musterbook with person-resolved
 //! approvals (M4); and sandboxed work through exeat's socket API (M3).
 
+pub mod access;
 pub mod agy;
 pub mod app_settings;
 pub mod apple;
@@ -27,6 +28,8 @@ pub mod google;
 pub mod index;
 pub mod links;
 pub mod long_run;
+pub mod mac_command;
+pub mod macs;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod model;
@@ -35,10 +38,11 @@ pub mod people;
 pub mod spaces;
 pub use planloop_contract::paths;
 pub mod plan;
+pub mod plan_limits;
+pub mod plans;
 pub mod preview;
 mod profile;
 pub mod remote;
-pub mod right_model;
 pub mod request_limit;
 pub mod routes;
 pub mod run_steps;
@@ -59,8 +63,10 @@ pub mod usage;
 pub mod util;
 mod verify_check;
 pub mod voice;
-mod web_search;
+pub mod web_search;
 pub mod workflow;
 pub mod workspace;
+
+pub mod right_model;
 
 pub use server::{serve, serve_with, Reach, RemoteListener, ServeOptions};

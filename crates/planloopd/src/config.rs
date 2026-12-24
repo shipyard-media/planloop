@@ -484,7 +484,8 @@ impl Tools {
                 .and_then(|s| parse_policy(s))
                 .filter(|p| !(remote && *p == Policy::Allow))
         });
-        let always_asks = builtin_ask(tool) || crate::apple::always_asks(tool);
+        let always_asks =
+            builtin_ask(tool) || crate::apple::always_asks(tool) || tool == crate::macs::MAC_RUN;
         match (always_asks, configured) {
             (true, Some(Policy::Deny)) => Policy::Deny,
             (true, _) => Policy::Ask,

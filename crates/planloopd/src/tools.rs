@@ -154,8 +154,14 @@ pub fn plain_start_refusal(agent: &str, raw: &str) -> String {
 /// A subscription agent that needs a new sign-in. The first words are the ones Kip looks for
 /// to show its Sign In card (`SubscriptionSignInRequirement`), so keep them.
 pub fn subscription_sign_in_words(agent: &str) -> String {
+    // A family member signs in from their own devices (`plans`).
+    let place = if crate::spaces::is_member() {
+        "Kip"
+    } else {
+        "Kip on the Mac"
+    };
     format!(
-        "subscription agent `agent/{agent}` is not signed in, or its sign-in expired. Sign in to {} again in Kip on the Mac.",
+        "subscription agent `agent/{agent}` is not signed in, or its sign-in expired. Sign in to {} again in {place}.",
         agent_display_name(agent)
     )
 }
@@ -408,6 +414,7 @@ pub const RESERVED_SERVER_NAMES: &[&str] = &[
     "shell",
     "memory",
     "coding_agent",
+    "mac",
 ];
 
 /// The remote MCP servers the person added in exeat (`GET /v1/connections/mcp`), as config

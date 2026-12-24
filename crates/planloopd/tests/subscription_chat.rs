@@ -1170,6 +1170,11 @@ async fn a_line_before_the_work_is_a_message_of_its_own() {
         assert_eq!(run["state"], "success", "{run}");
         let messages = d.messages(&conv).await;
         assert_eq!(says(&messages, "assistant"), want, "{messages:?}");
+        // The line, and nothing else, says it can go once the answer is there (kip#225).
+        let opening = |m: &Value| (m["content"] == line).then_some(true);
+        for m in messages.iter().filter(|m| m["role"] == "assistant") {
+            assert_eq!(m["opening"].as_bool(), opening(m), "{m}");
+        }
         // Live: each message streams, then its whole text closes it.
         let live = live.await.unwrap();
         let mut streamed = String::new();
@@ -1180,6 +1185,7 @@ async fn a_line_before_the_work_is_a_message_of_its_own() {
                 streamed.push_str(delta);
             } else {
                 assert_eq!(streamed.trim(), e["content"], "{live:?}");
+                assert_eq!(e["opening"].as_bool(), opening(e), "{e}");
                 closed.push(e["content"].as_str().unwrap().to_string());
                 streamed.clear();
             }
@@ -1243,6 +1249,8 @@ async fn an_agent_that_works_in_silence_still_gets_a_line() {
         assert_eq!(run["state"], "success", "{run}");
         let messages = d.messages(&conv).await;
         assert_eq!(says(&messages, "assistant"), want, "{messages:?}");
+        let marked = messages.iter().filter(|m| m["opening"] == true).count();
+        assert_eq!(marked, want.len() - 1, "{messages:?}");
     }
     d.stop().await;
 }

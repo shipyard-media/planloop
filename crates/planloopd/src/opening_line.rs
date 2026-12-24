@@ -16,6 +16,16 @@ pub fn is_due(steps: usize, since_first: Duration) -> bool {
     steps >= STEPS || (steps > 0 && since_first >= WAIT)
 }
 
+/// Whether a text is one sentence. A line that also says something the person asked for ("I'll add
+/// that. Your flight is at 9.") stays when the answer comes (shipyard-media/kip#225).
+pub fn is_one_sentence(text: &str) -> bool {
+    let text = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+    !text
+        .split_inclusive(['.', '!', '\u{2026}', ':', ';'])
+        .skip(1)
+        .any(|rest| rest.starts_with(char::is_whitespace))
+}
+
 /// The line for a request, from the first tool used for it, or for a `coding` job. None when the
 /// request doesn't read as English: a line in the wrong language is worse than none.
 pub fn line(request: &str, first_tool: &str, coding: bool) -> Option<&'static str> {
@@ -69,6 +79,14 @@ mod tests {
         assert!(!is_due(2, s(4)));
         assert!(is_due(1, s(5)));
         assert!(is_due(3, s(0)));
+    }
+
+    #[test]
+    fn a_line_that_says_more_is_not_one_sentence() {
+        assert!(is_one_sentence("I'll look into that online."));
+        assert!(is_one_sentence("I'll compare v2.5 and kip.app for you!"));
+        assert!(!is_one_sentence("I'll add that. Your flight is at 9."));
+        assert!(!is_one_sentence("Let me check: your flight is at 9"));
     }
 
     #[test]
