@@ -83,6 +83,10 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 - Ask for a list of things to buy, pack or do, and it shows as a card to tick off, on any of the user's devices. Ticks stay after a restart, and one made while the Mac can't be reached is sent later. Ask "what's left?" and Kip knows. A long list shows its first twelve things, then Show All.
 
+## Picks
+
+- Ask what to give, where to go or which one to get, and Kip says which one it would take, with two to five picks on a card below: the name, what it's for, and the price. Kip's own pick is first. A pick with an arrow opens its page.
+
 ## What Kip made
 
 - Once Kip has made something, the list of conversations has two tabs: Chats, and Made with every page, picture and file Kip made, newest first. Tap one to open it. Touch and hold it, or right-click on the Mac, for Go to Chat. Search looks in the tab that's showing.
@@ -96,7 +100,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
   - Plan My Week: "what does my week look like?" uses the calendar and reminders to say what matters and what clashes.
   - Read This for Me: send a letter, bill, form or school note. Kip says what it is, what to do and by when.
   - Write a Reply: "answer this for me" gives a text or email that sounds like the user. Nothing is sent without a yes.
-  - Compare Before Buying: "which stroller should I get?" checks prices and reviews, and gives one pick.
+  - Compare Before Buying: "which stroller should I get?" checks prices and reviews, and gives one pick, with the others beside it on a card.
 - To save their own, the user says "save this as a skill" or tells Kip how they want something done and asks to keep it as a skill. Kip shows it with Allow and Don't Allow before it's saved.
 - They can change one that comes with Kip by asking, like "make the dinners skill always vegetarian". From then on Kip uses their version, and updates to Kip leave it alone.
 - Settings › Skills, on the Mac, iPhone or iPad, lists them all. Each has a switch, and a skill that's off isn't used. A skill the user saved can be removed there. For one that comes with Kip and was changed, Use Original brings Kip's version back.
@@ -127,6 +131,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 - Ask Kip to look something up on the web, and it finds pages and gives you links. In a conversation on a Claude plan this works by itself, as part of the plan.
 - With any other model it needs a search service's key: in Kip on the Mac, open Settings › Connections, pick Tavily, Exa or Brave Search under Web Search, choose Add… and paste that service's key. It works from the next message on, on every paired device. The service says what searches cost. iPhone and iPad show which service is chosen and whether it's ready.
+- When an answer needed the web and search is off, a line under it says so. On the Mac, Turn On Web Search there opens the place to pick a service and add its key. The line goes once search works.
 
 - When you need a website that isn't allowed yet, Kip asks with a card: Allow Once, Always Allow or Don't Allow.
 - Settings › Allowed Websites lists the sites allowed always. Removing one means Kip asks again next time.
@@ -179,7 +184,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Your plan
 
-- Before work that takes a while, Kip says in one line what it is about to do, as it understood the request, then starts. If it got that wrong, they can stop it or say so right then. A quick answer comes without that line.
+- Before work that takes a while, Kip says in one line what it is about to do, as it understood the request, then starts. If it got that wrong, they can stop it or say so right then. The line goes once the answer is there. A quick answer comes without that line.
 - While Kip works, the line at the end of the chat says what it's doing now, beside Kip's little boat. For a task with several steps it also says which one it's on, such as 2 of 4. Tap the line to see the steps, ticked off as they're done. When Kip needs an answer or an OK, the line says so.
 - Once Kip is done, a small gray line under the reply says how long it took, such as "Worked for 40 seconds · 4 steps". Tapping the line shows every step in order, with Kip's plan and notes and anything they allowed. A quick answer has no such line.
 
