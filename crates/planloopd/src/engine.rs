@@ -67,6 +67,7 @@ pub const CAPABILITIES: &[&str] = &[
     "mid_run_steer",
     "create_and_send",
     "doctor",
+    "mac_commands",
 ];
 pub const CLIENT_MESSAGE_ID_CONFLICT_MSG: &str =
     "client_message_id was already used with different content";
@@ -726,6 +727,8 @@ pub struct Engine {
     /// client_message_id see the first request's idempotency record.
     submit_lock: Mutex<()>,
     http: reqwest::Client,
+    /// The Macs this person has Kip open on, and what is asked of them.
+    pub(crate) macs: crate::macs::Macs,
     approvals: Mutex<HashMap<String, Pending>>,
     /// exeat approvals whose tool call or run ended before anyone answered. exeat keeps them
     /// pending until its own timeout, but answering one can no longer help, so the apps stop
@@ -1013,6 +1016,7 @@ impl Engine {
         let (bus, _) = broadcast::channel(1024);
         let previews = crate::preview::Previews::new(paths.home.join("previews"));
         let schedule = crate::schedule::Schedule::open(paths.home.join("schedule.json"));
+        let macs = crate::macs::Macs::new(&paths);
         let engine = Arc::new(Self {
             devices: Arc::new(crate::devices::Devices::new(&paths)),
             profile_updates: Mutex::new(()),
@@ -1041,6 +1045,7 @@ impl Engine {
             exeat_cache: Mutex::new(ExeatProbeCache::default()),
             submit_lock: Mutex::new(()),
             http: model::http_client(),
+            macs,
             approvals: Mutex::new(HashMap::new()),
             ended_approvals: Mutex::new(std::collections::VecDeque::new()),
             answered_approvals: Mutex::new(std::collections::VecDeque::new()),
@@ -7640,6 +7645,9 @@ impl Engine {
                 if let (Voice::Kip, Some(c)) = (voice, &cfg) {
                     let models = self.model_choices(c).await;
                     toolbox.add_kip_tools(c, &models, &chain[0].alias);
+                    let trace = read_trace(&self.paths, &conv);
+                    let scheduled = crate::right_model::is_scheduled(&trace, &run);
+                    crate::macs::add_tool(&mut toolbox, c, scheduled);
                     crate::skills::add_tools(&mut toolbox, c, &self.paths).await;
                 }
 
@@ -9802,6 +9810,16 @@ impl Engine {
         let policy = cfg
             .map(|c| toolbox.policy(c, &tool))
             .unwrap_or(config::Policy::Deny);
+        // Asks in its own way: the card shows exactly what the person's Mac then checks.
+        if let (true, Some(c)) = (
+            tool == crate::macs::MAC_RUN && policy != config::Policy::Deny,
+            cfg,
+        ) {
+            let raw = parsed.as_ref().cloned().unwrap_or(Value::Null);
+            let (ok, summary, text) = self.mac_run(conv, run, tc, &raw, c, toolbox, cancel).await;
+            finish(ok, &summary, json!({}));
+            return (text, ok);
+        }
         match policy {
             config::Policy::Deny => {
                 finish(false, "refused: config.yaml denies this tool", json!({}));

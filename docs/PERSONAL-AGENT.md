@@ -21,7 +21,7 @@ The rule for this design is the same one used for tools: **copy what working har
 | **cronloop** | The clock: wakes the agent on a schedule, a ping or a file change. December 18: the schedule part is built into planloopd (`schedule.rs`: reminders and scheduled tasks); pings and file changes are not |
 | UI and channels (later) | The face: menu-bar app, messages |
 
-planloop never holds a key, never approves anything and never runs risky code on the host. That doesn't change.
+planloop never holds a key, never approves anything and never runs risky code on the host. That doesn't change. What a person may allow since December 24 is one command at a time on their own Mac (`mac.run`): Kip for Mac runs it in their own login, after checking their OK itself, and planloop only passes it along (SPEC.md §2).
 
 ## 1. The agent loop
 
