@@ -370,6 +370,44 @@ async fn a_message_refused_for_sign_in_runs_when_sent_again() {
     d.stop().await;
 }
 
+/// Someone on a Claude plan needs no search key: Claude Code's own search is part of the plan
+/// (kip#201). A person who turned web search off has it off here too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claude_plan_searches_with_its_own_tool() {
+    let _g = ENV_LOCK.lock().await;
+    for (config, searches) in [
+        ("", true),
+        ("tools:\n  approvals: {web.search: deny}\n", false),
+    ] {
+        let st = fake();
+        let dir = home_with(&st, config).await;
+        let d = Daemon::start(dir.path()).await;
+        let conv = d.conversation().await;
+        let sent = d
+            .send(&conv, json!({"content": "When is high tide today?"}))
+            .await;
+        assert_eq!(sent["state"], "success", "{sent}");
+        let run = st.lock().unwrap().runs[0].clone();
+        let args: Vec<&str> = run["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let allowed = args
+            .windows(2)
+            .any(|w| w == ["--allowedTools", "WebSearch"]);
+        assert_eq!(allowed, searches, "{args:?}");
+        assert!(!args.iter().any(|a| a.contains("WebFetch")), "{args:?}");
+        let prompt = run["prompt"].as_str().unwrap();
+        assert!(
+            !prompt.contains("web__search"),
+            "the search that needs a key isn't offered beside it"
+        );
+        d.stop().await;
+    }
+}
+
 /// Refused before anything started, with a photo on the message and a restart in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_message_keeps_its_attachment_across_a_restart() {

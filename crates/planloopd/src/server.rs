@@ -670,6 +670,15 @@ async fn remove_model_key(State(e): State<Arc<Engine>>, Path(service): Path<Stri
     ok(e.remove_model_key(&service).await?)
 }
 
+async fn web_search(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.web_search()?)
+}
+
+async fn set_web_search(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    ok(e.set_web_search(&v)?)
+}
+
 /// The sign-in and key routes alone: what the Mac's loopback door serves.
 fn sign_in_routes(engine: Arc<Engine>) -> Router {
     Router::new()
@@ -1081,6 +1090,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/coding-agents/{id}/update", post(update_coding_agent))
         .route("/v1/models", get(models))
         .route("/v1/models/default", axum::routing::put(set_default_model))
+        .route("/v1/web-search", get(web_search).put(set_web_search))
         .route(
             "/v1/workflows/coding",
             get(get_coding_workflow).put(put_coding_workflow),

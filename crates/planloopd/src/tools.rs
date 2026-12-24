@@ -793,6 +793,11 @@ impl Toolbox {
         self.specs.is_empty()
     }
 
+    /// Whether a tool is offered, by its dotted name.
+    pub fn has(&self, dotted: &str) -> bool {
+        self.names.values().any(|d| d == dotted)
+    }
+
     /// Drop one offered tool by its dotted name (`server.tool`).
     pub fn remove_tool(&mut self, dotted: &str) {
         let dropped: Vec<String> = self

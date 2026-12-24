@@ -9,6 +9,9 @@
 //! - `settings.json` also keeps `{"default_agent": "…"}`, the coding agent `exeat.run` uses
 //!   when a request names none. It wins over `exeat.default_agent` in `config.yaml`.
 //!
+//! - `{"web_search_provider": "…"}` is the web search service picked in Settings. It wins over
+//!   `tools.web_search.provider` in `config.yaml`.
+//!
 //! - The optional owner display name lives alongside these choices in `settings.json`.
 //!
 //! Model choices are set through the API (`PUT /v1/models/default`, `PUT /v1/conversations/{id}/model`),
@@ -131,6 +134,29 @@ pub fn stored_display_name(paths: &Paths) -> Option<String> {
 
 pub fn set_display_name(paths: &Paths, name: Option<&str>) -> Result<(), String> {
     write_field(&settings_path(paths), "display_name", name)
+}
+
+const WEB_SEARCH: &str = "web_search_provider";
+
+/// The web search service in effect: the one picked in Settings, else config.yaml's. Everyone
+/// in the family searches with the owner's, since the key is the owner's, so a member's space
+/// reads the owner's `settings.json`. Read for each search, so a change counts at once.
+pub fn web_search_provider(paths: &Paths, cfg: Option<&Config>) -> crate::web_search::Provider {
+    let file = std::env::var_os(crate::spaces::OWNER_CONFIG_ENV)
+        .map(|config| PathBuf::from(config).with_file_name("settings.json"))
+        .unwrap_or_else(|| settings_path(paths));
+    read_json(&file)[WEB_SEARCH]
+        .as_str()
+        .and_then(crate::web_search::Provider::from_id)
+        .or_else(|| cfg.map(|c| c.tools.web_search.provider))
+        .unwrap_or_default()
+}
+
+pub fn set_web_search_provider(
+    paths: &Paths,
+    provider: crate::web_search::Provider,
+) -> Result<(), String> {
+    write_field(&settings_path(paths), WEB_SEARCH, Some(provider.id()))
 }
 
 /// A conversation's own model, as stored.

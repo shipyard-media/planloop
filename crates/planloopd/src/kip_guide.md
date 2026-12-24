@@ -101,7 +101,8 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Websites and permissions
 
-- Ask Kip to look something up on the web. When search is set up, it can find pages and give you links.
+- Ask Kip to look something up on the web, and it finds pages and gives you links. In a conversation on a Claude plan this works by itself, as part of the plan.
+- With any other model it needs a search service's key: in Kip on the Mac, open Settings › Connections, pick Tavily, Exa or Brave Search under Web Search, choose Add… and paste that service's key. It works from the next message on, on every paired device. The service says what searches cost. iPhone and iPad show which service is chosen and whether it's ready.
 
 - When you need a website that isn't allowed yet, Kip asks with a card: Allow Once, Always Allow or Don't Allow.
 - Settings › Allowed Websites lists the sites allowed always. Removing one means Kip asks again next time.

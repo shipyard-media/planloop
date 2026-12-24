@@ -1108,6 +1108,8 @@ struct ExeatState {
     send_sandbox: Arc<Mutex<bool>>,
     /// `GET /v1/setup`'s body; None answers 404, like an exeat from before that route.
     setup: Arc<Mutex<Option<Value>>>,
+    /// The searches that came through, by method and service.
+    searches: Arc<Mutex<Vec<String>>>,
 }
 
 async fn x_runs(State(st): State<ExeatState>, body: Bytes) -> Response {
@@ -1263,9 +1265,11 @@ async fn start_exeat(sock: &Path) -> ExeatState {
         log_route: Arc::new(Mutex::new(true)),
         send_sandbox: Arc::new(Mutex::new(false)),
         setup: Arc::new(Mutex::new(None)),
+        searches: Default::default(),
     };
     let app = Router::new()
-        .route("/v1/egress/{provider}/search", post(|AxPath(provider): AxPath<String>, headers:axum::http::HeaderMap, axum::Json(body):axum::Json<Value>| async move {
+        .route("/v1/egress/{provider}/search", post(|State(st): State<ExeatState>, AxPath(provider): AxPath<String>, headers:axum::http::HeaderMap, axum::Json(body):axum::Json<Value>| async move {
+            st.searches.lock().unwrap().push(format!("POST {provider}"));
             assert_eq!(body["query"], "weather & tides");
             assert_eq!(headers["x-exeat-client"], "planloopd");
             let mut row=json!({"title":"Forecast","url":"https://example.org/forecast"});
@@ -1276,7 +1280,8 @@ async fn start_exeat(sock: &Path) -> ExeatState {
             }
             axum::Json(json!({"results":[row]}))
         }))
-        .route("/v1/egress/brave/res/v1/web/search",get(|headers:axum::http::HeaderMap, axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String,String>>|async move {
+        .route("/v1/egress/brave/res/v1/web/search",get(|State(st): State<ExeatState>, headers:axum::http::HeaderMap, axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String,String>>|async move {
+            st.searches.lock().unwrap().push("GET brave".into());
             assert_eq!(headers["x-subscription-token"],"exeat-egress-brave-placeholder");assert_eq!(headers["x-exeat-client"],"planloopd");
             assert_eq!(params["q"],"weather & tides");assert_eq!(params["count"],"2");
             axum::Json(json!({"web":{"results":[{"title":"Forecast","url":"https://example.org/forecast","description":"Tide table"}]}}))
@@ -1384,6 +1389,43 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
             .iter()
             .any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("Tide table")));
         trace(search_root.path(), &run.conv);
+        daemon.stop().await;
+    }
+    // Picked in Settings, over config.yaml and with no restart (kip#201).
+    {
+        let search_root = tempfile::tempdir().unwrap();
+        let model = start_model().await;
+        write_config(
+            search_root.path(),
+            &model,
+            "tools:\n  web_search: {provider: exa}",
+        );
+        let daemon = Daemon::start(search_root.path()).await;
+        for (picked, sent) in [("brave", "GET brave"), ("tavily", "POST tavily")] {
+            model.push(call(
+                "web__search",
+                json!({"query":"weather & tides","count":2}),
+            ));
+            model.push(Turn::Text("Done."));
+            let client = daemon.client();
+            let state = blocking(move || {
+                let set = json!({ "provider": picked });
+                let now = client.call("PUT", "/v1/web-search", Some(&set)).unwrap();
+                assert_eq!(now["provider"], picked);
+                assert!(client
+                    .call("PUT", "/v1/web-search", Some(&json!({"provider": "other"})))
+                    .is_err());
+                let now = client.call("GET", "/v1/web-search", None).unwrap();
+                assert_eq!(now["provider"], picked);
+                client
+                    .chat(None, None, "Look up the tides", |_| {})
+                    .unwrap()
+                    .state
+            })
+            .await;
+            assert_eq!(state, "success");
+            assert_eq!(ex.searches.lock().unwrap().last().unwrap(), sent);
+        }
         daemon.stop().await;
     }
     let model = start_model().await;

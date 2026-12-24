@@ -1733,6 +1733,32 @@ impl Engine {
             .await
     }
 
+    /// `GET /v1/web-search`: the service searches go through. Whether it has a key is in
+    /// `GET /v1/keys`.
+    pub fn web_search(&self) -> Result<Value, ApiError> {
+        let cfg = self.load_config().ok();
+        let provider = settings::web_search_provider(&self.paths, cfg.as_ref());
+        Ok(json!({ "provider": provider.id() }))
+    }
+
+    /// `PUT /v1/web-search` `{"provider": "exa"}`: searches go through that service from the
+    /// next one on (kip#201). The Mac owner's choice, for everyone who uses this Mac's Kip.
+    pub fn set_web_search(&self, body: &Value) -> Result<Value, ApiError> {
+        if std::env::var_os(crate::spaces::OWNER_CONFIG_ENV).is_some() {
+            return Err(ApiError::new(
+                403,
+                "only the person who set up Kip can change its web search",
+            ));
+        }
+        let provider = body["provider"]
+            .as_str()
+            .and_then(crate::web_search::Provider::from_id)
+            .ok_or_else(|| ApiError::new(400, "`provider` is tavily, exa or brave"))?;
+        settings::set_web_search_provider(&self.paths, provider)
+            .map_err(|e| ApiError::new(500, e))?;
+        self.web_search()
+    }
+
     async fn exeat_sign_in(
         &self,
         method: &str,
@@ -1837,7 +1863,10 @@ impl Engine {
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter_map(|p| p.as_str().map(str::to_string))
+                        .filter_map(Value::as_str)
+                        // A search key is served the same way, and brings no models.
+                        .filter(|p| crate::web_search::Provider::from_id(p).is_none())
+                        .map(str::to_string)
                         .collect()
                 } else {
                     Vec::new()
@@ -9372,7 +9401,7 @@ impl Engine {
 
         if tool == crate::web_search::NAME {
             let result = tokio::select! {
-                result = crate::web_search::search(cfg.map(|c| c.tools.web_search.provider).unwrap_or_default(), &args) => result,
+                result = crate::web_search::search(settings::web_search_provider(&self.paths, cfg), &args) => result,
                 _ = cancel.cancelled() => Err("Search cancelled."),
             };
             return match result {
@@ -9381,7 +9410,9 @@ impl Engine {
                     (text, true)
                 }
                 Err(reason) => {
-                    finish(false, reason, json!({}));
+                    // The step names the problem; what to do about it is for the answer.
+                    let problem = reason.split(" Tell the user").next().unwrap_or(reason);
+                    finish(false, problem, json!({}));
                     (format!("Error: {reason}"), false)
                 }
             };
@@ -10017,6 +10048,15 @@ impl Engine {
         // An image without the relay would show the model a broken tool server, which it then
         // reports to the person in the CLI's own words (exeat#67).
         let tools_updating = container_subscription && self.agent_outdated(agent);
+        // Claude Code searches the web with a tool of its own, on Anthropic's side and as part of
+        // the plan, so nobody with a plan needs a search service's key (kip#201). It gets that
+        // tool where Kip's own search would run without asking, and in its place.
+        let own_search = agent == "claude"
+            && toolbox.has(crate::web_search::NAME)
+            && cfg.is_none_or(|c| c.tools.policy(crate::web_search::NAME) == config::Policy::Allow);
+        if own_search {
+            toolbox.remove_tool(crate::web_search::NAME);
+        }
         let can_mcp_bridge = !toolbox.is_empty()
             && (crate::mcp_bridge::CliMcpConfig::is_supported(agent) || container_subscription)
             && exeat_caps.mcp_bridge
@@ -10122,6 +10162,10 @@ impl Engine {
         };
 
         let mut extra_args = subscription_agent_command_args(agent, mode);
+        if own_search {
+            // Adds to any list the mode has, as the bridge's does.
+            extra_args.extend(["--allowedTools".to_string(), "WebSearch".to_string()]);
+        }
         let mut bridge: Option<crate::mcp_bridge::McpBridgeServer> = None;
         let mut cli_mcp_cfg: Option<crate::mcp_bridge::CliMcpConfig> = None;
         let mut claude_relay_cfg: Option<crate::mcp_bridge::ContainerClaudeMcpConfig> = None;

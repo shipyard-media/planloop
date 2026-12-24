@@ -713,7 +713,9 @@ models:
                 "--verbose",
                 "--include-partial-messages",
                 "--disallowedTools",
-                "Bash,Edit,Write,NotebookEdit"
+                "Bash,Edit,Write,NotebookEdit",
+                "--allowedTools",
+                "WebSearch"
             ]),
             "main-chat agent/claude turn must deny writing tools (exeat appends acceptEdits): {}",
             reqs[0]

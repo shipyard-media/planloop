@@ -12,6 +12,13 @@ added when it is tagged.
 
 - `coding_agents.offer` on the event stream when coding work starts on a Mac with no coding agent
   (shipyard-media/kip#195), so an app can offer one then instead of at first launch.
+- The web search service can be picked in an app (shipyard-media/kip#201). `GET` and
+  `PUT /v1/web-search` read and set it, kept in `settings.json` over `tools.web_search.provider`,
+  and `/v1/keys` takes the services' keys. Both count from the next search, with no restart. When
+  search has no key, or the service refused it, the answer says where in Kip to put that right.
+- Conversations on a Claude plan search the web with Claude Code's own search, which is part of the
+  plan, so they need no search key (shipyard-media/kip#201). Denying `web.search` in
+  `tools.approvals` turns it off there too, and `ask` keeps planloop's own search, which asks.
 - Model keys by service (shipyard-media/kip#195). `GET /v1/keys` says which model services have an
   API key; `PUT` and `DELETE /v1/keys/{id}` save and forget one, with no coding agent added. The two
   changes go only through the socket and the Mac's own door, like sign-ins. A saved key now brings

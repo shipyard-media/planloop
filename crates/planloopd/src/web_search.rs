@@ -26,7 +26,14 @@ fn default_count() -> usize {
     5
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+/// What a person reads, through the model, when search can't run. Kip's own words for where to
+/// put it right (kip#201).
+const NOT_SET_UP: &str = "Web search isn't set up yet. Tell the user to open Settings › Connections in Kip on the Mac, choose a service under Web Search and add its key.";
+const KEY_REFUSED: &str = "The web search service didn't accept its key. Tell the user to open Settings › Connections in Kip on the Mac and replace the key under Web Search.";
+const NOT_ALLOWED: &str = "Web search isn't turned on for this Mac yet. Tell the user to open the Doctor in Kip on the Mac and choose Update.";
+const UNREACHABLE: &str = "Web search can't be reached right now, because Kip's workspace isn't answering. Tell the user the Doctor in Kip can restart it.";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     #[default]
@@ -49,6 +56,21 @@ struct Request {
 }
 
 impl Provider {
+    pub const ALL: [Provider; 3] = [Self::Tavily, Self::Exa, Self::Brave];
+
+    /// The service's name in config.yaml, in `settings.json` and on exeat's egress.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Tavily => "tavily",
+            Self::Exa => "exa",
+            Self::Brave => "brave",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id() == id)
+    }
+
     fn request(self, q: &str, n: usize) -> Request {
         match self {
             Self::Tavily => Request {
@@ -139,8 +161,7 @@ pub async fn search(provider: Provider, args: &Value) -> Result<String, &'static
         return Err("Invalid search arguments.");
     }
     let req = provider.request(q, args.count);
-    let client = crate::exeat::Client::from_env()
-        .ok_or("Web search is not set up: the search service is unavailable.")?;
+    let client = crate::exeat::Client::from_env().ok_or(UNREACHABLE)?;
     execute(&client, provider, req, args.count, Duration::from_secs(15)).await
 }
 
@@ -163,7 +184,7 @@ async fn execute(
                 &req.body,
             )
             .await
-            .map_err(|_| "Web search is not set up: the search service is unavailable.")?;
+            .map_err(|_| UNREACHABLE)?;
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next_bounded(MAX_BYTES + 8192).await {
             let chunk = chunk.map_err(|_| "Could not read the search response.")?;
@@ -176,16 +197,11 @@ async fn execute(
         match stream.status {
             200 => provider.results(&v, count),
             403 => Err(match v["error"]["code"].as_str() {
-                Some("unknown_provider") => {
-                    "Web search is not set up: the service does not support this provider."
-                }
-                Some("no_upstream_key") => {
-                    "Web search is not set up: the provider credential is missing."
-                }
-                _ => "Web search is not set up: access to the provider was refused.",
+                Some("no_upstream_key") => NOT_SET_UP,
+                _ => NOT_ALLOWED,
             }),
-            404 => Err("Web search is not set up: the provider route is unavailable."),
-            401 => Err("Web search is not set up: the provider refused the credential."),
+            404 => Err(NOT_ALLOWED),
+            401 => Err(KEY_REFUSED),
             429 => Err("Too many searches. Try again later."),
             _ => Err("Search is unavailable."),
         }
@@ -312,6 +328,26 @@ mod tests {
     }
 
     #[test]
+    fn what_stops_a_search_is_said_in_kips_words() {
+        for text in [NOT_SET_UP, KEY_REFUSED, NOT_ALLOWED, UNREACHABLE] {
+            for word in [
+                "planloop",
+                "exeat",
+                "provider",
+                "credential",
+                "config",
+                "policy",
+            ] {
+                assert!(!text.to_lowercase().contains(word), "{text}");
+            }
+        }
+        for provider in Provider::ALL {
+            assert_eq!(Provider::from_id(provider.id()), Some(provider));
+        }
+        assert_eq!(Provider::from_id("openrouter"), None);
+    }
+
+    #[test]
     fn provider_setting_defaults_to_tavily_and_rejects_unknown_names() {
         let d: Settings = serde_json::from_value(json!({})).unwrap();
         assert!(matches!(d.provider, Provider::Tavily));
@@ -350,7 +386,7 @@ mod tests {
         assert!(run(Provider::Tavily, Duration::from_secs(1))
             .await
             .unwrap_err()
-            .contains("not set up"));
+            .contains("can't be reached"));
         let listener = tokio::net::UnixListener::bind(&client.socket).unwrap();
         let app=Router::new()
     .route("/v1/egress/tavily/search",post(||async{(axum::http::StatusCode::FORBIDDEN,axum::Json(json!({"error":{"code":"no_upstream_key","message":"sensitive upstream detail"}}))).into_response()}))
@@ -359,7 +395,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(
             run(Provider::Tavily, Duration::from_secs(1)).await,
-            Err("Web search is not set up: the provider credential is missing.")
+            Err(NOT_SET_UP)
         );
         assert_eq!(
             run(Provider::Exa, Duration::from_millis(50)).await,
@@ -376,36 +412,12 @@ mod tests {
         use axum::{response::IntoResponse, routing::any, Router};
         for provider in [Provider::Tavily, Provider::Exa, Provider::Brave] {
             for (status, code, want) in [
-                (
-                    403,
-                    "unknown_provider",
-                    "Web search is not set up: the service does not support this provider.",
-                ),
-                (
-                    403,
-                    "no_upstream_key",
-                    "Web search is not set up: the provider credential is missing.",
-                ),
-                (
-                    403,
-                    "provider_not_allowed",
-                    "Web search is not set up: access to the provider was refused.",
-                ),
-                (
-                    403,
-                    "client_not_allowed",
-                    "Web search is not set up: access to the provider was refused.",
-                ),
-                (
-                    404,
-                    "",
-                    "Web search is not set up: the provider route is unavailable.",
-                ),
-                (
-                    401,
-                    "",
-                    "Web search is not set up: the provider refused the credential.",
-                ),
+                (403, "unknown_provider", NOT_ALLOWED),
+                (403, "no_upstream_key", NOT_SET_UP),
+                (403, "provider_not_allowed", NOT_ALLOWED),
+                (403, "client_not_allowed", NOT_ALLOWED),
+                (404, "", NOT_ALLOWED),
+                (401, "", KEY_REFUSED),
                 (429, "", "Too many searches. Try again later."),
                 (500, "", "Search is unavailable."),
             ] {
