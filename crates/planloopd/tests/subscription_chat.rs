@@ -36,6 +36,9 @@ struct Fake {
     result: Option<Value>,
     /// Providers with a key saved.
     providers: Vec<&'static str>,
+    /// What a model with a key is asked, and the route it names when it decides one.
+    asked: Vec<Value>,
+    route: &'static str,
     runs: Vec<Value>,
     updates: Vec<String>,
 }
@@ -55,6 +58,8 @@ fn fake() -> Shared {
         call: None,
         result: None,
         providers: vec![],
+        asked: vec![],
+        route: "chat",
         runs: vec![],
         updates: vec![],
     }))
@@ -201,6 +206,33 @@ async fn start_exeat(sock: &Path, st: Shared) {
                             f.log.clone()
                         };
                         ([("content-type", "text/plain")], log)
+                    },
+                ),
+            )
+            .route(
+                "/v1/egress/{provider}/v1/models",
+                get(|| async { axum::Json(json!({"data": []})) }),
+            )
+            .route(
+                "/v1/egress/{provider}/{*rest}",
+                post(
+                    |State(st): State<Shared>, axum::Json(body): axum::Json<Value>| async move {
+                        let mut f = st.lock().unwrap();
+                        let deciding = body["messages"][0]["content"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("Decide how"));
+                        let text = if deciding {
+                            f.route
+                        } else {
+                            "The chat's own model."
+                        };
+                        f.asked.push(body);
+                        let chunk = json!({"choices": [{"index": 0, "delta": {"content": text},
+                                                        "finish_reason": "stop"}]});
+                        (
+                            [("content-type", "text/event-stream")],
+                            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                        )
                     },
                 ),
             )
@@ -607,6 +639,160 @@ async fn an_outdated_agent_is_updated_once_and_answers_without_a_broken_tool_ser
         .as_str()
         .unwrap()
         .contains("finishing an update"));
+    d.stop().await;
+}
+
+/// A Mac with a Claude plan and an OpenRouter key, whose chats run on a light OpenRouter model.
+async fn home_on_a_light_model(st: &Shared) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    st.lock().unwrap().providers = vec!["openrouter"];
+    let dir = home(st).await;
+    let mcp = dir.path().join("exeat-mcp.py");
+    std::fs::write(&mcp, EXEAT_MCP).unwrap();
+    std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!(
+            "schema: 1\nmodels:\n  default: openrouter/light\n  aliases:\n    openrouter/light: {{ via: exeat, provider: openrouter, model: deepseek/deepseek-v4.1-flash }}\nconversations:\n  auto_title: false\n  route_decider: true\nexeat:\n  tools:\n    project: \"{}\"\n    command: \"{}\"\n",
+            dir.path().display(),
+            mcp.display()
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+async fn default_chat(d: &Daemon) -> String {
+    let (_, c) = d.call("POST", "/v1/conversations", Some(json!({}))).await;
+    // Kip asks for the models when it opens, so the Mac's agents are known by then.
+    d.call("GET", "/v1/models", None).await;
+    c["id"].as_str().unwrap().to_string()
+}
+
+fn offers(root: &Path, conv: &str) -> Vec<Value> {
+    let path = root.join("sessions").join(conv).join("trace.jsonl");
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["type"] == "model.offer")
+        .collect()
+}
+
+/// kip#220: a request to read code is the coding agent's, on the plan, in the same chat. The
+/// chat keeps its model, and a failing agent gives the job back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reading_code_goes_to_the_coding_agent_and_the_chat_keeps_its_model() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    let dir = home_on_a_light_model(&st).await;
+    let d = Daemon::start(dir.path()).await;
+    let conv = default_chat(&d).await;
+    let ask = |text: &str| json!({"content": text, "client": "kip"});
+
+    let run = d
+        .send(
+            &conv,
+            ask("Look through my repos and tell me how they fit together"),
+        )
+        .await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert_eq!(run["alias"], "agent/claude", "{run}");
+    assert_eq!(says(&d.messages(&conv).await, "assistant"), ["It works."]);
+    let (_, steps) = d
+        .call("GET", &format!("/v1/conversations/{conv}/messages"), None)
+        .await;
+    assert!(
+        steps.to_string().contains("\"by\":\"Claude Code\""),
+        "{steps}"
+    );
+    // Nothing was suggested, and the chat's model didn't move.
+    assert!(offers(dir.path(), &conv).is_empty());
+    let run = d.send(&conv, ask("What's a good tip on $240?")).await;
+    assert_eq!(run["alias"], "openrouter/light", "{run}");
+    assert_eq!(
+        says(&d.messages(&conv).await, "assistant"),
+        ["It works.", "The chat's own model."]
+    );
+
+    // The agent can't take it (its plan's limit): the chat's own model answers, and the next
+    // one doesn't wait for the agent again.
+    st.lock().unwrap().exit_code = 1;
+    st.lock().unwrap().log = "Claude usage limit reached.\n".into();
+    let before = st.lock().unwrap().runs.len();
+    for _ in 0..2 {
+        let run = d.send(&conv, ask("Now review the open pull request")).await;
+        assert_eq!(run["state"], "success", "{run}");
+        assert_eq!(run["alias"], "openrouter/light", "{run}");
+    }
+    assert_eq!(st.lock().unwrap().runs.len(), before + 1);
+
+    // Another client's messages are left alone.
+    st.lock().unwrap().exit_code = 0;
+    let other = default_chat(&d).await;
+    let run = d
+        .send(
+            &other,
+            json!({"content": "Look through my repos and explain them"}),
+        )
+        .await;
+    assert_eq!(run["alias"], "openrouter/light", "{run}");
+    d.stop().await;
+}
+
+/// kip#220: a question the decision step calls hard gets its answer, then one card for the plan
+/// the person has. Not taken, it stays away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_better_model_is_suggested_once_after_the_answer() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    let dir = home_on_a_light_model(&st).await;
+    let d = Daemon::start(dir.path()).await;
+    let hard = json!({"content": "Compare these two offers over ten years, with taxes and stock",
+                      "client": "kip"});
+
+    // An ordinary question first: nothing.
+    let conv = default_chat(&d).await;
+    d.send(
+        &conv,
+        json!({"content": "What's a good tip on $240?", "client": "kip"}),
+    )
+    .await;
+    assert!(offers(dir.path(), &conv).is_empty());
+
+    st.lock().unwrap().route = "hard_thinking";
+    let run = d.send(&conv, hard.clone()).await;
+    assert_eq!(run["state"], "success", "{run}");
+    assert_eq!(run["alias"], "openrouter/light", "never switched by itself");
+    let cards = offers(dir.path(), &conv);
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["alias"], "agent/claude/claude-opus-5-5");
+    assert_eq!(cards[0]["suggested"], true);
+    assert_eq!(cards[0]["why"], "hard");
+    assert_eq!(cards[0]["on_plan"], true);
+    assert_eq!(cards[0]["costs_more"], false);
+
+    // It is there when the chat is opened again, until Not Now.
+    let history = format!("/v1/conversations/{conv}/messages");
+    let (_, h) = d.call("GET", &history, None).await;
+    assert_eq!(h["model_offer"]["tc"], cards[0]["tc"], "{h}");
+    let put_away = format!(
+        "/v1/conversations/{conv}/model-offers/{}/dismiss",
+        cards[0]["tc"].as_str().unwrap()
+    );
+    assert_eq!(d.call("POST", &put_away, None).await.0, 200);
+    let (_, h) = d.call("GET", &history, None).await;
+    assert!(h["model_offer"].is_null(), "{h}");
+
+    // Once per chat, and not in the next one either: it wasn't taken.
+    d.send(&conv, hard.clone()).await;
+    assert_eq!(offers(dir.path(), &conv).len(), 1);
+    let next = default_chat(&d).await;
+    d.send(&next, hard.clone()).await;
+    assert!(offers(dir.path(), &next).is_empty());
+
+    // No extra question was asked: one to decide and one to answer, per message.
+    assert_eq!(st.lock().unwrap().asked.len(), 8);
     d.stop().await;
 }
 

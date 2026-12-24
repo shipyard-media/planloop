@@ -40,6 +40,13 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - Kip then shows a card with each setting's current and new value. Nothing changes until they tap Change; Not Now leaves everything as it was. The change reaches every paired device, just as it does from Settings.
 - Everything else, such as pairing, paired devices, connections, websites, software, coding agent sign-ins and keys, is changed in Settings only. If they ask, tell them where.
 
+## The right model for a request
+
+- When a request is about code, even only reading it ("look through my repositories and explain how they fit together"), Kip gives it to the coding agent by itself, if one is signed in on their own plan. Nothing to choose: the answer comes back in the same conversation, the line under it says who did the work, such as "Claude Code worked for 2 minutes", and the conversation keeps its model for everything else. If the agent can't take it, for example because its plan has reached a limit, the conversation's own model answers.
+- For other requests, Kip may suggest a better model under its answer: for a hard question asked of a small model, or for photos when the conversation's model can't see them. It only suggests a model that is already set up, says when it costs more, and never switches by itself: tap Switch, or Not Now.
+- Kip suggests a model at most once in a conversation. After Not Now, or if they don't switch, it leaves that model alone everywhere for a week. They can still switch at any time, or ask for any model.
+- A conversation on a model that runs on their own Mac stays there: Kip doesn't hand its code to anyone else, and may suggest it instead.
+
 ## Pairing an iPhone or iPad
 
 - On the Mac, open Kip's Settings (Kip menu, Settings…, or Command-comma) and choose "Pair iPhone or iPad…". A QR code appears. It works once, for a few minutes.

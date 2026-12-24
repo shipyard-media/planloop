@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Resolved;
 
 /// One starting route.
+#[derive(Clone, Copy)]
 pub struct Route {
     pub name: &'static str,
     /// What it is for, in one line, for the model that decides.
