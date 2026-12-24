@@ -148,6 +148,18 @@ pub fn announces_action(reply: &str) -> bool {
     CUES.iter().any(|c| l.contains(c))
 }
 
+/// A reply that is only the line said before long work (`Voice::first_line_rule`): the model
+/// stopped there instead of starting (shipyard-media/kip#215).
+pub fn is_only_a_first_line(reply: &str) -> bool {
+    let l = reply.trim().to_lowercase().replace('\u{2019}', "'");
+    const STARTS: &[&str] = &["i'll ", "i will ", "i'm going to ", "let me "];
+    const NOT_WORK: &[&str] = &["let me know", "i'll remember", "i'll keep", "i'll be "];
+    l.len() <= 300
+        && !l.contains(['\n', '?'])
+        && STARTS.iter().any(|c| l.starts_with(c))
+        && !NOT_WORK.iter().any(|c| l.starts_with(c))
+}
+
 /// A tool failure worth retrying as it is: 5xx, 429, EBUSY, timeouts, "try again".
 pub fn transient_error(text: &str) -> bool {
     let l = text.to_lowercase();
@@ -431,6 +443,14 @@ mod tests {
         assert!(announces_action("Let me fetch each user."));
         assert!(announces_action(""));
         assert!(!announces_action("Wrote out/teams.md. ANSWER: 3"));
+        assert!(is_only_a_first_line(
+            "I\u{2019}ll read through this codebase and tell you how it fits together."
+        ));
+        assert!(!is_only_a_first_line("Paris."));
+        assert!(!is_only_a_first_line("Let me know if you'd like more."));
+        assert!(!is_only_a_first_line("I'll remember that."));
+        assert!(!is_only_a_first_line("I'll need to know: which one?"));
+        assert!(!is_only_a_first_line("I'll be brief.\n\nIt's a web app."));
     }
 
     #[test]

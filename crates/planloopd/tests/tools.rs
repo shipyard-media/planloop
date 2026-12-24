@@ -7295,6 +7295,60 @@ fn leaks(text: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// kip#215: Kip says one line before long work. A model that stops after the line is told to go
+/// on, and the line stays a message above the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kip_run_that_stops_after_its_first_line_goes_on_with_the_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    let (script, log) = mock_mcp(&root);
+    write_config(&root, &model, &format!(
+        "tools:\n  mcp_servers:\n    musterbook: {{ command: \"{}\", args: [\"{}\"], trust: host }}\n",
+        script.display(), log.display()
+    ));
+    let d = Daemon::start(&root).await;
+    let line = "I'll go through your notes on surfing and pick the best three spots.";
+    model.push(Turn::Text(line));
+    model.push(call("memory__search", json!({"query": "surf"})));
+    model.push(Turn::Text("Goldenwest, Trestles and Bolsa Chica."));
+    let c = d.client();
+    let (messages, r) = blocking(move || {
+        let conv = c.create_conversation().unwrap();
+        let r = kip_chat(&c, &conv, "Go through my surf notes and pick three spots");
+        let m = c
+            .call("GET", &format!("/v1/conversations/{conv}/messages"), None)
+            .unwrap();
+        (m, r)
+    })
+    .await;
+    assert_eq!(r["state"], "success", "{r}");
+    assert_eq!(mcp_log(&log), ["search"]);
+    let said: Vec<&str> = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant" && m["kind"].is_null())
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(said, [line, "Goldenwest, Trestles and Bolsa Chica."]);
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 3);
+    assert!(system_of(&reqs[0]).contains("Before work that takes several steps"));
+    assert!(last_of(&reqs[1]).contains("Do the work now by calling a tool"));
+
+    // A simple question: one call, one answer.
+    model.push(Turn::Text("Paris."));
+    let c = d.client();
+    blocking(move || {
+        let conv = c.create_conversation().unwrap();
+        kip_chat(&c, &conv, "What's the capital of France?")
+    })
+    .await;
+    assert_eq!(model.requests().len(), 4);
+    d.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_kip_run_speaks_as_kip_names_its_model_and_hides_the_building_blocks() {
     let dir = tempfile::tempdir().unwrap();

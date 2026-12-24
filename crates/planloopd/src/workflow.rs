@@ -3710,6 +3710,40 @@ Short goal and non-goals.\n\
 Keep the plan tightly scoped to the user's request and existing repository conventions."
 }
 
+/// What a planner puts before the one line that is for the person, not for the job.
+pub const OPENING: &str = "For the user:";
+
+/// The line for the person in what a planner wrote (`Voice::planner_opening_rule`), and the text
+/// without it. It counts only before the plan's first heading.
+pub fn take_opening(text: &str) -> (Option<String>, String) {
+    let bare = |l: &str| {
+        l.trim_start_matches(|c: char| c.is_whitespace() || "*_>`".contains(c))
+            .to_string()
+    };
+    let at = text
+        .lines()
+        .take_while(|l| !l.trim_start().starts_with('#'))
+        .position(|l| {
+            bare(l)
+                .get(..OPENING.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(OPENING))
+        });
+    let Some(at) = at else {
+        return (None, text.to_string());
+    };
+    let line = bare(text.lines().nth(at).unwrap_or(""))[OPENING.len()..]
+        .trim_matches(|c: char| c.is_whitespace() || "*_`".contains(c))
+        .to_string();
+    let rest: Vec<&str> = text
+        .lines()
+        .enumerate()
+        .filter(|(i, _)| *i != at)
+        .map(|(_, l)| l)
+        .collect();
+    let rest = rest.join("\n").trim_start_matches('\n').to_string();
+    (Some(line).filter(|l| !l.is_empty()), rest)
+}
+
 /// System prompt for the independent reviewer stage of the coding workflow.
 pub fn reviewer_prompt() -> &'static str {
     "You are an independent code reviewer in a structured coding workflow.\n\
@@ -6176,5 +6210,34 @@ workflows:
         assert!(!is_agy_selection(&cfg, "agent/claude"));
         assert!(!is_agy_selection(&cfg, "agent/agyz"));
         assert!(!is_agy_selection(&cfg, "frontier/haiku"));
+    }
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+
+    #[test]
+    fn the_line_for_the_person_comes_out_of_the_plan() {
+        let (line, rest) =
+            take_opening("For the user: I'll make the title green.\n\n## Goal\nGreen title.");
+        assert_eq!(line.as_deref(), Some("I'll make the title green."));
+        assert_eq!(rest, "## Goal\nGreen title.");
+        // In bold, and after a word to itself.
+        let (line, rest) = take_opening("Looking.\n**For the user:** Pinto el título.\n## Goal\nx");
+        assert_eq!(line.as_deref(), Some("Pinto el título."));
+        assert_eq!(rest, "Looking.\n## Goal\nx");
+    }
+
+    #[test]
+    fn a_plan_without_the_line_stays_as_it_is() {
+        for plan in [
+            "## Goal\nGreen title.\n",
+            "## Goal\nFor the user: a green title.",
+            "é",
+        ] {
+            assert_eq!(take_opening(plan), (None, plan.to_string()));
+        }
+        assert_eq!(take_opening("For the user:\n## Goal").0, None);
     }
 }

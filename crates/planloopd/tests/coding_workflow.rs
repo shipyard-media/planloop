@@ -1287,6 +1287,125 @@ workflows:
     daemon.stop().await;
 }
 
+/// kip#215: a coding job in Kip starts with one line in the chat on what it's about to do. The
+/// planner writes it, it stays above the result, and the plan and the job never see it.
+#[tokio::test]
+async fn a_coding_job_in_kip_starts_with_one_line_in_the_chat() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let proj = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&proj);
+    let mcp = write_mock_exeat_mcp(tmp.path());
+    let (_exeat_guard, _exeat) = start_mock_exeat(tmp.path(), vec![]).await;
+
+    let model = start_local_model().await;
+    model.script.push(MockReply::text(
+        "For the user: I'll make the letters green and check the page.\n\n## Goal\nGreen letters.\n\n## Deliverables\n- `index.html`\n\n## Steps\n- [ ] Edit index.html\n",
+    ));
+    model.script.push(MockReply::tool(
+        "exeat__write",
+        json!({"path": "index.html", "content": "<h1 style=\"color: green\">Hi</h1>\n"}),
+    ));
+    model
+        .script
+        .push(MockReply::text("The letters are green now."));
+    model.script.push(MockReply::text(
+        r#"{"verdict":"approve","summary":"Green.","blockers":[]}"#,
+    ));
+
+    let yaml = format!(
+        r#"schema: 1
+models:
+  default: local/m
+  aliases:
+    local/m: {{ base_url: "{}", model: "qwen2.5-coder:7b" }}
+conversations:
+  auto_title: false
+exeat:
+  tools:
+    project: "{}"
+    command: "{}"
+workflows:
+  coding:
+    enabled: always
+    cross_family: off
+    verify:
+      commands: ["true"]
+      planner_commands: never
+"#,
+        model.base_url,
+        proj.display(),
+        mcp.display(),
+    );
+    write_cfg(&root, &yaml);
+
+    let daemon = Daemon::start(&root).await;
+    let c = daemon.client();
+    let project = cfg_project(&root);
+    let conv = blocking(move || c.create_conversation_in(Some(&project)).unwrap()).await;
+    let c2 = daemon.client();
+    let conv2 = conv.clone();
+    let posted = blocking(move || {
+        c2.call(
+            "POST",
+            &format!("/v1/conversations/{conv2}/messages"),
+            Some(&json!({"content": "Change the letters to green", "workflow": "code", "client": "kip"})),
+        )
+        .unwrap()
+    })
+    .await;
+    let run = wait_for_run_end(daemon.client(), posted["run"].as_str().unwrap().into()).await;
+    assert_eq!(run["state"], "success", "{run}");
+
+    let evs = validate_and_read_trace(&root, &conv);
+    let c3 = daemon.client();
+    let conv3 = conv.clone();
+    let messages = blocking(move || {
+        c3.call("GET", &format!("/v1/conversations/{conv3}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let said: Vec<&str> = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant" && m["kind"].is_null())
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(said.len(), 2, "{messages}");
+    assert_eq!(said[0], "I'll make the letters green and check the page.");
+    // Before the work, and only there: not in the plan, and not in a step.
+    let line = evs
+        .iter()
+        .position(|e| e["content"] == said[0])
+        .expect("the line is in the trace");
+    let code = evs
+        .iter()
+        .position(|e| e["type"] == "workflow.stage" && e["stage"] == "code")
+        .unwrap();
+    assert!(line < code);
+    let rest: Vec<&Value> = evs.iter().filter(|e| e["content"] != said[0]).collect();
+    assert!(
+        !json!(rest).to_string().contains("For the user"),
+        "{rest:?}"
+    );
+    let plan = std::fs::read_to_string(root.join(run["plan"].as_str().unwrap())).unwrap();
+    assert!(plan.contains("Green letters."), "{plan}");
+    assert!(!plan.contains("For the user"), "{plan}");
+    // Only the planner is told to write it.
+    let asked: Vec<bool> = model
+        .script
+        .requests()
+        .iter()
+        .map(|r| r.to_string().contains("For the user:"))
+        .collect();
+    assert!(asked[0] && !asked[1..].contains(&true), "{asked:?}");
+
+    daemon.stop().await;
+}
+
 /// kip#154 and planloop#150: the question a stuck coding job asks is in everyday words, its
 /// choices come as `options` to press, and the answer is matched by the choice.
 #[tokio::test]
