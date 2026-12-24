@@ -90,6 +90,14 @@ impl Engine {
         if uses_a_key(cfg, configured).is_some_and(|p| egress.contains(&p)) {
             return configured.clone();
         }
+        match self.key_model(egress).await {
+            Some(a) => a,
+            None => configured.clone(),
+        }
+    }
+
+    /// An everyday model from the first service with a key: `openrouter/anthropic/claude-sonnet-5`.
+    pub(crate) async fn key_model(&self, egress: &[String]) -> Option<String> {
         let mut services: Vec<String> = SERVICE_ORDER
             .iter()
             .filter(|s| egress.iter().any(|e| e == *s))
@@ -114,10 +122,10 @@ impl Engine {
             };
             let models = model::curated_provider_models(&service, ids);
             if let Some(m) = everyday_model(&service, &models) {
-                return format!("{service}/{m}");
+                return Some(format!("{service}/{m}"));
             }
         }
-        configured.clone()
+        None
     }
 
     /// The models the people `ids` get, in their order, and the one someone added now would:
@@ -217,27 +225,55 @@ impl Engine {
 
 /// Whether a local model server runs and has `alias`'s model. Kip's own config names one on
 /// every Mac, so only an answer counts.
-async fn local_model_answers(cfg: &Config, alias: &str) -> bool {
+pub(crate) async fn local_model_answers(cfg: &Config, alias: &str) -> bool {
     let Some(a) = cfg.models.aliases.get(alias).filter(|a| a.is_local()) else {
         return false;
     };
-    let url = format!("{}/models", a.base_url.trim_end_matches('/'));
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(LOCAL_PROBE)
-        .no_proxy()
-        .build()
-    else {
-        return false;
-    };
-    let Ok(resp) = client.get(url).send().await else {
-        return false;
-    };
-    let list: Value = resp.json().await.unwrap_or(Value::Null);
+    let list = local_server_models(&a.base_url).await.unwrap_or_default();
     list["data"].as_array().is_some_and(|models| {
         models
             .iter()
             .any(|m| m["id"].as_str() == Some(a.model.as_str()))
     })
+}
+
+/// What the model server at `base_url` on this Mac lists, `null` when it answers with something
+/// else, and `None` when nothing answers there.
+async fn local_server_models(base_url: &str) -> Option<Value> {
+    let client = reqwest::Client::builder()
+        .timeout(LOCAL_PROBE)
+        .no_proxy()
+        .build()
+        .ok()?;
+    let resp = client
+        .get(format!("{}/models", base_url.trim_end_matches('/')))
+        .send()
+        .await
+        .ok()?;
+    Some(resp.json().await.unwrap_or(Value::Null))
+}
+
+/// The addresses on this Mac, of those `cfg` names, where a model server answers. All are asked
+/// at once.
+pub(crate) async fn local_servers_up(cfg: &Config) -> std::collections::HashSet<String> {
+    let urls: std::collections::BTreeSet<&str> = cfg
+        .models
+        .aliases
+        .values()
+        .filter(|a| a.is_local())
+        .map(|a| a.base_url.as_str())
+        .collect();
+    let asked = urls.into_iter().map(|url| async move {
+        local_server_models(url)
+            .await
+            .is_some()
+            .then(|| url.to_string())
+    });
+    futures_util::future::join_all(asked)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 #[cfg(test)]

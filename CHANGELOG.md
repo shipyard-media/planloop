@@ -10,6 +10,10 @@ added when it is tagged.
 
 ### Added
 
+- The first plan signed in to, or key saved, on a new Mac becomes the Default Model
+  (shipyard-media/kip#184). The `config.yaml` Kip writes names a local model that most Macs don't
+  run, so the first message failed even after signing in. It happens once, only while nobody has
+  picked a model or changed `config.yaml`'s, and never once that local model has answered.
 - A family member answers with a model behind one of the household's keys from their first message
   (shipyard-media/kip#202). Before, a new space took `models.default` from the owner's
   `config.yaml`, on most Macs a local model that nothing serves. `POST /v1/people` takes an
@@ -55,6 +59,8 @@ added when it is tagged.
 
 ### Changed
 
+- `GET /v1/models` lists a local model as `available` only when something answers at its address
+  (shipyard-media/kip#184). It was always available, whether or not anything ran it.
 - Kip's own tools work in a chat on a Claude subscription: Claude Code is now allowed to call the
   `planloop` MCP server, in chat, coding and single-file turns alike. It refused every one of
   them, reminders included. planloopd still checks each call against its approvals and asks the

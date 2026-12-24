@@ -308,6 +308,10 @@ pub struct ApiError(pub u16, pub String);
 const FAMILY_PLAN_REFUSAL: &str =
     "This model uses the plan of the person who set up Kip, which is only for them. Pick another model.";
 
+/// Why a local model is listed as unavailable: nothing answers at its address (kip#184).
+const LOCAL_MODEL_DOWN: &str =
+    "Nothing is running this model on your Mac. Open the app that runs it, such as Ollama or LM Studio.";
+
 /// What the app shows when the coding agents can't be reached.
 const AGENTS_DOWN: &str =
     "Coding agents aren't available right now: the sandbox on this Mac isn't running";
@@ -700,10 +704,10 @@ pub(crate) fn read_trace(paths: &Paths, conv: &str) -> Vec<Value> {
 
 /// One model a subscription CLI can run, as advertised in `GET /v1/models`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SubscriptionModel {
-    id: String,
+pub(crate) struct SubscriptionModel {
+    pub(crate) id: String,
     name: String,
-    agent_default: bool,
+    pub(crate) agent_default: bool,
 }
 
 /// Curated models per subscription CLI, checked against the CLIs installed on Dec 19 2026:
@@ -797,7 +801,7 @@ fn subscription_model_name(agent: &str, id: &str, given: Option<&str>) -> String
 
 /// The models a signed-in subscription CLI offers: the list exeat reports for it when there is
 /// one, else the curated list. `:batch` / `:tee` variants are dropped.
-fn subscription_models_for(sa: &exeat::SubscriptionAgentInfo) -> Vec<SubscriptionModel> {
+pub(crate) fn subscription_models_for(sa: &exeat::SubscriptionAgentInfo) -> Vec<SubscriptionModel> {
     if !sa.models.is_empty() {
         let any_default = sa.models.iter().any(|m| m.default);
         return sa
@@ -2371,7 +2375,9 @@ impl Engine {
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let (egress, sub_agents) =
             tokio::join!(self.egress_providers(&cfg), self.subscription_agents());
+        self.settle_first_model(&cfg, &egress, &sub_agents).await;
         let default = self.default_alias(&cfg, &egress).await;
+        let local_up = crate::family_models::local_servers_up(&cfg).await;
         let mut aliases = Vec::new();
         let mut configured_pairs: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
@@ -2397,11 +2403,15 @@ impl Engine {
                 }
                 None => {
                     v["base_url"] = json!(a.base_url);
-                    v["available"] = json!(a.is_local());
+                    v["available"] = json!(local_up.contains(&a.base_url));
                 }
             }
             if v["available"] == false {
-                v["why"] = json!(config::frontier_error(name, a));
+                v["why"] = json!(if a.is_local() {
+                    LOCAL_MODEL_DOWN.to_string()
+                } else {
+                    config::frontier_error(name, a)
+                });
             }
             seen_aliases.insert(name.clone());
             aliases.push(v);
@@ -6247,6 +6257,18 @@ impl Engine {
                 .as_deref(),
             project_dir.as_deref(),
         );
+
+        // A first message on a new Mac may come before any app asked for the models.
+        if msg.alias.is_none()
+            && self.first_model_is_open(&cfg)
+            && settings::conv_alias(&self.paths, &cfg, &conv).is_none()
+        {
+            let (egress, plans) = tokio::join!(
+                self.egress_providers(&cfg),
+                self.refresh_sub_agents_within(true)
+            );
+            self.settle_first_model(&cfg, &egress, &plans).await;
+        }
 
         // Resolve exeat / model choices asynchronously using cached probes where warm,
         // or probing live off the HTTP thread when cold.
