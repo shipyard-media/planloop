@@ -7461,7 +7461,9 @@ impl Engine {
                     "Model error"
                 };
                 let mut note = json!({"role": "system", "content": format!("{label}: {msg}")});
-                let mut end = json!({"status": "error", "totals": totals.json(ms)});
+                // Kept with the run's end, so a device that opens the conversation later can
+                // say why there's no answer (shipyard-media/kip#218), also after a restart.
+                let mut end = json!({"status": "error", "error": msg, "totals": totals.json(ms)});
                 if let Some(r) = e.reason() {
                     note["reason"] = json!(r);
                     end["reason"] = json!(r);
