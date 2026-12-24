@@ -41,6 +41,7 @@ pub mod run_steps;
 pub mod schedule;
 pub mod server;
 pub mod settings;
+pub mod shop;
 pub mod skills;
 pub mod steer;
 pub mod steps;
