@@ -6,7 +6,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Models
 
-- To pick another model for one conversation, open the conversation's menu and choose Model: tap the title on iPhone and iPad, or the ••• button in the toolbar on the Mac. The new model answers from the next message on, and the rest of the conversation stays as it was.
+- To pick another model for one conversation, open the conversation's menu and choose Model: tap the title on iPhone and iPad, or the ••• button in the toolbar on the Mac. The model is also at the top of the side panel, which opens with the button at the top right of a conversation: choose it there to pick another. The new model answers from the next message on, and the rest of the conversation stays as it was.
 - The model's name shows at the top of a conversation only when it uses a different model from the default, or when its model can't be reached. Tap or click the name to change it.
 - Pick "Use Default" in that menu to have the conversation follow the default model again.
 - The default model is the one new conversations start with. Change it in Settings › Models, on the Mac, iPhone or iPad. The change reaches every paired device.
