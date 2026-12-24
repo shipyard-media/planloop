@@ -358,6 +358,8 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
                 "exeat.browser_scroll",
                 "exeat.browser_back",
                 "exeat.browser_screenshot",
+                "exeat.shop_search",
+                "exeat.shop_cart",
                 "user.show_cart",
             ][..],
         ),
@@ -1199,6 +1201,8 @@ mod tests {
                 "exeat.browser_scroll",
                 "exeat.browser_back",
                 "exeat.browser_screenshot",
+                "exeat.shop_search",
+                "exeat.shop_cart",
                 "user.show_cart",
                 "user.ask"
             ]

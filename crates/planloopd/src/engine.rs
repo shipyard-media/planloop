@@ -9519,6 +9519,76 @@ impl Engine {
     /// conversation and shows it to the person, as a message of its own from the agent.
     /// `user.show_cart`: the card for a cart the model filled in its browser. The store's site
     /// and the cart's address come from the browser (`browser_handoff`), never from the model.
+    /// `user.show_cart` for a cart filled through the store's own cart service: the card is read
+    /// from the store (`shop_cart_details`), and Kip finishes it at the store's checkout link,
+    /// with no cookies.
+    async fn show_store_cart(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        handle: &str,
+        session: &mut mcp::Session,
+    ) -> (bool, String) {
+        let reply = match session
+            .call(crate::shop::SHOP_CART_DETAILS, json!({"cart": handle}))
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    false,
+                    format!(
+                        "Error: the cart could not be read: {}",
+                        crate::voice::plain(&e)
+                    ),
+                )
+            }
+        };
+        if reply["isError"] == true {
+            return (
+                false,
+                format!("Error: {}", crate::voice::plain(&mcp::result_text(&reply))),
+            );
+        }
+        let Some((mut fields, handoff)) =
+            mcp::result_json(&reply).and_then(|v| crate::shop::store_card(&v))
+        else {
+            return (
+                false,
+                "Error: the store didn't give the cart back. Show it from your browser instead."
+                    .into(),
+            );
+        };
+        let id = crate::shop::cart_id(tc);
+        if let Some(handoff) = &handoff {
+            if let Err(e) = crate::shop::save_handoff(self, conv, &id, handoff) {
+                eprintln!("planloopd: could not keep the cart for {conv}: {e}");
+                fields["can_open"] = json!(false);
+            }
+        }
+        fields["tc"] = json!(tc);
+        fields["cart"] = json!(id);
+        let _ = self.append(conv, run, "cart", fields.clone());
+        let mut ev = json!({"type": "cart", "conv": conv, "run": run});
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            ev[k] = v.clone();
+        }
+        self.emit(conv, run, ev);
+        let count = fields["items"].as_array().map_or(0, Vec::len);
+        let mut text = format!(
+            "The user now sees a card with the cart from {}, as the store has it: {count} {}, {} {}. They check out themselves from the card, where they sign in and pay. Tell them in a sentence or two what is in it and that checking out is theirs; don't repeat the whole list.",
+            fields["store"].as_str().unwrap_or("the store"),
+            if count == 1 { "item" } else { "items" },
+            fields["total_label"].as_str().unwrap_or("Subtotal").to_lowercase(),
+            fields["total"].as_str().unwrap_or(""),
+        );
+        if handoff.is_none() {
+            text.push_str(" The store's checkout link couldn't be checked, so the card can't open this cart: fill the same cart in your browser and show that one instead.");
+        }
+        (true, text)
+    }
+
     async fn show_cart(
         &self,
         conv: &str,
@@ -9533,6 +9603,13 @@ impl Engine {
                 "Error: your browser isn't running here, so there is no cart to show.".into(),
             );
         };
+        if let Some(handle) = args["shop_cart"]
+            .as_str()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            return self.show_store_cart(conv, run, tc, handle, session).await;
+        }
         let reply = match session.call(crate::shop::BROWSER_HANDOFF, json!({})).await {
             Ok(r) => r,
             Err(e) => {
@@ -10948,7 +11025,8 @@ impl Engine {
         // Only commands, installs, fetches, screenshots and the browser reach the network, run `git push` or
         // ask to install; file tools never wait.
         let may_wait = matches!(short, "exec" | "install" | "web_fetch" | "web_screenshot")
-            || short.starts_with("browser_");
+            || short.starts_with("browser_")
+            || short.starts_with("shop_");
         // An install names no time of its own: exeat gives it up to ten minutes once allowed.
         let own_time = if short == "install" {
             mcp::INSTALL_TIMEOUT

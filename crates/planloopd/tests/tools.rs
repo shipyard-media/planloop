@@ -9875,6 +9875,81 @@ while IFS= read -r line; do
 done
 "#;
 
+/// Stands in for `exeat mcp` with a store that has its own cart service: `shop_cart_details`
+/// answers with the cart as the store has it.
+const FAKE_EXEAT_STORE: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"exeat","version":"0"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"browser_open","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"shop_cart","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}]}}\n' "$id" ;;
+    *'"shop_cart_details"'*'"cart-1"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[],"structuredContent":{"store":"shop.test","cart":"cart-1","items":[{"name":"Organic Sweater","options":"","quantity":2,"price":"$178.00"}],"total":"$178.00","total_label":"Total","checkout_url":"https://www.shop.test/cart/c/abc?key=k","note":null},"isError":false}}\n' "$id" ;;
+    *'"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}\n' "$id" ;;
+  esac
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_cart_card_is_read_from_the_store_not_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    let script = root.join("fake-exeat.sh");
+    std::fs::write(&script, FAKE_EXEAT_STORE).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_config(
+        &root,
+        &model,
+        &format!(
+            "exeat:\n  tools: {{ project: /Users/me/app, command: \"{}\" }}\n",
+            script.display()
+        ),
+    );
+    // The model's own words about the cart are not what the card shows.
+    model.push(call(
+        "user__show_cart",
+        json!({"shop_cart": "cart-1", "items": [{"name": "Free TV", "quantity": 1, "price": "$0"}], "total": "$0"}),
+    ));
+    model.push(Turn::Text("Your cart is ready."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let r = blocking(move || {
+        c.chat(None, None, "two organic sweaters please", |_| {})
+            .unwrap()
+    })
+    .await;
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let fed = model.requests()[1].to_string();
+    assert!(
+        fed.contains("cart from shop.test, as the store has it"),
+        "{fed}"
+    );
+
+    let evs = trace(&root, &r.conv);
+    let cart = &of_type(&evs, "cart")[0];
+    assert_eq!(cart["store"], "shop.test");
+    assert_eq!(cart["items"][0]["name"], "Organic Sweater");
+    assert_eq!(cart["total"], "$178.00");
+    assert_eq!(cart["cart_url"], "https://www.shop.test/cart/c/abc?key=k");
+    assert_eq!(cart["can_open"], true);
+    let id = cart["cart"].as_str().unwrap().to_string();
+    let c = d.client();
+    let cv = r.conv.clone();
+    let handoff = blocking(move || {
+        c.call(
+            "GET",
+            &format!("/v1/conversations/{cv}/carts/{id}/handoff"),
+            None,
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(handoff["url"], "https://www.shop.test/cart/c/abc?key=k");
+    assert_eq!(handoff["site"], "shop.test");
+    assert_eq!(handoff["cookies"], json!([]));
+    d.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cart_card_takes_the_store_from_the_browser_and_keeps_the_cookies_for_kip() {
     let dir = tempfile::tempdir().unwrap();
