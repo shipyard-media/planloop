@@ -1197,12 +1197,18 @@ impl Engine {
     /// What an agent wrote in a stage of a coding job. A review is left out: it's a verdict for
     /// the job to read, and its words are in `workflow.review`.
     pub(crate) fn note_stage_text(&self, conv: &str, run: &str, text: &str) {
-        let reviewing = lock(&self.step_folds)
+        let stage = lock(&self.step_folds)
             .get(conv)
-            .and_then(|f| f.open_stage(run))
-            .is_some_and(|s| s.ends_with("review"));
-        if !reviewing {
-            self.note_step_text(conv, run, "note", text);
+            .and_then(|f| f.open_stage(run).map(str::to_string));
+        match stage.as_deref() {
+            Some(s) if s.ends_with("review") => {}
+            Some("plan") => {
+                let rest = self.say_opening(conv, run, text);
+                if !rest.trim().is_empty() {
+                    self.note_step_text(conv, run, "note", &rest);
+                }
+            }
+            _ => self.note_step_text(conv, run, "note", text),
         }
     }
 
@@ -7176,6 +7182,8 @@ impl Engine {
                     let project_dir = self.conv_folder(&conv);
                     let mut total_tool_calls = 0u64;
                     let mut cli_round = 0usize;
+                    // How much of what this run said is in `history`.
+                    let mut told = 0usize;
                     let cli_outcome = loop {
                         cli_round += 1;
                         let plan_view = Some(PlanView::new(&plan_rel, &step));
@@ -7230,8 +7238,12 @@ impl Engine {
                                         "message",
                                         json!({"role": "assistant", "content": reply}),
                                     );
-                                    history.push(json!({"role": "assistant", "content": reply}));
                                 }
+                                let said = self.said_in(&conv, &run);
+                                for text in said.iter().skip(told) {
+                                    history.push(json!({"role": "assistant", "content": text}));
+                                }
+                                told = said.len();
                                 for item in steers {
                                     if steers_in_history.contains(&item.steer_id) {
                                         self.emit_steer_applied(
@@ -7349,13 +7361,15 @@ impl Engine {
         let mut limit_hit: Option<Value> = None;
         let (status, error) = match outcome {
             Ok((content, alias)) => {
-                let _ = self.append(
-                    &conv,
-                    &run,
-                    "message",
-                    json!({"role": "assistant", "content": content}),
-                );
-                self.emit(&conv, &run, json!({"type": "message", "conv": conv, "run": run, "role": "assistant", "content": content}));
+                // A subscription agent can have said it all before its last tool: then it's in
+                // the chat already.
+                let content = if content.trim().is_empty() && chain[0].subscription_agent.is_some()
+                {
+                    self.said_in(&conv, &run).pop().unwrap_or_default()
+                } else {
+                    self.say(&conv, &run, &content);
+                    content
+                };
                 let mut unproven: Option<String> = None;
                 let mut end_reason: Option<&'static str> = None;
                 if plan_unreadable {
@@ -7992,6 +8006,10 @@ impl Engine {
                 system.push_str("\n\n");
                 system.push_str(summary);
             }
+            // Say one line before long work (shipyard-media/kip#215).
+            if !in_stage && !toolbox.specs.is_empty() {
+                system.push_str(&voice.first_line_rule());
+            }
             let mut messages = vec![json!({"role": "system", "content": system})];
             let recent = &history[skip..];
             match (&plan_intro, recent.split_last()) {
@@ -8142,6 +8160,16 @@ impl Engine {
                 {
                     nudges += 1;
                     nudge = Some("You said what you will do but did not call a tool. Call the tool now; do not describe it.".into());
+                } else if voice.is_product()
+                    && !in_stage
+                    && nudges == 0
+                    && turn.is_empty()
+                    && !toolbox.specs.is_empty()
+                    && steps::is_only_a_first_line(&content)
+                {
+                    // The line before long work, and then nothing (shipyard-media/kip#215).
+                    nudges += 1;
+                    nudge = Some("The user has seen that line. Do the work now by calling a tool, and don't say the line again. If there is nothing to do, just answer.".into());
                 }
                 if nudge.is_none()
                     && check_goal_coverage
@@ -8184,7 +8212,12 @@ impl Engine {
                 match nudge {
                     Some(n) => {
                         if !content.trim().is_empty() {
-                            let _ = self.append(conv, run, "message", narration(&content));
+                            if in_stage || !voice.is_product() {
+                                let _ = self.append(conv, run, "message", narration(&content));
+                            } else {
+                                // No tool follows to end it in the app, so its text does.
+                                self.say(conv, run, &content);
+                            }
                             turn.push(json!({"role": "assistant", "content": content}));
                         }
                         let _ = self.append(
@@ -9104,6 +9137,44 @@ impl Engine {
             text = self.voice_of(run).words(&text);
         }
         (text, ok, last_tc)
+    }
+
+    /// A message from the agent: kept in the conversation and told to the apps.
+    fn say(&self, conv: &str, run: &str, content: &str) {
+        let _ = self.append(
+            conv,
+            run,
+            "message",
+            json!({"role": "assistant", "content": content}),
+        );
+        self.emit(conv, run, json!({"type": "message", "conv": conv, "run": run, "role": "assistant", "content": content}));
+    }
+
+    /// The agent's messages in a run so far, without the notes of a coding job.
+    fn said_in(&self, conv: &str, run: &str) -> Vec<String> {
+        read_trace(&self.paths, conv)
+            .iter()
+            .filter(|e| {
+                e["type"] == "message"
+                    && e["role"] == "assistant"
+                    && e["run"] == run
+                    && e["note"] != true
+            })
+            .filter_map(|e| e["content"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Takes the line for the person out of what a planner wrote (`workflow::take_opening`) and
+    /// says it in the chat, once in a run, so a coding job starts with a word on what it will do
+    /// (shipyard-media/kip#215). Returns the rest, which is for the job.
+    fn say_opening(&self, conv: &str, run: &str, text: &str) -> String {
+        let (line, rest) = crate::workflow::take_opening(text);
+        if let Some(line) = line {
+            if self.said_in(conv, run).is_empty() {
+                self.say(conv, run, &redact_secrets(&line));
+            }
+        }
+        rest
     }
 
     /// The voice of a running run (Planloop's once the run is gone).
@@ -10182,8 +10253,9 @@ impl Engine {
         let latest_len = turns[turns.len() - 1].1.len();
         let preamble_cap = (crate::schedule::MAX_SUBSCRIPTION_PREAMBLE_BYTES
             + crate::skills::MAX_PROMPT_BYTES
-            + 3)
-        .min(max_bytes.saturating_sub(latest_len.min(max_bytes) + "User: ".len() + 2));
+            + 3
+            + crate::voice::MAX_FIRST_LINE_BYTES)
+            .min(max_bytes.saturating_sub(latest_len.min(max_bytes) + "User: ".len() + 2));
         let preamble_prefix = match preamble.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => format!(
                 "{}\n\n",
@@ -10347,6 +10419,23 @@ impl Engine {
         } else {
             preamble
         };
+        // Whether the agent said something before its last tool, which is in the chat already.
+        let mut spoke_before = false;
+        // Say one line before long work (shipyard-media/kip#215). Only Claude Code's output shows
+        // what it wrote before a tool; another agent's comes at the end, so it sends the line.
+        let voice = self.voice_of(run);
+        let first_line = if mode.in_stage() {
+            String::new()
+        } else if agent == "claude" {
+            voice.first_line_rule()
+        } else {
+            toolbox
+                .function_for(USER_NOTIFY)
+                .filter(|_| use_mcp_bridge)
+                .map(|f| voice.first_line_rule_with(&f))
+                .unwrap_or_default()
+        };
+        let preamble = preamble + &first_line;
         let mut prompt = Self::format_subscription_prompt_with_context(
             history,
             Some(&preamble),
@@ -10579,8 +10668,15 @@ impl Engine {
             // Claude Code writes stream-json (planloop#145): decode it, and read a larger log
             // window each tick, since the JSON is much longer than the text it carries.
             let stream_json = agent == "claude";
-            let mut sanitizer = if stream_json {
+            // What an agent writes in a stage of a coding job (the plan, its notes, a review)
+            // is for the job: it's kept with the steps and never streams as the reply
+            // (planloop#152).
+            let in_stage = mode.in_stage();
+            let mut sanitizer = if stream_json && (in_stage || effective_caps.any()) {
+                // Directives are read from the whole text at the end, so it stays whole.
                 StreamSanitizer::claude_stream_json()
+            } else if stream_json {
+                StreamSanitizer::claude_messages()
             } else {
                 StreamSanitizer::default()
             };
@@ -10594,14 +10690,11 @@ impl Engine {
             let mut link_filter = rewrite_links.then(crate::links::FileLinkStreamFilter::default);
 
             let mut spoke_this_turn = false;
-            // What an agent writes in a stage of a coding job (the plan, its notes, a review)
-            // is for the job: it's kept with the steps and never streams as the reply
-            // (planloop#152).
-            let in_stage = matches!(
-                mode,
-                SubscriptionAgentMode::PlanOrReview | SubscriptionAgentMode::CodingWrite
-            );
             let mut wrote_note = false;
+            // The message being written, and how many before it are finished: what the agent
+            // said before it used a tool (shipyard-media/kip#215).
+            let mut piece = String::new();
+            let mut finished = 0usize;
             let mut emit_delta = |delta: &str| {
                 if delta.is_empty() || in_stage {
                     return;
@@ -10634,17 +10727,34 @@ impl Engine {
                     }
                 }
                 let to_send = if parted.is_empty() { to_send } else { parted.as_str() };
-                self.emit(
-                    conv,
-                    run,
-                    json!({
-                        "type": "message",
-                        "conv": conv,
-                        "run": run,
-                        "role": "assistant",
-                        "delta": to_send,
-                    }),
-                );
+                for (i, part) in to_send.split(SAID).enumerate() {
+                    if i > 0 {
+                        self.say(conv, run, piece.trim());
+                        piece.clear();
+                        finished += 1;
+                    }
+                    // A new message doesn't start with the break that set it apart.
+                    let part = if finished > 0 && piece.is_empty() {
+                        part.trim_start()
+                    } else {
+                        part
+                    };
+                    if part.is_empty() {
+                        continue;
+                    }
+                    piece.push_str(part);
+                    self.emit(
+                        conv,
+                        run,
+                        json!({
+                            "type": "message",
+                            "conv": conv,
+                            "run": run,
+                            "role": "assistant",
+                            "delta": part,
+                        }),
+                    );
+                }
             };
 
             fn extract_output_chunk<'a>(ev: &'a Value, sbx: &str) -> Option<&'a str> {
@@ -10824,6 +10934,7 @@ impl Engine {
                 linked.push_str(&f.finish());
                 tail = linked;
             }
+            let tail = tail.replace(SAID, "");
             if !tail.is_empty() {
                 self.emit(
                     conv,
@@ -10837,7 +10948,15 @@ impl Engine {
                     }),
                 );
             }
-            let final_output = sanitizer.emitted().to_string();
+            let whole = sanitizer.emitted();
+            let mut pieces: Vec<&str> = whole.split(SAID).collect();
+            let last_piece = pieces.pop().unwrap_or("").to_string();
+            for p in pieces.iter().skip(finished) {
+                // Held back by a filter until the end.
+                self.say(conv, run, crate::links::rewrite_file_links(p).trim());
+            }
+            spoke_before = !pieces.is_empty();
+            let final_output = whole.replace(SAID, "");
             // An agent that only prints its answer: that is its note on the stage.
             if in_stage && !wrote_note {
                 self.note_stage_text(conv, run, &final_output);
@@ -10851,7 +10970,7 @@ impl Engine {
                     "{agent_name} finished, but part of its output could not be recovered from exeat's log, so the reply may be incomplete"
                 )))
             } else if exit_code == Some(0) {
-                Ok(final_output)
+                Ok(last_piece)
             } else if exit_code.is_some() && crate::tools::looks_like_sign_in_failure(&final_output) {
                 // An expired or missing subscription login: ask for a new sign-in (Kip shows
                 // its Sign In card for these words) instead of passing on the CLI's own text.
@@ -10895,8 +11014,11 @@ impl Engine {
 
         let final_output = session_res?;
         let changed_html = auto_preview_candidates(before_html, bridged_writes).await;
-        let res = self
-            .finish_subscription_reply(
+        let res = if spoke_before && final_output.trim().is_empty() {
+            // It ended with a tool and had said it all before: nothing to add.
+            Ok((String::new(), alias.to_string()))
+        } else {
+            self.finish_subscription_reply(
                 conv,
                 run,
                 &agent_name,
@@ -10907,7 +11029,8 @@ impl Engine {
                 cancel,
                 mode == SubscriptionAgentMode::Default,
             )
-            .await;
+            .await
+        };
         if let (true, Some((root, changed))) = (res.is_ok(), &changed_html) {
             self.emit_auto_html_previews(conv, run, root, changed, cancel)
                 .await;
@@ -12070,6 +12193,11 @@ pub enum SubscriptionAgentMode {
 }
 
 impl SubscriptionAgentMode {
+    /// A stage of a coding job: what the agent writes is for the job, not the chat.
+    pub(crate) fn in_stage(self) -> bool {
+        matches!(self, Self::PlanOrReview | Self::CodingWrite)
+    }
+
     pub(crate) fn default_agy_model(self) -> &'static str {
         match self {
             SubscriptionAgentMode::Default => crate::agy::DEFAULT_CHAT_MODEL,
@@ -13333,6 +13461,11 @@ pub(crate) struct ClaudeStreamJson {
     held: String,
     /// What Claude Code did besides writing the reply, since it was last taken.
     activity: Vec<crate::run_steps::Activity>,
+    /// Put a [SAID] line where Claude stopped writing to use a tool, so what it said before the
+    /// work is a message of its own (shipyard-media/kip#215).
+    split: bool,
+    /// It wrote something since the last [SAID].
+    unsaid: bool,
     /// `Some(true)` once the output proved to be JSON lines, `Some(false)` once it proved to be
     /// plain text (a Claude Code that ignored the flags, or a stand-in): then it passes through
     /// untouched, still streaming. Until then the CLI's own notices are skipped.
@@ -13474,6 +13607,21 @@ impl ClaudeStreamJson {
         out
     }
 
+    /// Whether this line starts a call to a tool, its own or planloopd's. The first sign is the
+    /// start of the call, before its arguments are written.
+    fn uses_a_tool(v: &Value) -> bool {
+        let is_call = |b: &Value| b["type"].as_str().is_some_and(|t| t.ends_with("tool_use"));
+        match v["type"].as_str() {
+            Some("stream_event") => {
+                v["event"]["type"] == "content_block_start" && is_call(&v["event"]["content_block"])
+            }
+            Some("assistant") => v["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(is_call)),
+            _ => false,
+        }
+    }
+
     fn handle(&mut self, line: &str, out: &mut String) {
         let line = line.trim();
         if !line.starts_with('{') {
@@ -13486,6 +13634,12 @@ impl ClaudeStreamJson {
             return;
         }
         self.activity.extend(crate::run_steps::claude_activity(&v));
+        if self.split && self.unsaid && Self::uses_a_tool(&v) {
+            self.unsaid = false;
+            let end = format!("\n{SAID}\n");
+            out.push_str(&end);
+            self.text.push_str(&end);
+        }
         match v["type"].as_str() {
             Some("stream_event") => {
                 let ev = &v["event"];
@@ -13513,6 +13667,8 @@ impl ClaudeStreamJson {
                             out.push_str(sep);
                             self.text.push_str(sep);
                         }
+                        let piece = &piece.replace(SAID, "");
+                        self.unsaid |= !piece.trim().is_empty();
                         out.push_str(piece);
                         self.text.push_str(piece);
                     }
@@ -13530,6 +13686,11 @@ impl ClaudeStreamJson {
         }
     }
 }
+
+/// Stands on a line of its own in decoded text where the agent stopped writing to use a tool.
+/// Never sent on: the turn splits its messages there. Taken out of what the agent writes. A
+/// private-use character, since control characters don't get through [exeat::strip_ansi].
+const SAID: char = '\u{e215}';
 
 /// How many lines, or bytes, with no JSON line after them make Claude Code's output plain text
 /// (a version that ignores `--output-format`), not a warning before its JSON (#147).
@@ -13577,6 +13738,18 @@ impl StreamSanitizer {
     pub fn claude_stream_json() -> Self {
         Self {
             json: Some(ClaudeStreamJson::default()),
+            ..Self::default()
+        }
+    }
+
+    /// Like [Self::claude_stream_json], with a [SAID] line where Claude stops writing to use a
+    /// tool.
+    fn claude_messages() -> Self {
+        Self {
+            json: Some(ClaudeStreamJson {
+                split: true,
+                ..Default::default()
+            }),
             ..Self::default()
         }
     }
@@ -15656,6 +15829,63 @@ mod claude_stream_json_tests {
         s.push(&delta("Second part. "));
         s.finish();
         assert_eq!(s.emitted(), "First part.\n\nSecond part. ");
+    }
+
+    /// kip#215: text before a tool ends there, once, however the call is told and however many
+    /// tools follow. A subagent's tools, and thinking, end nothing.
+    #[test]
+    fn what_it_says_before_a_tool_is_set_apart() {
+        let call = json!({"type": "tool_use", "id": "toolu_1", "name": "mcp__planloop__web__search", "input": {}});
+        let start = json!({"type": "stream_event", "parent_tool_use_id": null,
+            "event": {"type": "content_block_start", "index": 1, "content_block": call}})
+        .to_string()
+            + "\n";
+        let whole =
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [call]}})
+                .to_string() + "\n";
+        let helper =
+            json!({"type": "assistant", "parent_tool_use_id": "toolu_1", "message": {"content": [call]}})
+                .to_string()
+                + "\n";
+        let mut s = StreamSanitizer::claude_messages();
+        s.push(&whole);
+        s.push(&block_start());
+        s.push(&delta("I'll look it up."));
+        s.push(&helper);
+        // All of it is there as soon as the call starts, with no word held back.
+        s.push(&start);
+        assert_eq!(s.emitted(), format!("I'll look it up.\n{SAID}\n"));
+        s.push(&whole);
+        s.push(&start);
+        s.push(&block_start());
+        s.push(&delta(&format!("It's{SAID} sunny.")));
+        s.push(&result(false, "It's sunny."));
+        s.finish();
+        let pieces: Vec<&str> = s.emitted().split(SAID).map(str::trim).collect();
+        assert_eq!(pieces, ["I'll look it up.", "It's sunny."]);
+        // In a stage of a coding job, or with directives to read at the end, nothing is marked.
+        let mut s = StreamSanitizer::claude_stream_json();
+        s.push(&delta("One. "));
+        s.push(&whole);
+        assert_eq!(s.emitted(), "One. ");
+    }
+
+    /// kip#215: the rule on the first line still fits after a full preamble.
+    #[test]
+    fn a_full_preamble_leaves_room_for_the_first_line() {
+        let rule = Voice::Kip.first_line_rule();
+        let full = "x".repeat(
+            crate::schedule::MAX_SUBSCRIPTION_PREAMBLE_BYTES + crate::skills::MAX_PROMPT_BYTES,
+        );
+        let history = [json!({"role": "user", "content": "Hello"})];
+        let prompt = Engine::format_subscription_prompt_with_context(
+            &history,
+            Some(&(full + &rule)),
+            None,
+            crate::tools::MAX_TASK_BYTES,
+        );
+        assert!(prompt.contains(rule.trim()), "{}", prompt.len());
+        assert!(prompt.ends_with("Hello"));
     }
 
     #[test]

@@ -21,6 +21,9 @@ pub enum Voice {
     Kip,
 }
 
+/// The most `Voice::first_line_rule` takes, in bytes.
+pub const MAX_FIRST_LINE_BYTES: usize = 640;
+
 /// Stands in the system prompt where the model answering goes. [with_model] puts in the model
 /// of each call target, so a fallback model is named correctly too.
 pub const MODEL_MARK: &str = "\u{27e6}model\u{27e7}";
@@ -134,6 +137,36 @@ impl Voice {
             "\n\nThe {name} app shows the user this task's checklist as you work: each step, and whether it is done, in progress or still to do. So never talk about the plan, the checklist or its steps in your replies, and never number them: do not write \"the plan\", \"step 3\", \"the next step\" or \"the last plan step is still open\". Each step has a short id such as s1, s5 or s10 so you can tick or change it; those ids are only for you, so never write one in a reply, not even in brackets. Say what you did and what you found, in plain words. Your final answer is for the user, not a report on the checklist: do not walk through the steps in order, and do not number your findings or give them headings that follow the steps. Lead with what matters most to them, and use a list only when the answer itself is a list, ordered by what matters, not by when you did it. When you need the user to do, check or decide something, ask them directly in one plain question that says what it is for, such as \"Does the demo load on your Mac?\" (use user__ask when you have it and need the answer before you can go on).",
             name = self.name()
         )
+    }
+
+    /// What a product voice is told about the start of long work: one line on what it's about to
+    /// do, before the first tool, so the person isn't left with only "Kip is on it"
+    /// (shipyard-media/kip#215). For an agent whose words show as it writes them. Empty for
+    /// Planloop.
+    pub fn first_line_rule(self) -> String {
+        self.first_line("Write it just before your first tool call, in the same turn, then go straight on: don't stop or wait for an answer.")
+    }
+
+    /// Like [Self::first_line_rule], for an agent whose words only show at the end: it sends the
+    /// line with the tool `notify`.
+    pub fn first_line_rule_with(self, notify: &str) -> String {
+        self.first_line(&format!("Send it with {notify} before you use another tool, then go straight on: don't wait for an answer or repeat it in your reply."))
+    }
+
+    fn first_line(self, how: &str) -> String {
+        if !self.is_product() {
+            return String::new();
+        }
+        format!("\n\nBefore work that takes several steps (looking through a project, research, making a page or file, a coding task), first tell the user in one short, plain sentence what you're about to do, as you understood the request, such as \"I'll read through this codebase and tell you how it fits together.\" {how} Say it once, in the user's language, and never say how long it will take. When you can answer right away, or after one quick look or small action, skip it and just answer.")
+    }
+
+    /// The same for a coding job, whose planner writes for the job: one marked line, which
+    /// `workflow::take_opening` takes out and the chat shows. Empty for Planloop.
+    pub fn planner_opening_rule(self) -> &'static str {
+        if !self.is_product() {
+            return "";
+        }
+        "\n\nBefore anything else, and before you read any file, write one line that starts with \"For the user:\" and says in one short, plain sentence what is about to be done, as you understood the request, such as \"For the user: I'll make the title green and check that the page still works.\" It is shown to the user on its own; everything after it is the plan. Write the sentence in the user's language, keep \"For the user:\" in English, and never say how long it will take or mention plans, stages or reviews."
     }
 
     /// A plan file's text as the model reads it: a product voice gets its own name in the line
@@ -576,5 +609,31 @@ mod tests {
         // Ordinary text is left alone.
         assert_eq!(plain("line 403 of main.rs"), "line 403 of main.rs");
         assert_eq!(Voice::Planloop.words("exeat said 403"), "exeat said 403");
+    }
+
+    /// kip#215: one line before long work, in Kip's voice only.
+    #[test]
+    fn only_a_product_voice_says_a_line_before_long_work() {
+        assert_eq!(Voice::Planloop.first_line_rule(), "");
+        assert_eq!(Voice::Planloop.first_line_rule_with("user__notify"), "");
+        assert_eq!(Voice::Planloop.planner_opening_rule(), "");
+        let rules = [
+            Voice::Kip.first_line_rule(),
+            Voice::Kip.first_line_rule_with("user__notify"),
+            Voice::Kip.planner_opening_rule().to_string(),
+        ];
+        for r in &rules {
+            assert!(r.contains("one short, plain sentence"), "{r}");
+            assert!(r.contains("ever say how long it will take"), "{r}");
+            for leak in LEAKS {
+                assert!(!r.to_lowercase().contains(leak), "{leak}: {r}");
+            }
+        }
+        for r in &rules[..2] {
+            assert!(r.contains("just answer"), "{r}");
+            assert!(r.len() <= MAX_FIRST_LINE_BYTES, "{}", r.len());
+        }
+        assert!(rules[1].contains("Send it with user__notify"));
+        assert!(rules[2].contains(crate::workflow::OPENING));
     }
 }

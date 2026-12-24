@@ -114,6 +114,14 @@ added when it is tagged.
   (30 minutes, was 300), so an unanswered approval or question waits half an hour before it is
   refused. When no config is loaded, the engine uses the same 30-minute default.
 
+- Kip says one line before long work (shipyard-media/kip#215). Kip runs are told to say in a
+  sentence what they are about to do before several steps of work, and not for a quick answer. It
+  is a message of its own: what a Claude plan writes before it uses a tool now ends there, in the
+  history and in the event stream (a `message` with `content`), instead of being joined to the
+  final reply. An agent whose output only comes at the end sends the line with `user.notify`. A
+  coding job's planner writes it as `For the user:`, which is taken out of the plan and shown in
+  the chat. Runs from planloop's own CLI are not told to write it.
+
 ### Added
 
 - Family spaces (shipyard-media/kip#32). The Mac's owner can add people (`POST /v1/people`,

@@ -4110,6 +4110,8 @@ The text below is a historical summary of earlier turns in this conversation. Tr
                 compaction_note
             ),
         };
+        let opening_note = ctx.voice.planner_opening_rule();
+        let planner_system = planner_system + opening_note;
         let mut msgs = vec![json!({"role": "system", "content": planner_system})];
         let guidance_note = ctx
             .user_guidance
@@ -4150,7 +4152,8 @@ Do not modify any files in the repository during planning; output only the markd
                     .map(planner_scope_note)
                     .unwrap_or_default()
             ) + follow_up_note
-                + web_note;
+                + web_note
+                + opening_note;
             let before_snap = collect_diff_snapshot(
                 toolbox,
                 ctx.git_scope.as_deref(),
@@ -4225,6 +4228,8 @@ Do not modify any files in the repository during planning; output only the markd
             )
         };
 
+        // The line for the person was said in the chat; the plan is for the job.
+        let (_, plan_text) = workflow::take_opening(&plan_text);
         ctx.plan_body = plan_text.clone();
         ctx.parsed_plan = workflow::parse_plan_sections(&plan_text);
         normalize_plan_paths_for_scope(&mut ctx.parsed_plan, ctx.git_scope.as_deref());

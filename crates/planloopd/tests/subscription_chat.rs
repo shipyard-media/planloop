@@ -711,6 +711,121 @@ for line in sys.stdin:
 
 /// planloop#142: changing something Kip just made is a coding job. With an xAI key saved, xAI
 /// planned it, and a key that no longer works broke the chat.
+/// Claude Code's output for a turn: a string is something it wrote, `None` a tool it used.
+fn stream(parts: &[Option<&str>]) -> String {
+    let event = |e: Value| json!({"type": "stream_event", "parent_tool_use_id": null, "event": e});
+    let mut lines = vec![json!({"type": "system", "subtype": "init"})];
+    for (i, part) in parts.iter().enumerate() {
+        match part {
+            Some(text) => {
+                lines.push(event(json!({"type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": ""}})));
+                for piece in text.split_inclusive(' ') {
+                    lines.push(event(json!({"type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": piece}})));
+                }
+                lines.push(json!({"type": "assistant", "parent_tool_use_id": null,
+                    "message": {"content": [{"type": "text", "text": text}]}}));
+            }
+            None => {
+                let id = format!("toolu_{i}");
+                let call = json!({"type": "tool_use", "id": id, "name": "Read",
+                    "input": {"file_path": "/work/README.md"}});
+                lines.push(event(
+                    json!({"type": "content_block_start", "index": 1, "content_block": call}),
+                ));
+                lines.push(json!({"type": "assistant", "parent_tool_use_id": null,
+                    "message": {"content": [call]}}));
+                lines.push(json!({"type": "user", "parent_tool_use_id": null,
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": id}]}}));
+            }
+        }
+    }
+    let last = parts.last().copied().flatten().unwrap_or("");
+    lines.push(json!({"type": "result", "subtype": "success", "is_error": false, "result": last}));
+    lines.iter().map(|l| format!("{l}\n")).collect()
+}
+
+/// kip#215: what Claude says before it starts working is a message of its own, live and in the
+/// history, and the answer comes after it without repeating it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_line_before_the_work_is_a_message_of_its_own() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    let dir = home(&st).await;
+    let d = Daemon::start(dir.path()).await;
+    let line = "I'll read through this codebase and get back to you.";
+    let answer = "It's a small web app.\n\nThe pages are in one folder.";
+    let cases: [(&[Option<&str>], &[&str]); 4] = [
+        (&[Some(line), None, None, Some(answer)], &[line, answer]),
+        // A simple question: only the answer.
+        (&[Some("Paris.")], &["Paris."]),
+        // Work without a line before it: only the answer.
+        (&[None, Some(answer)], &[answer]),
+        // It said it all before its last tool: nothing is added, and nothing repeats.
+        (&[Some(answer), None], &[answer]),
+    ];
+    for (parts, want) in cases {
+        st.lock().unwrap().log = stream(parts);
+        let conv = d.conversation().await;
+        let (sock, about) = (d.socket.clone(), conv.clone());
+        let live = tokio::task::spawn_blocking(move || {
+            let mut events = Client::new(sock).events(&format!("conv={about}")).unwrap();
+            let mut got = Vec::new();
+            while let Some(Ok(e)) = events.next() {
+                let over = e["type"] == "run"
+                    && !matches!(e["run"]["state"].as_str(), Some("running" | "queued"));
+                if e["type"] == "message" && e["role"] == "assistant" {
+                    got.push(e);
+                }
+                if over {
+                    break;
+                }
+            }
+            got
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let run = d
+            .send(
+                &conv,
+                json!({"content": "Get to know this codebase", "client": "kip"}),
+            )
+            .await;
+        assert_eq!(run["state"], "success", "{run}");
+        let messages = d.messages(&conv).await;
+        assert_eq!(says(&messages, "assistant"), want, "{messages:?}");
+        // Live: each message streams, then its whole text closes it.
+        let live = live.await.unwrap();
+        let mut streamed = String::new();
+        let mut closed = Vec::new();
+        for e in &live {
+            assert!(!e.to_string().contains('\u{e215}'), "{e}");
+            if let Some(delta) = e["delta"].as_str() {
+                streamed.push_str(delta);
+            } else {
+                assert_eq!(streamed.trim(), e["content"], "{live:?}");
+                closed.push(e["content"].as_str().unwrap().to_string());
+                streamed.clear();
+            }
+        }
+        assert_eq!(closed, want, "{live:?}");
+        assert_eq!(streamed, "");
+    }
+    // Claude is told to write the line, for Kip and not for Planloop's own CLI.
+    let conv = d.conversation().await;
+    d.send(&conv, json!({"content": "Hello"})).await;
+    let runs = st.lock().unwrap().runs.clone();
+    let told = |r: &Value| {
+        r["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("skip it and just answer.")
+    };
+    assert!(told(&runs[0]), "{}", runs[0]["prompt"]);
+    assert!(!told(runs.last().unwrap()));
+    d.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn changing_a_page_in_a_claude_chat_stays_on_claude() {
     use std::os::unix::fs::PermissionsExt;
