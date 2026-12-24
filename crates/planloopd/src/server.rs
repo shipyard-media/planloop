@@ -676,12 +676,39 @@ async fn remove_model_key(State(e): State<Arc<Engine>>, Path(service): Path<Stri
 }
 
 async fn web_search(State(e): State<Arc<Engine>>) -> Api {
-    ok(e.web_search()?)
+    ok(e.web_search().await?)
 }
 
 async fn set_web_search(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
     let v = parse_body(&body)?;
-    ok(e.set_web_search(&v)?)
+    ok(e.set_web_search(&v).await?)
+}
+
+async fn access(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.access().await?)
+}
+
+/// What Kip may reach is chosen on the owner's Mac only: a choice that opens every website
+/// shouldn't be a tap away on a phone someone else picks up.
+fn mac_owner_only(caller: &CallerExt) -> Result<(), ApiError> {
+    if is_owner_mac(caller) {
+        return Ok(());
+    }
+    Err(ApiError(
+        403,
+        "this is changed with Kip on the Mac that runs it".into(),
+    ))
+}
+
+async fn set_new_sites(State(e): State<Arc<Engine>>, caller: CallerExt, body: Bytes) -> Api {
+    mac_owner_only(&caller)?;
+    let v = parse_body(&body)?;
+    ok(e.set_new_sites(&v).await?)
+}
+
+async fn update_access(State(e): State<Arc<Engine>>, caller: CallerExt) -> Api {
+    mac_owner_only(&caller)?;
+    ok(e.update_access().await?)
 }
 
 /// The sign-in and key routes alone: what the Mac's loopback door serves.
@@ -1164,6 +1191,9 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/models/default", axum::routing::put(set_default_model))
         .route("/v1/web-search", get(web_search).put(set_web_search))
+        .route("/v1/access", get(access))
+        .route("/v1/access/new-sites", axum::routing::put(set_new_sites))
+        .route("/v1/access/update", post(update_access))
         .route(
             "/v1/workflows/coding",
             get(get_coding_workflow).put(put_coding_workflow),
