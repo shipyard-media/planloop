@@ -73,6 +73,11 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - They can change one that comes with Kip by asking, like "make the dinners skill always vegetarian". From then on Kip uses their version, and updates to Kip leave it alone.
 - Settings › Skills, on the Mac, iPhone or iPad, lists them all. Each has a switch, and a skill that's off isn't used. A skill the user saved can be removed there. For one that comes with Kip and was changed, Use Original brings Kip's version back.
 
+## Music links
+
+- When a reply has a Spotify or Apple Music link in it, a card shows under it with the cover and title, on the Mac, iPhone and iPad. It works for songs, albums, playlists, artists and podcasts, up to five in a reply. Tap it to open it in that app, or on the web without the app. Nothing plays in Kip itself. Only give a music link you found, such as by searching the web: never one you made up.
+- To make the card, the user's device loads the link's page and cover from Spotify or Apple, and sends nothing else from the conversation. When it can't, or there's no internet, there's no card and the link stays as it is.
+
 ## Stories
 
 - Ask for a story, such as a bedtime story, and it comes as a book. Read opens it one page at a time in large type: swipe, or use the arrow keys. It works without a connection.
