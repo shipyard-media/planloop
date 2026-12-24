@@ -38,7 +38,7 @@ const DEFAULT_AGENT_CODERS: &[&str] = &["agent/claude", "agent/grok", "agent/cod
 
 /// The subscription coding agents in the order the coding workflow tries them: the person's
 /// default coding agent first, then `DEFAULT_AGENT_CODERS`.
-fn agent_coder_order(cfg: &Config) -> Vec<String> {
+pub(crate) fn agent_coder_order(cfg: &Config) -> Vec<String> {
     let mut order = Vec::new();
     let preferred = cfg.exeat.default_agent();
     if config::SUBSCRIPTION_AGENTS.contains(&preferred) {
@@ -1869,6 +1869,20 @@ pub fn looks_like_coding(content: &str) -> bool {
     }
     scan.end_clause(true);
     scan.decide()
+}
+
+/// "Remind me to …": about the reminder, whatever it is for.
+pub(crate) fn asks_for_reminder(content: &str) -> bool {
+    let lower = content.to_lowercase().replace('\u{2019}', "'");
+    REMINDER_PHRASES.iter().any(|p| lower.contains(p))
+}
+
+/// One of these lowercase words names something in code ("function", "tests").
+pub(crate) fn names_code(words: &[String]) -> bool {
+    words.iter().any(|w| {
+        let w = w.as_str();
+        CODE_NOUNS.contains(&w) || w.strip_suffix('s').is_some_and(|w| CODE_NOUNS.contains(&w))
+    })
 }
 
 /// Model vendor / training family used to enforce cross-family review independence.

@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use planloopd::right_model;
 use planloopd::routes::{self, Route, Start};
 use planloopd::workflow::WorkflowOverride;
 use tokio_util::sync::CancellationToken;
@@ -55,6 +56,13 @@ const CASES: &[(&str, &str, bool, &str)] = &[
     ("Write a CLI tool in Rust with tests and a release workflow", "software_project", false, "usual"),
     ("do not break existing tests, fix the bug in src/parser.rs", "software_project", false, "usual"),
     ("Make me a page for my surf school with accounts, bookings and a database", "software_project", false, "usual"),
+    // Asked with the routes for a better model (`planloopd::right_model`).
+    ("Look through my repos on GitHub and tell me how they fit together", "read_code", false, "chat"),
+    ("How does the login work in our codebase?", "read_code", false, "chat"),
+    ("Review the open pull request and tell me what worries you", "read_code", false, "chat"),
+    ("What is a closure in JavaScript?", "chat", false, "chat"),
+    ("Prove that the square root of 2 plus the square root of 3 is irrational", "hard_thinking", false, "chat"),
+    ("Should I take the job with more stock or the one with more salary? Here are both offers, compare them over ten years with taxes", "hard_thinking", false, "chat"),
     ("Upgrade this project to the latest React and fix what breaks", "software_project", false, "usual"),
 ];
 
@@ -124,20 +132,10 @@ fn start_name(s: Start) -> &'static str {
 #[ignore = "needs Apple Intelligence and Kip's helper: set KIP_CONNECTIONS_BIN"]
 async fn route_eval() {
     let helper = PathBuf::from(std::env::var("KIP_CONNECTIONS_BIN").expect("KIP_CONNECTIONS_BIN"));
-    let mut list: Vec<Route> = routes::ROUTES
-        .iter()
-        .map(|r| Route {
-            name: r.name,
-            description: r.description,
-            examples: r.examples,
-        })
-        .collect();
+    let mut list: Vec<Route> = routes::ROUTES.to_vec();
+    list.extend([right_model::READ_CODE, right_model::HARD_THINKING]);
     if std::env::var("ROUTE_EVAL_EXTRA").is_ok() {
-        list.extend(EXTRA.iter().map(|r| Route {
-            name: r.name,
-            description: r.description,
-            examples: r.examples,
-        }));
+        list.extend_from_slice(EXTRA);
     }
     let cfg: planloopd::config::Config = serde_yaml_ng::from_str(
         "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: { base_url: \"http://127.0.0.1:9/v1\", model: m }\n",
@@ -199,7 +197,7 @@ async fn route_eval() {
             if *made {
                 None
             } else {
-                d.as_ref().map(|d| d.route)
+                d.as_ref().map(|d| right_model::start_route(d.route))
             },
         );
         if start_name(start) == *right_start {

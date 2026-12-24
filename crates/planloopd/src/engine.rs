@@ -373,6 +373,49 @@ struct PreparedMessage {
     plan_reserved: bool,
 }
 
+/// What is known, before a message is answered, about whether another model suits it better.
+#[derive(Default)]
+struct ModelFit {
+    /// The words of the message ask to read code.
+    reads_code: bool,
+    /// The coding agent that would take it, and every one that is ready.
+    agent: Option<String>,
+    agents: Vec<String>,
+    may_suggest: bool,
+    /// What a better model could be suggested for.
+    better: Vec<crate::right_model::Need>,
+}
+
+impl ModelFit {
+    /// The routes to decide among: the ones here only when they could change something, so
+    /// everybody else's decision stays as short as it was.
+    fn routes(&self) -> Vec<crate::routes::Route> {
+        use crate::right_model::{Need, HARD_THINKING, READ_CODE};
+        let mut routes = crate::routes::ROUTES.to_vec();
+        if self.agent.is_some() || self.better.contains(&Need::Code) {
+            routes.push(READ_CODE);
+        }
+        if self.better.contains(&Need::Hard) {
+            routes.push(HARD_THINKING);
+        }
+        routes
+    }
+
+    fn need(&self, msg: &PreparedMessage, route: Option<&str>) -> Option<crate::right_model::Need> {
+        use crate::right_model::Need;
+        let decided = route.and_then(Need::of_route);
+        if self.reads_code || decided == Some(Need::Code) {
+            return (self.agent.is_some() || self.better.contains(&Need::Code))
+                .then_some(Need::Code);
+        }
+        let pictures = msg.atts.iter().any(attachments::Meta::is_image);
+        if pictures && self.better.contains(&Need::Pictures) {
+            return Some(Need::Pictures);
+        }
+        decided.filter(|n| self.better.contains(n))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SteerItem {
     pub(crate) steer_id: String,
@@ -622,6 +665,9 @@ pub struct Engine {
     queued: Mutex<HashMap<String, VecDeque<QueuedMessage>>>,
     /// Runs whose person just said no to changing files, so their chat answer changes none.
     edit_declined: Mutex<HashSet<String>>,
+    /// What a running reply needs that another model is better at (`crate::right_model`): its
+    /// card comes after the answer.
+    better_for: Mutex<HashMap<String, crate::right_model::Need>>,
     traces: Mutex<HashMap<String, Arc<Mutex<TraceFile>>>>,
     conv_states: Mutex<HashMap<String, ConvState>>,
     config_cache: Mutex<Option<ConfigCacheEntry>>,
@@ -934,6 +980,7 @@ impl Engine {
             active: Mutex::new(HashMap::new()),
             queued: Mutex::new(HashMap::new()),
             edit_declined: Mutex::new(HashSet::new()),
+            better_for: Mutex::new(HashMap::new()),
             traces: Mutex::new(HashMap::new()),
             conv_states: Mutex::new(HashMap::new()),
             config_cache: Mutex::new(None),
@@ -3816,6 +3863,9 @@ impl Engine {
         if !ended.is_empty() {
             out["runs"] = json!(ended);
         }
+        if let Some(offer) = crate::right_model::open_card(&self.paths, conv, &trace) {
+            out["model_offer"] = offer;
+        }
         let ticks = crate::ticks::view(&crate::ticks::read(&self.paths, conv));
         if !ticks.is_empty() {
             out["ticks"] = json!(ticks);
@@ -6164,6 +6214,10 @@ impl Engine {
             (Some(_), crate::routes::Start::Usual) => crate::routes::Start::Chat,
             (_, rules) => rules,
         };
+        // Whether another model could be the right one for this message (`crate::right_model`).
+        let fit = self
+            .model_fit(&cfg, &conv, &run, &selected_alias, &msg, own_folder)
+            .await;
         // The decision step (`crate::routes`): in a fresh chat's own folder, Apple's model or
         // else the chat's own API model picks the starting route; the fixed rules stand when
         // neither answers in time.
@@ -6185,7 +6239,8 @@ impl Engine {
                 .ok()
                 .and_then(|c| c.into_iter().next());
             let helper = crate::apple::helper_path();
-            let d = crate::routes::decide(
+            let d = crate::routes::decide_among(
+                &fit.routes(),
                 helper.as_deref(),
                 &self.http,
                 target.as_ref(),
@@ -6206,7 +6261,12 @@ impl Engine {
         } else {
             None
         };
-        let start = crate::routes::combine(rules, decided.as_ref().map(|d| d.route));
+        let start = crate::routes::combine(
+            rules,
+            decided
+                .as_ref()
+                .map(|d| crate::right_model::start_route(d.route)),
+        );
         let artifact_turn = start == crate::routes::Start::OneOff;
         let project_decided = start == crate::routes::Start::Usual
             && decided
@@ -6426,13 +6486,26 @@ impl Engine {
         } else {
             cfg.resolve(Some(&alias), &egress)
         };
-        let chain = match chain_res {
+        let mut chain = match chain_res {
             Ok(c) => c,
             Err(e) => {
                 fail_run(&self, e, None);
                 return;
             }
         };
+        // Code goes to the coding agent for this one reply; for the rest a better model may be
+        // suggested once the answer is there. The conversation keeps its model either way.
+        if edit_gate.is_none() && !artifact_turn && skill.is_none() {
+            match fit.need(&msg, decided.as_ref().map(|d| d.route)) {
+                Some(crate::right_model::Need::Code) if fit.agent.is_some() => {
+                    chain = self.hand_over(&cfg, &conv, &run, &fit, chain);
+                }
+                Some(need) if fit.may_suggest => {
+                    lock(&self.better_for).insert(run.clone(), need);
+                }
+                _ => {}
+            }
+        }
 
         let resolved_alias = chain[0].alias.clone();
         let updated_info = {
@@ -6497,6 +6570,214 @@ impl Engine {
             )
             .await;
         lock(&self.edit_declined).remove(&this_run);
+        lock(&self.better_for).remove(&this_run);
+    }
+
+    /// What `crate::right_model` may do for one message of the person's own to Kip: nothing for
+    /// a schedule's, and nothing for another client's.
+    async fn model_fit(
+        self: &Arc<Self>,
+        cfg: &config::Config,
+        conv: &str,
+        run: &str,
+        alias: &str,
+        msg: &PreparedMessage,
+        own_folder: bool,
+    ) -> ModelFit {
+        use crate::right_model as rm;
+        let mut fit = ModelFit::default();
+        let past = read_trace(&self.paths, conv);
+        if !msg.voice.is_product()
+            || msg.workflow == crate::workflow::WorkflowOverride::Code
+            || rm::is_scheduled(&past, run)
+        {
+            return fit;
+        }
+        let egress = self
+            .cached_health_egress_nonblocking()
+            .map(|h| h.egress_providers)
+            .unwrap_or_default();
+        let known: Vec<String> = config::SUBSCRIPTION_AGENTS
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        let Some(chat) = cfg
+            .resolve_with_agents(Some(alias), &egress, &known)
+            .ok()
+            .and_then(|c| c.into_iter().next())
+        else {
+            return fit;
+        };
+        fit.reads_code = rm::reads_code(&msg.content, !own_folder, rm::after_code(&past, run));
+        let agents = match self.cached_sub_agents_nonblocking() {
+            Some(s) => s.agents,
+            // Only a message that is plainly about code waits for the first look at them.
+            None if fit.reads_code => self.refresh_sub_agents_within(false).await,
+            None => Vec::new(),
+        };
+        let agents: Vec<String> = agents.into_iter().map(|a| a.id).collect();
+        fit.agent = rm::agent_for(cfg, &chat, &agents, exeat::person_header().is_some())
+            .filter(|_| !rm::agent_rests(&past, jiff::Timestamp::now().as_second()));
+        fit.agents = agents;
+        fit.may_suggest = msg.voice == Voice::Kip
+            && cfg.tools.policy(KIP_SWITCH_MODEL) != config::Policy::Deny
+            && !rm::had_card(&past);
+        fit.better = [rm::Need::Code, rm::Need::Hard, rm::Need::Pictures]
+            .into_iter()
+            .filter(|n| fit.may_suggest && rm::could_do_better(*n, &chat))
+            .collect();
+        fit
+    }
+
+    /// Puts the coding agent in front of the chat's own models for this run, and says so in the
+    /// trace. The chat's models stay behind it, for when it can't take the job.
+    fn hand_over(
+        &self,
+        cfg: &config::Config,
+        conv: &str,
+        run: &str,
+        fit: &ModelFit,
+        chain: Vec<Resolved>,
+    ) -> Vec<Resolved> {
+        let resolved = fit
+            .agent
+            .as_deref()
+            .and_then(|a| cfg.resolve_with_agents(Some(a), &[], &fit.agents).ok());
+        let Some(mut out) = resolved else {
+            return chain;
+        };
+        let to = &out[0].alias;
+        let name = crate::right_model::agent_name(to);
+        eprintln!("planloopd: {run} is about code: {to} takes it");
+        let _ = self.append(
+            conv,
+            run,
+            crate::right_model::HANDOVER_EVENT,
+            json!({"from": chain[0].alias, "to": to, "name": name}),
+        );
+        out.extend(chain);
+        out
+    }
+
+    /// The coding agent a job was handed to failed before doing anything (its plan's limit, a
+    /// sign-in that ended): the chat's own model answers instead, as it would have.
+    fn takes_job_back(
+        &self,
+        conv: &str,
+        run: &str,
+        chain: &[Resolved],
+        outcome: &Result<(String, String), ModelError>,
+    ) -> bool {
+        let Err(e) = outcome else { return false };
+        if chain.len() < 2
+            || matches!(e, ModelError::Cancelled | ModelError::CapReached { .. })
+            || read_trace(&self.paths, conv).iter().any(|e| {
+                e["run"] == run
+                    && matches!(
+                        e["type"].as_str(),
+                        Some("tool.call" | crate::run_steps::TOOL_EVENT)
+                    )
+            })
+        {
+            return false;
+        }
+        let own = &chain[1].alias;
+        eprintln!(
+            "planloopd: {} couldn't take {run} ({}), so {own} answers",
+            chain[0].alias,
+            redact_secrets(&e.to_string())
+        );
+        let _ = self.append(
+            conv,
+            run,
+            crate::right_model::HANDOVER_EVENT,
+            json!({"state": "returned", "to": own}),
+        );
+        self.set_active_backend(conv, run, ActiveBackend::DirectToolLoop);
+        let info = lock(&self.runs).get_mut(run).map(|r| {
+            r.alias = own.clone();
+            r.clone()
+        });
+        if let Some(info) = info {
+            self.emit(conv, run, json!({"type": "run", "run": info}));
+        }
+        true
+    }
+
+    /// Shows the Switch card for a better model under the answer, when there is one.
+    fn suggest_better(
+        self: &Arc<Self>,
+        conv: &str,
+        run: &str,
+        cfg: Option<&config::Config>,
+        chat: &Resolved,
+        models: &[crate::tools::ModelChoice],
+    ) {
+        use crate::right_model as rm;
+        let (Some(need), Some(cfg)) = (lock(&self.better_for).remove(run), cfg) else {
+            return;
+        };
+        // The model may have shown a card itself, when it was asked for one.
+        if rm::had_card(&read_trace(&self.paths, conv)) {
+            return;
+        }
+        // Another person's sign-in is never offered in a family member's space.
+        let mut agents = match self.cached_sub_agents_nonblocking() {
+            Some(s) if exeat::person_header().is_none() => s.agents,
+            _ => Vec::new(),
+        };
+        let order = crate::workflow::agent_coder_order(cfg);
+        agents.sort_by_key(|a| order.iter().position(|o| *o == format!("agent/{}", a.id)));
+        let plans: Vec<String> = agents
+            .iter()
+            .map(
+                |a| match subscription_models_for(a).iter().find(|m| m.agent_default) {
+                    Some(m) => config::subscription_model_alias(&a.id, &m.id),
+                    None => format!("agent/{}", a.id),
+                },
+            )
+            .collect();
+        let Some(best) = rm::better_choice(cfg, need, chat, models, &plans) else {
+            return;
+        };
+        let alias = &best.model.alias;
+        if rm::is_quiet(&self.paths, alias, jiff::Timestamp::now().as_second()) {
+            return;
+        }
+        // Kept first: a card that can't be remembered could come again and again.
+        let tc = new_id("tc_");
+        if let Err(e) = rm::remember(&self.paths, conv, &tc, alias, &now_ts()) {
+            eprintln!("planloopd: no model suggested in {conv}: {e}");
+            return;
+        }
+        let fields = best.json(&tc);
+        if self
+            .append(conv, run, "model.offer", fields.clone())
+            .is_err()
+        {
+            return;
+        }
+        let mut ev = json!({"type": "model.offer", "conv": conv, "run": run});
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            ev[k] = v.clone();
+        }
+        self.emit(conv, run, ev);
+    }
+
+    /// `POST /v1/conversations/{id}/model-offers/{tc}/dismiss`: Not Now on a suggested model,
+    /// on every device.
+    pub fn dismiss_model_offer(&self, conv: &str, tc: &str) -> Result<Value, ApiError> {
+        if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
+            return Err(ApiError::new(404, format!("unknown conversation {conv}")));
+        }
+        if crate::right_model::put_away(&self.paths, conv, tc).map_err(|e| ApiError::new(500, e))? {
+            self.emit(
+                conv,
+                "",
+                json!({"type": "model.dismissed", "conv": conv, "tc": tc}),
+            );
+        }
+        Ok(json!({"tc": tc, "dismissed": true}))
     }
 
     /// An isolated folder becomes a git repository right before the coding workflow first
@@ -6829,7 +7110,7 @@ impl Engine {
         run: String,
         plan_rel: String,
         step: String,
-        chain: Vec<Resolved>,
+        mut chain: Vec<Resolved>,
         toolsets: Option<Vec<String>>,
         voice: Voice,
         cancel: CancellationToken,
@@ -7004,7 +7285,7 @@ impl Engine {
                     crate::artifact::add_instruction(&mut history);
                 }
 
-                if let Some(agent) = chain[0].subscription_agent.clone() {
+                let from_agent = if let Some(agent) = chain[0].subscription_agent.clone() {
                     let schedule_caps = subscription_schedule_caps(cfg.as_ref());
                     // The conversation's own folder, where its attachment placeholders were reserved
                     // (an isolated workspace has no `exeat.project_folder()`).
@@ -7116,7 +7397,17 @@ impl Engine {
                         tool_calls: total_tool_calls,
                         ..Default::default()
                     };
-                    (cli_outcome, totals, Vec::new(), HashSet::new(), None)
+                    if self.takes_job_back(&conv, &run, &chain, &cli_outcome) {
+                        chain.remove(0);
+                        None
+                    } else {
+                        Some((cli_outcome, totals, Vec::new(), HashSet::new(), None))
+                    }
+                } else {
+                    None
+                };
+                if let Some(done) = from_agent {
+                    done
                 } else {
                     // The enforced plan loop runs only when config turns it on (tools.plan_steps,
                     // default off) and there are tools to step through. Otherwise plain tool loop.
@@ -7177,6 +7468,7 @@ impl Engine {
             .map(|(_, text)| text.clone())
             .collect();
         let open_steps = open_texts.len();
+        let kip_models = std::mem::take(&mut toolbox.kip_models);
         toolbox.stop().await;
 
         let ms = t0.elapsed().as_millis() as u64;
@@ -7234,6 +7526,7 @@ impl Engine {
                 } else {
                     self.finish_plan(&conv, &run, &plan_rel, &step, "done");
                 }
+                self.suggest_better(&conv, &run, cfg.as_ref(), &chain[0], &kip_models);
                 // The reply is kept, but a run with an unproven step or uncovered goal did not succeed.
                 let end_status = if unproven.is_some() {
                     "error"

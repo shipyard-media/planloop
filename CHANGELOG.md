@@ -23,6 +23,16 @@ added when it is tagged.
   Sums that are off are sent back, never made to fit. A receipt photo with "split this bill" goes
   straight to the skill, without the decision step and never to the coding workflow. With the skill
   off, the request takes the same path as before.
+- The right model for each request, in Kip runs (shipyard-media/kip#220). A request to read code goes
+  to the coding agent for that one reply, when one is signed in on the person's own plan and the
+  conversation runs on an API model; the conversation keeps its model, and answers itself when the
+  agent fails before doing anything. The trace says so with `model.handover`, and a run in
+  `runs` and the `run.time` step event carries `by` ("Claude Code"). For hard questions, and photos
+  a model can't see, a better model that is set up is suggested after the answer with a
+  `model.offer` that has `suggested`, `why`, `on_plan`, `costs_more` and `goes_online`: once per
+  conversation, and not again for a week when it isn't taken. It is in the conversation's messages
+  as `model_offer` until `POST /v1/conversations/{id}/model-offers/{tc}/dismiss`. Both use two more
+  routes in the decision step, offered only when they could change something, and no extra call.
 - Forgetting: a memory server's `memory.delete` always waits for the person's OK, like
   `memory.write`, and the card names the note by its title. Kip's guide says how remembering and
   forgetting work, and a chat on a subscription is told to look in memory before it says it doesn't

@@ -734,6 +734,14 @@ async fn dismiss_settings_offer(
     ok(e.dismiss_settings_offer(&conv, &tc).await?)
 }
 
+/// Not Now on the card of a model Kip suggested (kip#220).
+async fn dismiss_model_offer(
+    State(e): State<Arc<Engine>>,
+    Path((conv, tc)): Path<(String, String)>,
+) -> Api {
+    ok(e.dismiss_model_offer(&conv, &tc)?)
+}
+
 async fn apple_connections(State(e): State<Arc<Engine>>) -> Api {
     ok(e.apple_connections().await?)
 }
@@ -1044,6 +1052,10 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route(
             "/v1/conversations/{id}/settings-offers/{tc}/dismiss",
             post(dismiss_settings_offer),
+        )
+        .route(
+            "/v1/conversations/{id}/model-offers/{tc}/dismiss",
+            post(dismiss_model_offer),
         )
         .route("/v1/tools", get(tools))
         .route(
