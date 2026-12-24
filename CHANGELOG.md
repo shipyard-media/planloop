@@ -38,6 +38,11 @@ added when it is tagged.
   are the exact words with each name and address, and after a yes exactly that goes to
   `messages.deliver`. Neither helper step is offered to a model. The trace and the apps' step list
   keep no text from anyone's messages.
+- An amount for one request, $5 unless changed (shipyard-media/kip#219). Near it, the run is held
+  where it is and asks the person: add as much again, remove the limit for this request, set a
+  total, or finish now. The same run then goes on; after 30 minutes without an answer it ends with
+  what it found. `request_limit` in `GET /v1/usage` has the amount and
+  `PUT /v1/usage/request-limit` sets it or turns it off. It holds beside the daily limit.
 - Signing in to a connector on the service's own page (shipyard-media/kip#178). Paired devices can call `POST /v1/connections/mcp/{name}/sign-in`, `POST …/sign-in/finish`, `DELETE …/sign-in` and `DELETE /v1/connections/mcp/{name}`, passed through to exeat, which keeps the tokens and only takes names from its own list or servers the Mac added. The connector list carries `services`, `title`, `signed_in` and `needs_sign_in`. A remote server that is signed out or can't be reached is a note for the model, in planloopd's own words, instead of a system line in every run.
 - A starter set of six skills for Kip runs, built into planloopd (shipyard-media/kip#36): split the
   check, plan dinners, plan my week, read this for me, write a reply and compare before buying. The
@@ -80,9 +85,8 @@ added when it is tagged.
   held what the tools read (shipyard-media/exeat#77). An older exeat keeps it, as before.
 - Long jobs have no fixed number of model calls (shipyard-media/kip#219). A run goes on until its
   work is done. When the model can hold no more, or says a request is too long, the older work of
-  the run is summed up into notes and it goes on. It ends early at the daily limit, at about $5 (3M
-  tokens where the price isn't known) in one request when no daily limit is set, when there is no
-  room left, or after ten rounds of tool calls that brought nothing new. It then still answers with
+  the run is summed up into notes and it goes on. It ends early at the daily limit, at the amount
+  set for one request when nobody says to go on, when there is no room left, or after ten rounds of tool calls that brought nothing new. It then still answers with
   what it found and what is left, and `early_stop` on `run.end`, the run record and the history's
   `runs` says why. `tools.max_steps` is a limit only when set to something other than 25 or 100,
   the old defaults, which the README's example config carried into people's own.

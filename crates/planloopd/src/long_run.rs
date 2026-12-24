@@ -4,8 +4,8 @@
 //!
 //! - **usage**: the daily limit is reached. exeat holds the limit and refuses every call past
 //!   it; this module only looks ahead, so the last of the allowance goes to an answer.
-//! - **spend**: no daily limit is set and this one request has used a lot ([`SPEND_USD`]). A
-//!   run then has nothing else that would end it, so the person is asked before it goes on.
+//! - **spend**: this one request neared the amount set for it ([`crate::request_limit`]), and
+//!   nobody said to go on.
 //! - **memory**: the model has no room left, and summing up the older work didn't make enough.
 //! - **repeating**: the same calls keep bringing the same results.
 //!
@@ -45,11 +45,6 @@ const REPEATS_MAX: u32 = 10;
 /// The same, when only the digits in the results differ (a clock, a duration, a counter).
 /// Longer, since that can also be progress.
 const NEAR_REPEATS_MAX: u32 = 40;
-
-/// With no daily limit, how much one request may use before the person is asked: about this
-/// many dollars, or this many tokens on models whose price isn't known.
-pub const SPEND_USD: f64 = 5.0;
-pub const SPEND_TOKENS: u64 = 3_000_000;
 
 /// Room for the closing answer.
 const ANSWER_TOKENS: u64 = 4_000;
@@ -92,7 +87,7 @@ impl Stop {
     pub fn words(&self) -> &'static str {
         match self {
             Self::Usage(_) => "Today's usage limit was reached before this was finished.",
-            Self::Spend => "This request has used a lot and no daily limit is set, so it paused.",
+            Self::Spend => "This request reached the amount set for one request.",
             Self::Memory => "There was no room left in the model's memory to finish this.",
             Self::Repeating => {
                 "The same thing kept being tried with the same result, so this stopped."
@@ -146,8 +141,6 @@ pub struct LongRun {
     called: bool,
     stale: u32,
     near_stale: u32,
-    usd: f64,
-    unpriced: u64,
 }
 
 /// What to do after a round of tool calls.
@@ -177,8 +170,6 @@ impl LongRun {
             called: false,
             stale: 0,
             near_stale: 0,
-            usd: 0.0,
-            unpriced: 0,
         }
     }
 
@@ -228,24 +219,6 @@ impl LongRun {
         if !call.estimated && guess > 1_000 {
             self.ratio = (call.input_tokens as f64 / guess as f64).clamp(0.7, 2.0);
         }
-        self.spent(call);
-    }
-
-    pub(crate) fn spent(&mut self, call: &StageCallUsage) {
-        if call.egress.is_none() {
-            return;
-        }
-        let known = call.cost_usd.or_else(|| {
-            crate::usage::estimate_cost_usd(&call.model, call.input_tokens, call.output_tokens)
-        });
-        match known {
-            Some(usd) => self.usd += usd,
-            None => self.unpriced += call.input_tokens + call.output_tokens,
-        }
-    }
-
-    fn used_a_lot(&self) -> bool {
-        self.usd / SPEND_USD + self.unpriced as f64 / SPEND_TOKENS as f64 >= 1.0
     }
 
     /// Tokens the next request will take, about.
@@ -455,6 +428,9 @@ impl Engine {
         totals: &mut Totals,
         calls: &mut Vec<StageCallUsage>,
     ) -> Next {
+        if !self.may_go_on(w.conv, w.run, w.cancel).await {
+            return Next::Stop(Stop::Spend);
+        }
         let paid = w.chain.first().is_some_and(|t| t.egress.is_some());
         if paid {
             let left = self.usage_left().await;
@@ -472,9 +448,7 @@ impl Engine {
                         )));
                     }
                 }
-                Some(_) => {}
-                None if long.used_a_lot() => return Next::Stop(Stop::Spend),
-                None => {}
+                _ => {}
             }
         }
         if !long.full(turn) {
@@ -545,7 +519,6 @@ impl Engine {
                         cost_usd: out.cost_usd,
                         estimated: out.estimated,
                     };
-                    long.spent(&call);
                     calls.push(call);
                     crate::compaction::clean_model_summary(&out.content, notes_max)
                 }
@@ -651,29 +624,6 @@ impl Engine {
 mod tests {
     use super::*;
 
-    fn cloud(model: &str) -> Resolved {
-        Resolved {
-            alias: "a".into(),
-            base_url: String::new(),
-            model: model.into(),
-            egress: Some("openrouter".into()),
-            vision: false,
-            subscription_agent: None,
-            subscription_model: None,
-        }
-    }
-
-    fn used(model: &str, input: u64, cost: Option<f64>) -> StageCallUsage {
-        StageCallUsage {
-            model: model.into(),
-            egress: Some("openrouter".into()),
-            input_tokens: input,
-            output_tokens: 0,
-            cost_usd: cost,
-            estimated: false,
-        }
-    }
-
     fn round_of(id: &str, result: &str) -> Vec<Value> {
         vec![
             json!({"role": "assistant", "content": "", "tool_calls": [{"id": id, "type": "function",
@@ -723,33 +673,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(n as u32, NEAR_REPEATS_MAX);
-    }
-
-    #[test]
-    fn a_request_with_no_daily_limit_pauses_at_about_five_dollars() {
-        let mut long = LongRun::new(Some(&cloud("x/y")), true);
-        for _ in 0..49 {
-            long.spent(&used("x/y", 1_000, Some(0.10)));
-        }
-        assert!(!long.used_a_lot());
-        for _ in 0..2 {
-            long.spent(&used("x/y", 1_000, Some(0.10)));
-        }
-        assert!(long.used_a_lot());
-
-        // No known price: counted in tokens.
-        let mut long = LongRun::new(Some(&cloud("x/y")), true);
-        long.spent(&used("x/y", SPEND_TOKENS - 1, None));
-        assert!(!long.used_a_lot());
-        long.spent(&used("x/y", 1, None));
-        assert!(long.used_a_lot());
-
-        // Models on this Mac cost nothing.
-        let mut long = LongRun::new(None, true);
-        let mut free = used("q", SPEND_TOKENS * 9, None);
-        free.egress = None;
-        long.spent(&free);
-        assert!(!long.used_a_lot());
     }
 
     #[test]
