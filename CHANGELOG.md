@@ -10,6 +10,15 @@ added when it is tagged.
 
 ### Added
 
+- `GET /v1/access`, `PUT /v1/access/new-sites` and `POST /v1/access/update`: how new websites are
+  treated (ask about each, or open any), and what a Mac set up earlier still lacks. Changed on the
+  owner's Mac only, and the settings file is never rewritten (planloop#171, shipyard-media/kip#222).
+- Saving a search or model key also allows its service, with no restart. A search key saved earlier
+  is put right on the next search. `GET /v1/web-search` says why search is off (`state`).
+- When a site is refused, the model hears whether this Mac's settings block it, the person said no,
+  nobody answered, nobody could be asked, or the site itself didn't answer, and is told never to
+  promise a question that isn't coming. A model service the agent may not use is no longer offered.
+
 - Each person signs in to their own plan, from their own iPhone or Mac (shipyard-media/kip#137):
   `GET /v1/plans`, `/v1/plans/{id}/sign-in` and `POST /v1/plans/{id}/tool`, which adds what a plan
   signs in with. A family member's plan takes the jobs that suit it, never anyone else's, and

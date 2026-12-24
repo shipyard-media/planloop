@@ -132,6 +132,14 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+/// Whether exeat lets planloopd use the service `id`, from its health answer. An exeat that
+/// doesn't say (before exeat#81) finds out on the call.
+pub fn client_may_use(health: &Value, id: &str) -> bool {
+    health["egress"]["clients"][CLIENT]
+        .as_array()
+        .is_none_or(|a| a.iter().any(|p| p == id))
+}
+
 /// Remove ANSI escape sequences (CSI, OSC and two-byte escapes) and other control
 /// characters except newline and tab. exeat's log route keeps them; the model gets plain text.
 pub fn strip_ansi(s: &str) -> String {
@@ -973,7 +981,9 @@ impl Client {
             .as_array()
             .map(|a| {
                 a.iter()
-                    .filter_map(|p| p.as_str().map(str::to_string))
+                    .filter_map(Value::as_str)
+                    .filter(|p| client_may_use(&h, p))
+                    .map(str::to_string)
                     .collect()
             })
             .unwrap_or_default()

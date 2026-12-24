@@ -1832,12 +1832,20 @@ impl Engine {
             Value::String(_) => return Err(ApiError::new(400, "that's too long to be a key")),
             _ => return Err(ApiError::new(400, "`value` is the key, as text")),
         };
-        self.exeat_sign_in(
-            "PUT",
-            &format!("/v1/keys/{service}"),
-            Some(&json!({ "value": value })),
-        )
-        .await
+        let saved = self
+            .exeat_sign_in(
+                "PUT",
+                &format!("/v1/keys/{service}"),
+                Some(&json!({ "value": value })),
+            )
+            .await?;
+        // A Mac set up before this service existed doesn't let the agent use it yet, and the
+        // key is the person's word that it should (planloop#171).
+        if let Some(client) = exeat::Client::from_env() {
+            crate::access::allow_saved(&client, service).await;
+            self.invalidate_exeat_cache();
+        }
+        Ok(saved)
     }
 
     /// `DELETE /v1/keys/{service}`: forgets a service's key, for chat and coding agents alike.
@@ -1849,17 +1857,18 @@ impl Engine {
             .await
     }
 
-    /// `GET /v1/web-search`: the service searches go through. Whether it has a key is in
-    /// `GET /v1/keys`.
-    pub fn web_search(&self) -> Result<Value, ApiError> {
+    /// `GET /v1/web-search`: the service searches go through, and whether one would work now
+    /// (`state`, see `web_search_state`).
+    pub async fn web_search(&self) -> Result<Value, ApiError> {
         let cfg = self.load_config().ok();
         let provider = settings::web_search_provider(&self.paths, cfg.as_ref());
-        Ok(json!({ "provider": provider.id() }))
+        let state = self.web_search_state(provider).await;
+        Ok(json!({ "provider": provider.id(), "state": state }))
     }
 
     /// `PUT /v1/web-search` `{"provider": "exa"}`: searches go through that service from the
     /// next one on (kip#201). The Mac owner's choice, for everyone who uses this Mac's Kip.
-    pub fn set_web_search(&self, body: &Value) -> Result<Value, ApiError> {
+    pub async fn set_web_search(&self, body: &Value) -> Result<Value, ApiError> {
         if crate::spaces::is_member() {
             return Err(ApiError::new(
                 403,
@@ -1872,7 +1881,7 @@ impl Engine {
             .ok_or_else(|| ApiError::new(400, "`provider` is tavily, exa or brave"))?;
         settings::set_web_search_provider(&self.paths, provider)
             .map_err(|e| ApiError::new(500, e))?;
-        self.web_search()
+        self.web_search().await
     }
 
     async fn exeat_sign_in(
@@ -1982,6 +1991,7 @@ impl Engine {
                         .filter_map(Value::as_str)
                         // A search key is served the same way, and brings no models.
                         .filter(|p| crate::web_search::Provider::from_id(p).is_none())
+                        .filter(|p| exeat::client_may_use(&h, p))
                         .map(str::to_string)
                         .collect()
                 } else {
@@ -11942,6 +11952,19 @@ impl Engine {
                 notes.extend(self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open));
             }
         }
+        // What `web_fetch` and `web_screenshot` answer already says why a site stayed closed.
+        // A page's own parts can come from many blocked sites, so only the first few are told.
+        if matches!(short, "web_fetch" | "web_screenshot") {
+            notes.retain(|n| !n.starts_with(NO_CARD));
+        }
+        let mut told = 0;
+        let mut seen: Vec<String> = Vec::new();
+        notes.retain(|n| {
+            let again = seen.contains(n);
+            seen.push(n.clone());
+            told += usize::from(!again && n.starts_with(NO_CARD));
+            !again && (told <= 3 || !n.starts_with(NO_CARD))
+        });
         self.end_open_approvals(
             conv,
             run,
@@ -11994,8 +12017,8 @@ impl Engine {
 
     /// One event from exeat's stream during an exeat run or an `exeat` tool call. Approvals for
     /// this run are traced and forwarded verbatim on planloopd's own `/v1/events`.
-    /// Returns a note for the model when the person chose not to let it open a site, or
-    /// nobody answered in time, so it can say that rather than guess why.
+    /// Returns a note for the model when the person chose not to let it open a site, nobody
+    /// answered in time, or nobody was asked, so it can say that rather than guess why.
     #[allow(clippy::too_many_arguments)]
     fn exeat_event(
         &self,
@@ -12008,7 +12031,7 @@ impl Engine {
         open: &mut Vec<String>,
     ) -> Option<String> {
         if ev["type"] != "approval" {
-            return None;
+            return refused_site(ev).and_then(|(host, code)| refusal_note(host, code));
         }
         let Ok(a) = serde_json::from_value::<exeat::Approval>(ev["approval"].clone()) else {
             return None;
@@ -12354,6 +12377,36 @@ fn site_note(site: &str, state: &str) -> Option<String> {
     }
 }
 
+/// How every note about a site that was refused with nobody asked starts.
+const NO_CARD: &str = "Nobody was asked about ";
+
+/// The host and code of an audit event for a site exeat refused with nobody asked: the Mac's
+/// settings block it, or nobody was there to ask (exeat#81).
+fn refused_site(ev: &Value) -> Option<(&str, &str)> {
+    let e = &ev["event"];
+    let code = e["code"]
+        .as_str()
+        .filter(|c| matches!(*c, "site_blocked" | "site_not_asked"))?;
+    (ev["type"] == "audit").then_some((e["host"].as_str()?, code))
+}
+
+/// What the model is told of such a site. A command's own output only shows a refused
+/// connection, and the model once promised a permission card that could never come
+/// (planloop#171).
+fn refusal_note(host: &str, code: &str) -> Option<String> {
+    let host = one_line(host, 100);
+    let site = host.strip_prefix("www.").unwrap_or(&host);
+    match code {
+        "site_blocked" => Some(format!(
+            "{NO_CARD}{site}: this Mac's settings block it, and no question about it is coming, so never say one is. Don't try it again. If you mention it, say so plainly, for example \"This Mac's settings block {site}, so I couldn't open it.\""
+        )),
+        "site_not_asked" => Some(format!(
+            "{NO_CARD}{site}: it needs the user's OK, and nobody could be asked just then. No question about it is waiting for them, so never say one is."
+        )),
+        _ => None,
+    }
+}
+
 /// A tool call's result with the notes added as text after its own.
 fn with_notes(result: Result<Value, String>, notes: &[String]) -> Result<Value, String> {
     if notes.is_empty() {
@@ -12374,7 +12427,7 @@ fn with_notes(result: Result<Value, String>, notes: &[String]) -> Result<Value, 
     }
 }
 
-pub const PLAIN_WORDS: &str = "When something can't be done, such as a web page that couldn't be opened, tell the user in plain words what didn't happen, for example \"I couldn't open linkedin.com.\" Leave out the technical reason: no internal names, tool names or error codes. If the user chose not to let you open a site, say that they chose not to, for example \"You chose not to let me open example.org, so I skipped it.\", never that it isn't allowed. Many sites, LinkedIn among them, show little to a program that isn't signed in even when it is allowed to open them; if a page comes back empty or asks to sign in, say so plainly and offer to work from text the user pastes.";
+pub const PLAIN_WORDS: &str = "When something can't be done, such as a web page that couldn't be opened, tell the user in plain words what didn't happen, for example \"I couldn't open linkedin.com.\" Leave out the technical reason: no internal names, tool names or error codes. If the user chose not to let you open a site, say that they chose not to, for example \"You chose not to let me open example.org, so I skipped it.\", never that it isn't allowed. When a result says this Mac's settings block a site, say that, and when it says the site itself didn't answer, say that. Kip shows a question about a site by itself while a tool is running: never promise that one will come. Many sites, LinkedIn among them, show little to a program that isn't signed in even when it is allowed to open them; if a page comes back empty or asks to sign in, say so plainly and offer to work from text the user pastes.";
 
 /// How a tool result names step p (0-based): unnumbered in an app's voice, where the person sees
 /// the checklist and numbers only end up copied into the reply.
@@ -13128,8 +13181,8 @@ fn same_path(p: &str) -> String {
         .unwrap_or_else(|_| p.to_string())
 }
 
-/// The sandbox of an approval event from the `exeat` tool server's session, or `None` when the
-/// event is not an approval or its sandbox belongs to something else (another agent, another
+/// The sandbox of an approval, or of a site refused with nobody asked, from the `exeat` tool
+/// server's session, or `None` when the event is neither or its sandbox belongs to something else (another agent, another
 /// project). Answers are remembered so each sandbox is looked up once.
 async fn tools_sandbox(
     client: &exeat::Client,
@@ -13139,10 +13192,14 @@ async fn tools_sandbox(
     ours: &mut Vec<String>,
     theirs: &mut Vec<String>,
 ) -> Option<String> {
-    if ev["type"] != "approval" {
+    let sbx = if ev["type"] == "approval" {
+        &ev["approval"]["sandbox"]
+    } else if refused_site(ev).is_some() {
+        &ev["event"]["sandbox"]
+    } else {
         return None;
-    }
-    let sbx = ev["approval"]["sandbox"].as_str()?.to_string();
+    };
+    let sbx = sbx.as_str()?.to_string();
     if ours.contains(&sbx) {
         return Some(sbx);
     }
@@ -13769,7 +13826,29 @@ mod site_note_tests {
         );
         assert_eq!(site_note("example.org", "approved"), None);
         assert_eq!(site_note("example.org", "pending"), None);
-        for note in [&denied, &late] {
+        let refused = |code: &str| json!({"type": "audit", "event": {"decision": "deny", "host": "www.example.org", "code": code}});
+        let ev = refused("site_blocked");
+        let (host, code) = refused_site(&ev).unwrap();
+        let blocked = refusal_note(host, code).unwrap();
+        assert!(
+            blocked.contains("This Mac's settings block example.org, so I couldn't open it."),
+            "{blocked}"
+        );
+        let ev = refused("site_not_asked");
+        let (host, code) = refused_site(&ev).unwrap();
+        let alone = refusal_note(host, code).unwrap();
+        for note in [&blocked, &alone] {
+            assert!(
+                note.starts_with(NO_CARD) && note.contains("never say one is"),
+                "{note}"
+            );
+        }
+        assert_eq!(refused_site(&refused("daily_token_cap")), None);
+        assert_eq!(
+            refused_site(&json!({"type": "approval", "approval": {}})),
+            None
+        );
+        for note in [&denied, &late, &blocked, &alone] {
             for word in [
                 "exeat", "planloop", "sandbox", "proxy", "policy", "list", "403",
             ] {
