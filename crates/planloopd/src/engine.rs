@@ -458,20 +458,6 @@ impl ModelFit {
     }
 }
 
-/// Whether there is code to read for a message about code: in the chat's folder, in what the
-/// person sent, where the plan just read it, or in their GitHub.
-async fn code_in_reach(fit: &ModelFit, msg: &PreparedMessage) -> bool {
-    use crate::right_model as rm;
-    fit.code_here
-        || rm::brings_code(&msg.content)
-        || msg.atts.iter().any(|a| !a.is_image())
-        || fit
-            .before
-            .as_ref()
-            .is_some_and(|b| b.need == Some(rm::Need::Code))
-        || crate::github::connection().await.is_some()
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct SteerItem {
     pub(crate) steer_id: String,
@@ -726,6 +712,8 @@ pub struct Engine {
     better_for: Mutex<HashMap<String, crate::right_model::Need>>,
     /// Runs about code when none is within reach: Kip asks for it instead of guessing.
     code_missing: Mutex<HashSet<String>>,
+    /// A run's GitHub connection when it was already looked up, so exeat is asked once a turn.
+    github_known: Mutex<HashMap<String, Option<crate::github::Connection>>>,
     traces: Mutex<HashMap<String, Arc<Mutex<TraceFile>>>>,
     conv_states: Mutex<HashMap<String, ConvState>>,
     config_cache: Mutex<Option<ConfigCacheEntry>>,
@@ -1043,6 +1031,7 @@ impl Engine {
             edit_declined: Mutex::new(HashSet::new()),
             better_for: Mutex::new(HashMap::new()),
             code_missing: Mutex::new(HashSet::new()),
+            github_known: Mutex::new(HashMap::new()),
             traces: Mutex::new(HashMap::new()),
             conv_states: Mutex::new(HashMap::new()),
             config_cache: Mutex::new(None),
@@ -6762,7 +6751,7 @@ impl Engine {
             };
             let need = crate::right_model::settled(need, &msg.content, fit.before.as_ref());
             match need {
-                Some(Need::Code) if fit.for_kip && !code_in_reach(&fit, &msg).await => {
+                Some(Need::Code) if fit.for_kip && !self.code_in_reach(&run, &fit, &msg).await => {
                     lock(&self.code_missing).insert(run.clone());
                 }
                 Some(need) if fit.taker(need).is_some() => {
@@ -6840,6 +6829,7 @@ impl Engine {
         lock(&self.edit_declined).remove(&this_run);
         lock(&self.better_for).remove(&this_run);
         lock(&self.code_missing).remove(&this_run);
+        lock(&self.github_known).remove(&this_run);
     }
 
     /// What `crate::right_model` may do for one message of the person's own to Kip: nothing for
@@ -6946,6 +6936,26 @@ impl Engine {
                 },
             )
             .collect()
+    }
+
+    /// Whether there is code to read for a message about code: in the chat's folder, in what the
+    /// person sent, where the plan just read it, or in their GitHub.
+    async fn code_in_reach(&self, run: &str, fit: &ModelFit, msg: &PreparedMessage) -> bool {
+        use crate::right_model as rm;
+        if fit.code_here
+            || rm::brings_code(&msg.content)
+            || msg.atts.iter().any(|a| !a.is_image())
+            || fit
+                .before
+                .as_ref()
+                .is_some_and(|b| b.need == Some(rm::Need::Code))
+        {
+            return true;
+        }
+        let github = crate::github::connection().await;
+        let connected = github.is_some();
+        lock(&self.github_known).insert(run.to_string(), github);
+        connected
     }
 
     /// Asks a small model what a message needs, when the decision step wasn't asked: the chat's
@@ -7509,12 +7519,14 @@ impl Engine {
                     );
                 }
                 // The person's connected GitHub (asked of exeat once per turn), likewise.
-                let github = match &cfg {
-                    Some(_) => tokio::select! {
+                let known = lock(&self.github_known).remove(&run);
+                let github = match (&cfg, known) {
+                    (Some(_), Some(known)) => known,
+                    (Some(_), None) => tokio::select! {
                         g = crate::github::connection() => g,
                         _ = cancel.cancelled() => None,
                     },
-                    None => None,
+                    (None, _) => None,
                 };
                 if let (Some(c), Some(_)) = (&cfg, &github) {
                     crate::github::add_tools(&mut toolbox, c);
