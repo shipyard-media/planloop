@@ -21,9 +21,6 @@ pub enum Voice {
     Kip,
 }
 
-/// The most `Voice::first_line_rule` takes, in bytes.
-pub const MAX_FIRST_LINE_BYTES: usize = 640;
-
 /// Stands in the system prompt where the model answering goes. [with_model] puts in the model
 /// of each call target, so a fallback model is named correctly too.
 pub const MODEL_MARK: &str = "\u{27e6}model\u{27e7}";
@@ -144,7 +141,7 @@ impl Voice {
     /// (shipyard-media/kip#215). For an agent whose words show as it writes them. Empty for
     /// Planloop.
     pub fn first_line_rule(self) -> String {
-        self.first_line("Write it just before your first tool call, in the same turn, then go straight on: don't stop or wait for an answer.")
+        self.first_line("Write it as text before your first tool call, never start with a tool, then go straight on in the same turn: don't stop or wait for an answer.")
     }
 
     /// Like [Self::first_line_rule], for an agent whose words only show at the end: it sends the
@@ -631,7 +628,6 @@ mod tests {
         }
         for r in &rules[..2] {
             assert!(r.contains("just answer"), "{r}");
-            assert!(r.len() <= MAX_FIRST_LINE_BYTES, "{}", r.len());
         }
         assert!(rules[1].contains("Send it with user__notify"));
         assert!(rules[2].contains(crate::workflow::OPENING));

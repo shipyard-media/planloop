@@ -184,6 +184,16 @@ impl Fold {
         self.runs.get(run).map_or(0, |r| r.text)
     }
 
+    /// The run's work so far: how many tools it started, and the first of them with when that
+    /// was. None before the first, and while the run waits for the person.
+    pub fn at_work(&self, run: &str) -> Option<(usize, String, String)> {
+        let run = self.runs.get(run).filter(|r| r.waiting.is_empty())?;
+        let tools = || run.rows.iter().filter(|r| r["kind"] == "tool");
+        let first = tools().next()?;
+        let of = |k: &str| first[k].as_str().unwrap_or("").to_string();
+        Some((tools().count(), of("tool"), of("ts")))
+    }
+
     /// The stage of a coding job that is open in the run ("code").
     pub fn open_stage(&self, run: &str) -> Option<&str> {
         self.runs.get(run)?.stage.as_ref().map(|s| s.1.as_str())

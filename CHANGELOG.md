@@ -120,7 +120,8 @@ added when it is tagged.
   history and in the event stream (a `message` with `content`), instead of being joined to the
   final reply. An agent whose output only comes at the end sends the line with `user.notify`. A
   coding job's planner writes it as `For the user:`, which is taken out of the plan and shown in
-  the chat. Runs from planloop's own CLI are not told to write it.
+  the chat. When an agent goes to work without a word (three steps, or five seconds), planloopd says
+  a simpler line itself, for requests in English. Runs from planloop's own CLI get neither.
 
 ### Added
 

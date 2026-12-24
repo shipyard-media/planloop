@@ -26,6 +26,9 @@ struct Fake {
     installed: bool,
     outdated: bool,
     slow: Duration,
+    /// How many more looks at the sessions find this one at work, with only `so_far` in its log.
+    busy: u32,
+    so_far: String,
     exit_code: i64,
     log: String,
     /// A `tools/call` the agent makes through the bridge, and what came back.
@@ -45,6 +48,8 @@ fn fake() -> Shared {
         installed: true,
         outdated: false,
         slow: Duration::ZERO,
+        busy: 0,
+        so_far: String::new(),
         exit_code: 0,
         log: "It works.\n".into(),
         call: None,
@@ -149,8 +154,10 @@ async fn start_exeat(sock: &Path, st: Shared) {
             .route(
                 "/v1/sessions",
                 get(|State(st): State<Shared>| async move {
-                    let f = st.lock().unwrap();
-                    let status = if f.call.is_some() && f.result.is_none() {
+                    let mut f = st.lock().unwrap();
+                    let busy = f.busy > 0 && !f.runs.is_empty();
+                    f.busy -= u32::from(busy);
+                    let status = if busy || (f.call.is_some() && f.result.is_none()) {
                         "running"
                     } else {
                         "exited"
@@ -188,6 +195,8 @@ async fn start_exeat(sock: &Path, st: Shared) {
                             .is_some_and(|p| p.contains("\"verdict\""));
                         let log = if review {
                             r#"{"verdict":"approve","summary":"Green.","blockers":[]}"#.to_string()
+                        } else if f.busy > 0 {
+                            f.so_far.clone()
                         } else {
                             f.log.clone()
                         };
@@ -819,10 +828,55 @@ async fn a_line_before_the_work_is_a_message_of_its_own() {
         r["prompt"]
             .as_str()
             .unwrap()
-            .contains("skip it and just answer.")
+            .ends_with("skip it and just answer.]")
     };
     assert!(told(&runs[0]), "{}", runs[0]["prompt"]);
     assert!(!told(runs.last().unwrap()));
+    d.stop().await;
+}
+
+/// kip#215: Claude can go to work without the line it was asked for. Then Kip says a simpler one,
+/// once, while the work goes on. Never in the wrong language.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_that_works_in_silence_still_gets_a_line() {
+    let _g = ENV_LOCK.lock().await;
+    let st = fake();
+    let dir = home(&st).await;
+    let d = Daemon::start(dir.path()).await;
+    let answer = "It's a small web app.";
+    let ask = "Go look at this codebase and get to know it";
+    let cases: [(&str, usize, Vec<&str>); 3] = [
+        (
+            ask,
+            4,
+            vec!["I'll look through the code and get back to you.", answer],
+        ),
+        // One quick look isn't long work.
+        (ask, 1, vec![answer]),
+        ("Mira este código", 4, vec![answer]),
+    ];
+    for (ask, tools, want) in cases {
+        let mut parts = vec![None; tools];
+        parts.push(Some(answer));
+        let log = stream(&parts);
+        {
+            let mut f = st.lock().unwrap();
+            f.so_far = log
+                .lines()
+                .take_while(|l| !l.contains("\"type\":\"text\""))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            f.log = log;
+            f.busy = 3;
+        }
+        let conv = d.conversation().await;
+        let run = d
+            .send(&conv, json!({"content": ask, "client": "kip"}))
+            .await;
+        assert_eq!(run["state"], "success", "{run}");
+        let messages = d.messages(&conv).await;
+        assert_eq!(says(&messages, "assistant"), want, "{messages:?}");
+    }
     d.stop().await;
 }
 
