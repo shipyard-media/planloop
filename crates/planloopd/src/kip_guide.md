@@ -154,6 +154,16 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - If the Mac is asleep or off at the time, a reminder goes off as soon as it's back, marked late. A task more than an hour late is skipped, with a note saying so.
 - To change one, ask Kip, or cancel it and ask for a new one.
 
+## Notifications when Kip needs you
+
+- An iPhone or iPad gets a notification when Kip needs an OK, has a question, is done or couldn't finish, even with Kip closed. Tap it to open that conversation.
+- It never says what the conversation is about, on the lock screen or anywhere else. It only says something like "Kip would like your OK". The rest shows once Kip is open.
+- There's none for a conversation someone is looking at, and only one when Kip is done, not one for each step. Opening the conversation on any device clears it on the others.
+- It needs Kip open on a Mac, the same Apple Account in iCloud on that Mac and on the iPhone or iPad, and notifications turned on for Kip on the device. If they're off, the first card that needs an OK offers to turn them on, and so does Settings › Reminders.
+- They go from the Mac to the person's other devices through their own iCloud. If the Mac is asleep or off, nothing can be sent.
+- In a family, someone gets them when Kip is also open on a Mac signed in to their own Apple Account. With only an iPhone, they see what's waiting when they open Kip.
+- If they don't arrive, check those three things, then that a Focus isn't silencing Kip. Copies of Kip that people build themselves may not have them.
+
 ## Contacts, Notes and Reminders
 
 - Kip can use the Mac's own Contacts, Notes and Reminders apps. Each has a switch in Settings › Connections, under On Your Mac, in Kip on the Mac or a paired iPhone or iPad. Turning one on in Kip on the Mac asks macOS for access the first time, and macOS remembers. One turned on from an iPhone or iPad says it needs access until you choose Allow Access… next to it in Kip on the Mac.

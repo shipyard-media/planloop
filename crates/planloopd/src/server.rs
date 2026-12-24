@@ -459,6 +459,11 @@ async fn tick(State(e): State<Arc<Engine>>, Path(conv): Path<String>, body: Byte
     }
 }
 
+/// `PUT /v1/conversations/{id}/seen`: the conversation is on someone's screen.
+async fn seen(State(e): State<Arc<Engine>>, Path(conv): Path<String>) -> Api {
+    ok(e.seen(&conv)?)
+}
+
 /// `GET /v1/made?limit=&before=`: what the agent made, across conversations.
 async fn made(State(e): State<Arc<Engine>>, RawQuery(raw): RawQuery) -> Api {
     let q = query(raw);
@@ -1050,6 +1055,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         )
         .route("/v1/conversations/{id}/assets", get(conversation_assets))
         .route("/v1/conversations/{id}/ticks", axum::routing::put(tick))
+        .route("/v1/conversations/{id}/seen", axum::routing::put(seen))
         .route("/v1/made", get(made))
         .route("/v1/looked", get(looked).put(look))
         .route(
