@@ -23,16 +23,22 @@ added when it is tagged.
   Sums that are off are sent back, never made to fit. A receipt photo with "split this bill" goes
   straight to the skill, without the decision step and never to the coding workflow. With the skill
   off, the request takes the same path as before.
-- The right model for each request, in Kip runs (shipyard-media/kip#220). A request to read code goes
-  to the coding agent for that one reply, when one is signed in on the person's own plan and the
-  conversation runs on an API model; the conversation keeps its model, and answers itself when the
-  agent fails before doing anything. The trace says so with `model.handover`, and a run in
-  `runs` and the `run.time` step event carries `by` ("Claude Code"). For hard questions, and photos
-  a model can't see, a better model that is set up is suggested after the answer with a
-  `model.offer` that has `suggested`, `why`, `on_plan`, `costs_more` and `goes_online`: once per
+- The right model for each request, in Kip runs (shipyard-media/kip#220). In a conversation on an API
+  model, a request to read code, long or hard work the model isn't known to be strong at, and photos
+  it can't see are answered on the person's own plan, for that one reply. No project folder is
+  needed. The conversation keeps its model, and answers itself when the plan's agent fails before
+  doing anything. A small model judges what a message needs: two more routes in the decision step,
+  or the same kind of question on its own when the chat's folder has files or it works in a project;
+  nothing is asked for small talk, when the words already say it, or when the answer could change
+  nothing. A model picked for the conversation or the message stays, except for photos. A request
+  about code with none in reach (no source files in the folder, no link, GitHub not connected) is
+  answered by asking for it. The trace says who took over with `model.handover` (`why`: `code`,
+  `hard` or `pictures`), and a run in `runs` and the `run.time` step event carries `by`
+  ("Claude Code"). A switch that costs more or goes online is only suggested, after the answer, with
+  a `model.offer` that has `suggested`, `why`, `on_plan`, `costs_more` and `goes_online`: once per
   conversation, and not again for a week when it isn't taken. It is in the conversation's messages
-  as `model_offer` until `POST /v1/conversations/{id}/model-offers/{tc}/dismiss`. Both use two more
-  routes in the decision step, offered only when they could change something, and no extra call.
+  as `model_offer` until `POST /v1/conversations/{id}/model-offers/{tc}/dismiss`. Whose plans count
+  is asked in one place, `exeat::own_plans`: a family member has none of their own yet.
 - Forgetting: a memory server's `memory.delete` always waits for the person's OK, like
   `memory.write`, and the card names the note by its title. Kip's guide says how remembering and
   forgetting work, and a chat on a subscription is told to look in memory before it says it doesn't

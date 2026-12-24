@@ -1,20 +1,23 @@
 //! The right model for one request (shipyard-media/kip#220).
 //!
-//! Code goes to the person's coding agent by itself. Changing code always did
-//! ([`crate::workflow`]); this adds reading it ("look through my repos"), when the chat runs on
-//! an ordinary model and a coding agent is ready on the person's own plan. The conversation
-//! keeps its model: only this one reply comes from the agent, and when the agent can't take the
-//! job the chat's own model answers as before.
+//! Work that a coding agent on the person's own plan does clearly better goes to it by itself:
+//! reading code (changing it always did, [`crate::workflow`]), long or hard work when the
+//! chat's model isn't known to be strong at it, and photos the chat's model can't see. Only
+//! that one reply comes from the plan. The conversation keeps its model, which also answers
+//! when the plan can't (its limit, a sign-in that ended). Quick questions stay where they are.
 //!
-//! For the rest, Kip suggests a better model that is already set up, on the Switch card it has
-//! for `kip.switch_model`: after the answer, only when the fit is clear, once per conversation,
-//! and not again anywhere for a week when the person didn't take it.
+//! A switch that would cost money, or take a chat that stays on this Mac online, is never made
+//! by itself: Kip suggests it on the Switch card it has for `kip.switch_model`, after the
+//! answer, once per conversation, and not again anywhere for a week when it isn't taken.
 //!
-//! Neither asks a model anything extra: two more routes join the decision step
-//! ([`crate::routes`]) when they could lead somewhere, and the word lists here cover the
-//! messages that step isn't asked about.
+//! A small model judges what a message needs: the decision step ([`crate::routes`]) with two
+//! more routes when that runs anyway, else the same kind of short question on its own. Nobody
+//! is asked when the answer could change nothing, or when the words already say it.
+//!
+//! A model the person picked for a conversation, or for a message, is left alone, but for
+//! photos it can't see.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -23,6 +26,7 @@ use crate::paths::Paths;
 use crate::routes::Route;
 use crate::settings;
 use crate::tools::ModelChoice;
+use crate::util::one_line;
 
 /// The trace event that says who answers instead of the conversation's model:
 /// `{from, to, name}`, or `{state: "returned"}` when the chat's own model took over again.
@@ -36,20 +40,35 @@ const KEEP_SUGGESTIONS: usize = 50;
 
 pub const READ_CODE: Route = Route {
     name: "read_code",
-    description: "Read existing code and explain it, without changing it: get to know a repository, say how something in it works, review a change, find where something happens. Not a general question about programming.",
+    description: "Read code that already exists and explain it, without changing it: get to know a repository or a folder of source files, say how something in it works, review a change, find where something happens. Not a general question about programming.",
     examples: &[
         "Look through my repos and tell me how they fit together",
+        "Read every file here and tell me what this program does",
         "How does the login work in this project?",
         "Review the open pull request",
     ],
 };
 
-pub const HARD_THINKING: Route = Route {
-    name: "hard_thinking",
-    description: "Needs long, careful reasoning to get right: difficult math or a proof, a contract to check, a big decision that weighs many things. Not an ordinary question.",
+pub const HARD_WORK: Route = Route {
+    name: "hard_work",
+    description: "Long or hard work that a quick answer gets wrong: difficult math or a proof, a contract to check line by line, a big decision that weighs many things, research across many sources, a long and careful piece of writing. Not an ordinary question, a short text or a list.",
     examples: &[
         "Prove that there are infinitely many primes of the form 4k+3",
         "Compare these two job offers over ten years, with taxes and stock",
+        "Research the five best heat pumps for a cold climate and write me a full comparison",
+    ],
+};
+
+/// Everything else, for a message whose starting route nobody has to pick.
+const ORDINARY: Route = Route {
+    name: "chat",
+    description: "Everything else: small talk, a quick question, advice, a short text, a list, a summary, a reminder, or changing something small.",
+    examples: &[
+        "Thanks, that helps",
+        "What's a good tip on $240?",
+        "What is a closure in JavaScript?",
+        "Write a birthday text for my sister",
+        "Make the title on my page green",
     ],
 };
 
@@ -70,10 +89,19 @@ impl Need {
         }
     }
 
+    /// The need a handover was for. One that doesn't say was for code.
+    fn of_handover(why: &Value) -> Need {
+        match why.as_str() {
+            Some("hard") => Need::Hard,
+            Some("pictures") => Need::Pictures,
+            _ => Need::Code,
+        }
+    }
+
     pub fn of_route(name: &str) -> Option<Need> {
         if name == READ_CODE.name {
             Some(Need::Code)
-        } else if name == HARD_THINKING.name {
+        } else if name == HARD_WORK.name {
             Some(Need::Hard)
         } else {
             None
@@ -163,9 +191,10 @@ fn words(content: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether a message asks to read code that is there. `in_project`: the conversation works in
-/// an existing project. `after_code`: the reply before it came from the coding agent.
-pub fn reads_code(content: &str, in_project: bool, after_code: bool) -> bool {
+/// Whether a message plainly asks to read code that is there. `code_here`: the conversation
+/// works in a project, or its own folder holds source files. `after_code`: the reply before it
+/// read code on the plan; that guess is only for when no model could judge the message.
+pub fn reads_code(content: &str, code_here: bool, after_code: bool) -> bool {
     if crate::workflow::asks_for_reminder(content) {
         return false;
     }
@@ -192,44 +221,249 @@ pub fn reads_code(content: &str, in_project: bool, after_code: bool) -> bool {
         })
     };
     let lower = content.to_lowercase();
-    if pointed(CODE_PLACES) || lower.contains("pull request") || lower.contains("source code") {
+    if pointed(CODE_PLACES)
+        || ["pull request", "source code", "source file"]
+            .iter()
+            .any(|w| lower.contains(w))
+    {
         return true;
     }
-    if in_project && (pointed(PROJECT_PARTS) || crate::workflow::names_code(&words)) {
+    if code_here && (pointed(PROJECT_PARTS) || crate::workflow::names_code(&words)) {
         return true;
     }
     // "And where does it save that?" right after the agent explained something.
     after_code && words.len() <= 25 && content.contains('?') && has(BACK)
 }
 
+/// The languages of source files, for [`has_code`]. Settings and data (JSON, YAML) and web
+/// pages, which Kip makes itself, don't make a folder a codebase.
+const SOURCE_FILES: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "swift", "java", "kt", "rb", "php",
+    "c", "h", "cc", "cpp", "hpp", "cs", "m", "mm", "scala", "ex", "exs", "lua", "dart", "vue",
+    "svelte", "sh", "sql", "r", "zig", "hs", "clj", "pl", "ipynb",
+];
+/// Folders with other people's code.
+const NOT_THEIRS: &[&str] = &["node_modules", "vendor", "target", "dist", "build", "venv"];
+
+/// Whether a folder holds source files, a few levels down. Looks at a bounded number of names.
+pub fn has_code(dir: &Path) -> bool {
+    let mut left = 2000;
+    let mut level = vec![dir.to_path_buf()];
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for entry in level
+            .iter()
+            .filter_map(|d| std::fs::read_dir(d).ok())
+            .flatten()
+            .flatten()
+        {
+            left -= 1;
+            if left == 0 {
+                return false;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if kind.is_file() && is_source_file(&name) {
+                return true;
+            }
+            if kind.is_dir() && !NOT_THEIRS.contains(&name.as_str()) {
+                next.push(entry.path());
+            }
+        }
+        level = next;
+    }
+    false
+}
+
+pub fn is_source_file(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| SOURCE_FILES.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// The message brings the code along, or says where it is online.
+pub fn brings_code(content: &str) -> bool {
+    content.contains("```")
+        || ["github.com/", "gitlab.com/", "bitbucket.org/"]
+            .iter()
+            .any(|h| content.contains(h))
+        || content
+            .lines()
+            .filter(|l| l.trim_end().ends_with(['{', '}', ';', ')', ':']))
+            .count()
+            >= 3
+}
+
+/// Told to the model that answers a request about code when there is none to read.
+pub const NO_CODE_NOTE: &str = "(From Kip, not from the person: this sounds like a request about code that already exists, but none is within reach. This chat's folder has no source files, and GitHub isn't connected. If the code isn't in the conversation itself, don't guess at it, don't go looking in other places, and don't describe code you haven't read. Say in one sentence that you can't see it yet, and ask which code they mean and how they'd like to bring it: connect GitHub in Settings \u{203a} Connections, or attach the files here. If the message isn't about existing code after all, just answer it.)";
+
+// What a small model is asked.
+
+/// The reply before this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Before {
+    /// What the person had asked.
+    pub asked: String,
+    /// What it needed, when it was answered on the plan.
+    pub need: Option<Need>,
+}
+
+/// The message before `run`, thanks and the like aside, and whether the plan answered it.
+pub fn before(trace: &[Value], run: &str) -> Option<Before> {
+    let (last, asked) = trace
+        .iter()
+        .rev()
+        .filter(|e| e["type"] == "message" && e["role"] == "user" && e["run"] != run)
+        .filter_map(|e| Some((e["run"].as_str()?, e["content"].as_str()?)))
+        .find(|(_, asked)| !crate::workflow::only_small_talk(asked))?;
+    Some(Before {
+        asked: asked.to_string(),
+        need: handover(trace, last).filter(|h| h.answered).map(|h| h.need),
+    })
+}
+
+/// The routes for a question about nothing but the need.
+pub fn routes(needs: &[Need]) -> Vec<Route> {
+    let mut all = vec![ORDINARY];
+    all.extend(extra_routes(needs));
+    all
+}
+
+/// The routes that join the decision step.
+pub fn extra_routes(needs: &[Need]) -> Vec<Route> {
+    [(Need::Code, READ_CODE), (Need::Hard, HARD_WORK)]
+        .into_iter()
+        .filter(|(n, _)| needs.contains(n))
+        .map(|(_, r)| r)
+        .collect()
+}
+
+/// What the small model should know about the message before, so that "and the second one?" is
+/// understood: one line, or nothing.
+pub fn about_before(before: Option<&Before>) -> String {
+    let Some(b) = before else {
+        return String::new();
+    };
+    let cut = one_line(&b.asked, 200);
+    match b.need {
+        Some(Need::Code) => format!("The message before it was {}: {cut}\n", READ_CODE.name),
+        Some(Need::Hard) => format!("The message before it was {}: {cut}\n", HARD_WORK.name),
+        _ => format!("The message before it was: {cut}\n"),
+    }
+}
+
+/// The question for [`routes`].
+pub fn question(content: &str, code_here: bool, before: Option<&Before>) -> String {
+    let cut: String = content.chars().take(1500).collect();
+    format!(
+        "This chat's folder {}.\n{}Message: {cut}",
+        if code_here {
+            "has source code in it"
+        } else {
+            "has no code in it"
+        },
+        about_before(before)
+    )
+}
+
+/// "Go on", or a yes to what the last reply offered: the same work continues.
+pub fn carries_on(content: &str) -> bool {
+    let words = words(content);
+    let said = words.join(" ");
+    words.len() <= 4
+        && [
+            "yes",
+            "yeah",
+            "yep",
+            "sure",
+            "please do",
+            "go on",
+            "go ahead",
+            "continue",
+            "keep going",
+            "carry on",
+            "do it",
+            "do that",
+        ]
+        .iter()
+        .any(|w| said == *w || said.starts_with(&format!("{w} ")))
+}
+
+/// The need to go by. A few words on their own are never hard work, whatever a small model
+/// says: a quick question that stays is a smaller mistake than one that uses up the plan.
+pub fn settled(need: Option<Need>, content: &str, before: Option<&Before>) -> Option<Need> {
+    let goes_on = before.is_some_and(|b| b.need == Some(Need::Hard));
+    need.filter(|n| *n != Need::Hard || goes_on || words(content).len() >= 5)
+}
+
 // Who takes the job.
 
-/// The coding agent that reads code for a conversation on `chat`, as an alias
+/// Whether the plan `alias` runs on is clearly good at `need`.
+fn plan_suits(need: Need, alias: &str) -> bool {
+    match config::parse_subscription_model_alias(alias) {
+        Some((agent, model)) => match need {
+            Need::Pictures => plan_sees_pictures(agent),
+            Need::Code => true,
+            // Antigravity's own default is its light one.
+            Need::Hard => agent != "agy" && model.is_none_or(|m| strength(m) != Strength::Light),
+        },
+        None => false,
+    }
+}
+
+/// The agent that takes a message that needs `need` from a conversation on `chat`, as an alias
 /// (`agent/claude`), or None when the chat's model should do it itself:
 /// - it already is a coding agent, or it runs on this Mac, where the words stay until the
 ///   person says otherwise,
-/// - no agent is signed in on the person's own plan. A model that charges by use never takes a
-///   job by itself, and neither does an agent somebody else signed in to.
-pub fn agent_for(cfg: &Config, chat: &Resolved, agents: &[String], shared: bool) -> Option<String> {
-    if chat.subscription_agent.is_some()
-        || is_local(chat)
-        || shared
-        || cfg.workflows.coding.enabled == WorkflowEnabled::Never
-    {
+/// - it is as good at it, as far as its name says,
+/// - the person has no plan that suits. `plans` are theirs alone, the preferred one first, each
+///   with the model it runs by default. A model that charges by use never takes a job by itself.
+pub fn taker(cfg: &Config, need: Need, chat: &Resolved, plans: &[String]) -> Option<String> {
+    if chat.subscription_agent.is_some() || is_local(chat) {
         return None;
     }
-    let ready = |alias: &str| {
-        !cfg.models.aliases.contains_key(alias)
-            && config::parse_subscription_model_alias(alias)
-                .is_some_and(|(agent, _)| agents.iter().any(|a| a == agent))
+    let better = match need {
+        Need::Code => cfg.workflows.coding.enabled != WorkflowEnabled::Never,
+        Need::Hard => chat_strength(chat) != Strength::Strong,
+        Need::Pictures => !sees_pictures(chat),
     };
-    let chosen = &cfg.workflows.coding.roles.coder;
-    if !chosen.is_empty() {
-        return chosen.iter().find(|a| ready(a)).cloned();
+    if !better {
+        return None;
     }
-    crate::workflow::agent_coder_order(cfg)
+    let suited = plans
+        .iter()
+        .filter(|p| plan_suits(need, p))
+        .filter_map(|p| config::parse_subscription_model_alias(p).map(|(agent, _)| agent))
+        .collect::<Vec<_>>();
+    let chosen = &cfg.workflows.coding.roles.coder;
+    if need == Need::Code && !chosen.is_empty() {
+        return chosen
+            .iter()
+            .filter(|a| !cfg.models.aliases.contains_key(*a))
+            .find(|a| {
+                config::parse_subscription_model_alias(a).is_some_and(|(g, _)| suited.contains(&g))
+            })
+            .cloned();
+    }
+    suited
         .into_iter()
-        .find(|a| ready(a))
+        .map(|agent| format!("agent/{agent}"))
+        .find(|a| !cfg.models.aliases.contains_key(a))
+}
+
+/// Whether a card could be worth it: the model that would do better costs money, or takes a
+/// chat that stays on this Mac online. With a plan that suits, nothing needs asking.
+pub fn may_need_card(need: Need, chat: &Resolved, plans: &[String]) -> bool {
+    could_do_better(need, chat)
+        && (is_local(chat)
+            || match need {
+                Need::Pictures => !plans.iter().any(|p| plan_suits(need, p)),
+                _ => plans.is_empty(),
+            })
 }
 
 /// A name people know: "Claude Code" for `agent/claude`.
@@ -244,18 +478,29 @@ fn is_local(m: &Resolved) -> bool {
     m.egress.is_none() && m.subscription_agent.is_none()
 }
 
-/// The last handed-over run in a trace, and whether the agent answered. None when there was
-/// none.
-fn last_handover(trace: &[Value]) -> Option<(&str, bool, i64)> {
-    let ev = trace.iter().rev().find(|e| e["type"] == HANDOVER_EVENT)?;
-    let run = ev["run"].as_str()?;
-    let answered = ev["state"] != "returned"
-        && trace
-            .iter()
-            .rev()
-            .find(|e| e["type"] == "run.end" && e["run"] == run)
-            .is_none_or(|e| e["status"] != "error");
-    Some((run, answered, seconds(&ev["ts"])?))
+/// One reply that went to the plan.
+struct Handover {
+    need: Need,
+    /// The agent answered, rather than giving the job back.
+    answered: bool,
+    at: i64,
+}
+
+/// How the handover of `run` went. None when it wasn't handed over.
+fn handover(trace: &[Value], run: &str) -> Option<Handover> {
+    let first = trace
+        .iter()
+        .find(|e| e["type"] == HANDOVER_EVENT && e["run"] == run && e["state"].is_null())?;
+    let gave_up = trace.iter().any(|e| {
+        e["run"] == run
+            && (e["type"] == HANDOVER_EVENT && e["state"] == "returned"
+                || e["type"] == "run.end" && e["status"] == "error")
+    });
+    Some(Handover {
+        need: Need::of_handover(&first["why"]),
+        answered: !gave_up,
+        at: seconds(&first["ts"])?,
+    })
 }
 
 fn seconds(ts: &Value) -> Option<i64> {
@@ -268,17 +513,12 @@ fn seconds(ts: &Value) -> Option<i64> {
 /// The coding agent failed in this conversation a moment ago (its plan's limit, or it couldn't
 /// be reached), so the chat's own model answers rather than waiting for it again.
 pub fn agent_rests(trace: &[Value], now: i64) -> bool {
-    last_handover(trace).is_some_and(|(_, ok, at)| !ok && now - at < REST_AFTER_FAILURE_SECS)
-}
-
-/// The reply before `run` came from the coding agent.
-pub fn after_code(trace: &[Value], run: &str) -> bool {
-    let before = trace
+    trace
         .iter()
         .rev()
-        .find(|e| e["type"] == "run.start" && e["run"] != run)
-        .and_then(|e| e["run"].as_str());
-    last_handover(trace).is_some_and(|(id, ok, _)| ok && before == Some(id))
+        .find(|e| e["type"] == HANDOVER_EVENT)
+        .and_then(|e| handover(trace, e["run"].as_str()?))
+        .is_some_and(|h| !h.answered && now - h.at < REST_AFTER_FAILURE_SECS)
 }
 
 /// A run started by a schedule: nobody is there for a card, and it keeps the model it was set
@@ -372,14 +612,13 @@ fn plan_sees_pictures(agent: &str) -> bool {
 /// Whether a model better at `need` than the chat's could be worth a card at all, before
 /// looking for one.
 pub fn could_do_better(need: Need, chat: &Resolved) -> bool {
-    match need {
-        Need::Pictures => !sees_pictures(chat),
-        Need::Hard => chat_strength(chat) == Strength::Light,
-        Need::Code => {
-            chat.subscription_agent.is_none()
-                && (is_local(chat) || chat_strength(chat) == Strength::Light)
+    // A chat on a plan stays on it.
+    chat.subscription_agent.is_none()
+        && match need {
+            Need::Pictures => !sees_pictures(chat),
+            Need::Hard => chat_strength(chat) == Strength::Light,
+            Need::Code => is_local(chat) || chat_strength(chat) == Strength::Light,
         }
-    }
 }
 
 /// A model on the Switch card, and what the person should know before switching.
@@ -413,9 +652,9 @@ impl Suggestion {
 }
 
 /// The model to suggest for `need`, or None when nothing set up is clearly better. `plans` are
-/// the default models of the agents the person signed in to themselves, the preferred agent
-/// first: those come before a model that charges by use, and a chat that is on a plan is only
-/// ever moved to another one.
+/// the default models of the person's own plans, the preferred one first. Those come before a
+/// model that charges by use, and only for a chat on this Mac: any other one goes to the plan
+/// without asking ([`taker`]).
 pub fn better_choice(
     cfg: &Config,
     need: Need,
@@ -433,26 +672,14 @@ pub fn better_choice(
         costs_more: !plan,
         goes_online: is_local(chat),
     };
-    let on_plan = plans
-        .iter()
-        .filter(|p| **p != chat.alias)
-        .filter(|p| match config::parse_subscription_model_alias(p) {
-            Some((agent, model)) => match need {
-                Need::Pictures => plan_sees_pictures(agent),
-                Need::Code => true,
-                // Antigravity's own default is its light one.
-                Need::Hard => {
-                    agent != "agy" && model.is_none_or(|m| strength(m) != Strength::Light)
-                }
-            },
-            None => false,
-        })
-        .find_map(|p| choices.iter().find(|c| c.alias == *p));
-    if let Some(m) = on_plan {
-        return Some(make(m, true));
-    }
-    if chat.subscription_agent.is_some() {
-        return None;
+    if is_local(chat) {
+        let on_plan = plans
+            .iter()
+            .filter(|p| plan_suits(need, p))
+            .find_map(|p| choices.iter().find(|c| c.alias == *p));
+        if let Some(m) = on_plan {
+            return Some(make(m, true));
+        }
     }
     choices
         .iter()
@@ -603,6 +830,7 @@ mod tests {
             "Why does src/parser.rs panic on empty input?",
             "Have a look at https://github.com/example/thing",
             "How is our repository organized?",
+            "Read every source file and tell me how it fits together.",
         ] {
             assert!(reads_code(yes, false, false), "{yes}");
         }
@@ -636,39 +864,129 @@ mod tests {
     }
 
     #[test]
-    fn only_a_ready_agent_on_the_persons_own_plan_takes_code() {
+    fn the_persons_own_plan_takes_what_it_does_clearly_better() {
         let c = cfg("");
-        let both = ["codex", "claude"].map(String::from);
-        let takes = |c: &Config, alias: &str, agents: &[String], shared: bool| {
-            agent_for(c, &chat(c, alias), agents, shared)
+        let plans = ["agent/claude/claude-opus-5-5", "agent/codex"].map(String::from);
+        let takes = |c: &Config, need, alias: &str, plans: &[String]| {
+            taker(c, need, &chat(c, alias), plans)
         };
+        let claude = Some("agent/claude".to_string());
+        // Code from any model that charges by use, hard work only from one not known as strong.
+        assert_eq!(takes(&c, Need::Code, "cheap", &plans), claude);
+        assert_eq!(takes(&c, Need::Code, "opus", &plans), claude);
+        assert_eq!(takes(&c, Need::Hard, "cheap", &plans), claude);
+        assert_eq!(takes(&c, Need::Hard, "middle", &plans), claude);
+        assert_eq!(takes(&c, Need::Hard, "opus", &plans), None);
+        // Photos only from a model that can't see them, to one that can.
+        assert_eq!(takes(&c, Need::Pictures, "cheap", &plans), claude);
+        assert_eq!(takes(&c, Need::Pictures, "opus", &plans), None);
+        assert_eq!(takes(&c, Need::Pictures, "cheap", &plans[1..]), None);
+        // A plan that runs a light model is no better at hard work.
+        let light = ["agent/claude/claude-haiku-5-5", "agent/agy"].map(String::from);
+        assert_eq!(takes(&c, Need::Hard, "cheap", &light), None);
+        assert_eq!(takes(&c, Need::Code, "cheap", &light), claude);
+        for need in [Need::Code, Need::Hard, Need::Pictures] {
+            assert_eq!(takes(&c, need, "cheap", &[]), None, "no plan");
+            assert_eq!(takes(&c, need, "agent/codex", &plans), None, "on a plan");
+            assert_eq!(takes(&c, need, "small", &plans), None, "stays on this Mac");
+        }
+        // Coders the person listed are the only ones, and a paid one never takes over.
+        let codex = cfg("workflows: { coding: { roles: { coder: [opus, agent/codex] } } }\n");
         assert_eq!(
-            takes(&c, "cheap", &both, false).as_deref(),
-            Some("agent/claude")
-        );
-        assert_eq!(
-            takes(&c, "opus", &both, false).as_deref(),
-            Some("agent/claude")
-        );
-        assert_eq!(takes(&c, "cheap", &[], false), None, "none signed in");
-        assert_eq!(takes(&c, "agent/codex", &both, false), None, "already one");
-        assert_eq!(takes(&c, "small", &both, false), None, "stays on this Mac");
-        assert_eq!(
-            takes(&c, "cheap", &both, true),
-            None,
-            "somebody else's sign-in"
-        );
-        // The person's own default agent leads.
-        let codex = cfg("exeat: { default_agent: codex }\n");
-        assert_eq!(
-            takes(&codex, "cheap", &both, false).as_deref(),
+            takes(&codex, Need::Code, "cheap", &plans).as_deref(),
             Some("agent/codex")
         );
-        // Coders the person listed are the only ones, and a paid one never takes over.
         let listed = cfg("workflows: { coding: { roles: { coder: [opus] } } }\n");
-        assert_eq!(takes(&listed, "cheap", &both, false), None);
+        assert_eq!(takes(&listed, Need::Code, "cheap", &plans), None);
         let off = cfg("workflows: { coding: { enabled: never } }\n");
-        assert_eq!(takes(&off, "cheap", &both, false), None);
+        assert_eq!(takes(&off, Need::Code, "cheap", &plans), None);
+        assert_eq!(takes(&off, Need::Hard, "cheap", &plans), claude);
+    }
+
+    #[test]
+    fn a_card_is_only_for_a_switch_that_costs_or_goes_online() {
+        let c = cfg("");
+        let plan = ["agent/claude/claude-opus-5-5".to_string()];
+        let card =
+            |need, alias: &str, plans: &[String]| may_need_card(need, &chat(&c, alias), plans);
+        for need in [Need::Code, Need::Hard, Need::Pictures] {
+            assert!(!card(need, "cheap", &plan), "the plan takes it: {need:?}");
+            assert!(card(need, "cheap", &[]), "a paid one could: {need:?}");
+            assert!(card(need, "small", &plan), "goes online: {need:?}");
+            assert!(
+                !card(need, "agent/claude/claude-haiku-5-5", &plan),
+                "{need:?}"
+            );
+        }
+        assert!(!card(Need::Hard, "middle", &[]), "not known to be light");
+        // The only plan can't see photos, so a paid model may still be suggested.
+        assert!(card(Need::Pictures, "cheap", &["agent/codex".to_string()]));
+    }
+
+    #[test]
+    fn a_folder_with_source_files_holds_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("receipt.pdf"), "").unwrap();
+        std::fs::write(d.join("index.html"), "").unwrap();
+        std::fs::create_dir_all(d.join("node_modules/x")).unwrap();
+        std::fs::write(d.join("node_modules/x/a.js"), "").unwrap();
+        std::fs::create_dir_all(d.join(".git/hooks")).unwrap();
+        std::fs::write(d.join(".git/hooks/a.sh"), "").unwrap();
+        assert!(!has_code(d), "a page Kip made and a PDF are no codebase");
+        std::fs::create_dir_all(d.join("shop/src/util")).unwrap();
+        std::fs::write(d.join("shop/src/util/money.PY"), "").unwrap();
+        assert!(has_code(d));
+        assert!(brings_code("What does this do?\n```\nlet x = 1\n```"));
+        assert!(brings_code("Look at https://github.com/example/thing"));
+        assert!(!brings_code("Get to know my repos"));
+    }
+
+    #[test]
+    fn the_small_model_is_told_what_came_before() {
+        let q = question("And the second one?", false, None);
+        assert_eq!(
+            q,
+            "This chat's folder has no code in it.\nMessage: And the second one?"
+        );
+        let before = Before {
+            asked: "Look through my repos".into(),
+            need: Some(Need::Code),
+        };
+        let q = question("And the second one?", true, Some(&before));
+        assert!(q.contains("has source code in it"), "{q}");
+        assert!(
+            q.contains("before it was read_code: Look through my repos\n"),
+            "{q}"
+        );
+        let names = |needs: &[Need]| crate::routes::names(&routes(needs));
+        assert_eq!(
+            names(&[Need::Code, Need::Hard]),
+            ["chat", "read_code", "hard_work"]
+        );
+        assert_eq!(names(&[Need::Hard]), ["chat", "hard_work"]);
+        let hard = |text, before| settled(Some(Need::Hard), text, before);
+        assert_eq!(hard("Capital of Peru?", None), None);
+        assert_eq!(
+            hard("Prove there are infinitely many primes", None),
+            Some(Need::Hard)
+        );
+        let b = Before {
+            asked: "Buy or rent?".into(),
+            need: Some(Need::Hard),
+        };
+        assert_eq!(hard("And over twenty?", Some(&b)), Some(Need::Hard));
+        for yes in ["Yes", "go on", "Yes please", "sure, do it", "Keep going!"] {
+            assert!(carries_on(yes), "{yes}");
+        }
+        for no in [
+            "Thanks!",
+            "ok",
+            "yes but what about the weather today",
+            "surely not",
+        ] {
+            assert!(!carries_on(no), "{no}");
+        }
     }
 
     #[test]
@@ -694,47 +1012,39 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_is_suggested_before_a_model_that_costs_more() {
+    fn what_is_suggested_says_what_it_costs() {
         let c = cfg("");
         let plan = ["agent/claude/claude-opus-5-5".to_string()];
         let best = |need, alias: &str, plans: &[String]| {
             better_choice(&c, need, &chat(&c, alias), &choices(), plans)
         };
-        let s = best(Need::Hard, "cheap", &plan).unwrap();
-        assert_eq!(s.model.alias, "agent/claude/claude-opus-5-5");
-        assert!(s.plan && !s.costs_more && !s.goes_online);
         let s = best(Need::Hard, "cheap", &[]).unwrap();
         assert_eq!(s.model.alias, "opus");
-        assert!(!s.plan && s.costs_more);
-        // A chat on this Mac's own model is told that the other one is online.
+        assert!(!s.plan && s.costs_more && !s.goes_online);
+        // A chat on this Mac's own model is told that the other one is online: the plan first.
         let s = best(Need::Code, "small", &plan).unwrap();
-        assert!(s.plan && s.goes_online);
-        // Not clearly better: nothing.
-        assert_eq!(best(Need::Hard, "middle", &plan), None);
-        assert_eq!(best(Need::Hard, "opus", &plan), None);
+        assert_eq!(s.model.alias, "agent/claude/claude-opus-5-5");
+        assert!(s.plan && !s.costs_more && s.goes_online);
+        let s = best(Need::Code, "small", &[]).unwrap();
+        assert!(!s.plan && s.costs_more && s.goes_online);
+        // Not clearly better, or on a plan already: nothing.
+        assert_eq!(best(Need::Hard, "middle", &[]), None);
+        assert_eq!(best(Need::Hard, "opus", &[]), None);
         assert_eq!(best(Need::Code, "agent/claude", &plan), None);
-        // On a plan, never a model that charges.
-        assert_eq!(best(Need::Hard, "agent/claude/claude-haiku-5-5", &[]), None);
-        assert!(
-            best(Need::Hard, "agent/claude/claude-haiku-5-5", &plan)
-                .unwrap()
-                .plan
+        assert_eq!(
+            best(Need::Hard, "agent/claude/claude-haiku-5-5", &plan),
+            None
         );
         // Pictures go to a model that sees them, and only from one that doesn't.
         assert_eq!(
             best(Need::Pictures, "middle", &[]).unwrap().model.alias,
             "opus"
         );
-        assert_eq!(best(Need::Pictures, "opus", &plan), None);
+        assert_eq!(best(Need::Pictures, "opus", &[]), None);
         // Only what is set up.
+        let only = [choice("cheap")];
         assert_eq!(
-            better_choice(
-                &c,
-                Need::Hard,
-                &chat(&c, "cheap"),
-                &[choice("cheap")],
-                &plan
-            ),
+            better_choice(&c, Need::Hard, &chat(&c, "cheap"), &only, &[]),
             None
         );
     }
@@ -775,18 +1085,38 @@ mod tests {
         let now = seconds(&json!("2026-12-24T10:01:00Z")).unwrap();
         let mut t = vec![
             ev("run.start", "r1", json!({})),
-            ev(HANDOVER_EVENT, "r1", json!({"to": "agent/claude"})),
+            ev(
+                "message",
+                "r1",
+                json!({"role": "user", "content": "Which bank?"}),
+            ),
+            ev(
+                HANDOVER_EVENT,
+                "r1",
+                json!({"to": "agent/claude", "why": "hard"}),
+            ),
             ev("run.end", "r1", json!({"status": "success"})),
             ev("run.start", "r2", json!({})),
+            ev(
+                "message",
+                "r2",
+                json!({"role": "user", "content": "And my repos?"}),
+            ),
         ];
         assert!(!agent_rests(&t, now));
-        assert!(after_code(&t, "r2"));
+        let b = before(&t, "r2").unwrap();
+        assert_eq!(
+            (b.asked.as_str(), b.need),
+            ("Which bank?", Some(Need::Hard))
+        );
         t.push(ev(HANDOVER_EVENT, "r2", json!({"to": "agent/claude"})));
         t.push(ev(HANDOVER_EVENT, "r2", json!({"state": "returned"})));
         t.push(ev("run.end", "r2", json!({"status": "success"})));
         t.push(ev("run.start", "r3", json!({})));
         assert!(agent_rests(&t, now));
-        assert!(!after_code(&t, "r3"));
+        let b = before(&t, "r3").unwrap();
+        assert_eq!((b.asked.as_str(), b.need), ("And my repos?", None));
         assert!(!agent_rests(&t, now + REST_AFTER_FAILURE_SECS));
+        assert_eq!(before(&t[..2], "r1"), None);
     }
 }

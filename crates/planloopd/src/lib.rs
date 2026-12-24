@@ -35,7 +35,6 @@ pub mod plan;
 pub mod preview;
 mod profile;
 pub mod remote;
-pub mod right_model;
 pub mod routes;
 pub mod run_steps;
 pub mod schedule;
@@ -57,5 +56,7 @@ pub mod voice;
 mod web_search;
 pub mod workflow;
 pub mod workspace;
+
+pub mod right_model;
 
 pub use server::{serve, serve_with, Reach, RemoteListener, ServeOptions};
