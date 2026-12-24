@@ -121,6 +121,16 @@ added when it is tagged.
 
 ### Fixed
 
+- A chat on a Claude plan installs, runs and makes things in the conversation's own folder. It has
+  had Kip's tools for that all along, but its notes said the turn was read-only and that a coding
+  mode would do the work, so it refused. Now they name the tools and say Kip asks when a step needs
+  an OK. A project folder, a chat without the shell, and the answer after a declined edit stay
+  read-only.
+- A check that names `python`, `python3` or `pytest` runs with the project's own `.venv` or `venv`
+  when there is one, and with `python3` where there is no `python`. Finished Python work failed its
+  check five times over because the workspace names only `python3`. When pytest itself is missing,
+  the next try is told to set up `.venv` instead of changing the code. `pyproject.toml` projects are
+  checked with `python3 -m pytest`.
 - Each conversation works in a folder of its own (fixes #104). A new conversation used to share
   one project folder with every other one, so a plain greeting could be answered about an
   unrelated leftover project and show its preview card. New conversations now get an empty

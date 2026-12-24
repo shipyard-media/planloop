@@ -620,6 +620,8 @@ pub struct Engine {
     /// FIFO queue of messages waiting for a conversation's active run to finish.
     /// Lock order across run-lifecycle maps: `active` -> `queued` -> `runs`.
     queued: Mutex<HashMap<String, VecDeque<QueuedMessage>>>,
+    /// Runs whose person just said no to changing files, so their chat answer changes none.
+    edit_declined: Mutex<HashSet<String>>,
     traces: Mutex<HashMap<String, Arc<Mutex<TraceFile>>>>,
     conv_states: Mutex<HashMap<String, ConvState>>,
     config_cache: Mutex<Option<ConfigCacheEntry>>,
@@ -931,6 +933,7 @@ impl Engine {
             runs: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
             queued: Mutex::new(HashMap::new()),
+            edit_declined: Mutex::new(HashSet::new()),
             traces: Mutex::new(HashMap::new()),
             conv_states: Mutex::new(HashMap::new()),
             config_cache: Mutex::new(None),
@@ -6476,20 +6479,24 @@ impl Engine {
             {
                 return;
             }
+            lock(&self.edit_declined).insert(run.clone());
         }
-        self.run_loop(
-            conv,
-            run,
-            plan_rel,
-            step,
-            chain,
-            msg.toolsets,
-            msg.voice,
-            msg.cancel,
-            artifact_turn,
-            skill,
-        )
-        .await;
+        let this_run = run.clone();
+        self.clone()
+            .run_loop(
+                conv,
+                run,
+                plan_rel,
+                step,
+                chain,
+                msg.toolsets,
+                msg.voice,
+                msg.cancel,
+                artifact_turn,
+                skill,
+            )
+            .await;
+        lock(&self.edit_declined).remove(&this_run);
     }
 
     /// An isolated folder becomes a git repository right before the coding workflow first
@@ -9928,6 +9935,10 @@ impl Engine {
                 &toolbox.instructions,
                 crate::skills::prompt(toolbox).as_deref(),
                 mode == SubscriptionAgentMode::Default,
+                ws_root
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with(self.paths.workspaces()))
+                    && !lock(&self.edit_declined).contains(run),
             )
         } else {
             let active_items = if schedule_caps.list.offered() || schedule_caps.cancel.offered() {
