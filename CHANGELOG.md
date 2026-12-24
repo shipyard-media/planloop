@@ -10,6 +10,36 @@ added when it is tagged.
 
 ### Added
 
+- `GET /v1/access`, `PUT /v1/access/new-sites` and `POST /v1/access/update`: how new websites are
+  treated (ask about each, or open any), and what a Mac set up earlier still lacks. Changed on the
+  owner's Mac only, and the settings file is never rewritten (planloop#171, shipyard-media/kip#222).
+- Saving a search or model key also allows its service, with no restart. A search key saved earlier
+  is put right on the next search. `GET /v1/web-search` says why search is off (`state`).
+- When a site is refused, the model hears whether this Mac's settings block it, the person said no,
+  nobody answered, nobody could be asked, or the site itself didn't answer, and is told never to
+  promise a question that isn't coming. A model service the agent may not use is no longer offered.
+
+- `mac.run`: a person can let one command run on their own Mac (shipyard-media/kip#226, #172). A card
+  shows the exact command, folder, Mac and reason, every time. Kip for Mac runs it, in that person's
+  own login, after checking their OK itself with `planloopd run-on-this-mac`; the daemon only passes
+  it along. No administrator commands, scheduled tasks, coding jobs or plain CLI. `GET /v1/macs` is
+  the one place to ask whether someone has their own Kip for Mac open, by a real check at that
+  moment. A family member's command never runs in the owner's login, or the other way round.
+- Each person signs in to their own plan, from their own iPhone or Mac (shipyard-media/kip#137):
+  `GET /v1/plans`, `/v1/plans/{id}/sign-in` and `POST /v1/plans/{id}/tool`, which adds what a plan
+  signs in with. A family member's plan takes the jobs that suit it, never anyone else's, and
+  answers everything when no key is saved; quick questions keep the model behind the family's key.
+  The owner sees that someone has a plan (`own_plan`) and not which. A family member with no plan
+  is offered one of their own after a job that would suit it (`plans.offer`, until
+  `POST /v1/plans/offer/dismiss`). A sign-in that ended is said once (`plans.sign_in_ended`) and
+  gets no jobs until they sign in again. `GET /v1/people` gives each person's number of `devices`. The owner's sign-ins and a
+  Kip with one person in it are as they were. Needs an exeat with `person_sign_in`; with an older
+  one a family member has no plans, as before.
+- When someone's own plan reaches its limit, Kip carries on: with another plan of theirs, or else
+  with the saved key or the model on the Mac. It says so once, with the time the plan is ready again
+  when the plan says one (`plans.at_limit`), and leaves the plan alone until then. Before, a chat on
+  a plan stopped, and a job handed to one came back without a word. With nothing else to answer,
+  `POST /v1/plans/{id}/later` does the request when the plan is ready.
 - A family member answers with a model behind one of the household's keys from their first message
   (shipyard-media/kip#202). Before, a new space took `models.default` from the owner's
   `config.yaml`, on most Macs a local model that nothing serves. `POST /v1/people` takes an
@@ -71,7 +101,7 @@ added when it is tagged.
   a `model.offer` that has `suggested`, `why`, `on_plan`, `costs_more` and `goes_online`: once per
   conversation, and not again for a week when it isn't taken. It is in the conversation's messages
   as `model_offer` until `POST /v1/conversations/{id}/model-offers/{tc}/dismiss`. Whose plans count
-  is asked in one place, `exeat::own_plans`: a family member has none of their own yet.
+  is asked in one place, `Engine::own_plans`.
 - Forgetting: a memory server's `memory.delete` always waits for the person's OK, like
   `memory.write`, and the card names the note by its title. Kip's guide says how remembering and
   forgetting work, and a chat on a subscription is told to look in memory before it says it doesn't
@@ -150,6 +180,12 @@ added when it is tagged.
   coding job's planner writes it as `For the user:`, which is taken out of the plan and shown in
   the chat. When an agent goes to work without a word (three steps, or five seconds), planloopd says
   a simpler line itself, for requests in English. Runs from planloop's own CLI get neither.
+- The line before long work says so: `opening: true` on its message or note, live and in the
+  history, so an app can put it away once the answer is there (shipyard-media/kip#225).
+- Kip runs are told to write two to five things to choose from as one kind of list, which the app
+  shows as a card (shipyard-media/kip#224). Anywhere else it is an ordinary list.
+- When web search is off, a Kip run answers with estimates and leaves the way to turn it on to the
+  app, which has it in a line under the reply (shipyard-media/kip#225).
 
 ### Added
 

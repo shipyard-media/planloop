@@ -189,9 +189,18 @@ impl Voice {
     }
 }
 
-/// The two shapes a reply can take that an app shows as more than text (kip#161, kip#164): a list
-/// to tick off, and a story to open as a book. Both read as plain Markdown anywhere else.
-pub const REPLY_SHAPES: &str = "When the user asks for a list of things to buy, pack, bring or do, write each thing on its own line as \"- [ ] thing\", so they can tick it off in the app. Just write the list in your reply: it needs no file, page or tool. \"- [x] thing\" in an earlier message of yours means the user has ticked it since. Don't use these boxes for anything else, such as your own steps.\n\nWhen the user asks for a story to read, such as a bedtime story, write it in your reply so the app can open it as a book: first a line \"# 📖 \" and the title, then the story in pages of 40 to 120 words, with a line holding only \"---\" between pages, and nothing after the last page. It needs no file or tool either. An essay, an article or a recipe is not a story: write those as usual.";
+/// The shapes a reply can take that an app shows as more than text: a list to tick off
+/// (kip#161), a story to open as a book (kip#164) and a few picks to choose from (kip#224). All
+/// read as plain Markdown anywhere else. Kip reads the picks in KipKit's `Picks.swift`.
+pub const REPLY_SHAPES: &str = "When the user asks for a list of things to buy, pack, bring or do, write each thing on its own line as \"- [ ] thing\", so they can tick it off in the app. Just write the list in your reply: it needs no file, page or tool. \"- [x] thing\" in an earlier message of yours means the user has ticked it since. Don't use these boxes for anything else, such as your own steps.\n\nWhen the user asks for a story to read, such as a bedtime story, write it in your reply so the app can open it as a book: first a line \"# 📖 \" and the title, then the story in pages of 40 to 120 words, with a line holding only \"---\" between pages, and nothing after the last page. It needs no file or tool either. An essay, an article or a recipe is not a story: write those as usual.\n\nWhen the user is choosing between things (gifts, places, products) and you have two to five to offer, say which one you'd take and why in a sentence or two, then list them, yours first, each on one line exactly like this, which the app shows as a card: \"- 🎁 **[Name](https://…)** · about $40 · who or what it's for\" (an emoji, the name, the price or other deciding fact, one short line; no link if you have no page). Only if they fall into groups, put a heading like \"### Together\" above each. Use this for nothing else, such as steps or plans.";
+
+/// What a product voice's model is told when search needs a key. The app says so in a line under
+/// the reply, with a button that turns it on, so the reply doesn't have to (kip#225).
+pub const SEARCH_LINE: &str =
+    "Don't tell the user how to turn search on: a line under your reply does that.";
+
+/// And whenever search can't run, so nothing made up reads as looked up.
+pub const NO_SEARCH: &str = "Don't search again in this reply. Answer from what you know as well as you can, write prices as estimates, such as \"about $40\", and don't give links you haven't opened.";
 
 /// The coding agents `exeat.run` offers, by the names people know them by.
 pub fn agent_name(agent: &str) -> String {
@@ -606,6 +615,16 @@ mod tests {
         // Ordinary text is left alone.
         assert_eq!(plain("line 403 of main.rs"), "line 403 of main.rs");
         assert_eq!(Voice::Planloop.words("exeat said 403"), "exeat said 403");
+    }
+
+    /// kip#224: the shape KipKit's `Picks.swift` reads, which has the same line in its tests.
+    #[test]
+    fn picks_are_asked_for_in_the_shape_kip_reads() {
+        assert!(REPLY_SHAPES
+            .contains("\"- 🎁 **[Name](https://…)** · about $40 · who or what it's for\""));
+        assert_plain(REPLY_SHAPES);
+        assert_plain(SEARCH_LINE);
+        assert_plain(NO_SEARCH);
     }
 
     /// kip#215: one line before long work, in Kip's voice only.

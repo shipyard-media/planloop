@@ -1408,6 +1408,9 @@ async fn start_exeat(sock: &Path) -> ExeatState {
     let app = Router::new()
         .route("/v1/egress/{provider}/search", post(|State(st): State<ExeatState>, AxPath(provider): AxPath<String>, headers:axum::http::HeaderMap, axum::Json(body):axum::Json<Value>| async move {
             st.searches.lock().unwrap().push(format!("POST {provider}"));
+            if body["query"] == "no key" {
+                return (axum::http::StatusCode::FORBIDDEN, axum::Json(json!({"error": {"code": "no_upstream_key"}})));
+            }
             assert_eq!(body["query"], "weather & tides");
             assert_eq!(headers["x-exeat-client"], "planloopd");
             let mut row=json!({"title":"Forecast","url":"https://example.org/forecast"});
@@ -1416,7 +1419,7 @@ async fn start_exeat(sock: &Path) -> ExeatState {
                 "exa"=>{assert_eq!(headers["x-api-key"],"exeat-egress-exa-placeholder");assert_eq!(body["numResults"],2);row["highlights"]=json!(["Tide table"]);}
                 _=>panic!("unexpected provider")
             }
-            axum::Json(json!({"results":[row]}))
+            (axum::http::StatusCode::OK, axum::Json(json!({"results":[row]})))
         }))
         .route("/v1/egress/brave/res/v1/web/search",get(|State(st): State<ExeatState>, headers:axum::http::HeaderMap, axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String,String>>|async move {
             st.searches.lock().unwrap().push("GET brave".into());
@@ -1563,6 +1566,27 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
             .await;
             assert_eq!(state, "success");
             assert_eq!(ex.searches.lock().unwrap().last().unwrap(), sent);
+        }
+        // Search is off: in Kip the way to turn it on is under the reply, not in it (kip#225).
+        for client in [Some("kip"), None] {
+            model.push(call("web__search", json!({"query": "no key"})));
+            model.push(Turn::Text("About $40."));
+            let c = daemon.client();
+            let r = blocking(move || {
+                let conv = c.create_conversation().unwrap();
+                match client {
+                    Some(_) => kip_chat(&c, &conv, "What does it cost?"),
+                    None => {
+                        json!({"state": c.chat(None, None, "What does it cost?", |_| {}).unwrap().state})
+                    }
+                }
+            })
+            .await;
+            assert_eq!(r["state"], "success", "{r}");
+            let told = last_of(model.requests().last().unwrap());
+            assert!(told.contains("Web search isn't set up yet."), "{told}");
+            assert_eq!(told.contains("write prices as estimates"), client.is_some());
+            assert_eq!(told.contains("Tell the user"), client.is_none(), "{told}");
         }
         daemon.stop().await;
     }
@@ -7512,6 +7536,14 @@ async fn a_kip_run_that_stops_after_its_first_line_goes_on_with_the_work() {
         .map(|m| m["content"].as_str().unwrap())
         .collect();
     assert_eq!(said, [line, "Goldenwest, Trestles and Bolsa Chica."]);
+    let marked: Vec<&Value> = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["opening"] == true)
+        .collect();
+    assert_eq!(marked.len(), 1);
+    assert_eq!(marked[0]["content"], line);
     let reqs = model.requests();
     assert_eq!(reqs.len(), 3);
     assert!(system_of(&reqs[0]).contains("Before work that takes several steps"));

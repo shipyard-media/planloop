@@ -66,6 +66,11 @@ pub(crate) fn read_value(paths: &Paths, key: &str) -> Value {
     read_json(&settings_path(paths))[key].clone()
 }
 
+/// [`read_value`] in another person's `settings.json`, for the owner's planloopd.
+pub(crate) fn read_value_in(file: &Path, key: &str) -> Value {
+    read_json(file)[key].clone()
+}
+
 /// Sets `key` in `settings.json` to any JSON value (`None` removes it), keeping every other field.
 pub(crate) fn write_value(paths: &Paths, key: &str, value: Option<Value>) -> Result<(), String> {
     let path = settings_path(paths);
@@ -367,8 +372,8 @@ fn selection_valid(
         return false;
     }
     if crate::config::parse_subscription_model_alias(alias).is_some() {
-        // The owner's plan is only for the owner.
-        return !crate::spaces::is_member();
+        // One this person signed in to: `choosable` takes no other.
+        return true;
     }
     if let Some((provider, model_id)) = crate::config::parse_discovered_alias(alias) {
         if !crate::model::is_usable_chat_model(provider, model_id) {
@@ -418,6 +423,17 @@ pub fn family_choice(file: &Path, cfg: &Config, egress: &[String]) -> Option<Str
         }
     };
     usable.then(|| alias.to_string())
+}
+
+/// The plan model someone picked in `file`, their `settings.json` (`agent/claude`, say). It
+/// stands until they pick another or sign out: when the plan can't answer, Kip says so instead
+/// of moving to a key someone pays for.
+pub fn plan_choice(file: &Path) -> Option<String> {
+    let v = read_json(file);
+    let alias = v["default_alias"].as_str()?;
+    (v["default_source"] == "subscription"
+        && crate::config::parse_subscription_model_alias(alias).is_some())
+    .then(|| alias.to_string())
 }
 
 /// A conversation's own model while config.yaml still has it or it names a valid auto-discovered
@@ -520,21 +536,26 @@ pub fn display_name(a: &Alias) -> String {
 
 /// Who serves a model, in plain words: "Anthropic", or "On This Mac" for a local model.
 pub fn provider_label(a: &Alias) -> String {
-    match a.egress_provider() {
-        Some("anthropic") => "Anthropic".into(),
-        Some("openai") => "OpenAI".into(),
-        Some("xai") => "xAI".into(),
-        Some("google") | Some("gemini") => "Gemini".into(),
-        Some("groq") => "Groq".into(),
-        Some("openrouter") => "OpenRouter".into(),
-        Some(p) => {
+    a.egress_provider()
+        .map_or_else(|| "On This Mac".into(), service_name)
+}
+
+/// A model service by the name people know it by.
+pub fn service_name(provider: &str) -> String {
+    match provider {
+        "anthropic" => "Anthropic".into(),
+        "openai" => "OpenAI".into(),
+        "xai" => "xAI".into(),
+        "google" | "gemini" => "Gemini".into(),
+        "groq" => "Groq".into(),
+        "openrouter" => "OpenRouter".into(),
+        p => {
             let mut c = p.chars();
             match c.next() {
                 Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
                 None => String::new(),
             }
         }
-        None => "On This Mac".into(),
     }
 }
 
