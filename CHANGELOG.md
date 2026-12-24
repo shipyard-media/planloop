@@ -19,6 +19,12 @@ added when it is tagged.
   nobody answered, nobody could be asked, or the site itself didn't answer, and is told never to
   promise a question that isn't coming. A model service the agent may not use is no longer offered.
 
+- `mac.run`: a person can let one command run on their own Mac (shipyard-media/kip#226, #172). A card
+  shows the exact command, folder, Mac and reason, every time. Kip for Mac runs it, in that person's
+  own login, after checking their OK itself with `planloopd run-on-this-mac`; the daemon only passes
+  it along. No administrator commands, scheduled tasks, coding jobs or plain CLI. `GET /v1/macs` is
+  the one place to ask whether someone has their own Kip for Mac open, by a real check at that
+  moment. A family member's command never runs in the owner's login, or the other way round.
 - Each person signs in to their own plan, from their own iPhone or Mac (shipyard-media/kip#137):
   `GET /v1/plans`, `/v1/plans/{id}/sign-in` and `POST /v1/plans/{id}/tool`, which adds what a plan
   signs in with. A family member's plan takes the jobs that suit it, never anyone else's, and
