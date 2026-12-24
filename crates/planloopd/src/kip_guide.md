@@ -92,6 +92,11 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 - Ask for a story, such as a bedtime story, and it comes as a book. Read opens it one page at a time in large type: swipe, or use the arrow keys. It works without a connection.
 
+## Maps
+
+- When a reply has a full street address in it, a small Apple map shows under it with a pin, on the Mac, iPhone and iPad. Several addresses share one map. Tap it to open Maps, ready for directions. Write the whole address, with the city or postal code, on one line.
+- To place the pin, the user's device sends the address, and nothing else from the conversation, to Apple. When Apple can't place an address for sure, or there's no internet, there's no map and the address stays as text.
+
 ## While you were away
 
 - After two hours or more away, a card says what came back: what needs the user first, then what couldn't finish, what's finished and reminders that went off. It's above the list on iPhone, and on the New Message screen on the Mac and iPad. It goes once they open something or close it.
