@@ -211,6 +211,8 @@ pub enum ModelError {
     },
     /// plan.done refused the same step for the same reason too many times in a row.
     StepStuck(String),
+    /// The run ended early (`long_run`): out of usage or room, repeating itself, …
+    Stopped(crate::long_run::Stop),
 }
 
 impl ModelError {
@@ -221,6 +223,7 @@ impl ModelError {
             Self::CapReached { code, .. } => Some(format!("egress_cap_exceeded:{code}")),
             Self::Upstream { code, .. } => Some(format!("egress_upstream:{code}")),
             Self::StepStuck(_) => Some("step_refused_repeatedly".into()),
+            Self::Stopped(s) => Some(format!("stopped_early:{}", s.why())),
             _ => None,
         }
     }
@@ -232,6 +235,7 @@ impl std::fmt::Display for ModelError {
             Self::Connect(e) => write!(f, "cannot reach the model server: {e}"),
             Self::Status(s, b) => write!(f, "model server answered {s}: {b}"),
             Self::StepStuck(e) => write!(f, "{e}"),
+            Self::Stopped(s) => write!(f, "{}", s.words()),
             Self::Stream(e) => write!(f, "model stream failed: {e}"),
             Self::Cancelled => write!(f, "cancelled"),
             Self::EgressDenied { code, message } => {

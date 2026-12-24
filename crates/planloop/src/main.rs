@@ -50,7 +50,6 @@ models:
 #     musterbook:  { command: "musterbook", args: ["mcp"], trust: host }
 #     hashmark: { command: "hashmark", args: ["mcp"], trust: host }   # DMG/Homebrew builds
 #   approvals: { "musterbook.memory.write": ask }   # allow | ask | deny; memory writes are always at least ask
-#   max_steps: 100
 #   approval_timeout_secs: 1800
 #   toolsets: { mail: ["gmail.*"] }    # add or replace named sets; built in: files, web, exec, delegate, memory, ask, notify
 #   default_toolsets: [files, memory, ask, notify]   # what a run gets when it names none; absent: every tool

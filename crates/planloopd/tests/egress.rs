@@ -33,6 +33,10 @@ struct Exeat {
     calls: Arc<Mutex<Vec<Call>>>,
     /// Bodies sent to the usage routes, in order.
     usage_calls: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Tokens used today of the 200,000, when not all of them.
+    used: Arc<Mutex<Option<u64>>>,
+    /// Input tokens Claude counts for a request, when not 21.
+    input: Arc<Mutex<Option<u64>>>,
 }
 
 fn allowed(provider: &str, path: &str) -> bool {
@@ -135,8 +139,9 @@ async fn egress(
     }
     let wants_tool = v["tools"].is_array() && !body_has_tool_result(&v);
     if provider == "anthropic" {
+        let input = st.input.lock().unwrap().unwrap_or(21);
         let mut ev = vec![
-            json!({"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":21,"output_tokens":1}}}),
+            json!({"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":input,"output_tokens":1}}}),
         ];
         if wants_tool {
             ev.push(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}));
@@ -211,8 +216,12 @@ fn exeat_usage(limit: u64) -> Value {
     })
 }
 
-async fn usage_get() -> Response {
-    axum::Json(exeat_usage(200_000)).into_response()
+async fn usage_get(State(st): State<Exeat>) -> Response {
+    let mut v = exeat_usage(200_000);
+    if let Some(used) = *st.used.lock().unwrap() {
+        v["clients"]["planloopd"]["tokens"] = json!(used);
+    }
+    axum::Json(v).into_response()
 }
 
 async fn usage_limit(State(st): State<Exeat>, body: Bytes) -> Response {
@@ -428,6 +437,7 @@ async fn frontier_aliases_through_exeat_egress() {
         mcp.display()
     ));
     std::fs::write(root.join("config.yaml"), &cfg2).unwrap();
+    *ex.used.lock().unwrap() = Some(1_000);
     let r = chat(&d, "frontier/claude", "where do I surf?")
         .await
         .unwrap();
@@ -476,6 +486,102 @@ async fn frontier_aliases_through_exeat_egress() {
         ),
         (Some(21), Some(17))
     );
+
+    // 3b. Today's limit is nearly used up in the middle of a run: it ends with what it did so
+    // far and what an app needs to offer more, and asks for no more tokens (kip#219).
+    *ex.used.lock().unwrap() = Some(199_900);
+    let before = ex.calls.lock().unwrap().len();
+    let r = chat(&d, "frontier/claude", "where do I surf?")
+        .await
+        .unwrap();
+    assert_eq!(r.state, "error");
+    assert!(r.content.contains("I had to stop"), "{}", r.content);
+    assert!(r.content.contains("Let me look."), "{}", r.content);
+    assert_eq!(ex.calls.lock().unwrap().len(), before + 1);
+    let evs = trace(&root, &r.conv);
+    let end = evs.iter().find(|e| e["type"] == "run.end").unwrap();
+    assert_eq!(end["early_stop"]["why"], "usage");
+    assert_eq!(end["limit"]["limit"], 200000.0);
+    assert_eq!(end["limit"]["used"], 199900.0);
+
+    // 3c. A request near its amount ($5, or 3M tokens where the price isn't known) is held, and
+    // goes on in the same run once the person sets more (kip#219).
+    *ex.used.lock().unwrap() = Some(1_000);
+    *ex.input.lock().unwrap() = Some(3_000_000);
+    let answer_when_asked = |answers: &'static [&'static str]| {
+        let c = d.client();
+        std::thread::spawn(move || {
+            let ask = loop {
+                let v = c.call("GET", "/v1/approvals", None).unwrap();
+                if let Some(a) = v["approvals"].as_array().and_then(|a| a.first()).cloned() {
+                    break a;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let path = format!("/v1/approvals/{}/answer", ask["id"].as_str().unwrap());
+            let said = answers
+                .iter()
+                .map(|t| c.call("POST", &path, Some(&json!({"text": t}))).is_ok())
+                .collect::<Vec<_>>();
+            (ask, said)
+        })
+    };
+    let before = ex.calls.lock().unwrap().len();
+    // An amount that's already used up is turned down, and the question stays.
+    let person = answer_when_asked(&["$4", "$20"]);
+    let r = chat(&d, "frontier/claude", "where do I surf?")
+        .await
+        .unwrap();
+    let (ask, said) = person.join().unwrap();
+    assert_eq!(said, [false, true]);
+    assert_eq!(ask["kind"], "question");
+    assert_eq!(ask["options"][0], "Add $5");
+    assert_eq!(ask["spend"]["limit_usd"], 5.0);
+    assert_eq!(ask["spend"]["used_usd"], 5.0);
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    assert_eq!(r.content, "Hello from Claude.");
+    assert_eq!(
+        ex.calls.lock().unwrap().len(),
+        before + 2,
+        "nothing is done twice"
+    );
+    trace(&root, &r.conv);
+
+    // Finish Now: it answers with what it has, and says why it isn't finished.
+    let person = answer_when_asked(&["Finish Now"]);
+    let r = chat(&d, "frontier/claude", "where do I surf?")
+        .await
+        .unwrap();
+    person.join().unwrap();
+    assert_eq!(r.state, "error");
+    assert!(!r.content.is_empty());
+    let evs = trace(&root, &r.conv);
+    let end = evs.iter().find(|e| e["type"] == "run.end").unwrap();
+    assert_eq!(end["early_stop"]["why"], "spend");
+
+    // Off in Settings: nobody is asked.
+    let c = d.client();
+    let u = tokio::task::spawn_blocking(move || {
+        let on = c.call("GET", "/v1/usage", None).unwrap();
+        assert_eq!(on["request_limit"]["usd"], 5.0);
+        c.call("PUT", "/v1/usage/request-limit", Some(&json!({"usd": 0})))
+            .unwrap_err();
+        c.call(
+            "PUT",
+            "/v1/usage/request-limit",
+            Some(&json!({"usd": null})),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(u["request_limit"]["usd"].is_null());
+    let r = chat(&d, "frontier/claude", "where do I surf?")
+        .await
+        .unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    *ex.input.lock().unwrap() = None;
+    *ex.used.lock().unwrap() = None;
     std::fs::write(root.join("config.yaml"), &cfg).unwrap();
 
     // 4. 403 model_not_allowed: an error with a reason, never retried
