@@ -36,6 +36,14 @@ added when it is tagged.
 
 ### Changed
 
+- Long jobs have no fixed number of model calls (shipyard-media/kip#219). A run goes on until its
+  work is done. When the model can hold no more, or says a request is too long, the older work of
+  the run is summed up into notes and it goes on. It ends early at the daily limit, at about $5 (3M
+  tokens where the price isn't known) in one request when no daily limit is set, when there is no
+  room left, or after ten rounds of tool calls that brought nothing new. It then still answers with
+  what it found and what is left, and `early_stop` on `run.end`, the run record and the history's
+  `runs` says why. `tools.max_steps` is a limit only when set to something other than 25 or 100,
+  the old defaults, which the README's example config carried into people's own.
 - Kip's own tools work in a chat on a Claude subscription: Claude Code is now allowed to call the
   `planloop` MCP server, in chat, coding and single-file turns alike. It refused every one of
   them, reminders included. planloopd still checks each call against its approvals and asks the

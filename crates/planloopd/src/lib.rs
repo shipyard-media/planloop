@@ -25,6 +25,7 @@ pub mod github;
 pub mod google;
 pub mod index;
 pub mod links;
+pub mod long_run;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod model;

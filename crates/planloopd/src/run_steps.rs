@@ -288,6 +288,12 @@ impl Run {
             end["ms"] = json!(ms(started, now));
             end["waited_ms"] = json!(ms(0, self.waited));
         }
+        // Why it ended early, so the card about it is still there when a chat is opened later.
+        for k in ["early_stop", "limit"] {
+            if ev[k].is_object() {
+                end[k] = ev[k].clone();
+            }
+        }
         self.end = Some(end.clone());
         out.push(Change::Run(end));
         out

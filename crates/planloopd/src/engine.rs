@@ -22,6 +22,7 @@ use crate::conversations;
 use crate::evidence;
 use crate::exeat;
 use crate::index::Index;
+use crate::long_run::{LongRun, Next, Round, Stop};
 use crate::mcp;
 use crate::model::{self, ModelError};
 use crate::paths::Paths;
@@ -132,6 +133,8 @@ pub(crate) struct ToolLoopResult {
     /// Uncovered concrete goal targets or a content-free plan in enforced plan mode:
     /// (run.end reason, human-readable note).
     pub coverage_gap: Option<(&'static str, String)>,
+    /// The run ended early; `outcome` is then its closing answer.
+    pub early_stop: Option<Stop>,
 }
 
 /// The plan file as one plain-loop run knows it. The model is sent the plan once at the start
@@ -349,6 +352,10 @@ pub struct RunInfo {
     /// resets (`usage::limit_hit`). An app shows a card that offers to raise it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<Value>,
+    /// The run ended before its work was done, and why (`long_run::Stop`): `{"why": "usage" |
+    /// "spend" | "memory" | "repeating" | "steps"}`. An app shows a card with a way on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub early_stop: Option<Value>,
     /// Present when this run executes a multi-stage workflow (such as the coding workflow).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowRunInfo>,
@@ -5016,6 +5023,7 @@ impl Engine {
                                 ended: None,
                                 error: None,
                                 limit: None,
+                                early_stop: None,
                                 workflow: wf_info,
                                 cancel: cancel.clone(),
                                 voice,
@@ -5086,6 +5094,7 @@ impl Engine {
                                 ended: None,
                                 error: None,
                                 limit: None,
+                                early_stop: None,
                                 workflow: wf_info,
                                 cancel: cancel.clone(),
                                 voice,
@@ -5175,6 +5184,7 @@ impl Engine {
                         ended: None,
                         error: None,
                         limit: None,
+                        early_stop: None,
                         workflow: wf_info,
                         cancel: cancel.clone(),
                         voice,
@@ -5354,6 +5364,7 @@ impl Engine {
                         ended: None,
                         error: None,
                         limit: None,
+                        early_stop: None,
                         workflow: None,
                         cancel: cancel.clone(),
                         voice,
@@ -5810,6 +5821,7 @@ impl Engine {
                     ended: None,
                     error: None,
                     limit: None,
+                    early_stop: None,
                     workflow: None,
                     cancel: cancel.clone(),
                     voice,
@@ -6855,6 +6867,7 @@ impl Engine {
         let mut artifact_before: Option<(std::path::PathBuf, crate::artifact::WorkspaceSnapshot)> =
             None;
 
+        let mut early_stop: Option<Stop> = None;
         let (outcome, totals, run_steps, proven, coverage_gap) = match self
             .prepare_conversation_context(&conv, &run, cfg.as_ref(), &chain, &cancel)
             .await
@@ -6940,10 +6953,7 @@ impl Engine {
                         json!({"role": "system", "content": p}),
                     );
                 }
-                let max_steps = cfg
-                    .as_ref()
-                    .map(|c| c.tools.max_steps())
-                    .unwrap_or(config::DEFAULT_MAX_STEPS);
+                let max_steps = cfg.as_ref().and_then(|c| c.tools.max_steps());
 
                 let compaction_block = prepared.summary.as_ref().map(|s| {
                     crate::compaction::format_prompt_block(
@@ -7142,6 +7152,7 @@ impl Engine {
                             &steers_in_history,
                         )
                         .await;
+                    early_stop = res.early_stop;
                     (
                         res.outcome,
                         res.totals,
@@ -7183,6 +7194,27 @@ impl Engine {
         let mut replied: Option<(String, String)> = None;
         let mut limit_hit: Option<Value> = None;
         let (status, error) = match outcome {
+            // It ran out of something: the answer is what it found so far, and it didn't finish.
+            Ok((content, alias)) if early_stop.is_some() => {
+                let stop = early_stop.as_ref().expect("checked");
+                let reply = json!({"role": "assistant", "content": content});
+                let _ = self.append(&conv, &run, "message", reply);
+                self.emit(&conv, &run, json!({"type": "message", "conv": conv, "run": run, "role": "assistant", "content": content}));
+                let note = json!({"role": "system", "content": stop.words()});
+                let _ = self.append(&conv, &run, "message", note);
+                self.finish_plan(&conv, &run, &plan_rel, &step, "active");
+                self.handle_unapplied_steers_on_exit(&conv, &run, "error");
+                let mut end = json!({"status": "error", "totals": totals.json(ms), "early_stop": stop.json(),
+                    "reason": format!("stopped_early:{}", stop.why())});
+                limit_hit = stop.limit();
+                if let Some(l) = &limit_hit {
+                    end["limit"] = l.clone();
+                }
+                let _ = self.append_run_end(&conv, &run, end);
+                self.write_summary(&conv, &run, "error", &alias, &plan_rel, &totals, &content);
+                replied = Some((alias, content));
+                ("error", Some(stop.words().to_string()))
+            }
             Ok((content, alias)) => {
                 let _ = self.append(
                     &conv,
@@ -7276,7 +7308,7 @@ impl Engine {
             Err(e) => {
                 self.handle_unapplied_steers_on_exit(&conv, &run, "error");
                 let msg = redact_secrets(&e.to_string());
-                let label = if matches!(e, ModelError::StepStuck(_)) {
+                let label = if matches!(e, ModelError::StepStuck(_) | ModelError::Stopped(_)) {
                     "Run stopped"
                 } else {
                     "Model error"
@@ -7286,6 +7318,9 @@ impl Engine {
                 if let Some(r) = e.reason() {
                     note["reason"] = json!(r);
                     end["reason"] = json!(r);
+                }
+                if let Some(s) = &early_stop {
+                    end["early_stop"] = s.json();
                 }
                 if let ModelError::CapReached {
                     code,
@@ -7325,6 +7360,10 @@ impl Engine {
             r.ended = Some(now_ts());
             r.error = error.map(|e| r.voice.words(&e));
             r.limit = limit_hit;
+            r.early_stop = early_stop
+                .as_ref()
+                .filter(|_| status == "error")
+                .map(Stop::json);
             r.clone()
         };
         {
@@ -7627,7 +7666,7 @@ impl Engine {
         compaction_summary: Option<&str>,
         use_steps: bool,
         initial_steps: Option<Vec<(String, String)>>,
-        max_steps: u32,
+        max_steps: Option<u32>,
         voice: Voice,
         stream_deltas: bool,
         cancel: &CancellationToken,
@@ -7698,7 +7737,21 @@ impl Engine {
         };
         let mut plan_empty = false;
         let mut retargeted: Vec<(evidence::Target, Vec<evidence::Target>)> = Vec::new();
-        let mut max_steps = max_steps;
+        let mut max_steps = max_steps.unwrap_or(u32::MAX);
+        let may_fold = cfg.is_none_or(|c| c.conversations.compaction.enabled());
+        let mut long = LongRun::new(chain.first(), may_fold);
+        let work_in = crate::long_run::Work {
+            conv,
+            run,
+            chain,
+            voice,
+            goal: &goal,
+            in_stage,
+            cancel,
+        };
+        let mut stop: Option<Stop> = None;
+        // The last request without this run's work, and its tools, for a closing answer.
+        let mut sent: (Vec<Value>, Vec<Value>) = Default::default();
         let mut steered_after_tools = false;
         // `steers_in_history`: steers accepted before the caller read the trace; they are
         // already in `history`, so they are not injected again.
@@ -7748,6 +7801,20 @@ impl Engine {
         }
 
         while !failed && steps < max_steps {
+            if totals.tool_calls > 0 && !cancel.is_cancelled() {
+                match self
+                    .before_next_call(&work_in, &mut long, &mut turn, &mut totals, &mut calls)
+                    .await
+                {
+                    Next::Go => {}
+                    // Changes to the plan file went with the older work: send it whole again.
+                    Next::Folded => view.shown = None,
+                    Next::Stop(s) => {
+                        stop = Some(s);
+                        break;
+                    }
+                }
+            }
             steps += 1;
             let doc = PlanDoc::load(&self.paths, plan_rel);
             let checklist: Vec<(String, bool, String)> = run_steps
@@ -7852,6 +7919,7 @@ impl Engine {
                     messages[last]["content"] = json!(saved.clone());
                 }
             }
+            let head = messages.len();
             messages.extend(turn.iter().cloned());
             if let Some(st) = &status {
                 if messages.last().is_some_and(|m| m["role"] == "user") {
@@ -7909,11 +7977,38 @@ impl Engine {
             }
             steered_after_tools = false;
 
+            long.sending(&messages, &tools, &turn);
+            sent.0 = messages[..head].to_vec();
+            sent.1 = tools.clone();
             let out = match self
                 .call_model(conv, run, chain, &messages, &tools, cancel, stream_deltas)
                 .await
             {
                 Ok(o) => o,
+                Err(e) if crate::long_run::too_long(&e) => {
+                    if self
+                        .make_room(&work_in, &mut long, &mut turn, &mut totals, &mut calls)
+                        .await
+                    {
+                        view.shown = None;
+                        steps -= 1;
+                        continue;
+                    }
+                    stop = Some(Stop::Memory);
+                    break;
+                }
+                Err(ModelError::CapReached {
+                    code,
+                    limit,
+                    used,
+                    resets_at,
+                    ..
+                }) if totals.tool_calls > 0 && !in_stage => {
+                    stop = Some(Stop::Usage(crate::usage::limit_hit(
+                        &code, &limit, &used, &resets_at,
+                    )));
+                    break;
+                }
                 Err(e) => {
                     outcome = Err(e);
                     break;
@@ -7930,6 +8025,9 @@ impl Engine {
                 cost_usd: out.cost_usd,
                 estimated: out.estimated,
             });
+            if let Some(call) = calls.last() {
+                long.answered(call, &turn);
+            }
             let content = redact_secrets(&out.content);
             if out.tool_calls.is_empty() {
                 let mut nudge: Option<String> = None;
@@ -8029,9 +8127,7 @@ impl Engine {
                         );
                         turn.push(json!({"role": "user", "content": n}));
                         if steps == max_steps {
-                            outcome = Err(ModelError::Stream(format!(
-                                "stopped after {max_steps} model calls (tools.max_steps in config.yaml) without a final answer"
-                            )));
+                            stop = Some(Stop::Steps);
                         }
                         continue;
                     }
@@ -8199,6 +8295,7 @@ impl Engine {
                     let dotted = toolbox
                         .resolve(&call.name)
                         .unwrap_or_else(|| call.name.clone());
+                    long.saw(&call.name, &call.arguments, ok, &text);
                     if ok {
                         let landed = ledger.record(
                             &last_tc,
@@ -8324,15 +8421,45 @@ impl Engine {
                 outcome = Err(ModelError::Cancelled);
                 break;
             }
+            match long.round() {
+                Round::Go => {}
+                Round::Tell(note) => {
+                    if let Some(m) = turn.last_mut().filter(|m| m["role"] == "tool") {
+                        m["content"] = json!(text_of(m) + note);
+                    }
+                }
+                Round::Stop => {
+                    stop = Some(Stop::Repeating);
+                    break;
+                }
+            }
             if steps == max_steps {
                 if self.has_pending_steers(conv, run) && !cancel.is_cancelled() {
                     max_steps += 1;
                 } else {
-                    outcome = Err(ModelError::Stream(format!(
-                        "stopped after {max_steps} model calls (tools.max_steps in config.yaml) without a final answer"
-                    )));
+                    stop = Some(Stop::Steps);
                 }
             }
+        }
+
+        if let Some(s) = &stop {
+            outcome = if in_stage || totals.tool_calls == 0 {
+                // A stage's words are for the job, and with no work done there's nothing to tell.
+                Err(ModelError::Stopped(s.clone()))
+            } else {
+                self.closing_answer(
+                    &work_in,
+                    s,
+                    &mut long,
+                    &sent.0,
+                    &sent.1,
+                    &mut turn,
+                    &mut totals,
+                    &mut calls,
+                    stream_deltas,
+                )
+                .await
+            };
         }
 
         let coverage_gap = if use_steps && !skip_planning_call {
@@ -8391,6 +8518,7 @@ impl Engine {
             run_steps,
             proven,
             coverage_gap,
+            early_stop: stop,
         }
     }
 
@@ -12009,6 +12137,7 @@ mod steer_race_tests {
                 ended: None,
                 error: None,
                 limit: None,
+                early_stop: None,
                 workflow: None,
                 cancel: CancellationToken::new(),
                 voice: Voice::Planloop,
@@ -14620,6 +14749,7 @@ models:
                 ended: None,
                 error: None,
                 limit: None,
+                early_stop: None,
                 workflow: None,
                 cancel: CancellationToken::new(),
                 voice: Voice::Planloop,
