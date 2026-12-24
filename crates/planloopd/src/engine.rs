@@ -235,6 +235,9 @@ struct Pending {
 }
 
 fn approval_label(tool: &str, args: &Value) -> String {
+    if tool == crate::apple::SEND_TEXT {
+        return crate::apple::text_label(args);
+    }
     if let Some(label) = crate::google::approval_label(tool, args) {
         return label;
     }
@@ -1527,6 +1530,7 @@ impl Engine {
                     let names: Vec<String> = tools
                         .iter()
                         .filter_map(|t| t["name"].as_str().map(|n| format!("{name}.{n}")))
+                        .filter(|n| !crate::apple::is_internal(n))
                         .collect();
                     if memory.is_none()
                         && !srv.is_remote()
@@ -3076,7 +3080,7 @@ impl Engine {
         ))
     }
 
-    /// `GET /v1/connections/apple`: Apple Contacts, Notes and Reminders on this Mac: whether
+    /// `GET /v1/connections/apple`: Apple Contacts, Notes, Reminders and Messages on this Mac: whether
     /// Kip's helper is here, and each one's on/off and what macOS allows (`apple::view`).
     pub async fn apple_connections(&self) -> Result<Value, ApiError> {
         refuse_in_member_space("use the Apple connections on this Mac")?;
@@ -9222,6 +9226,18 @@ impl Engine {
         let policy = cfg
             .map(|c| toolbox.policy(c, &tool))
             .unwrap_or(config::Policy::Deny);
+        // A text: work out who it goes to before anyone is asked, so the card has the exact
+        // words, name and number, and only what the card showed is ever sent.
+        let sends_text = tool == crate::apple::SEND_TEXT;
+        if sends_text && policy != config::Policy::Deny {
+            match self.prepare_text(toolbox, server, &args, cancel).await {
+                Ok(prepared) => args = prepared,
+                Err(why) => {
+                    finish(false, "not sent", json!({}));
+                    return (why, false);
+                }
+            }
+        }
         match policy {
             config::Policy::Deny => {
                 finish(false, "refused: config.yaml denies this tool", json!({}));
@@ -9252,6 +9268,11 @@ impl Engine {
                     finish(false, &format!("not approved: {by}"), json!({}));
                     return (format!("The user did not approve this call ({by}). It was not run. Do not retry it unless they ask."), false);
                 }
+            }
+            // Unreachable for a text (`apple::always_asks`), and it stays unsent if that changes.
+            config::Policy::Allow if sends_text => {
+                finish(false, "not sent", json!({}));
+                return ("Error: a text needs the user's OK first.".into(), false);
             }
             config::Policy::Allow => {}
         }
@@ -9458,8 +9479,13 @@ impl Engine {
             self.exeat_tool_call(conv, run, tc, &tool, session, short, &args, tools, cancel)
                 .await
         } else {
+            let step = if sends_text {
+                crate::apple::DELIVER_TEXT
+            } else {
+                short
+            };
             tokio::select! {
-                r = session.call(short, args.clone()) => r,
+                r = session.call(step, args.clone()) => r,
                 _ = cancel.cancelled() => Err("cancelled".to_string()),
             }
         };
@@ -9480,10 +9506,10 @@ impl Engine {
                 let wrote = !is_error && exeat_write && !toolbox.is_read_only(&call.name);
                 finish(
                     !is_error,
-                    if text.is_empty() {
-                        "(empty result)"
-                    } else {
-                        &text
+                    match crate::apple::private_summary(&tool, !is_error) {
+                        Some(plain) => plain,
+                        None if text.is_empty() => "(empty result)",
+                        None => &text,
                     },
                     json!({}),
                 );
@@ -9511,6 +9537,35 @@ impl Engine {
                 (format!("Error calling {tool}: {e}"), false)
             }
         }
+    }
+
+    /// Has Kip's helper work out who a text goes to (`messages.prepare`), without sending
+    /// anything. The answer is what the person is asked about; an error is for the model, such
+    /// as two people the name could mean.
+    async fn prepare_text(
+        &self,
+        toolbox: &mut Toolbox,
+        server: &str,
+        args: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
+        let Some(session) = toolbox.session(server) else {
+            return Err("Error: Messages can't be reached right now. Nothing was sent.".into());
+        };
+        let answer = tokio::select! {
+            r = session.call(crate::apple::PREPARE_TEXT, args.clone()) => r,
+            _ = cancel.cancelled() => Err("cancelled".to_string()),
+        }
+        .map_err(|e| {
+            format!(
+                "Error: Messages can't be reached right now ({}). Nothing was sent.",
+                redact_secrets(&e)
+            )
+        })?;
+        if answer["isError"].as_bool().unwrap_or(false) {
+            return Err(redact_secrets(&mcp::result_text(&answer)));
+        }
+        crate::apple::text_to_send(args, &mcp::result_json(&answer).unwrap_or(Value::Null))
     }
 
     /// After a tool that may write answered without an error: when its arguments name a plain
@@ -10277,6 +10332,8 @@ impl Engine {
             schedule_caps
         };
 
+        // The sandbox this turn started, for its log to be removed when the turn is over.
+        let mut started_sbx: Option<String> = None;
         let session_res: Result<String, ModelError> = async {
             // Subscribe to exeat's event stream BEFORE starting the run so no approval or output
             // event is missed, and abort immediately if cancelled while connecting.
@@ -10339,6 +10396,7 @@ impl Engine {
                 return Err(ModelError::Stream("exeat's answer had no sbx_ id".into()));
             };
 
+            started_sbx = Some(sbx.clone());
             let tc = new_id("tc_");
             let tool_label = format!("agent.{agent}");
             let max = std::time::Duration::from_secs(
@@ -10653,6 +10711,12 @@ impl Engine {
             }
         }
         .await;
+
+        // What an agent with tools printed holds what those tools read (mail, notes, texts), and
+        // this turn has taken what it needs from it, so exeat's copy goes (exeat#77).
+        if let Some(sbx) = started_sbx.filter(|_| use_mcp_bridge) {
+            tokio::spawn(exeat::forget_log(client.clone(), sbx));
+        }
 
         drop(cli_mcp_cfg);
         drop(claude_relay_cfg);
@@ -11883,6 +11947,10 @@ pub(crate) const CLAUDE_CODING_PERMISSION_MODE: &str = "acceptEdits";
 /// Tools a read-only claude turn (chat, plan, review) may not use.
 pub(crate) const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,NotebookEdit";
 
+/// Every turn starts a new session and none is resumed, so one saved to disk would only be a
+/// second copy of what was read for the person: mail, notes, texts (#160).
+pub(crate) const CLAUDE_NO_SAVED_SESSION: &str = "--no-session-persistence";
+
 /// Extra CLI arguments appended to exeat's `POST /v1/sessions` (`body.command`) for a
 /// subscription agent. `POST /v1/sessions` (the `exeat run` endpoint) is used instead of
 /// `POST /v1/runs` (the Mac app's Start button), whose `RunBody` has no `command` field and
@@ -11917,6 +11985,7 @@ pub(crate) fn subscription_agent_command_args(
             "stream-json".to_string(),
             "--verbose".to_string(),
             "--include-partial-messages".to_string(),
+            CLAUDE_NO_SAVED_SESSION.to_string(),
             "--permission-mode".to_string(),
             CLAUDE_CODING_PERMISSION_MODE.to_string(),
             "--allowedTools".to_string(),
@@ -11930,6 +11999,7 @@ pub(crate) fn subscription_agent_command_args(
             "stream-json".to_string(),
             "--verbose".to_string(),
             "--include-partial-messages".to_string(),
+            CLAUDE_NO_SAVED_SESSION.to_string(),
             "--permission-mode".to_string(),
             "acceptEdits".to_string(),
             "--allowedTools".to_string(),
@@ -11969,6 +12039,7 @@ pub(crate) fn subscription_agent_command_args(
             "stream-json".to_string(),
             "--verbose".to_string(),
             "--include-partial-messages".to_string(),
+            CLAUDE_NO_SAVED_SESSION.to_string(),
             "--disallowedTools".to_string(),
             crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
         ],
@@ -14486,6 +14557,7 @@ mod subscription_agent_command_args_tests {
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
+                "--no-session-persistence",
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
@@ -14530,6 +14602,7 @@ mod subscription_agent_command_args_tests {
                     "stream-json".to_string(),
                     "--verbose".to_string(),
                     "--include-partial-messages".to_string(),
+                    "--no-session-persistence".to_string(),
                     "--disallowedTools".to_string(),
                     crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
                 ],
@@ -14591,6 +14664,7 @@ mod subscription_agent_command_args_tests {
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
+                "--no-session-persistence",
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
@@ -14623,6 +14697,7 @@ mod subscription_agent_command_args_tests {
                 "stream-json".to_string(),
                 "--verbose".to_string(),
                 "--include-partial-messages".to_string(),
+                "--no-session-persistence".to_string(),
                 "--disallowedTools".to_string(),
                 crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
             ]
