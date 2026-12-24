@@ -8787,7 +8787,8 @@ impl Engine {
                                 let _ = self.append(conv, run, "message", narration(&content));
                             } else {
                                 // No tool follows to end it in the app, so its text does.
-                                self.say(conv, run, &content);
+                                let opening = self.is_opening(conv, run, &content);
+                                self.say_as(conv, run, &content, opening);
                             }
                             turn.push(json!({"role": "assistant", "content": content}));
                         }
@@ -8866,7 +8867,9 @@ impl Engine {
                 }
             }
             let ids: Vec<String> = out.tool_calls.iter().map(|_| new_id("tc_")).collect();
-            if !content.trim().is_empty() {
+            if !in_stage && self.is_opening(conv, run, &content) {
+                self.say_as(conv, run, &content, true);
+            } else if !content.trim().is_empty() {
                 let _ = self.append(conv, run, "message", narration(&content));
             } else if !in_stage && !line_settled {
                 line_settled = self.say_line_if_silent(conv, run, false);
@@ -9714,13 +9717,29 @@ impl Engine {
 
     /// A message from the agent: kept in the conversation and told to the apps.
     fn say(&self, conv: &str, run: &str, content: &str) {
-        let _ = self.append(
-            conv,
-            run,
-            "message",
-            json!({"role": "assistant", "content": content}),
-        );
-        self.emit(conv, run, json!({"type": "message", "conv": conv, "run": run, "role": "assistant", "content": content}));
+        self.say_as(conv, run, content, false);
+    }
+
+    /// Like [Self::say]. With `opening` it's the line before long work, which says so, so an app
+    /// can put it away once the answer is there (shipyard-media/kip#225).
+    fn say_as(&self, conv: &str, run: &str, content: &str, opening: bool) {
+        let mut kept = json!({"role": "assistant", "content": content});
+        let mut told = json!({"type": "message", "conv": conv, "run": run, "role": "assistant", "content": content});
+        if opening {
+            kept["opening"] = json!(true);
+            told["opening"] = json!(true);
+        }
+        let _ = self.append(conv, run, "message", kept);
+        self.emit(conv, run, told);
+    }
+
+    /// Whether what the agent is about to say is the line before its work: the first thing it
+    /// says in the run, and nothing but what it's going to do.
+    fn is_opening(&self, conv: &str, run: &str, text: &str) -> bool {
+        self.voice_of(run).is_product()
+            && steps::is_only_a_first_line(text)
+            && crate::opening_line::is_one_sentence(text)
+            && !self.spoke_in(conv, run)
     }
 
     /// The agent's messages in a run so far, without the notes of a coding job.
@@ -9794,7 +9813,7 @@ impl Engine {
                 eprintln!(
                     "planloopd: first line for {run}: the agent wrote none, so planloopd said it"
                 );
-                self.say(conv, run, line);
+                self.say_as(conv, run, line, true);
             }
             None => {
                 eprintln!("planloopd: first line for {run}: none, the request isn't in English")
@@ -9810,7 +9829,7 @@ impl Engine {
         if let Some(line) = line {
             if !self.spoke_in(conv, run) {
                 eprintln!("planloopd: first line for {run}: the planner wrote it");
-                self.say(conv, run, &redact_secrets(&line));
+                self.say_as(conv, run, &redact_secrets(&line), true);
             }
         }
         rest
@@ -10101,12 +10120,16 @@ impl Engine {
                 finish(false, "no message", json!({}));
                 return ("Error: the message is empty.".into(), false);
             }
-            let _ = self.append(conv, run, "notify", json!({"tc": tc, "message": message}));
-            self.emit(
-                conv,
-                run,
-                json!({"type": "notify", "conv": conv, "run": run, "tc": tc, "message": message}),
-            );
+            // An agent whose words only come at the end sends its line before the work this way.
+            let mut kept = json!({"tc": tc, "message": message});
+            let mut told =
+                json!({"type": "notify", "conv": conv, "run": run, "tc": tc, "message": message});
+            if self.is_opening(conv, run, &message) {
+                kept["opening"] = json!(true);
+                told["opening"] = json!(true);
+            }
+            let _ = self.append(conv, run, "notify", kept);
+            self.emit(conv, run, told);
             finish(true, "sent", json!({}));
             return ("Sent to the user.".into(), true);
         }
@@ -10159,9 +10182,18 @@ impl Engine {
                 }
                 Err(reason) => {
                     // The step names the problem; what to do about it is for the answer.
-                    let problem = reason.split(" Tell the user").next().unwrap_or(reason);
+                    let (problem, way_out) = match reason.split_once(" Tell the user") {
+                        Some((problem, _)) => (problem, true),
+                        None => (reason, false),
+                    };
                     finish(false, problem, json!({}));
-                    (format!("Error: {reason}"), false)
+                    let text = if way_out && self.voice_of(run).is_product() {
+                        // The app has the way out under the reply (shipyard-media/kip#225).
+                        format!("Error: {problem} {}", crate::voice::SEARCH_IS_OFF)
+                    } else {
+                        format!("Error: {reason}")
+                    };
+                    (text, false)
                 }
             };
         }
@@ -11166,7 +11198,9 @@ impl Engine {
                         if finished == 0 {
                             eprintln!("planloopd: first line for {run}: the agent wrote it");
                         }
-                        self.say(conv, run, piece.trim());
+                        let said = piece.trim();
+                        let opening = self.is_opening(conv, run, said);
+                        self.say_as(conv, run, said, opening);
                         piece.clear();
                         finished += 1;
                     }
@@ -11393,7 +11427,9 @@ impl Engine {
             let last_piece = pieces.pop().unwrap_or("").to_string();
             for p in pieces.iter().skip(finished) {
                 // Held back by a filter until the end.
-                self.say(conv, run, crate::links::rewrite_file_links(p).trim());
+                let said = crate::links::rewrite_file_links(p);
+                let opening = self.is_opening(conv, run, said.trim());
+                self.say_as(conv, run, said.trim(), opening);
             }
             spoke_before = !pieces.is_empty();
             let final_output = whole.replace(SAID, "");
@@ -13277,6 +13313,8 @@ fn without_resent_refusals(mut events: Vec<Value>) -> Vec<Value> {
 /// the approval's id):
 ///
 /// - `kind: "note"`, role assistant: a note the agent sent mid-run (`user.notify`).
+/// - `opening: true` on an assistant message or note: the line before long work, which says what
+///   the agent is about to do. An app may put it away once the run has an answer.
 /// - `kind: "question"`, role assistant: the agent's question (`content`), once asked.
 /// - `kind: "answer"`, role user: what the person said (`content`), with `state` answered,
 ///   declined or expired (no answer; `content` is empty then).
@@ -13306,6 +13344,9 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
                 }
                 if e["client_message_id"].is_string() {
                     r["client_message_id"] = e["client_message_id"].clone();
+                }
+                if e["opening"] == true {
+                    r["opening"] = json!(true);
                 }
                 if e["disposition"].is_string() {
                     r["disposition"] = e["disposition"].clone();
@@ -13347,6 +13388,9 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
             Some("notify") => {
                 let mut r = row("assistant", &e["message"]);
                 r["kind"] = json!("note");
+                if e["opening"] == true {
+                    r["opening"] = json!(true);
+                }
                 rows.push(r);
             }
             Some("question.asked") => {

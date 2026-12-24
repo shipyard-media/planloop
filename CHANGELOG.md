@@ -140,6 +140,12 @@ added when it is tagged.
   coding job's planner writes it as `For the user:`, which is taken out of the plan and shown in
   the chat. When an agent goes to work without a word (three steps, or five seconds), planloopd says
   a simpler line itself, for requests in English. Runs from planloop's own CLI get neither.
+- The line before long work says so: `opening: true` on its message or note, live and in the
+  history, so an app can put it away once the answer is there (shipyard-media/kip#225).
+- Kip runs are told to write two to five things to choose from as one kind of list, which the app
+  shows as a card (shipyard-media/kip#224). Anywhere else it is an ordinary list.
+- When web search is off, a Kip run answers with estimates and leaves the way to turn it on to the
+  app, which has it in a line under the reply (shipyard-media/kip#225).
 
 ### Added
 

@@ -13,10 +13,9 @@ summary: Checks current prices and honest reviews, then gives you one pick and s
    - The price now at a shop that sells it, with delivery and anything they'd have to buy as well.
 3. Drop whatever breaks a must-have. Keep two or three that differ in a way that matters to this person.
 4. Answer like a friend who knows about it:
-   - Your pick in the first sentence, and the one reason it suits them.
-   - One line for each other option: its name, its price, and when it would be the better choice.
-   - What's worst about your pick. Everything has something.
+   - Your pick in the first sentence, the one reason it suits them, and what's worst about it. Everything has something.
+   - Then the two or three as a list of picks, yours first: the name linked to the page with its price, the price, and when it would be the better choice.
    - If waiting, buying used or not buying is the better answer, say so.
-5. Link the page behind each price and claim, and say the price is from today. If sources disagree or you couldn't check something, say that. "Best of" lists that only repeat the maker's words don't count as a test.
+5. Link the page behind each other claim, and say the prices are from today. If sources disagree or you couldn't check something, say that. "Best of" lists that only repeat the maker's words don't count as a test.
 
 Don't buy, book, sign up or enter their details anywhere. If they want to go ahead, give them the page.
