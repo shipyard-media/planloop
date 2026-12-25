@@ -83,7 +83,7 @@ pub const GROUPS: &[Group] = &[
         symbols: &[
             ("internaldrive", "disk space, storage, backups"),
             ("laptopcomputer", "a Mac or laptop"),
-            ("iphone", "phones and phone apps"),
+            ("smartphone", "phones and phone apps"),
             ("chevron.left.forwardslash.chevron.right", "code, repos, programming"),
             ("terminal", "commands, scripts"),
             ("ladybug", "bugs, errors, fixes"),
