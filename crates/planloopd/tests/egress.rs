@@ -50,7 +50,7 @@ fn allowed(provider: &str, path: &str) -> bool {
             "v1/models",
         ]
         .contains(&path),
-        "gemini" => ["v1/chat/completions", "v1/models"].contains(&path),
+        "gemini" | "openrouter" => ["v1/chat/completions", "v1/models"].contains(&path),
         _ => false,
     }
 }
@@ -161,11 +161,21 @@ async fn egress(
         ev.push(json!({"type":"message_stop"}));
         return sse(ev, false);
     }
+    // One that takes no marks says so.
+    if v["model"] == "qwen/qwen-plus" && v.to_string().contains("cache_control") {
+        let e = json!({"error": {"message": "messages.0.content: cache_control is not supported"}});
+        return (StatusCode::BAD_REQUEST, axum::Json(e)).into_response();
+    }
+    let mut usage = json!({"prompt_tokens": 30, "completion_tokens": 4});
+    if provider == "openrouter" {
+        usage["cost"] = json!(0.0001);
+        usage["prompt_tokens_details"] = json!({"cached_tokens": 20, "cache_write_tokens": 6});
+    }
     sse(
         vec![
             json!({"choices":[{"index":0,"delta":{"content":format!("Hello from {provider}.")}}]}),
             json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-            json!({"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":4}}),
+            json!({"choices":[],"usage":usage}),
         ],
         true,
     )
@@ -352,7 +362,7 @@ async fn frontier_aliases_through_exeat_egress() {
     std::fs::write(&mcp, MCP).unwrap();
     std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = String::from(
-        "schema: 1\nmodels:\n  default: frontier/gpt\n  aliases:\n    frontier/claude: { via: exeat, provider: anthropic, model: claude-sonnet }\n    frontier/gpt: { via: exeat, provider: openai, model: gpt-x }\n    frontier/grok: { via: exeat, provider: xai, model: grok-x }\n    frontier/gemini: { via: exeat, provider: gemini, model: gemini-x }\n    frontier/denied: { via: exeat, provider: openai, model: denied-model }\n    frontier/capped: { via: exeat, provider: xai, model: capped }\n    frontier/down: { via: exeat, provider: openai, model: down }\nconversations:\n  auto_title: false\n"
+        "schema: 1\nmodels:\n  default: frontier/gpt\n  aliases:\n    frontier/claude: { via: exeat, provider: anthropic, model: claude-sonnet }\n    frontier/gpt: { via: exeat, provider: openai, model: gpt-x }\n    frontier/grok: { via: exeat, provider: xai, model: grok-x }\n    frontier/gemini: { via: exeat, provider: gemini, model: gemini-x }\n    frontier/denied: { via: exeat, provider: openai, model: denied-model }\n    frontier/capped: { via: exeat, provider: xai, model: capped }\n    frontier/down: { via: exeat, provider: openai, model: down }\n    router/flash: { via: exeat, provider: openrouter, model: qwen/qwen3.8-flash }\n    router/plus: { via: exeat, provider: openrouter, model: qwen/qwen-plus }\n    router/deep: { via: exeat, provider: openrouter, model: deepseek/deepseek-v4.1-flash }\nconversations:\n  auto_title: false\n"
     );
     assert!(planloop_contract::validate_config_yaml(&cfg).is_empty());
     std::fs::write(root.join("config.yaml"), &cfg).unwrap();
@@ -381,6 +391,7 @@ async fn frontier_aliases_through_exeat_egress() {
         "xai".into(),
         "anthropic".into(),
         "gemini".into(),
+        "openrouter".into(),
     ];
     // Refresh planloopd's cached exeat health snapshot after mutating the mock server in-place.
     let c_refresh = d.client();
@@ -457,10 +468,14 @@ async fn frontier_aliases_through_exeat_egress() {
     assert_eq!(h["x-api-key"], "exeat-egress-anthropic-placeholder");
     assert_eq!(h["anthropic-version"], "2023-06-01");
     assert!(!h.contains_key("authorization"));
-    assert!(first["system"]
+    // The instructions are marked for the provider to store, and so is the newest message.
+    assert!(first["system"][0]["text"]
         .as_str()
         .unwrap()
         .contains("You are Planloop"));
+    let mark = json!({"type": "ephemeral"});
+    assert_eq!(first["system"][0]["cache_control"], mark);
+    assert_eq!(first["messages"][0]["content"][0]["cache_control"], mark);
     assert_eq!(first["messages"][0]["role"], "user");
     assert_eq!(first["tools"][0]["name"], "musterbook__memory__search");
     let second = &calls[1].3;
@@ -486,6 +501,29 @@ async fn frontier_aliases_through_exeat_egress() {
         ),
         (Some(21), Some(17))
     );
+
+    // 3a. OpenRouter: marks for a model that needs them, a session for every one, and the same
+    // request without them when they're refused (planloop#179).
+    for (alias, marked, tries) in [
+        ("router/flash", true, 1),
+        ("router/deep", false, 1),
+        ("router/plus", false, 2),
+    ] {
+        let before = ex.calls.lock().unwrap().len();
+        let r = chat(&d, alias, "hello").await.unwrap();
+        assert_eq!(r.content, "Hello from openrouter.", "{alias}");
+        let calls = ex.calls.lock().unwrap()[before..].to_vec();
+        assert_eq!(calls.len(), tries, "{alias}");
+        let body = &calls.last().unwrap().3;
+        assert_eq!(body.to_string().contains("cache_control"), marked);
+        assert_eq!(body["session_id"].is_string(), tries == 1);
+        assert!(!body.to_string().contains(&r.conv));
+        let evs = trace(&root, &r.conv);
+        let resp = evs.iter().find(|e| e["type"] == "model.response").unwrap();
+        assert_eq!(resp["cached_input_tokens"], 20);
+        assert_eq!(resp["cache_write_tokens"], 6);
+        assert_eq!(resp["input_tokens"], 30);
+    }
 
     // 3b. Today's limit is nearly used up in the middle of a run: it ends with what it did so
     // far and what an app needs to offer more, and asks for no more tokens (kip#219).

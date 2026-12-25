@@ -26,6 +26,7 @@ use crate::long_run::{LongRun, Next, Round, Stop};
 use crate::mcp;
 use crate::model::{self, ModelError};
 use crate::paths::Paths;
+use crate::photos;
 use crate::plan::{self, PlanDoc};
 use crate::steps;
 use crate::tools::{
@@ -7826,6 +7827,14 @@ impl Engine {
                             || prepared.summary.is_some()
                             || toolsets_include_transcript,
                     );
+                    // From the first photo on, whether or not one has left: tools that come and
+                    // go would throw away what the provider has stored.
+                    if chain[0].subscription_agent.is_none()
+                        && chain[0].vision
+                        && !photos::sent_photos(&self.paths, &conv).is_empty()
+                    {
+                        toolbox.add_photo_tool(c);
+                    }
                 }
                 // The person's connected GitHub (asked of exeat once per turn), likewise.
                 let known = lock(&self.github_known).remove(&run);
@@ -8652,6 +8661,11 @@ impl Engine {
             .and_then(|m| m["content"].as_str())
             .unwrap_or("")
             .to_string();
+        // Which photos stay in view is settled once, at this run's request, and so is which ones
+        // the model leaves itself a note on.
+        let ask = !initial_steps.is_some() && chain.first().is_some_and(|t| t.vision);
+        let with_photos = photos::with_request(&self.paths, history, ask);
+        let history = with_photos.as_deref().unwrap_or(history);
         let mut view = PlanView {
             rel: plan_rel.to_string(),
             step: step.to_string(),
@@ -9379,7 +9393,14 @@ impl Engine {
                     }
                     text
                 };
-                turn.push(json!({"role": "tool", "tool_call_id": tc, "content": text}));
+                let mut result = json!({"role": "tool", "tool_call_id": tc, "content": text});
+                if toolbox.resolve(&call.name).as_deref() == Some(photos::OPEN) {
+                    let args = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                    if let Some(m) = photos::open(&self.paths, conv, &args).3 {
+                        photos::show(&mut result, conv, &m);
+                    }
+                }
+                turn.push(result);
                 if stuck.is_some() {
                     break;
                 }
@@ -9552,7 +9573,11 @@ impl Engine {
             // fallback model is named correctly.
             let named = crate::voice::with_model(messages, target);
             let messages = named.as_deref().unwrap_or(messages);
-            let (sent, with_images) = attachments::for_model(&self.paths, messages, target.vision);
+            let can_open = tools
+                .iter()
+                .any(|t| t["function"]["name"] == photos::OPEN_FN);
+            let sent = photos::for_model(&self.paths, messages, target.vision, can_open);
+            let with_images = sent.images;
             if with_images {
                 req["images"] = json!(true);
             }
@@ -9569,8 +9594,26 @@ impl Engine {
                     json: json!({"type": "message", "conv": c, "run": r, "role": "assistant", "delta": delta}),
                 });
             };
-            let mut out =
-                model::stream_chat(&self.http, target, &sent, tools, cancel, on_delta).await;
+            // Only a run's own steps have tools, and more of the same follow those.
+            let session = (!tools.is_empty()).then(|| crate::prompt_cache::session(conv));
+            let session = session.as_deref();
+            // A note on a photo is the model's own: it's never shown.
+            let mut notes_out = photos::NoteSplit::new(sent.asked);
+            let on_piece = |d: &str| {
+                let shown = notes_out.push(d);
+                if !shown.is_empty() {
+                    on_delta(&shown);
+                }
+            };
+            let sent_out = &sent.messages;
+            let mut out = model::stream_chat_in(
+                &self.http, target, sent_out, tools, session, cancel, on_piece,
+            )
+            .await;
+            let rest = notes_out.finish();
+            if !rest.is_empty() {
+                on_delta(&rest);
+            }
             // A model that turns the pictures down (wrong guess in config, a format it doesn't
             // take) gets the same request once more with notes in place of the pictures.
             // The 4xx alone does not prove the pictures were the cause, so the note says so
@@ -9582,8 +9625,11 @@ impl Engine {
                     .err()
                     .map(|e| e.to_string())
                     .unwrap_or_default();
-                let (plain, _) = attachments::for_model(&self.paths, messages, false);
-                out = model::stream_chat(&self.http, target, &plain, tools, cancel, on_delta).await;
+                let plain = photos::for_model(&self.paths, messages, false, false).messages;
+                out = model::stream_chat_in(
+                    &self.http, target, &plain, tools, session, cancel, on_delta,
+                )
+                .await;
                 let note = match &out {
                     Ok(_) => format!(
                         "{} refused the request with pictures; sent it again without them.",
@@ -9605,6 +9651,15 @@ impl Engine {
                     "message",
                     json!({"role": "system", "content": redact_secrets(&note)}),
                 );
+            }
+            if let (true, Ok(o)) = (sent.asked, &mut out) {
+                let (answer, kept) = photos::take_notes(&o.content);
+                photos::keep_notes(&self.paths, conv, messages, &kept);
+                o.content = match kept.into_iter().next() {
+                    // Nothing but a note: better that than an empty reply.
+                    Some((_, n)) if answer.is_empty() && o.tool_calls.is_empty() => n,
+                    _ => answer,
+                };
             }
             match out {
                 Err(ModelError::Connect(e)) if i + 1 < chain.len() => {
@@ -9647,6 +9702,12 @@ impl Engine {
             });
             if out.estimated {
                 resp["tokens_estimated"] = json!(true);
+            }
+            if out.cached_tokens > 0 {
+                resp["cached_input_tokens"] = json!(out.cached_tokens);
+            }
+            if out.cache_write_tokens > 0 {
+                resp["cache_write_tokens"] = json!(out.cache_write_tokens);
             }
             if let Some(r) = &out.finish_reason {
                 resp["finish_reason"] = json!(r);
@@ -10452,6 +10513,11 @@ impl Engine {
         }
         if tool == crate::transcript::TRANSCRIPT_READ {
             let (ok, summary, text) = crate::transcript::exec_read(&self.paths, conv, &args);
+            finish(ok, &summary, json!({}));
+            return (text, ok);
+        }
+        if tool == photos::OPEN {
+            let (ok, summary, text, _) = photos::open(&self.paths, conv, &args);
             finish(ok, &summary, json!({}));
             return (text, ok);
         }

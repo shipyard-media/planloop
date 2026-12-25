@@ -21,8 +21,7 @@ use planloop_contract::redact_secrets;
 use serde_json::{json, Value};
 
 /// USD per million input and output tokens, Anthropic's own API rates (Dec 2026). Matched on
-/// the model id with any date suffix. Cache reads count as input here, so an estimate runs a
-/// little high for a long conversation, which is the safe side for a spending limit.
+/// the model id with any date suffix.
 const PRICES: &[(&str, f64, f64)] = &[
     ("claude-fable-5-2", 8.0, 40.0),
     ("claude-fable-5-1", 10.0, 50.0),
@@ -78,6 +77,29 @@ pub fn estimate_cost_usd(model: &str, input_tokens: u64, output_tokens: u64) -> 
     price(model).map(|p| round_cents(dollars(input_tokens, output_tokens, p)))
 }
 
+/// What Claude's API asks for a token it stores and for one it had stored, against plain input.
+const CACHE_WRITE: f64 = 1.25;
+const CACHE_READ: f64 = 0.1;
+
+/// The cost of a call or a day to a model with a known price, stored tokens at their own.
+/// `cached` and `written` are part of `input`.
+fn cached_dollars(input: u64, cached: u64, written: u64, output: u64, (pi, po): (f64, f64)) -> f64 {
+    let plain = input.saturating_sub(cached).saturating_sub(written) as f64;
+    let input = plain + cached as f64 * CACHE_READ + written as f64 * CACHE_WRITE;
+    (input * pi + output as f64 * po) / 1_000_000.0
+}
+
+/// What a call to Claude's own API cost, when the model's price is known.
+pub fn claude_cost_usd(
+    model: &str,
+    input: u64,
+    cached: u64,
+    written: u64,
+    output: u64,
+) -> Option<f64> {
+    price(model).map(|p| cached_dollars(input, cached, written, output, p))
+}
+
 /// The name a person knows a model by, from the aliases that use it.
 fn model_name(cfg: Option<&Config>, model: &str) -> String {
     cfg.and_then(|c| c.models.aliases.values().find(|a| a.model == model))
@@ -96,6 +118,8 @@ pub fn shape(exeat: &Value, cfg: Option<&Config>, default_model: Option<&str>) -
     let mut cost = 0.0;
     let mut priced_tokens = 0u64;
     let mut unpriced = 0u64;
+    // The part of the reported cost that a model's own line has.
+    let mut itemized = 0.0;
     if let Some(list) = client["models"].as_object() {
         for (model, m) in list {
             let (input, output) = (num(&m["input_tokens"]), num(&m["output_tokens"]));
@@ -104,9 +128,16 @@ pub fn shape(exeat: &Value, cfg: Option<&Config>, default_model: Option<&str>) -
                 "name": model_name(cfg, model),
                 "tokens": input + output,
             });
-            match price(model) {
-                Some(p) => {
-                    let c = dollars(input, output, p);
+            // What the provider charged, when it said, else what the tokens come to.
+            let reported = m["reported_cost_usd"].as_f64();
+            itemized += reported.unwrap_or(0.0);
+            let (cached, written) = (
+                num(&m["cached_input_tokens"]),
+                num(&m["cache_write_tokens"]),
+            );
+            let known = reported.or_else(|| claude_cost_usd(model, input, cached, written, output));
+            match known {
+                Some(c) => {
                     cost += c;
                     priced_tokens += input + output;
                     row["cost_usd"] = json!(round_cents(c));
@@ -146,7 +177,8 @@ pub fn shape(exeat: &Value, cfg: Option<&Config>, default_model: Option<&str>) -
         out["cost_complete"] = json!(unpriced == 0);
     }
     if let Some(r) = client["reported_cost_usd"].as_f64() {
-        // A provider that reports its own cost (OpenRouter) is exact; add it to the estimate.
+        // A provider that reports its own cost (OpenRouter) is exact; add what no line above has.
+        let r = (r - itemized).max(0.0);
         let base = out["cost_usd"].as_f64().unwrap_or(0.0);
         out["cost_usd"] = json!(round_cents(base + r));
     }
@@ -365,6 +397,38 @@ mod tests {
             shape(&json!({"clients": {}}), None, None),
             json!({"available": false})
         );
+    }
+
+    #[test]
+    fn stored_tokens_cost_less_and_a_reported_cost_counts_once() {
+        // 100K plain, 100K stored and 800K read from the cache, at $0.10 a million.
+        let line = json!({"input_tokens": 1_000_000, "output_tokens": 0,
+            "cached_input_tokens": 800_000, "cache_write_tokens": 100_000});
+        let v = shape(
+            &exeat(json!({"claude-haiku-5-5": line}), 1_000_000),
+            None,
+            None,
+        );
+        assert_eq!(v["cost_usd"], 0.0305);
+        assert_eq!(
+            claude_cost_usd("claude-haiku-5-5", 1_000_000, 0, 0, 100_000),
+            Some(0.15)
+        );
+
+        // OpenRouter says what it charged, for the model and for the day.
+        let mut e = exeat(
+            json!({"anthropic/claude-haiku-5.5": {"input_tokens": 900, "output_tokens": 100, "reported_cost_usd": 0.02},
+                   "qwen/qwen3.8-flash": {"input_tokens": 900, "output_tokens": 100, "reported_cost_usd": 0.01}}),
+            2_000,
+        );
+        e["clients"][exeat::CLIENT]["reported_cost_usd"] = json!(0.03);
+        let v = shape(&e, None, None);
+        assert_eq!(v["cost_usd"], 0.03);
+        assert_eq!(v["cost_complete"], true);
+        // Without the split by model, the total still counts.
+        e["clients"][exeat::CLIENT]["models"] =
+            json!({"qwen/x": {"input_tokens": 1, "output_tokens": 1}});
+        assert_eq!(shape(&e, None, None)["cost_usd"], 0.03);
     }
 
     #[test]

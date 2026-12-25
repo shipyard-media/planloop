@@ -1092,6 +1092,18 @@ impl Toolbox {
         }
     }
 
+    /// Offer `photos.open` (unless config.yaml denies it) in a run that has tools.
+    pub fn add_photo_tool(&mut self, cfg: &Config) {
+        use crate::photos::{spec, OPEN, OPEN_FN};
+        if self.specs.is_empty() || cfg.tools.policy(OPEN) == Policy::Deny {
+            return;
+        }
+        self.specs.push(spec());
+        self.names.insert(OPEN_FN.into(), OPEN.into());
+        self.read_only.insert(OPEN.into(), true);
+        self.idempotent.insert(OPEN.into(), true);
+    }
+
     /// A model the Switch button may offer, by alias, model id or the name people say.
     pub fn kip_model<'a>(models: &'a [ModelChoice], asked: &str) -> Option<&'a ModelChoice> {
         let a = asked.trim().to_ascii_lowercase();

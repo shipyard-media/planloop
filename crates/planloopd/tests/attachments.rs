@@ -2,6 +2,7 @@
 //! for a model that takes pictures and a note for one that doesn't, the history the apps
 //! read back, and the bytes they download.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ const JPEG: &[u8] = &[
 struct Mock {
     requests: Arc<Mutex<Vec<Value>>>,
     refuse_images: Arc<Mutex<bool>>,
+    /// Answers to give next, as deltas, before the usual one.
+    script: Arc<Mutex<VecDeque<Vec<Value>>>>,
     /// When set, the model first asks to send this file from the project folder.
     send_file: Arc<Mutex<Option<String>>>,
 }
@@ -48,6 +51,18 @@ async fn completions(State(st): State<Mock>, body: Bytes) -> Response {
             axum::Json(json!({"error": {"message": "this model does not support image input"}})),
         )
             .into_response();
+    }
+    if let Some(deltas) = st.script.lock().unwrap().pop_front() {
+        let chunks: Vec<Result<Bytes, Infallible>> = deltas
+            .into_iter()
+            .map(|d| json!({"choices": [{"index": 0, "delta": d}]}))
+            .map(|c| Ok(Bytes::from(format!("data: {c}\n\n"))))
+            .chain([Ok(Bytes::from("data: [DONE]\n\n"))])
+            .collect();
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(stream::iter(chunks)))
+            .unwrap();
     }
     let answered = v["messages"].as_array().unwrap().last().unwrap()["role"] == "tool";
     if let (Some(path), false) = (st.send_file.lock().unwrap().clone(), answered) {
@@ -261,7 +276,10 @@ async fn a_photo_and_a_file_travel_to_the_model_the_project_and_back() {
     let req = s.mock.requests.lock().unwrap().last().unwrap().clone();
     let user = last_user(&req);
     let parts = user["content"].as_array().expect("parts");
-    let text = parts[0]["text"].as_str().unwrap();
+    // Its label, the photo, then the words: what comes first stays the same in later requests.
+    let label = parts[0]["text"].as_str().unwrap();
+    assert!(label.contains("IMG 1.jpg"), "{label}");
+    let text = parts[2]["text"].as_str().unwrap();
     assert!(text.contains("What is this?"), "{text}");
     assert!(text.contains("- IMG 1.jpg (picture, 14 bytes), saved in the project folder as .kip/uploads/IMG 1.jpg"), "{text}");
     assert!(
@@ -399,6 +417,102 @@ async fn a_model_that_refuses_pictures_gets_the_message_again_without_them() {
         .as_str()
         .unwrap()
         .contains("can't see pictures"));
+    let _ = s.stop.send(());
+    tokio::time::timeout(Duration::from_secs(10), s.handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// The whole life of a receipt photo: seen, noted, gone, and opened again (planloop#180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_photo_leaves_a_note_and_can_be_opened_again() {
+    let s = setup().await;
+    let sock = s.socket.clone();
+    let c = Client::new(&sock);
+    let conv = blocking(move || c.create_conversation().unwrap()).await;
+    let (sock2, conv2) = (sock.clone(), conv.clone());
+    let photo = blocking(move || upload(&sock2, &conv2, "Photo.jpg", "image/jpeg", JPEG)).await;
+    let id = photo.1["id"].as_str().unwrap().to_string();
+    let code = id[id.len() - 6..].to_ascii_lowercase();
+    // The note comes cut in pieces, as streams do.
+    s.mock.script.lock().unwrap().push_back(vec![
+        json!({"content": "It's a receipt from a café.\n\n<pho"}),
+        json!({"content": format!("to_note id=\"{code}\">Receipt: 2 coffees, ")}),
+        json!({"content": "total $9.40.</photo"}),
+        json!({"content": "_note>"}),
+    ]);
+    let say = |body: Value| {
+        let (c, conv2) = (Client::new(&sock), conv.clone());
+        async move {
+            let run = blocking(move || send(&c, &conv2, body)).await;
+            assert_eq!(run["state"], "success", "{run}");
+        }
+    };
+    let eyes =
+        |t: String, ids: Value| json!({"content": t, "alias": "local/eyes", "attachments": ids});
+    say(eyes("What is this?".into(), json!([id]))).await;
+    for n in 1..=4 {
+        say(eyes(format!("question {n}"), json!([]))).await;
+    }
+    let reqs = s.mock.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 5, "no call of its own for the note");
+    let images = |r: &Value| r.to_string().matches("data:image/jpeg").count();
+    assert_eq!(
+        reqs.iter().map(images).collect::<Vec<_>>(),
+        [1, 1, 1, 1, 0],
+        "it stays for a few messages, then leaves"
+    );
+    assert!(reqs[0].to_string().contains("photo_note"), "asked once");
+    assert!(!reqs[1].to_string().contains("photo_note"));
+    let first = &reqs[4]["messages"][1];
+    let text = first["content"].as_str().unwrap();
+    assert!(
+        text.contains(&format!(
+            "[Photo {code} (Photo.jpg) isn't in view here. Your own note on it: Receipt: 2 coffees, total $9.40."
+        )),
+        "{text}"
+    );
+    assert!(text.contains("photos__open"), "{text}");
+
+    // Up to the newest message, a request starts with the one before it, so a provider finds
+    // what it stored. The tools are the same too.
+    for w in reqs[1..4].windows(2) {
+        let (a, b) = (&w[0]["messages"], &w[1]["messages"]);
+        let same = a.as_array().unwrap().len() - 1;
+        assert_eq!(a.as_array().unwrap()[..same], b.as_array().unwrap()[..same]);
+        assert_eq!(w[0]["tools"], w[1]["tools"]);
+    }
+    assert!(!reqs[4].to_string().contains("planloop_request"));
+
+    // A question about a detail: the model opens the photo, and gets it after the result.
+    let args = json!({"photo": code}).to_string();
+    s.mock.script.lock().unwrap().push_back(vec![json!({"tool_calls": [
+        {"index": 0, "id": "c1", "type": "function", "function": {"name": "photos__open", "arguments": args}},
+    ]})]);
+    say(eyes("What did one coffee cost?".into(), json!([]))).await;
+    let last = s.mock.requests.lock().unwrap().last().unwrap().clone();
+    let msgs = last["messages"].as_array().unwrap();
+    let n = msgs.len();
+    assert_eq!(msgs[n - 2]["role"], "tool");
+    assert_eq!(
+        msgs[n - 2]["content"],
+        format!("Photo {code} (Photo.jpg) follows.")
+    );
+    assert!(msgs[n - 1]["content"][1]["image_url"]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/jpeg;base64,"));
+    assert!(!last.to_string().contains("planloop_opened"));
+
+    // Nobody sees the note: not in the history, and not in what streamed.
+    let trace =
+        std::fs::read_to_string(s.root.join("sessions").join(&conv).join("trace.jsonl")).unwrap();
+    assert!(!trace.contains("photo_note") && !trace.contains("9.40"));
+    assert!(trace.contains("It's a receipt from a café.\""), "{trace}");
+    assert!(validate_trace_replay(&trace).is_empty());
+
     let _ = s.stop.send(());
     tokio::time::timeout(Duration::from_secs(10), s.handle)
         .await

@@ -39,7 +39,7 @@ pub const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
 pub const MAX_PER_MESSAGE: usize = 10;
 /// Pictures bigger than this go to no model (Anthropic's limit is 5 MB).
 pub const MAX_MODEL_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
-/// The most pictures in one model request: the newest ones. Older ones are named only.
+/// The most pictures in one model request: the newest ones. Which others leave: `photos`.
 pub const MAX_MODEL_IMAGES: usize = 4;
 /// Text files up to this many bytes (together, per message) are also put in the message.
 pub const MAX_INLINE_TEXT: usize = 32 * 1024;
@@ -49,7 +49,7 @@ pub const BODY_LIMIT: usize = MAX_VIDEO_BYTES + 64 * 1024;
 pub const UPLOAD_DIR: &str = ".kip/uploads";
 /// Unsent uploads older than this are removed when the next one arrives.
 const STALE: Duration = Duration::from_secs(24 * 60 * 60);
-/// The key on a history message that carries its pictures to `for_model`. Never sent.
+/// The key on a history message that carries its pictures to `photos::for_model`. Never sent.
 const IMAGES_KEY: &str = "planloop_images";
 /// The file a message too long for a task goes in, beside the staged pictures (their names start
 /// with a number, so none is ever called this).
@@ -74,6 +74,9 @@ pub struct Meta {
     /// Joined a message.
     #[serde(default)]
     pub sent: bool,
+    /// The model's own note on a picture, for when it's no longer sent (`photos`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl Meta {
@@ -429,6 +432,7 @@ fn keep(
         created: crate::util::now_ts(),
         sent: sent_from.is_some(),
         path: sent_from,
+        note: None,
     };
     let at = dir(paths, conv).join(&meta.id);
     let write = || -> std::io::Result<()> {
@@ -581,6 +585,26 @@ pub fn data(paths: &Paths, conv: &str, id: &str) -> Option<(Meta, Vec<u8>)> {
     let meta = load(paths, conv, id)?;
     let bytes = std::fs::read(dir(paths, conv).join(id).join("data")).ok()?;
     Some((meta, bytes))
+}
+
+/// Every attachment of a conversation that joined a message.
+pub(crate) fn sent(paths: &Paths, conv: &str) -> Vec<Meta> {
+    let Ok(entries) = std::fs::read_dir(dir(paths, conv)) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| load(paths, conv, &e.file_name().to_string_lossy()))
+        .filter(|m| m.sent)
+        .collect()
+}
+
+/// Keeps the model's note on a picture.
+pub(crate) fn set_note(paths: &Paths, conv: &str, id: &str, note: &str) {
+    if let Some(mut m) = load(paths, conv, id) {
+        m.note = Some(note.to_string());
+        let _ = write_meta(&dir(paths, conv).join(id), &m);
+    }
 }
 
 fn remove_stale(paths: &Paths, conv: &str) {
@@ -922,7 +946,7 @@ fn size_words(n: u64) -> String {
 
 /// The user message the model gets for a message with attachments: the person's text, a
 /// line per attachment, and the text of small text files. `atts` are trace records
-/// (`Meta::public`). The pictures ride along under a key that `for_model` turns into image
+/// (`Meta::public`). The pictures ride along under a key that `photos::for_model` turns into image
 /// input or a note, and that is never sent as it is.
 /// Per-turn staged image copies for unmodified host CLI agents (e.g. `agy --add-dir=…`).
 /// Dropping this value removes the temporary staging directory and all staged copies.
@@ -1229,77 +1253,30 @@ pub fn model_message(paths: &Paths, conv: &str, content: &str, atts: &[Value]) -
     m
 }
 
-/// What the model is sent: `messages` with the pictures turned into image input when the
-/// model takes pictures (the newest `MAX_MODEL_IMAGES`), else into a note. Returns the
-/// messages and whether any picture went in.
-pub fn for_model(paths: &Paths, messages: &[Value], vision: bool) -> (Vec<Value>, bool) {
-    // Which pictures go in: the newest ones, counted from the end.
-    let mut budget = if vision { MAX_MODEL_IMAGES } else { 0 };
-    let mut keep: Vec<Vec<bool>> = vec![Vec::new(); messages.len()];
-    for (i, m) in messages.iter().enumerate().rev() {
-        let Some(imgs) = m[IMAGES_KEY]["images"].as_array() else {
-            continue;
-        };
-        for img in imgs.iter().rev() {
-            let ok = budget > 0
-                && img["size"].as_u64().unwrap_or(u64::MAX) <= MAX_MODEL_IMAGE_BYTES
-                && img["type"]
-                    .as_str()
-                    .is_some_and(|t| MODEL_IMAGE_TYPES.contains(&t));
-            if ok {
-                budget -= 1;
-            }
-            keep[i].push(ok);
-        }
-        keep[i].reverse();
+/// The pictures a history message carries for `photos::for_model`.
+pub(crate) fn images_of(m: &Value) -> &[Value] {
+    m[IMAGES_KEY]["images"]
+        .as_array()
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The conversation they're kept with.
+pub(crate) fn conv_of(m: &Value) -> &str {
+    m[IMAGES_KEY]["conv"].as_str().unwrap_or("")
+}
+
+pub(crate) fn drop_images(m: &mut Value) {
+    if let Some(o) = m.as_object_mut() {
+        o.remove(IMAGES_KEY);
     }
-    let mut any = false;
-    let out = messages
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let Some(info) = m.get(IMAGES_KEY) else {
-                return m.clone();
-            };
-            let mut m = m.clone();
-            m.as_object_mut().unwrap().remove(IMAGES_KEY);
-            let conv = info["conv"].as_str().unwrap_or("");
-            let imgs = info["images"].as_array().cloned().unwrap_or_default();
-            let mut parts: Vec<Value> = Vec::new();
-            let mut left_out: Vec<&str> = Vec::new();
-            for (img, ok) in imgs.iter().zip(keep[i].iter()) {
-                let name = img["name"].as_str().unwrap_or("picture");
-                let loaded = ok
-                    .then(|| data(paths, conv, img["id"].as_str().unwrap_or("")))
-                    .flatten();
-                match loaded {
-                    Some((meta, bytes)) => parts.push(json!({
-                        "type": "image_url",
-                        "image_url": {"url": format!("data:{};base64,{}", meta.mime, base64(&bytes))},
-                    })),
-                    None => left_out.push(name),
-                }
-            }
-            let mut text = m["content"].as_str().unwrap_or("").to_string();
-            if !left_out.is_empty() {
-                let names = left_out.join(", ");
-                text.push_str(&if vision {
-                    format!("\n\n[Not shown to you here: {names}. It was shown earlier, or it is too big or in a format you can't take.]")
-                } else {
-                    format!("\n\n[You can't see pictures with the model in use, so {names} wasn't shown to you. If the person asks about it, say plainly that you can't see pictures right now. You can still work with the file itself.]")
-                });
-            }
-            if parts.is_empty() {
-                m["content"] = json!(text);
-            } else {
-                any = true;
-                parts.insert(0, json!({"type": "text", "text": text}));
-                m["content"] = json!(parts);
-            }
-            m
-        })
-        .collect();
-    (out, any)
+}
+
+/// Whether a picture (its public record) is of a size and type models take.
+pub(crate) fn model_takes(img: &Value) -> bool {
+    img["size"].as_u64().unwrap_or(u64::MAX) <= MAX_MODEL_IMAGE_BYTES
+        && img["type"]
+            .as_str()
+            .is_some_and(|t| MODEL_IMAGE_TYPES.contains(&t))
 }
 
 /// The text of a message whose content may be a list of parts.
@@ -1497,8 +1474,9 @@ mod tests {
             "{text}"
         );
 
-        let (out, any) = for_model(&paths, &history, true);
-        assert!(any);
+        let sent = crate::photos::for_model(&paths, &history, true, false);
+        assert!(sent.images && !sent.asked);
+        let out = sent.messages;
         assert!(out.iter().all(|m| m.get(IMAGES_KEY).is_none()));
         let with_image: Vec<usize> = (0..out.len())
             .filter(|i| out[*i]["content"].is_array())
@@ -1509,10 +1487,11 @@ mod tests {
         assert!(out[0]["content"]
             .as_str()
             .unwrap()
-            .contains("Not shown to you here: p0.jpg"));
+            .contains("(p0.jpg) isn't in view here"));
 
-        let (out, any) = for_model(&paths, &history, false);
-        assert!(!any);
+        let sent = crate::photos::for_model(&paths, &history, false, false);
+        assert!(!sent.images);
+        let out = sent.messages;
         assert!(out.iter().all(|m| m["content"].is_string()));
         assert!(out[10]["content"]
             .as_str()

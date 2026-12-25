@@ -26,7 +26,11 @@ pub struct Outcome {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub estimated: bool,
-    /// Exact USD cost reported by the upstream provider (e.g. OpenRouter `usage.cost`), if any.
+    /// The part of `input_tokens` the provider read from its cache, and the part it stored.
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// The USD cost the provider reported (OpenRouter's `usage.cost`), else for Claude's own API
+    /// what the tokens come to at its prices, cached ones at theirs.
     pub cost_usd: Option<f64>,
     pub ms: u64,
     pub finish_reason: Option<String>,
@@ -35,6 +39,23 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    fn new() -> Self {
+        Self {
+            content: String::new(),
+            thoughts: String::new(),
+            split: ThinkSplit::default(),
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated: true,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: None,
+            ms: 0,
+            finish_reason: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
     /// A piece of the answer as the model sent it: its thinking is kept apart, the rest is
     /// passed on.
     fn answer(&mut self, piece: &str, on_delta: &mut impl FnMut(&str)) {
@@ -287,10 +308,24 @@ pub async fn stream_chat(
     messages: &[Value],
     tools: &[Value],
     cancel: &CancellationToken,
+    on_delta: impl FnMut(&str),
+) -> Result<Outcome, ModelError> {
+    stream_chat_in(http, target, messages, tools, None, cancel, on_delta).await
+}
+
+/// `stream_chat` for a call that more of the same follow: with a `session`
+/// (`prompt_cache::session`), the provider is asked to keep the prompt for the next one.
+pub async fn stream_chat_in(
+    http: &reqwest::Client,
+    target: &Resolved,
+    messages: &[Value],
+    tools: &[Value],
+    session: Option<&str>,
+    cancel: &CancellationToken,
     mut on_delta: impl FnMut(&str),
 ) -> Result<Outcome, ModelError> {
     if let Some(p) = target.egress.as_deref() {
-        return stream_egress(p, target, messages, tools, cancel, &mut on_delta).await;
+        return stream_egress(p, target, messages, tools, session, cancel, &mut on_delta).await;
     }
     let url = format!("{}/chat/completions", target.base_url.trim_end_matches('/'));
     let started = Instant::now();
@@ -321,18 +356,7 @@ pub async fn stream_chat(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("application/json"));
 
-    let mut out = Outcome {
-        content: String::new(),
-        thoughts: String::new(),
-        split: ThinkSplit::default(),
-        input_tokens: 0,
-        output_tokens: 0,
-        estimated: true,
-        cost_usd: None,
-        ms: 0,
-        finish_reason: None,
-        tool_calls: Vec::new(),
-    };
+    let mut out = Outcome::new();
     if is_json {
         // A server that ignored stream:true.
         let v: Value = resp
@@ -474,6 +498,13 @@ fn apply_chunk(
             out.output_tokens = o;
             out.estimated = false;
         }
+        let details = &u["prompt_tokens_details"];
+        if let Some(n) = details["cached_tokens"].as_u64() {
+            out.cached_tokens = n;
+        }
+        if let Some(n) = details["cache_write_tokens"].as_u64() {
+            out.cache_write_tokens = n;
+        }
         if let Some(cost) = u
             .get("cost")
             .and_then(Value::as_f64)
@@ -545,6 +576,7 @@ fn egress_error(status: u16, text: &str, retry_after: Option<String>) -> ModelEr
 /// OpenAI-style messages and tools to an Anthropic Messages request body.
 pub fn to_anthropic(model: &str, messages: &[Value], tools: &[Value]) -> Value {
     let mut system: Vec<String> = Vec::new();
+    let mut system_mark = Value::Null;
     let mut out: Vec<Value> = Vec::new();
     let mut push = |role: &str, blocks: Vec<Value>| {
         if blocks.is_empty() {
@@ -557,9 +589,20 @@ pub fn to_anthropic(model: &str, messages: &[Value], tools: &[Value]) -> Value {
         }
     };
     for m in messages {
-        let text = m["content"].as_str().unwrap_or("");
+        // A marked message has its text in one part (`prompt_cache`).
+        let part = &m["content"][0];
+        let mark = &part["cache_control"];
+        let text = m["content"]
+            .as_str()
+            .or(part["text"].as_str())
+            .unwrap_or("");
         match m["role"].as_str() {
-            Some("system") => system.push(text.to_string()),
+            Some("system") => {
+                system.push(text.to_string());
+                if !mark.is_null() {
+                    system_mark = mark.clone();
+                }
+            }
             // A message with pictures: OpenAI-style parts to Anthropic blocks.
             Some("user") if m["content"].is_array() => push(
                 "user",
@@ -581,7 +624,7 @@ pub fn to_anthropic(model: &str, messages: &[Value], tools: &[Value]) -> Value {
             Some("assistant") => {
                 let mut blocks = Vec::new();
                 if !text.trim().is_empty() {
-                    blocks.push(json!({"type": "text", "text": text}));
+                    blocks.push(marked(json!({"type": "text", "text": text}), mark));
                 }
                 for c in m["tool_calls"].as_array().into_iter().flatten() {
                     let input: Value = c["function"]["arguments"]
@@ -595,16 +638,22 @@ pub fn to_anthropic(model: &str, messages: &[Value], tools: &[Value]) -> Value {
             }
             Some("tool") => push(
                 "user",
-                vec![
+                vec![marked(
                     json!({"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": text}),
-                ],
+                    mark,
+                )],
             ),
             _ => {}
         }
     }
     let mut body = json!({"model": model, "max_tokens": ANTHROPIC_MAX_TOKENS, "messages": out, "stream": true});
     if !system.is_empty() {
-        body["system"] = json!(system.join("\n\n"));
+        let text = system.join("\n\n");
+        body["system"] = if system_mark.is_null() {
+            json!(text)
+        } else {
+            json!([marked(json!({"type": "text", "text": text}), &system_mark)])
+        };
     }
     if !tools.is_empty() {
         body["tools"] = json!(tools
@@ -619,9 +668,17 @@ pub fn to_anthropic(model: &str, messages: &[Value], tools: &[Value]) -> Value {
     body
 }
 
+/// `block` with a cache mark, when there is one.
+fn marked(mut block: Value, mark: &Value) -> Value {
+    if !mark.is_null() {
+        block["cache_control"] = mark.clone();
+    }
+    block
+}
+
 /// One OpenAI-style content part as an Anthropic block: text, or a `data:` URL picture.
 fn anthropic_part(p: &Value) -> Option<Value> {
-    match p["type"].as_str()? {
+    let block = match p["type"].as_str()? {
         "text" => {
             let t = p["text"].as_str()?;
             (!t.is_empty()).then(|| json!({"type": "text", "text": t}))
@@ -635,7 +692,8 @@ fn anthropic_part(p: &Value) -> Option<Value> {
             )
         }
         _ => None,
-    }
+    }?;
+    Some(marked(block, &p["cache_control"]))
 }
 
 const ANTHROPIC_MAX_TOKENS: u64 = 4096;
@@ -653,9 +711,9 @@ fn apply_anthropic(
             if let Some(i) = u["input_tokens"].as_u64() {
                 // exeat counts cache-creation and cache-read tokens as input, so do the same:
                 // the trace totals then agree with exeat's daily caps.
-                out.input_tokens = i
-                    + u["cache_creation_input_tokens"].as_u64().unwrap_or(0)
-                    + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                out.cache_write_tokens = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                out.cached_tokens = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                out.input_tokens = i + out.cache_write_tokens + out.cached_tokens;
                 out.estimated = false;
             }
             if let Some(o) = u["output_tokens"].as_u64() {
@@ -722,6 +780,7 @@ async fn stream_egress(
     target: &Resolved,
     messages: &[Value],
     tools: &[Value],
+    session: Option<&str>,
     cancel: &CancellationToken,
     on_delta: &mut impl FnMut(&str),
 ) -> Result<Outcome, ModelError> {
@@ -729,38 +788,42 @@ async fn stream_egress(
     let client = crate::exeat::Client::from_env()
         .ok_or_else(|| ModelError::Connect("no HOME and no EXEAT_SOCKET".into()))?;
     let anthropic = provider == "anthropic";
-    let body = if anthropic {
-        to_anthropic(&target.model, messages, tools)
-    } else {
+    let body = |session: Option<&str>| {
+        let marks = session.filter(|_| crate::prompt_cache::asks(provider, &target.model));
+        let marks = marks.map(|_| crate::prompt_cache::mark(messages));
+        let messages = marks.as_deref().unwrap_or(messages);
+        if anthropic {
+            return to_anthropic(&target.model, messages, tools);
+        }
         let mut b = json!({"model": target.model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}});
         if !tools.is_empty() {
             b["tools"] = json!(tools);
+        }
+        if let Some(s) = session.filter(|_| provider == "openrouter") {
+            b["session_id"] = json!(s);
         }
         b
     };
     let headers = egress_headers(provider);
     let path = egress_path(provider);
-    let mut resp = tokio::select! {
-        _ = cancel.cancelled() => return Err(ModelError::Cancelled),
-        r = client.stream("POST", &path, &headers, &body) => r.map_err(ModelError::Connect)?,
-    };
-    if !(200..300).contains(&resp.status) {
+    let mut session = session;
+    let mut resp = loop {
+        let body = body(session);
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(ModelError::Cancelled),
+            r = client.stream("POST", &path, &headers, &body) => r.map_err(ModelError::Connect)?,
+        };
+        if (200..300).contains(&resp.status) {
+            break resp;
+        }
         let (status, retry) = (resp.status, resp.retry_after.clone());
         let text = resp.text().await;
+        if session.take().is_some() && crate::prompt_cache::refused(status, &text) {
+            continue;
+        }
         return Err(egress_error(status, &text, retry));
-    }
-    let mut out = Outcome {
-        content: String::new(),
-        thoughts: String::new(),
-        split: ThinkSplit::default(),
-        input_tokens: 0,
-        output_tokens: 0,
-        estimated: true,
-        cost_usd: None,
-        ms: 0,
-        finish_reason: None,
-        tool_calls: Vec::new(),
     };
+    let mut out = Outcome::new();
     let mut blocks = std::collections::HashMap::new();
     if resp.content_type.starts_with("application/json") {
         let text = resp.text().await;
@@ -836,6 +899,15 @@ async fn stream_egress(
         let prompt_chars: usize = messages.iter().map(crate::attachments::text_len).sum();
         out.input_tokens = (prompt_chars / 4) as u64;
         out.output_tokens = ((out.content.len() + out.thoughts.len()) / 4) as u64;
+    }
+    if anthropic && !out.estimated {
+        out.cost_usd = crate::usage::claude_cost_usd(
+            &target.model,
+            out.input_tokens,
+            out.cached_tokens,
+            out.cache_write_tokens,
+            out.output_tokens,
+        );
     }
     out.ms = started.elapsed().as_millis() as u64;
     Ok(out)
@@ -1222,18 +1294,7 @@ mod tests {
 
     #[test]
     fn anthropic_cache_tokens_count_as_input_like_exeat() {
-        let mut out = Outcome {
-            content: String::new(),
-            thoughts: String::new(),
-            split: ThinkSplit::default(),
-            input_tokens: 0,
-            output_tokens: 0,
-            estimated: true,
-            cost_usd: None,
-            ms: 0,
-            finish_reason: None,
-            tool_calls: vec![],
-        };
+        let mut out = Outcome::new();
         let mut blocks = std::collections::HashMap::new();
         let ev = json!({"type": "message_start", "message": {"usage": {"input_tokens": 10, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 5, "output_tokens": 1}}});
         apply_anthropic(&ev, &mut out, &mut blocks, &mut |_| {}).unwrap();
@@ -1271,18 +1332,7 @@ mod tests {
 
     #[test]
     fn openrouter_usage_cost_populates_outcome_cost_usd() {
-        let mut out = Outcome {
-            content: String::new(),
-            thoughts: String::new(),
-            split: ThinkSplit::default(),
-            input_tokens: 0,
-            output_tokens: 0,
-            estimated: true,
-            cost_usd: None,
-            ms: 0,
-            finish_reason: None,
-            tool_calls: vec![],
-        };
+        let mut out = Outcome::new();
         let text_chunk = json!({
             "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": null}]
         });
@@ -1319,18 +1369,7 @@ mod hardening_tests {
     use super::*;
 
     fn empty() -> Outcome {
-        Outcome {
-            content: String::new(),
-            thoughts: String::new(),
-            split: ThinkSplit::default(),
-            input_tokens: 0,
-            output_tokens: 0,
-            estimated: true,
-            cost_usd: None,
-            ms: 0,
-            finish_reason: None,
-            tool_calls: vec![],
-        }
+        Outcome::new()
     }
 
     /// What the person sees, what streamed, and the thinking, for an answer in these pieces.

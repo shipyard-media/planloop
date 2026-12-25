@@ -355,7 +355,7 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ("notify", &["user.notify", "user.send_file"][..]),
         ("plan", &["plan.update"][..]),
         ("schedule", &["schedule.*"][..]),
-        ("transcript", &["transcript.*"][..]),
+        ("transcript", &["transcript.*", "photos.open"][..]),
         ("github", &["github.*"][..]),
         ("google", &["google.*"][..]),
         ("apple", &["contacts.*", "notes.*", "reminders.*"][..]),
@@ -1384,6 +1384,6 @@ mod tests {
         assert_eq!(empty_model.conversations.compaction.model(), None);
 
         let patterns = cfg.tools.toolset_patterns(&["transcript".into()]).unwrap();
-        assert_eq!(patterns, ["transcript.*"]);
+        assert_eq!(patterns, ["transcript.*", "photos.open"]);
     }
 }

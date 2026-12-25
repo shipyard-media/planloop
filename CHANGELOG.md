@@ -10,6 +10,14 @@ added when it is tagged.
 
 ### Added
 
+- Requests with tools ask Claude, and Alibaba's Qwen models on OpenRouter, to keep the prompt for the
+  next few minutes, which makes a repeated part cost about a tenth (`prompt_cache`). OpenRouter gets a
+  session id, so a conversation stays with one provider. `model.response` has `cached_input_tokens`
+  and `cache_write_tokens`, and costs count them at their own price (#179).
+- A photo goes to a model behind a key, or on this Mac, with the message that brought it and the next
+  two to five. After that the model's own short note stands in for it, written at the end of an answer
+  and never shown, and `photos.open` lets the model look at the photo again. Coding agents on a plan
+  get files, as before (#180).
 - A conversation's `symbol` comes from 132 SF Symbols in 11 groups, picked from its name and first
   message, and the answer when the message doesn't say what it's about: the group first, then the
   symbol. Work is confirmed with a second question. One the person named gets one too, and older

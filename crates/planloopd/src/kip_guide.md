@@ -87,6 +87,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - Tap + beside the message field to add photos (from the library, or Take Photo on iPhone and iPad) or files. On the Mac and iPad they can also drag them in, and on the Mac paste them with Command-V.
 - They show above the message as thumbnails; the ✕ removes one. Send works with only a photo.
 - Kip removes a photo's location before sending it. Up to 10 items a message. Videos are made smaller before sending.
+- Ask about a photo as long as you like. After a few messages Kip goes by its own short note on it, which keeps a long conversation quick and cheap, and looks at the photo again when you ask about a detail, such as a line on a receipt. On a model that can't see photos, Kip says so.
 - What you send back, like a screenshot of a web page, shows in the conversation the same way. Tap any of them to open it.
 
 ## Lists to tick
