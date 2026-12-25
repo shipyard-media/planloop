@@ -124,37 +124,52 @@ pub enum DecidedBy {
     Rules,
 }
 
-/// Apple's on-device model through `kip-connections route`: the instructions, the question
-/// and the names go in on stdin as JSON, `{"route": name}` comes out. None when the helper is
-/// missing, Apple Intelligence is off or unavailable, or it doesn't answer in time.
-pub async fn ask_apple(
-    helper: &Path,
-    instructions: &str,
-    question: &str,
-    names: &[&str],
-) -> Option<String> {
+/// One question to Apple's on-device model through Kip's helper: `input` goes in on stdin as
+/// JSON and an object comes out. None when the helper is missing or older, Apple Intelligence is
+/// off or unavailable, or it doesn't answer in time.
+async fn run_helper(helper: &Path, verb: &str, input: Value, limit: Duration) -> Option<Value> {
     use tokio::io::AsyncWriteExt;
     let mut cmd = tokio::process::Command::new(helper);
-    cmd.arg("route")
+    cmd.arg(verb)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     let mut child = cmd.spawn().ok()?;
-    let input =
-        json!({"instructions": instructions, "prompt": question, "routes": names}).to_string();
+    let input = input.to_string();
     let mut stdin = child.stdin.take()?;
     let run = async move {
         stdin.write_all(input.as_bytes()).await.ok()?;
         drop(stdin);
         child.wait_with_output().await.ok()
     };
-    let out = tokio::time::timeout(APPLE_TIME_LIMIT, run).await.ok()??;
+    let out = tokio::time::timeout(limit, run).await.ok()??;
     if !out.status.success() {
         return None;
     }
-    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Apple's on-device model through `kip-connections route`: the instructions, the question
+/// and the names go in, `{"route": name}` comes out.
+pub async fn ask_apple(
+    helper: &Path,
+    instructions: &str,
+    question: &str,
+    names: &[&str],
+) -> Option<String> {
+    let input = json!({"instructions": instructions, "prompt": question, "routes": names});
+    let v = run_helper(helper, "route", input, APPLE_TIME_LIMIT).await?;
     v["route"].as_str().map(str::to_string)
+}
+
+/// A few words of its own from Apple's on-device model, through `kip-connections title`:
+/// `{"title": text}` comes out. It names a chat that a plan answers, which would otherwise cost
+/// a turn of the plan (planloop#144, #174).
+pub async fn apple_title(helper: &Path, instructions: &str, question: &str) -> Option<String> {
+    let input = json!({"instructions": instructions, "prompt": question});
+    let v = run_helper(helper, "title", input, MODEL_TIME_LIMIT).await?;
+    v["title"].as_str().map(str::to_string)
 }
 
 /// The conversation's own API model, asked the same question on its own sign-in. Never a

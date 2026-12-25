@@ -53,6 +53,7 @@ pub mod settings;
 pub mod skills;
 pub mod steer;
 pub mod steps;
+pub mod subject;
 pub mod symbols;
 pub mod tailscale;
 pub mod ticks;

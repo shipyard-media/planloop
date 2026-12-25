@@ -226,11 +226,13 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Conversations
 
-- New Message (the pencil button) starts a conversation. Kip gives it a short title after the first reply.
+- The pencil button starts a new chat. Kip gives it a title of a few words after the first reply. If it can't yet, the start of the first message stands in, and Kip tries again after the next reply. A chat that starts with just a hello is named once they ask about something.
+- Each chat in the list shows a picture of its subject, its title, when it was last used, and the last thing Kip said. The picture is a symbol in the color of its kind of subject, or a close crop of the photo or page Kip made there. While Kip works, or waits for an OK, the line says so.
+- On iPhone and iPad, their initial at the top left of the list opens Settings, models and how the Mac is doing. A line above the list appears only when Kip can't reach the Mac; tap it to try again.
 - To rename a conversation, use its menu in the list (long-press on iPhone and iPad, right-click on the Mac) or tap its title.
 - To delete one, swipe it left in the list or use the same menu.
 - The list is in groups: Needs You, Working, Pinned, then Today, Yesterday, Previous 7 Days and Earlier. Conversations with the same automatic name on the same day show as one row with a count, which opens to show them.
-- To keep one near the top, swipe it right in the list and choose Pin, or use its menu. Drag pinned conversations to put them in the order they like. Pins stay on the device they were made on; names and deletions reach every paired device.
+- To keep one near the top, swipe it right in the list and choose Pin, or use its menu. Drag pinned conversations to put them in the order they like; on iPhone and iPad, Edit List in the same menu shows the handles. Pins stay on the device they were made on; names and deletions reach every paired device.
 
 ## Setting up a Mac
 

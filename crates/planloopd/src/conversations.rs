@@ -7,6 +7,9 @@
 //! - `sessions/<conv>/meta.json`: `{"title"?: "…", "auto_title"?: "…", "symbol"?: "…", "workspace"?: {…}}`.
 //!   `title` is the person's own name and always wins; `auto_title` is the short name the
 //!   model suggested after the first reply. Without either the list shows the first message.
+//!   `stand_in` counts the tries at a name while `auto_title` is only the start of the first
+//!   message; `symbol_list` and `symbol_tries` say which list `symbol` was picked from
+//!   (`crate::symbols::LIST`) and how often a reply has asked for one.
 //!   `workspace` is where the conversation's files live (`crate::workspace`):
 //!   `{"kind": "isolated"}` or `{"kind": "project", "path": "/abs"}`. Conversations made
 //!   before it existed have none and keep using the shared project folder.
@@ -23,9 +26,15 @@ use crate::util::atomic_write;
 /// The longest name kept, in characters. Longer names are cut.
 pub const TITLE_MAX: usize = 80;
 /// The longest name the model may suggest, in characters and words; longer means it didn't
-/// follow the prompt, and the first message stays the name.
-const AUTO_TITLE_MAX_CHARS: usize = 60;
-const AUTO_TITLE_MAX_WORDS: usize = 8;
+/// follow the prompt. It is asked for 2 to 4; a language that needs one or two more is fine.
+const AUTO_TITLE_MAX_CHARS: usize = 40;
+const AUTO_TITLE_MAX_WORDS: usize = 6;
+/// The most the start of the first message may be, when it has to stand in for a name.
+const STAND_IN_MAX_CHARS: usize = 60;
+const STAND_IN_MAX_WORDS: usize = 8;
+/// Replies that ask again for a real name, or for a symbol, before it's left as it is.
+const NAME_TRIES: u32 = 3;
+const SYMBOL_TRIES: u32 = 2;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Meta {
@@ -33,9 +42,20 @@ pub struct Meta {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_title: Option<String>,
-    /// Its picture in the list, one of [`crate::symbols::SYMBOLS`], picked once.
+    /// `auto_title` is only the start of the first message, and how many times a real name was
+    /// asked for without getting one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<u32>,
+    /// Its picture in the list, one of those in [`crate::symbols::GROUPS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
+    /// The list a clear answer about `symbol` came from ([`crate::symbols::LIST`]), "nothing
+    /// fits" included. An older one is picked again once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_list: Option<u32>,
+    /// How many replies have asked for a symbol from that list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_tries: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceMeta>,
     /// The folder the conversation's latest coding workflow ran in (canonical when it
@@ -56,15 +76,56 @@ pub enum WorkspaceMeta {
 }
 
 impl Meta {
-    /// A name the person gave or the model suggested.
-    pub fn has_name(&self) -> bool {
-        self.title.is_some() || self.auto_title.is_some()
+    /// Whether the conversation still needs a name: it has none, or only the start of its first
+    /// message. A name the person gave always stands, and so does an old one that works.
+    pub fn needs_name(&self, first_message: &str) -> bool {
+        if self.title.is_some() {
+            return false;
+        }
+        let Some(name) = &self.auto_title else {
+            return true;
+        };
+        match self.stand_in {
+            Some(tries) => tries < NAME_TRIES,
+            // Saved before stand-ins were marked: the start of a message too long to be a name.
+            None => {
+                first_words(first_message).as_ref() == Some(name)
+                    && name.split_whitespace().count() > 5
+                    && first_message.split_whitespace().count() > STAND_IN_MAX_WORDS
+            }
+        }
+    }
+
+    /// Whether the suggested name is one the first version made up from nothing
+    /// ([`crate::subject::is_made_up`]). Looked at once, with the symbol from its list.
+    pub fn has_made_up_name(
+        &self,
+        first_message: &str,
+        subject: Option<&crate::subject::Subject>,
+    ) -> bool {
+        self.symbol_list.is_some_and(|l| l < crate::symbols::LIST)
+            && self.title.is_none()
+            && self.stand_in.is_none()
+            && self
+                .auto_title
+                .as_ref()
+                .is_some_and(|n| crate::subject::is_made_up(n, first_message, subject))
+    }
+
+    /// Whether a reply should ask for the conversation's symbol: it has none from the list there
+    /// is now, or nothing fitted after the first answer.
+    pub fn needs_symbol(&self) -> bool {
+        let current = self.symbol_list == Some(crate::symbols::LIST);
+        !(current && self.symbol.is_some()) && self.symbol_tries.unwrap_or(0) < SYMBOL_TRIES
     }
 
     pub fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.auto_title.is_none()
+            && self.stand_in.is_none()
             && self.symbol.is_none()
+            && self.symbol_list.is_none()
+            && self.symbol_tries.is_none()
             && self.workspace.is_none()
             && self.coding_folder.is_none()
     }
@@ -193,10 +254,20 @@ pub fn clean_auto_title(reply: &str) -> Option<String> {
     Some(t)
 }
 
-/// A short name made from the first message alone, for a chat no title model can name (one
-/// answered by a coding agent subscription): its first sentence, without a greeting or a
-/// "can you" in front, cut to a few words. `None` when nothing is left.
-pub fn local_auto_title(first_message: &str) -> Option<String> {
+/// What the list shows until a model gives a name: a short message as the person wrote it, else
+/// its start.
+pub fn stand_in(first_message: &str) -> Option<String> {
+    let whole = clean_title(first_message)?;
+    if whole.split_whitespace().count() <= 5 && whole.chars().count() <= AUTO_TITLE_MAX_CHARS {
+        return Some(whole);
+    }
+    first_words(first_message)
+}
+
+/// The start of the first message, to stand in for a name until a model gives one: its first
+/// sentence, without a greeting or a "can you" in front, cut to a few words. `None` when
+/// nothing is left.
+pub fn first_words(first_message: &str) -> Option<String> {
     let line = first_message
         .lines()
         .map(str::trim)
@@ -243,7 +314,7 @@ pub fn local_auto_title(first_message: &str) -> Option<String> {
         }
         break;
     }
-    words.truncate(AUTO_TITLE_MAX_WORDS);
+    words.truncate(STAND_IN_MAX_WORDS);
     // A cut name shouldn't end on "to" or "the".
     const TAILS: &[&str] = &[
         "a", "an", "the", "to", "for", "of", "in", "on", "with", "and", "or", "at", "by", "from",
@@ -258,7 +329,7 @@ pub fn local_auto_title(first_message: &str) -> Option<String> {
     }
     let mut t = String::new();
     for w in &words {
-        if t.chars().count() + 1 + w.chars().count() > AUTO_TITLE_MAX_CHARS {
+        if t.chars().count() + 1 + w.chars().count() > STAND_IN_MAX_CHARS {
             break;
         }
         if !t.is_empty() {
@@ -273,21 +344,10 @@ pub fn local_auto_title(first_message: &str) -> Option<String> {
 }
 
 /// The messages for the one small model call that names a conversation.
-pub fn auto_title_prompt(first_message: &str, reply: &str) -> Vec<serde_json::Value> {
-    let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+pub fn auto_title_prompt(subject: &crate::subject::Subject) -> Vec<serde_json::Value> {
     vec![
-        serde_json::json!({
-            "role": "system",
-            "content": "You name chat conversations for a list, like a note's title. Reply with a title of 2 to 5 words for the conversation below, in the language it is written in. Name the subject, not the request: \"Three.js dog demo\", not \"Make a demo\". No quotes, no ending punctuation, no emoji, nothing else."
-        }),
-        serde_json::json!({
-            "role": "user",
-            "content": format!(
-                "The person wrote:\n{}\n\nThe reply began:\n{}",
-                cut(first_message, 1200),
-                cut(reply, 800)
-            )
-        }),
+        serde_json::json!({"role": "system", "content": crate::subject::NAMING}),
+        serde_json::json!({"role": "user", "content": crate::subject::naming_question(subject)}),
     ]
 }
 
@@ -412,8 +472,8 @@ mod tests {
     }
 
     #[test]
-    fn a_local_title_is_the_first_sentence_without_its_lead_in() {
-        let t = |s: &str| local_auto_title(s);
+    fn a_stand_in_is_the_first_sentence_without_its_lead_in() {
+        let t = |s: &str| first_words(s);
         assert_eq!(
             t("Hey Kip, can you plan a weekend trip to Big Sur for two? We like hiking."),
             Some("Plan a weekend trip to Big Sur".into())
@@ -432,10 +492,70 @@ mod tests {
             Some("Write a haiku about rain".into())
         );
         assert_eq!(t("Kip"), Some("Kip".into()));
+        assert_eq!(
+            stand_in("Hey, are you there?").as_deref(),
+            Some("Hey, are you there?")
+        );
+        assert_eq!(
+            stand_in("please fix the login page for me"),
+            t("please fix the login page for me")
+        );
         assert_eq!(t("   "), None);
         assert_eq!(t("?"), None);
         let long = "a".repeat(200);
         assert_eq!(t(&long), None);
+    }
+
+    #[test]
+    fn a_stand_in_is_asked_about_again_and_a_name_is_not() {
+        let first = "Put a label under every one of these so I can sort them";
+        let cut = first_words(first).unwrap();
+        assert_eq!(cut, "Put a label under every one of these");
+        let named = |auto: &str, stand_in| Meta {
+            auto_title: Some(auto.into()),
+            stand_in,
+            ..Meta::default()
+        };
+        assert!(Meta::default().needs_name(first));
+        assert!(named(&cut, Some(0)).needs_name(first));
+        assert!(!named(&cut, Some(NAME_TRIES)).needs_name(first));
+        assert!(!named("Labeled muffins", None).needs_name(first));
+        // One saved before they were marked, and a short name that happens to be the message.
+        assert!(named(&cut, None).needs_name(first));
+        assert!(!named("Weekend trip ideas", None).needs_name("Weekend trip ideas"));
+        // A name that works stays, though it's the message itself.
+        let short = "why do cats purr when they sleep";
+        assert!(!named(&first_words(short).unwrap(), None).needs_name(short));
+        // Made up by the first version: looked at once.
+        let mut made_up = named("Three.js demo", None);
+        assert!(!made_up.has_made_up_name("are you there?", None));
+        made_up.symbol_list = Some(2);
+        assert!(made_up.has_made_up_name("are you there?", None));
+        made_up.symbol_list = Some(crate::symbols::LIST);
+        assert!(!made_up.has_made_up_name("are you there?", None));
+        // The person's own name stands, whatever is under it.
+        let mut own = named(&cut, Some(0));
+        own.title = Some("Muffins".into());
+        assert!(!own.needs_name(first));
+    }
+
+    #[test]
+    fn a_symbol_is_picked_again_from_a_new_list_and_twice_when_nothing_fits() {
+        let with = |symbol: Option<&str>, list, tries| Meta {
+            symbol: symbol.map(str::to_string),
+            symbol_list: list,
+            symbol_tries: tries,
+            ..Meta::default()
+        };
+        let now = Some(crate::symbols::LIST);
+        assert!(Meta::default().needs_symbol());
+        assert!(
+            with(Some("cart"), None, None).needs_symbol(),
+            "an older list"
+        );
+        assert!(!with(Some("cart"), now, Some(1)).needs_symbol());
+        assert!(with(None, now, Some(1)).needs_symbol());
+        assert!(!with(None, now, Some(SYMBOL_TRIES)).needs_symbol());
     }
 
     #[test]
@@ -445,10 +565,7 @@ mod tests {
         let conv = "conv_01ABCDEF";
         let meta = Meta {
             title: Some("Dog demo".into()),
-            auto_title: None,
-            symbol: None,
-            workspace: None,
-            coding_folder: None,
+            ..Meta::default()
         };
         assert!(
             write_meta(&paths, conv, &meta).is_err(),
