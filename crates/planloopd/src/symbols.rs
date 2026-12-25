@@ -1,7 +1,10 @@
-//! The small picture a plain conversation gets in the list: one of [`SYMBOLS`], picked once,
-//! right after the conversation is named, by the same deciders as its starting route
+//! The small picture a conversation gets in the list: an SF Symbol for its subject, picked from
+//! its name, its first message and its first answer by the same deciders as its starting route
 //! ([`crate::routes::ask`]). It is kept in the conversation's `meta.json`, so every device shows
-//! the same one. No clear answer: no symbol, and the app shows its speech bubble.
+//! the same one, and each app draws it in its group's color.
+//!
+//! The list is long for a small model, so it is asked twice: which group ([`GROUPS`]), then
+//! which symbol in it. No clear answer: no symbol, and the app shows its speech bubble.
 
 use std::path::Path;
 
@@ -10,118 +13,342 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Resolved;
 use crate::routes;
 
-/// What the model answers when nothing on the list fits.
+/// What the model answers when no group fits.
 const NONE: &str = "none";
 
-/// The SF Symbols a conversation can have (all in macOS 14 and iOS 17), and what each is for.
-pub const SYMBOLS: &[(&str, &str)] = &[
-    ("fork.knife", "food, recipes, restaurants"),
-    ("cart", "shopping, groceries, buying something"),
-    ("house", "home, rent, moving, furniture"),
-    ("hammer", "repairs, tools, building things"),
-    ("leaf", "plants, garden, nature"),
-    ("pawprint", "pets and animals"),
-    ("tshirt", "clothes and laundry"),
-    ("person.2", "family, friends, children"),
-    ("heart", "love, dating, weddings"),
-    ("gift", "presents, birthdays, parties"),
-    ("stethoscope", "health, doctors, medicine"),
-    ("dumbbell", "exercise and fitness"),
-    ("bed.double", "sleep, hotels"),
-    ("hand.wave", "a greeting or small talk"),
-    ("airplane", "flights, trips, vacations"),
-    ("car", "cars and driving"),
-    ("map", "places, directions, routes"),
-    ("mountain.2", "hiking, camping, surfing, outdoors"),
-    ("cloud.sun", "weather and the sky"),
-    ("camera", "photos and cameras"),
-    ("trophy", "sports, teams, competitions"),
-    ("creditcard", "money, bills, budgets, taxes"),
-    ("briefcase", "work, jobs, meetings, business"),
-    ("envelope", "emails, letters, messages to write"),
-    ("checklist", "plans, lists, things to do"),
-    ("chart.bar", "numbers, data, statistics"),
-    ("desktopcomputer", "computers, phones, software"),
-    ("building.columns", "law, government, banks, history"),
-    ("book", "books, reading, stories"),
-    ("graduationcap", "school, homework, studying"),
-    ("scroll", "poems and old texts"),
-    ("atom", "science and space"),
-    ("x.squareroot", "math"),
-    (
-        "character.book.closed",
-        "languages, translation, words, grammar",
-    ),
-    ("newspaper", "news and current events"),
-    ("lightbulb", "ideas and brainstorming"),
-    ("pencil", "writing and editing"),
-    ("music.note", "music and songs"),
-    ("film", "movies and shows"),
-    ("gamecontroller", "games and puzzles"),
-    ("paintpalette", "art, design, drawing, crafts"),
-    ("theatermasks", "theater, jokes, role play"),
+/// Which list a conversation's symbol was picked from (`conversations::Meta::symbol_list`). One
+/// more whenever the list changes enough that older conversations should be picked again.
+pub const LIST: u32 = 2;
+
+/// Symbols that belong together. The apps give each group its color.
+pub struct Group {
+    pub name: &'static str,
+    /// What it is for, for the model that decides.
+    pub about: &'static str,
+    /// The SF Symbols in it (all in macOS 14 and iOS 17), and what each is for.
+    pub symbols: &'static [(&'static str, &'static str)],
+}
+
+pub const GROUPS: &[Group] = &[
+    Group {
+        name: "food",
+        about: "eating, drinking, cooking, baking, recipes, restaurants",
+        symbols: &[
+            ("fork.knife", "meals, cooking, restaurants"),
+            ("frying.pan", "recipes, pans, baking gear"),
+            ("birthday.cake", "cakes, pies, cookies, baking"),
+            ("cup.and.saucer", "coffee, tea, cacao"),
+            ("wineglass", "wine, drinks, bars"),
+            ("carrot", "vegetables, diet, groceries to cook"),
+            ("takeoutbag.and.cup.and.straw", "takeout, delivery"),
+            ("refrigerator", "fridge, leftovers, food storage"),
+            ("popcorn", "snacks, movie night"),
+        ],
+    },
+    Group {
+        name: "shopping",
+        about: "buying something, stores, prices, money, bills, taxes, packages",
+        symbols: &[
+            ("cart", "shopping, buying something online"),
+            ("bag", "stores, clothes shopping"),
+            ("creditcard", "cards, payments, subscriptions"),
+            ("dollarsign.circle", "prices, budgets, saving"),
+            ("banknote", "pay, salary, cash"),
+            ("percent", "discounts, interest, tips"),
+            ("chart.line.uptrend.xyaxis", "investing, growth, trends"),
+            ("building.columns", "banks, taxes, government, law"),
+            ("shippingbox", "packages, orders, returns"),
+        ],
+    },
+    Group {
+        name: "work",
+        about: "jobs, meetings, plans, lists, documents, emails, numbers, business",
+        symbols: &[
+            ("briefcase", "jobs, offers, business"),
+            ("person.crop.rectangle", "résumés, interviews, contacts"),
+            ("calendar", "schedules, dates, meetings"),
+            ("checklist", "plans, lists, to-dos"),
+            ("chart.bar", "numbers, reports, data"),
+            ("tablecells", "spreadsheets, tables"),
+            ("doc.text", "documents, contracts, forms"),
+            ("envelope", "emails and letters"),
+            ("megaphone", "ads, marketing, launches"),
+            ("signature", "signing, agreements"),
+            ("person.3", "teams, groups, clubs"),
+        ],
+    },
+    Group {
+        name: "computers",
+        about: "computers, phones, disk space, files, code, apps, websites, the internet, AI, countries of the world",
+        symbols: &[
+            ("internaldrive", "disk space, storage, backups"),
+            ("laptopcomputer", "a Mac or laptop"),
+            ("iphone", "phones and phone apps"),
+            ("chevron.left.forwardslash.chevron.right", "code, repos, programming"),
+            ("terminal", "commands, scripts"),
+            ("ladybug", "bugs, errors, fixes"),
+            ("wifi", "internet, network, routers"),
+            ("lock", "passwords, security, privacy"),
+            ("server.rack", "servers, hosting"),
+            ("cpu", "chips, hardware, local models"),
+            ("sparkles", "AI, models, prompts"),
+            ("globe", "websites, countries, capitals"),
+            ("link", "links, connections, accounts"),
+            ("printer", "printing, scanning"),
+            ("puzzlepiece.extension", "plug-ins, add-ons"),
+        ],
+    },
+    Group {
+        name: "home",
+        about: "the house, furniture, repairs, cleaning, laundry, garden, power, water",
+        symbols: &[
+            ("house", "home, rent, moving"),
+            ("sofa", "furniture, rooms"),
+            ("hammer", "building, renovation"),
+            ("wrench.and.screwdriver", "repairs, fixing things"),
+            ("paintbrush", "painting, decorating"),
+            ("lightbulb", "lights, ideas"),
+            ("washer", "laundry, appliances"),
+            ("shower", "bathroom, plumbing"),
+            ("key", "keys, locks, access"),
+            ("leaf", "plants, garden"),
+            ("tree", "yard, trees, Christmas tree"),
+            ("drop", "water, leaks"),
+            ("flame", "heating, fire, grilling"),
+            ("trash", "cleaning out, recycling"),
+            ("bolt", "power, electricity, charging"),
+        ],
+    },
+    Group {
+        name: "people",
+        about: "family, friends, children, presents, parties, holidays, love, pets and animals, a greeting",
+        symbols: &[
+            ("gift", "presents, gift ideas"),
+            ("balloon.2", "birthdays, parties"),
+            ("heart", "love, dating, weddings"),
+            ("person.2", "family, friends"),
+            ("figure.and.child.holdinghands", "children, parenting"),
+            ("stroller", "babies"),
+            ("hand.wave", "a greeting, small talk"),
+            ("bubble.left.and.bubble.right", "what to say, hard talks"),
+            ("snowflake", "winter, holidays"),
+            ("pawprint", "pets, animals"),
+            ("bird", "birds"),
+            ("fish", "fish, fishing, aquariums"),
+        ],
+    },
+    Group {
+        name: "health",
+        about: "doctors, medicine, sleep, exercise, stress, the body, clothes",
+        symbols: &[
+            ("stethoscope", "doctors, symptoms"),
+            ("pills", "medicine"),
+            ("cross.case", "first aid, injuries"),
+            ("heart.text.square", "health records, results"),
+            ("brain.head.profile", "mind, stress, focus"),
+            ("bed.double", "sleep"),
+            ("dumbbell", "gym, strength"),
+            ("figure.run", "running, workouts"),
+            ("figure.yoga", "yoga, stretching"),
+            ("bicycle", "cycling"),
+            ("eyeglasses", "eyes, glasses"),
+            ("tshirt", "clothes, outfits"),
+        ],
+    },
+    Group {
+        name: "travel",
+        about: "trips, flights, cars, places, directions, outdoors, the beach, weather, the night sky",
+        symbols: &[
+            ("airplane", "flights, trips"),
+            ("suitcase", "packing, vacations"),
+            ("car", "cars, driving"),
+            ("fuelpump", "gas, fuel"),
+            ("ev.charger", "electric cars, charging"),
+            ("tram", "trains, transit"),
+            ("sailboat", "boats, sailing"),
+            ("map", "places, routes"),
+            ("mappin.and.ellipse", "one place, an address"),
+            ("building.2", "cities, hotels, offices"),
+            ("tent", "camping"),
+            ("mountain.2", "hiking, mountains"),
+            ("beach.umbrella", "beach, surfing, sun"),
+            ("figure.pool.swim", "swimming, pools"),
+            ("cloud.sun", "weather"),
+            ("sun.max", "summer, heat"),
+            ("moon.stars", "night, stars, space"),
+        ],
+    },
+    Group {
+        name: "learning",
+        about: "school, books, science, math, languages, history, news, a quick fact",
+        symbols: &[
+            ("book", "books, reading"),
+            ("graduationcap", "school, studying"),
+            ("function", "math, formulas"),
+            ("atom", "science"),
+            ("character.book.closed", "languages, words"),
+            ("newspaper", "news"),
+            ("building.columns.circle", "history, museums"),
+            ("magnifyingglass", "research, finding something"),
+            ("questionmark.circle", "a quick fact, trivia"),
+            ("number", "counting, numbers"),
+            ("ruler", "measuring, sizes"),
+            ("clock", "time, how long"),
+            ("scroll", "poems, old texts"),
+        ],
+    },
+    Group {
+        name: "fun",
+        about: "writing, art, photos, music, movies, games, sports, crafts, jokes",
+        symbols: &[
+            ("pencil.and.outline", "writing, editing"),
+            ("paintpalette", "art, drawing"),
+            ("photo", "pictures, photo edits"),
+            ("camera", "cameras, taking photos"),
+            ("scissors", "crafts, sewing, cutting"),
+            ("cube", "3D models, printing"),
+            ("film", "movies, shows, video"),
+            ("music.note", "songs, playlists"),
+            ("headphones", "podcasts, audio"),
+            ("guitars", "playing an instrument"),
+            ("gamecontroller", "video games"),
+            ("dice", "board games, chance"),
+            ("trophy", "sports, winning"),
+            ("soccerball", "soccer, kids' sports"),
+            ("theatermasks", "jokes, role play"),
+            ("wand.and.stars", "magic, design polish"),
+        ],
+    },
+    Group {
+        name: "reminders",
+        about: "an alarm or a timer, only when it doesn't say what it is for",
+        symbols: &[
+            ("alarm", "wake-ups, alarms"),
+            ("timer", "timers, countdowns"),
+            ("bell", "a reminder with no clear subject"),
+        ],
+    },
+];
+
+/// Chats with their right group and symbol, to show the model what a subject is.
+const EXAMPLES: &[(&str, &str, &str)] = &[
+    ("Reminder to water the ferns", "home", "leaf"),
+    ("Backup disk is full", "computers", "internaldrive"),
+    ("Capital of Peru", "computers", "globe"),
+    ("Comparing two suppliers", "work", "briefcase"),
+    ("Labels on a muffin photo", "food", "birthday.cake"),
 ];
 
 pub fn known(name: &str) -> bool {
-    SYMBOLS.iter().any(|(n, _)| *n == name)
+    group_of(name).is_some()
 }
 
-pub fn instructions() -> String {
+/// The group a symbol is in.
+pub fn group_of(symbol: &str) -> Option<&'static Group> {
+    GROUPS
+        .iter()
+        .find(|g| g.symbols.iter().any(|(n, _)| *n == symbol))
+}
+
+/// The first question: which group a chat belongs to.
+pub fn group_instructions() -> String {
     let mut out = String::from(
-        "Pick the picture that fits a chat's subject, for a list of chats. Answer with one name from this list only, exactly as written.\n\n",
+        "Pick the group that fits a chat's subject, for a list of chats. The subject is the thing the chat is about, not what was asked for: a reminder to buy milk is about food, and labels drawn on a photo of muffins are about food. Answer with one group name only.\n\n",
     );
-    for (name, about) in SYMBOLS {
-        out.push_str(&format!("{name}: {about}\n"));
+    for g in GROUPS {
+        out.push_str(&format!("{}: {}\n", g.name, g.about));
     }
-    out.push_str(&format!("{NONE}: nothing above clearly fits\n"));
+    out.push_str(&format!(
+        "{NONE}: nothing above clearly fits\n\nExamples:\n"
+    ));
+    for (chat, group, _) in EXAMPLES {
+        out.push_str(&format!("\"{chat}\" -> {group}\n"));
+    }
     out
 }
 
-pub fn question(title: &str, first_message: &str) -> String {
-    let cut: String = first_message.chars().take(600).collect();
-    format!("The chat is called: {title}\nIts first message: {cut}")
+/// The second question: which symbol in the group.
+pub fn symbol_instructions(group: &Group) -> String {
+    let mut out = String::from(
+        "Pick the picture that fits a chat's subject best, for a list of chats. Prefer the most exact one. Answer with one name from this list only, exactly as written.\n\n",
+    );
+    for (name, about) in group.symbols {
+        out.push_str(&format!("{name}: {about}\n"));
+    }
+    let examples: Vec<_> = EXAMPLES.iter().filter(|e| e.1 == group.name).collect();
+    if !examples.is_empty() {
+        out.push_str("\nExamples:\n");
+        for (chat, _, symbol) in examples {
+            out.push_str(&format!("\"{chat}\" -> {symbol}\n"));
+        }
+    }
+    out
 }
 
-/// The answer as a decision: a symbol on the list, or `Some(None)` for a clear "none".
-/// `None` when it is neither, so the next decider is asked. Only a whole name counts:
-/// "cart" is not "car".
-pub fn parse_answer(answer: &str) -> Option<Option<&'static str>> {
+/// What the model reads about the chat.
+pub fn question(title: &str, first_message: &str, answer: &str) -> String {
+    let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let mut out = format!(
+        "The chat is called: {title}\nIts first message: {}",
+        cut(first_message, 500)
+    );
+    if !answer.trim().is_empty() {
+        out.push_str(&format!("\nThe answer began: {}", cut(answer, 400)));
+    }
+    out
+}
+
+/// The answer as one of `names`, or None when it is something else, so the next decider is
+/// asked. Only a whole name counts: "cart" is not "car".
+fn whole_name(answer: &str, names: &[&'static str]) -> Option<&'static str> {
     let name = answer
         .trim()
         .trim_matches(|c: char| !c.is_ascii_alphanumeric())
         .to_ascii_lowercase();
-    if name == NONE {
-        return Some(None);
-    }
-    SYMBOLS
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(n, _)| Some(*n))
+    names.iter().copied().find(|n| *n == name)
 }
 
-/// Picks the symbol for a conversation, or none when nothing fits or nobody answers in time.
+/// Picks the symbol for a conversation: `Some(None)` when nothing fits, and `None` when nobody
+/// answered clearly in time.
 pub async fn pick(
     helper: Option<&Path>,
     http: &reqwest::Client,
     target: Option<&Resolved>,
     title: &str,
     first_message: &str,
+    answer: &str,
     cancel: &CancellationToken,
-) -> Option<&'static str> {
-    let mut names: Vec<&str> = SYMBOLS.iter().map(|(n, _)| *n).collect();
-    names.push(NONE);
-    routes::ask(
+) -> Option<Option<&'static str>> {
+    let question = question(title, first_message, answer);
+    let mut groups: Vec<&'static str> = GROUPS.iter().map(|g| g.name).collect();
+    groups.push(NONE);
+    let (picked, _) = routes::ask(
         helper,
         http,
         target,
-        &instructions(),
-        &question(title, first_message),
-        &names,
-        parse_answer,
+        &group_instructions(),
+        &question,
+        &groups,
+        |a| whole_name(a, &groups),
         cancel,
     )
-    .await
-    .and_then(|(symbol, _)| symbol)
+    .await?;
+    let Some(group) = GROUPS.iter().find(|g| g.name == picked) else {
+        return Some(None);
+    };
+    let names: Vec<&'static str> = group.symbols.iter().map(|(n, _)| *n).collect();
+    let (symbol, _) = routes::ask(
+        helper,
+        http,
+        target,
+        &symbol_instructions(group),
+        &question,
+        &names,
+        |a| whole_name(a, &names),
+        cancel,
+    )
+    .await?;
+    Some(Some(symbol))
 }
 
 #[cfg(test)]
@@ -130,26 +357,44 @@ mod tests {
 
     #[test]
     fn the_list_has_no_repeats_and_is_all_offered() {
-        let names: std::collections::HashSet<&str> = SYMBOLS.iter().map(|(n, _)| *n).collect();
-        assert_eq!(names.len(), SYMBOLS.len());
-        let text = instructions();
-        assert!(SYMBOLS
+        let names: Vec<&str> = GROUPS
             .iter()
-            .all(|(n, about)| text.contains(&format!("{n}: {about}"))));
+            .flat_map(|g| g.symbols.iter().map(|(n, _)| *n))
+            .collect();
+        let once: std::collections::HashSet<&str> = names.iter().copied().collect();
+        assert_eq!((names.len(), once.len()), (132, 132));
+        let groups = group_instructions();
+        for g in GROUPS {
+            assert!(groups.contains(&format!("{}: {}", g.name, g.about)));
+            let text = symbol_instructions(g);
+            assert!(g
+                .symbols
+                .iter()
+                .all(|(n, about)| text.contains(&format!("{n}: {about}"))));
+        }
+        for (chat, group, symbol) in EXAMPLES {
+            assert_eq!(group_of(symbol).map(|g| g.name), Some(*group), "{chat}");
+        }
     }
 
     #[test]
     fn only_a_whole_name_on_the_list_counts() {
-        assert_eq!(parse_answer("car"), Some(Some("car")));
-        assert_eq!(parse_answer(" \"cart\".\n"), Some(Some("cart")));
-        assert_eq!(
-            parse_answer("Character.book.closed"),
-            Some(Some("character.book.closed"))
-        );
-        assert_eq!(parse_answer("none"), Some(None), "a clear no");
-        assert_eq!(parse_answer("I'd pick car or cart"), None);
-        assert_eq!(parse_answer("trash"), None);
-        assert_eq!(parse_answer(""), None);
-        assert!(known("fork.knife") && !known("trash"));
+        let names = ["car", "cart", "character.book.closed", NONE];
+        let read = |a: &str| whole_name(a, &names);
+        assert_eq!(read("car"), Some("car"));
+        assert_eq!(read(" \"cart\".\n"), Some("cart"));
+        assert_eq!(read("Character.book.closed"), Some("character.book.closed"));
+        assert_eq!(read("none"), Some("none"), "a clear no");
+        assert_eq!(read("I'd pick car or cart"), None);
+        assert_eq!(read("trash"), None);
+        assert_eq!(read(""), None);
+        assert!(known("fork.knife") && !known("not.a.symbol"));
+    }
+
+    #[test]
+    fn the_answer_is_read_too() {
+        let q = question("Photo", "Label them all", "Here are your six muffins.");
+        assert!(q.contains("Photo") && q.contains("Label them") && q.ends_with("six muffins."));
+        assert!(!question("Photo", "Hi", " ").contains("answer began"));
     }
 }

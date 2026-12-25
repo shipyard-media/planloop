@@ -96,7 +96,7 @@
       "description": "PROPOSED: the conversation list.",
       "type": "object",
       "properties": {
-        "auto_title": { "type": "boolean", "description": "After a conversation's first reply, ask the model that answered for a 2 to 5 word name in one small extra call (default true). A name the person gives always wins." },
+        "auto_title": { "type": "boolean", "description": "After a conversation's first reply, ask for a 2 to 4 word name and a symbol for the list in small extra calls, never on a plan (default true). A name the person gives always wins." },
         "workspace": { "enum": ["isolated", "shared"], "description": "Where a new conversation's files live. isolated (default): a folder of its own, PLANLOOP_HOME/workspaces/<conv>, that starts empty. shared: exeat.tools.project (else the first of exeat.projects) for every conversation. A conversation may still be attached to a configured project either way." },
         "compaction": { "$ref": "#/$defs/compaction" }
       }
