@@ -9,12 +9,16 @@ use planloopd::engine::Engine;
 use planloopd::paths::Paths;
 use serde_json::json;
 
-/// Kip's helper as a script: it names every chat, and knows muffins from everything else.
+/// Kip's helper as a script. It names every chat after an example it once saw, unless it's told
+/// off for it, and thinks everything is work until it's asked twice.
 const HELPER: &str = r#"#!/bin/sh
 input=$(cat)
 echo "$1" >> "$(dirname "$0")/asked"
 case "$1:$input" in
-  title:*) echo '{"title":"Labeled Muffins."}' ;;
+  title:*"Not "*) echo '{"title":"Labeled Muffins."}' ;;
+  title:*) echo '{"title":"Three.js demo"}' ;;
+  route:*"Pick the group"*"office_work: "*) echo '{"route":"office_work"}' ;;
+  route:*"Is this chat about"*) echo '{"route":"no"}' ;;
   route:*"Pick the group"*"six muffins"*) echo '{"route":"food"}' ;;
   route:*"Pick the group"*) echo '{"route":"none"}' ;;
   route:*) echo '{"route":"birthday.cake"}' ;;
@@ -76,7 +80,7 @@ async fn old_conversations_get_a_name_and_a_symbol_once() {
     chat(
         &paths,
         own,
-        &[("user", "Hm"), ("assistant", "Yes?")],
+        &[("user", "Zzyzx?"), ("assistant", "Yes?")],
         Meta {
             title: Some("My own name".into()),
             symbol: Some("pencil".into()),
@@ -85,6 +89,28 @@ async fn old_conversations_get_a_name_and_a_symbol_once() {
     );
     let unanswered = "conv_01ARZ3NDEKTSV4RRFFQ69G5FAX";
     chat(&paths, unanswered, &[("user", "Hello?")], Meta::default());
+    // What the first version did to a greeting, and to a name that worked.
+    let hello = "conv_01ARZ3NDEKTSV4RRFFQ69G5FAY";
+    let first_version = |name: &str| Meta {
+        auto_title: Some(name.into()),
+        symbol: Some("chart.bar".into()),
+        symbol_list: Some(2),
+        symbol_tries: Some(1),
+        ..Meta::default()
+    };
+    chat(
+        &paths,
+        hello,
+        &[("user", "Hey, are you there?"), ("assistant", "I am!")],
+        first_version("Three.js greeting"),
+    );
+    let good = "conv_01ARZ3NDEKTSV4RRFFQ69G5FAZ";
+    chat(
+        &paths,
+        good,
+        &[("user", "When do tulips bloom?"), ("assistant", "In May.")],
+        first_version("Tulip season"),
+    );
 
     let engine = Engine::open_with_home(paths.clone(), None).unwrap();
     engine.clone().tidy_list().await;
@@ -100,10 +126,23 @@ async fn old_conversations_get_a_name_and_a_symbol_once() {
         "nothing fits: the speech bubble, not the old symbol"
     );
     assert!(conversations::read_meta(&paths, unanswered).is_empty());
+    let meta = conversations::read_meta(&paths, hello);
+    assert_eq!(
+        (meta.auto_title.as_deref(), meta.symbol.as_deref()),
+        (Some("Hey, are you there?"), Some("hand.wave")),
+        "the person's own words"
+    );
+    assert!(meta.needs_name("Hey, are you there?") && meta.needs_symbol());
+    let meta = conversations::read_meta(&paths, good);
+    assert_eq!(meta.auto_title.as_deref(), Some("Tulip season"), "it works");
+    assert_eq!(meta.symbol_list, Some(planloopd::symbols::LIST));
 
     // Done once: the next start asks nothing.
     let before = asked(dir.path());
-    assert_eq!(before, 4, "a name, a group and a symbol, then a group");
+    assert_eq!(
+        before, 12,
+        "a name twice, a group twice with the check between, and a symbol; then only groups"
+    );
     engine.tidy_list().await;
     assert_eq!(asked(dir.path()), before);
 }

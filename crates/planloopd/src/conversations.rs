@@ -77,7 +77,7 @@ pub enum WorkspaceMeta {
 
 impl Meta {
     /// Whether the conversation still needs a name: it has none, or only the start of its first
-    /// message. A name the person gave always stands.
+    /// message. A name the person gave always stands, and so does an old one that works.
     pub fn needs_name(&self, first_message: &str) -> bool {
         if self.title.is_some() {
             return false;
@@ -87,12 +87,29 @@ impl Meta {
         };
         match self.stand_in {
             Some(tries) => tries < NAME_TRIES,
-            // Saved before stand-ins were marked: a long one that is the message's own start.
+            // Saved before stand-ins were marked: the start of a message too long to be a name.
             None => {
-                name.split_whitespace().count() > 4
-                    && first_words(first_message).as_ref() == Some(name)
+                first_words(first_message).as_ref() == Some(name)
+                    && name.split_whitespace().count() > 5
+                    && first_message.split_whitespace().count() > STAND_IN_MAX_WORDS
             }
         }
+    }
+
+    /// Whether the suggested name is one the first version made up from nothing
+    /// ([`crate::subject::is_made_up`]). Looked at once, with the symbol from its list.
+    pub fn has_made_up_name(
+        &self,
+        first_message: &str,
+        subject: Option<&crate::subject::Subject>,
+    ) -> bool {
+        self.symbol_list.is_some_and(|l| l < crate::symbols::LIST)
+            && self.title.is_none()
+            && self.stand_in.is_none()
+            && self
+                .auto_title
+                .as_ref()
+                .is_some_and(|n| crate::subject::is_made_up(n, first_message, subject))
     }
 
     /// Whether a reply should ask for the conversation's symbol: it has none from the list there
@@ -237,6 +254,16 @@ pub fn clean_auto_title(reply: &str) -> Option<String> {
     Some(t)
 }
 
+/// What the list shows until a model gives a name: a short message as the person wrote it, else
+/// its start.
+pub fn stand_in(first_message: &str) -> Option<String> {
+    let whole = clean_title(first_message)?;
+    if whole.split_whitespace().count() <= 5 && whole.chars().count() <= AUTO_TITLE_MAX_CHARS {
+        return Some(whole);
+    }
+    first_words(first_message)
+}
+
 /// The start of the first message, to stand in for a name until a model gives one: its first
 /// sentence, without a greeting or a "can you" in front, cut to a few words. `None` when
 /// nothing is left.
@@ -316,44 +343,12 @@ pub fn first_words(first_message: &str) -> Option<String> {
     clean_title(&(first.to_uppercase().collect::<String>() + chars.as_str()))
 }
 
-/// What a model is told when it names a conversation.
-pub const NAMING: &str = "You name chat conversations for a list, like a note's title. Reply with a title of 2 to 4 words for the conversation below, in the language it is written in. Name the subject, not the request: \"Three.js dog demo\", not \"Make a demo\". When the message says \"this\" or \"each one\", the reply says what it is: \"Labeled muffin photo\", not \"Add labels\". Never repeat the start of the message. No quotes, no ending punctuation, no emoji, nothing else.";
-
-/// The conversation as the model that names it reads it.
-pub fn naming_question(first_message: &str, reply: &str) -> String {
-    let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
-    format!(
-        "The person wrote:\n{}\n\nThe reply began:\n{}",
-        cut(first_message, 1200),
-        cut(reply, 800)
-    )
-}
-
 /// The messages for the one small model call that names a conversation.
-pub fn auto_title_prompt(first_message: &str, reply: &str) -> Vec<serde_json::Value> {
+pub fn auto_title_prompt(subject: &crate::subject::Subject) -> Vec<serde_json::Value> {
     vec![
-        serde_json::json!({"role": "system", "content": NAMING}),
-        serde_json::json!({"role": "user", "content": naming_question(first_message, reply)}),
+        serde_json::json!({"role": "system", "content": crate::subject::NAMING}),
+        serde_json::json!({"role": "user", "content": crate::subject::naming_question(subject)}),
     ]
-}
-
-/// The first thing the person wrote, and the first answer to it, from a trace. A line Kip says
-/// before long work isn't the answer.
-pub fn first_exchange(trace: &[serde_json::Value]) -> Option<(String, String)> {
-    let said = |role: &'static str| {
-        move |e: &&serde_json::Value| {
-            e["type"] == "message" && e["role"] == role && e["opening"] != true
-        }
-    };
-    let text = |e: &serde_json::Value| e["content"].as_str().map(str::to_string);
-    let first = trace.iter().find(said("user")).and_then(text)?;
-    let answer = trace
-        .iter()
-        .filter(said("assistant"))
-        .filter_map(text)
-        .find(|t| !t.trim().is_empty())
-        .unwrap_or_default();
-    Some((first, answer))
 }
 
 /// Where the pictures of checked pages are kept (`<home>/previews/<id>.png`).
@@ -497,6 +492,14 @@ mod tests {
             Some("Write a haiku about rain".into())
         );
         assert_eq!(t("Kip"), Some("Kip".into()));
+        assert_eq!(
+            stand_in("Hey, are you there?").as_deref(),
+            Some("Hey, are you there?")
+        );
+        assert_eq!(
+            stand_in("please fix the login page for me"),
+            t("please fix the login page for me")
+        );
         assert_eq!(t("   "), None);
         assert_eq!(t("?"), None);
         let long = "a".repeat(200);
@@ -520,6 +523,16 @@ mod tests {
         // One saved before they were marked, and a short name that happens to be the message.
         assert!(named(&cut, None).needs_name(first));
         assert!(!named("Weekend trip ideas", None).needs_name("Weekend trip ideas"));
+        // A name that works stays, though it's the message itself.
+        let short = "why do cats purr when they sleep";
+        assert!(!named(&first_words(short).unwrap(), None).needs_name(short));
+        // Made up by the first version: looked at once.
+        let mut made_up = named("Three.js demo", None);
+        assert!(!made_up.has_made_up_name("are you there?", None));
+        made_up.symbol_list = Some(2);
+        assert!(made_up.has_made_up_name("are you there?", None));
+        made_up.symbol_list = Some(crate::symbols::LIST);
+        assert!(!made_up.has_made_up_name("are you there?", None));
         // The person's own name stands, whatever is under it.
         let mut own = named(&cut, Some(0));
         own.title = Some("Muffins".into());
@@ -543,27 +556,6 @@ mod tests {
         assert!(!with(Some("cart"), now, Some(1)).needs_symbol());
         assert!(with(None, now, Some(1)).needs_symbol());
         assert!(!with(None, now, Some(SYMBOL_TRIES)).needs_symbol());
-    }
-
-    #[test]
-    fn the_first_exchange_skips_the_line_before_long_work() {
-        let m = |role: &str, text: &str| serde_json::json!({"type": "message", "role": role, "content": text});
-        let mut line = m("assistant", "I'll look at the photo.");
-        line["opening"] = serde_json::json!(true);
-        let trace = [
-            serde_json::json!({"type": "run.start"}),
-            m("user", "Label them"),
-            line,
-            m("assistant", "Six muffins, labeled."),
-            m("user", "Thanks"),
-            m("assistant", "Any time."),
-        ];
-        assert_eq!(
-            first_exchange(&trace),
-            Some(("Label them".into(), "Six muffins, labeled.".into()))
-        );
-        assert_eq!(first_exchange(&trace[..1]), None);
-        assert_eq!(first_exchange(&trace[..3]).unwrap().1, "");
     }
 
     #[test]

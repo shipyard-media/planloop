@@ -3806,16 +3806,14 @@ impl Engine {
         self.emit(&ctx.conv, &ctx.run, json!({"type": "run", "run": info}));
         self.emit_plan(&ctx.conv, &ctx.run, &info.plan);
 
-        if let Some(reply) = final_reply {
-            if ctx.cfg.conversations.auto_title() {
-                if let Ok(chain) = resolve_single_alias(
-                    &ctx.cfg,
-                    &ctx.roles.planner,
-                    &ctx.bare_egress,
-                    &ctx.avail_agents,
-                ) {
-                    self.maybe_auto_title(&ctx.cfg, &ctx.conv, &chain, &ctx.roles.planner, &reply);
-                }
+        if final_reply.is_some() && ctx.cfg.conversations.auto_title() {
+            if let Ok(chain) = resolve_single_alias(
+                &ctx.cfg,
+                &ctx.roles.planner,
+                &ctx.bare_egress,
+                &ctx.avail_agents,
+            ) {
+                self.maybe_auto_title(&ctx.cfg, &ctx.conv, &chain, &ctx.roles.planner);
             }
         }
         // Hand `active` to the next queued message (#55) after the terminal event has gone out.

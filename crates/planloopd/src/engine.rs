@@ -805,6 +805,15 @@ pub(crate) fn read_trace(paths: &Paths, conv: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The first thing the person wrote in a conversation, which the list shows until it has a name.
+fn first_words_of(trace: &[Value]) -> Option<String> {
+    trace
+        .iter()
+        .find(|e| e["type"] == "message" && e["role"] == "user")
+        .and_then(|e| e["content"].as_str())
+        .map(redact_secrets)
+}
+
 /// The API model that names a conversation: the one that just answered or, when a plan took that
 /// message over from it (`Engine::hand_over`), the conversation's own (`own`). None when the
 /// conversation is on a plan.
@@ -3937,15 +3946,14 @@ impl Engine {
         conv: &str,
         chain: &[Resolved],
         alias: &str,
-        reply: &str,
     ) {
         let meta = conversations::read_meta(&self.paths, conv);
-        let Some((first, answer)) = conversations::first_exchange(&read_trace(&self.paths, conv))
-        else {
+        let trace = read_trace(&self.paths, conv);
+        let Some(first) = first_words_of(&trace) else {
             return;
         };
-        let first = redact_secrets(&first);
-        if chain.is_empty() || !(meta.needs_name(&first) || meta.needs_symbol()) {
+        let wants = meta.needs_name(&first) || meta.needs_symbol();
+        if chain.is_empty() || !(wants || meta.has_made_up_name(&first, None)) {
             return;
         }
         if !lock(&self.titling).insert(conv.to_string()) {
@@ -3953,39 +3961,54 @@ impl Engine {
         }
         let own = settings::alias_for(&self.paths, cfg, conv, None);
         let namer = namer(chain, alias, &own).cloned();
-        // The first answer says what the chat is about; a second try has the new one to go on.
-        let reply = redact_secrets(reply);
-        let answers = match redact_secrets(&answer) {
-            a if a.trim().is_empty() || a == reply => reply,
-            a => format!("{}\n{reply}", a.chars().take(200).collect::<String>()),
-        };
         let (me, conv) = (self.clone(), conv.to_string());
         tokio::spawn(async move {
-            me.name_and_picture(&conv, namer.as_ref(), &first, &answers, true)
+            me.name_and_picture(&conv, namer.as_ref(), &first, &trace, true)
                 .await;
             lock(&me.titling).remove(&conv);
         });
     }
 
     /// Asks for the name and the symbol a conversation still needs, and saves them. `counts`:
-    /// asked after a reply, so a try without an answer counts. False when nobody answered at
-    /// all.
+    /// asked after a reply, so a try without an answer counts. False when somebody was asked
+    /// and nobody answered.
     async fn name_and_picture(
         &self,
         conv: &str,
         namer: Option<&Resolved>,
         first: &str,
-        answer: &str,
+        trace: &[Value],
         counts: bool,
     ) -> bool {
         let helper = crate::apple::helper_path();
-        let mut answered = false;
-        if conversations::read_meta(&self.paths, conv).needs_name(first) {
-            let name = self
-                .suggest_name(helper.as_deref(), namer, first, answer)
-                .await;
-            answered |= name.is_some();
-            self.save_name(conv, first, name, counts);
+        let meta = conversations::read_meta(&self.paths, conv);
+        let again = meta.stand_in.unwrap_or(0) > 0 || meta.symbol_tries.unwrap_or(0) > 0;
+        let subject = crate::subject::of(trace, again).map(|s| crate::subject::Subject {
+            said: redact_secrets(&s.said),
+            answer: redact_secrets(&s.answer),
+        });
+        let made_up = meta.has_made_up_name(first, subject.as_ref());
+        // Only a greeting or a test so far: the person's own words and a waving hand, until a
+        // later message is about something (planloop#176).
+        let Some(subject) = subject else {
+            if made_up || (counts && meta.needs_name(first)) {
+                self.save_name(conv, first, None, made_up, false);
+            }
+            if meta.symbol_list != Some(crate::symbols::LIST) {
+                self.save_greeting(conv);
+            }
+            return true;
+        };
+        let (mut asked, mut answered) = (false, false);
+        // An old chat's message that is short enough to be a name works as it is.
+        let works = !counts && meta.auto_title.is_none() && first.split_whitespace().count() <= 5;
+        if made_up || (meta.needs_name(first) && !works) {
+            asked = true;
+            let (heard, name) = self.suggest_name(helper.as_deref(), namer, &subject).await;
+            answered |= heard;
+            if name.is_some() || made_up || counts {
+                self.save_name(conv, first, name, made_up, counts);
+            }
         }
         let meta = conversations::read_meta(&self.paths, conv);
         let wanted = if counts {
@@ -3994,6 +4017,7 @@ impl Engine {
             meta.symbol_list != Some(crate::symbols::LIST)
         };
         if wanted {
+            asked = true;
             let title = meta.title.as_ref().or(meta.auto_title.as_ref());
             let cancel = self.shutdown.child_token();
             let picked = crate::symbols::pick(
@@ -4001,30 +4025,30 @@ impl Engine {
                 &self.http,
                 namer,
                 title.map_or("", String::as_str),
-                first,
-                answer,
+                &subject,
                 &cancel,
             )
             .await;
             answered |= picked.is_some();
             self.save_symbol(conv, picked, counts);
         }
-        answered
+        answered || !asked
     }
 
     /// Two to four words for a conversation: from the API model that answers it, else from
     /// Apple's on-device model. A coding agent subscription answers through its CLI, and an
     /// extra turn would use the plan and hold up the next message, so it is never asked, and
-    /// neither is a paid model the conversation isn't on (#144).
+    /// neither is a paid model the conversation isn't on (#144). A name that says something the
+    /// person didn't is refused. The first value is whether anyone answered.
     async fn suggest_name(
         &self,
         helper: Option<&std::path::Path>,
         namer: Option<&Resolved>,
-        first: &str,
-        answer: &str,
-    ) -> Option<String> {
+        subject: &crate::subject::Subject,
+    ) -> (bool, Option<String>) {
+        let mut heard = false;
         if let Some(target) = namer {
-            let messages = conversations::auto_title_prompt(first, answer);
+            let messages = conversations::auto_title_prompt(subject);
             let cancel = self.shutdown.child_token();
             let out = tokio::time::timeout(
                 AUTO_TITLE_WAIT,
@@ -4032,50 +4056,83 @@ impl Engine {
             )
             .await;
             if let Ok(Ok(o)) = out {
-                if let Some(t) = conversations::clean_auto_title(&redact_secrets(&o.content)) {
-                    return Some(t);
+                heard = true;
+                let name = conversations::clean_auto_title(&redact_secrets(&o.content));
+                if let Some(t) = name.filter(|t| crate::subject::fits(t, subject)) {
+                    return (true, Some(t));
                 }
             }
         }
-        let question = conversations::naming_question(first, answer);
-        let said = crate::routes::apple_title(helper?, conversations::NAMING, &question).await?;
-        conversations::clean_auto_title(&redact_secrets(&said))
+        let Some(helper) = helper else {
+            return (heard, None);
+        };
+        let (apple, name) = crate::subject::apple_name(helper, subject).await;
+        (heard || apple, name.map(|t| redact_secrets(&t)))
     }
 
     /// Saves a suggested name. Without one, the start of the first message stands in for it
-    /// until a later reply gets one.
-    fn save_name(&self, conv: &str, first: &str, name: Option<String>, counts: bool) {
+    /// until a later reply gets one. `made_up`: the name there is now was made up from nothing,
+    /// so it goes either way. `counts`: a model was asked after a reply, so it was a try.
+    fn save_name(
+        &self,
+        conv: &str,
+        first: &str,
+        name: Option<String>,
+        made_up: bool,
+        counts: bool,
+    ) {
         let shown = {
             let _g = lock(&self.lists);
             let mut meta = conversations::read_meta(&self.paths, conv);
-            if !meta.needs_name(first) {
+            if meta.title.is_some() || !(made_up || meta.needs_name(first)) {
                 return; // renamed meanwhile: the person's name wins
             }
             let before = meta.auto_title.clone();
             if let Some(name) = name {
                 meta.auto_title = Some(name);
                 meta.stand_in = None;
-            } else if counts {
-                let Some(words) = conversations::first_words(first) else {
-                    return;
-                };
-                meta.auto_title = Some(words);
-                meta.stand_in = Some(meta.stand_in.unwrap_or(0) + 1);
             } else {
-                return;
+                // None when the message has no words: then the list shows it as it is.
+                meta.auto_title = conversations::stand_in(first);
+                meta.stand_in = meta
+                    .auto_title
+                    .as_ref()
+                    .map(|_| meta.stand_in.unwrap_or(0) + u32::from(counts));
             }
             if conversations::write_meta(&self.paths, conv, &meta).is_err()
                 || meta.auto_title == before
             {
                 return; // deleted meanwhile, or the same words
             }
-            meta.auto_title
+            meta.auto_title.unwrap_or_else(|| first.to_string())
         };
         self.emit(
             conv,
             "",
             json!({"type": "conversation", "change": "titled", "conv": conv, "title": shown, "renamed": false}),
         );
+    }
+
+    /// The waving hand for a conversation that has only said hello. It isn't a pick from the
+    /// list, so the first message about something still gets one.
+    fn save_greeting(&self, conv: &str) {
+        let changed = {
+            let _g = lock(&self.lists);
+            let mut meta = conversations::read_meta(&self.paths, conv);
+            if meta.symbol.as_deref() == Some(crate::symbols::GREETING) {
+                false
+            } else {
+                meta.symbol = Some(crate::symbols::GREETING.to_string());
+                conversations::write_meta(&self.paths, conv, &meta).is_ok()
+            }
+        };
+        if changed {
+            self.emit(
+                conv,
+                "",
+                json!({"type": "conversation", "change": "symbol", "conv": conv, "symbol": crate::symbols::GREETING}),
+            );
+        }
     }
 
     /// Saves the symbol picked for a conversation ([`crate::symbols::pick`]).
@@ -4129,17 +4186,18 @@ impl Engine {
             if meta.symbol_list == Some(crate::symbols::LIST) {
                 continue;
             }
-            let Some((first, answer)) =
-                conversations::first_exchange(&read_trace(&self.paths, &conv))
-            else {
+            let trace = read_trace(&self.paths, &conv);
+            let answered = trace
+                .iter()
+                .any(|e| e["type"] == "message" && e["role"] == "assistant");
+            let Some(first) = first_words_of(&trace).filter(|_| answered) else {
                 continue;
             };
-            if answer.is_empty() || !lock(&self.titling).insert(conv.clone()) {
+            if !lock(&self.titling).insert(conv.clone()) {
                 continue;
             }
-            let (first, answer) = (redact_secrets(&first), redact_secrets(&answer));
             let answered = self
-                .name_and_picture(&conv, None, &first, &answer, false)
+                .name_and_picture(&conv, None, &first, &trace, false)
                 .await;
             lock(&self.titling).remove(&conv);
             missed = if answered { 0 } else { missed + 1 };
@@ -8090,7 +8148,7 @@ impl Engine {
         toolbox.stop().await;
 
         let ms = t0.elapsed().as_millis() as u64;
-        let mut replied: Option<(String, String)> = None;
+        let mut replied: Option<String> = None;
         let mut limit_hit: Option<Value> = None;
         let (status, error) = match outcome {
             // It ran out of something: the answer is what it found so far, and it didn't finish.
@@ -8111,7 +8169,7 @@ impl Engine {
                 }
                 let _ = self.append_run_end(&conv, &run, end);
                 self.write_summary(&conv, &run, "error", &alias, &plan_rel, &totals, &content);
-                replied = Some((alias, content));
+                replied = Some(alias);
                 ("error", Some(stop.words().to_string()))
             }
             Ok((content, alias)) => {
@@ -8185,7 +8243,7 @@ impl Engine {
                 self.write_summary(
                     &conv, &run, end_status, &alias, &plan_rel, &totals, &content,
                 );
-                replied = Some((alias.clone(), content.clone()));
+                replied = Some(alias.clone());
                 (end_status, unproven)
             }
             Err(ModelError::Cancelled) => {
@@ -8279,9 +8337,9 @@ impl Engine {
         self.emit(&conv, &run, json!({"type": "run", "run": info}));
         // The run is over: the checklist no longer has an active step.
         self.emit_plan(&conv, &run, &info.plan);
-        if let (Some((alias, reply)), Some(cfg)) = (replied, &cfg) {
+        if let (Some(alias), Some(cfg)) = (replied, &cfg) {
             if cfg.conversations.auto_title() {
-                self.maybe_auto_title(cfg, &conv, &chain, &alias, &reply);
+                self.maybe_auto_title(cfg, &conv, &chain, &alias);
             }
         }
         self.drain_next(&conv);

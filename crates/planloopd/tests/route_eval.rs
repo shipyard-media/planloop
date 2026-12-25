@@ -358,6 +358,199 @@ const CHATS: &[(&str, &[&str])] = &[
     ("Movie for tonight", &["film", "popcorn"]),
 ];
 
+/// Chats that look like the ones the first version got wrong (planloop#176): what the person
+/// wrote, how the answer began, the right groups and the symbols that would make sense. All made
+/// up. The answers are lists, tables, pages and documents on purpose.
+type Hard = (
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+);
+const CODE: &[&str] = &["computers_and_code"];
+const MONEY: &[&str] = &["money_and_shopping", "food"];
+const STORY: &[&str] = &["stories_art_and_fun", "people_and_pets", "school_and_facts"];
+const CODE_SYMBOLS: &[&str] = &[
+    "chevron.left.forwardslash.chevron.right",
+    "terminal",
+    "ladybug",
+    "server.rack",
+    "puzzlepiece.extension",
+];
+const BILL_SYMBOLS: &[&str] = &[
+    "creditcard",
+    "dollarsign.circle",
+    "percent",
+    "banknote",
+    "fork.knife",
+];
+const STORY_SYMBOLS: &[&str] = &[
+    "pencil.and.outline",
+    "book",
+    "scroll",
+    "theatermasks",
+    "pawprint",
+    "bird",
+    "fish",
+];
+const HARD: &[Hard] = &[
+    (
+        "Go through the repositories in my account and explain what each does",
+        "Here's an overview:\n\n| Repository | Purpose |\n|---|---|",
+        CODE,
+        CODE_SYMBOLS,
+    ),
+    (
+        "Which of my repos has tests that fail?",
+        "I checked four projects. Summary:\n- parser: 2 failing",
+        CODE,
+        CODE_SYMBOLS,
+    ),
+    (
+        "Why does the import script stop halfway?",
+        "Report: the loop ends early because",
+        CODE,
+        CODE_SYMBOLS,
+    ),
+    (
+        "Write a function that sorts dates",
+        "```python\ndef sort_dates(values):",
+        CODE,
+        CODE_SYMBOLS,
+    ),
+    (
+        "Review this pull request for me",
+        "Findings, in a table:",
+        CODE,
+        CODE_SYMBOLS,
+    ),
+    (
+        "Make a page where friends can tick what they ordered and see their share of the check",
+        "The page is ready. It lists 9 items with a total.",
+        MONEY,
+        BILL_SYMBOLS,
+    ),
+    (
+        "Four of us had dinner, one had no wine. Who owes what?",
+        "| Person | Share |\n|---|---|\n| A | $31 |",
+        MONEY,
+        BILL_SYMBOLS,
+    ),
+    (
+        "Split a $96 tab three ways with 18% tip",
+        "Each person pays $37.76.",
+        MONEY,
+        BILL_SYMBOLS,
+    ),
+    (
+        "Divide the cabin rental between two families by nights",
+        "Here's the breakdown as a spreadsheet:",
+        &["money_and_shopping", "travel_and_outdoors"],
+        &[
+            "creditcard",
+            "dollarsign.circle",
+            "percent",
+            "tent",
+            "building.2",
+            "bed.double",
+        ],
+    ),
+    (
+        "Tell me a long story about a lighthouse keeper and a gull",
+        "# The Keeper\n\nA document in three chapters.",
+        STORY,
+        STORY_SYMBOLS,
+    ),
+    (
+        "Write a bedtime story with a shy dragon in it",
+        "Once upon a time",
+        STORY,
+        STORY_SYMBOLS,
+    ),
+    (
+        "Continue the tale of the two foxes",
+        "Chapter 2",
+        STORY,
+        STORY_SYMBOLS,
+    ),
+    (
+        "A short poem for my aunt",
+        "Here are four lines:",
+        &["stories_art_and_fun", "people_and_pets", "school_and_facts"],
+        &["pencil.and.outline", "scroll", "heart", "person.2", "gift"],
+    ),
+    (
+        "Remind me at 6 to take the bread out",
+        "Done. Reminder set for 6:00 PM.",
+        &["food", "reminder_or_timer"],
+        &[
+            "birthday.cake",
+            "fork.knife",
+            "frying.pan",
+            "alarm",
+            "bell",
+            "timer",
+        ],
+    ),
+    (
+        "Remind me tomorrow at 9",
+        "Set for 9:00 AM tomorrow.",
+        &["reminder_or_timer"],
+        &["alarm", "bell", "timer"],
+    ),
+    (
+        "Wake me up in 20 minutes",
+        "Timer set.",
+        &["reminder_or_timer", "health_and_body"],
+        &["alarm", "timer", "bed.double"],
+    ),
+    (
+        "Remind me to give the cat her pills",
+        "I'll remind you daily.",
+        &["people_and_pets", "health_and_body", "reminder_or_timer"],
+        &["pawprint", "pills", "alarm", "bell"],
+    ),
+    (
+        "Why do leaves change color?",
+        "A short report on chlorophyll",
+        &["school_and_facts", "home_and_garden", "travel_and_outdoors"],
+        &["atom", "leaf", "questionmark.circle", "tree"],
+    ),
+    // Really work: these must stay there.
+    (
+        "Draft an email to a client about the late shipment",
+        "Subject: Your order",
+        &["office_work", "money_and_shopping"],
+        &["envelope", "shippingbox"],
+    ),
+    (
+        "Prepare questions for tomorrow's staff meeting",
+        "1. What went well?",
+        &["office_work"],
+        &["person.3", "calendar", "checklist", "briefcase"],
+    ),
+    (
+        "Turn last quarter's sales into a chart",
+        "Here's the chart.",
+        &["office_work", "money_and_shopping"],
+        &["chart.bar", "chart.line.uptrend.xyaxis"],
+    ),
+    (
+        "Fill in the lease form",
+        "Page 1 needs your name.",
+        &["office_work", "home_and_garden"],
+        &["doc.text", "signature", "house"],
+    ),
+];
+
+fn first_said(said: &str, answer: &str) -> planloopd::subject::Subject {
+    let trace = [
+        serde_json::json!({"type": "message", "role": "user", "content": said}),
+        serde_json::json!({"type": "message", "role": "assistant", "content": answer}),
+    ];
+    planloopd::subject::of(&trace, false).expect("about something")
+}
+
 /// How many chats get a sensible picture. Run like the test above.
 #[tokio::test]
 #[ignore = "needs Apple Intelligence and Kip's helper: set KIP_CONNECTIONS_BIN"]
@@ -367,14 +560,62 @@ async fn symbol_eval() {
     let cancel = CancellationToken::new();
     let mut right = 0;
     for (title, good) in CHATS {
+        let subject = planloopd::subject::Subject {
+            said: title.to_string(),
+            answer: String::new(),
+        };
         let got =
-            planloopd::symbols::pick(Some(&helper), &http, None, title, title, "", &cancel).await;
+            planloopd::symbols::pick(Some(&helper), &http, None, title, &subject, &cancel).await;
         let ok = got.flatten().is_some_and(|g| good.contains(&g));
         right += usize::from(ok);
         println!("{} {title}: {got:?}", if ok { "ok  " } else { "MISS" });
     }
     println!("{right} of {} sensible", CHATS.len());
     assert!(right * 10 >= CHATS.len() * 7, "{right} of {}", CHATS.len());
+}
+
+/// The hard ones, from name to symbol. It says which step a miss comes from: the group, or the
+/// symbol in the right group. Run like the test above.
+#[tokio::test]
+#[ignore = "needs Apple Intelligence and Kip's helper: set KIP_CONNECTIONS_BIN"]
+async fn hard_symbol_eval() {
+    use planloopd::{subject, symbols};
+    let helper = PathBuf::from(std::env::var("KIP_CONNECTIONS_BIN").unwrap());
+    let http = reqwest::Client::new();
+    let cancel = CancellationToken::new();
+    let (mut groups_right, mut right, mut named, mut wrongly_work) = (0, 0, 0, 0);
+    for (said, answer, groups, good) in HARD {
+        let about = first_said(said, answer);
+        let (_, name) = subject::apple_name(&helper, &about).await;
+        named += usize::from(name.is_some());
+        let title = name
+            .clone()
+            .or_else(|| planloopd::conversations::first_words(said))
+            .unwrap();
+        let got = symbols::pick(Some(&helper), &http, None, &title, &about, &cancel)
+            .await
+            .flatten();
+        let group = got.and_then(symbols::group_of).map_or("none", |g| g.name);
+        let group_ok = groups.contains(&group);
+        let ok = got.is_some_and(|g| good.contains(&g));
+        groups_right += usize::from(group_ok);
+        right += usize::from(ok);
+        wrongly_work += usize::from(group == "office_work" && !groups.contains(&"office_work"));
+        println!(
+            "{} {} | {} | {group}",
+            match (ok, group_ok) {
+                (true, _) => "ok    ",
+                (false, true) => "SYMBOL",
+                (false, false) => "GROUP ",
+            },
+            name.as_deref().unwrap_or("(no name that fits)"),
+            got.unwrap_or("bubble.left"),
+        );
+    }
+    let all = HARD.len();
+    println!("of {all}: named {named}, group right {groups_right}, sensible {right}, wrongly work {wrongly_work}");
+    assert!(right * 10 >= all * 8, "{right} of {all}");
+    assert!(wrongly_work <= 1, "{wrongly_work} wrongly work");
 }
 
 /// What the finished list would show for the conversations on this Mac, newest first: the name
@@ -386,7 +627,7 @@ async fn symbol_eval() {
 #[tokio::test]
 #[ignore = "reads the conversations in CHAT_LIST_HOME: set it and KIP_CONNECTIONS_BIN"]
 async fn chat_list_preview() {
-    use planloopd::{conversations, routes, symbols};
+    use planloopd::{conversations, subject, symbols};
     let helper = PathBuf::from(std::env::var("KIP_CONNECTIONS_BIN").unwrap());
     let home = PathBuf::from(std::env::var("CHAT_LIST_HOME").unwrap());
     let paths = planloopd::paths::Paths::under(&home);
@@ -407,7 +648,11 @@ async fn chat_list_preview() {
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect();
-        let Some((first, answer)) = conversations::first_exchange(&trace) else {
+        let Some(first) = trace
+            .iter()
+            .find(|e| e["type"] == "message" && e["role"] == "user")
+            .and_then(|e| e["content"].as_str())
+        else {
             continue;
         };
         let meta = conversations::read_meta(&paths, id);
@@ -416,17 +661,22 @@ async fn chat_list_preview() {
             .clone()
             .or(meta.auto_title.clone())
             .unwrap_or_else(|| first.chars().take(60).collect());
-        let new = if meta.needs_name(&first) {
-            let question = conversations::naming_question(&first, &answer);
-            routes::apple_title(&helper, conversations::NAMING, &question)
-                .await
-                .and_then(|t| conversations::clean_auto_title(&t))
+        let about = subject::of(&trace, false);
+        let made_up = meta.has_made_up_name(first, about.as_ref());
+        let works = meta.auto_title.is_none() && first.split_whitespace().count() <= 5;
+        let own = conversations::stand_in(first).filter(|_| made_up);
+        let Some(about) = about else {
+            let new = own.as_deref().unwrap_or("(same)");
+            println!("{now} | {new} | {} | a greeting", symbols::GREETING);
+            continue;
+        };
+        let new = if made_up || (meta.needs_name(first) && !works) {
+            subject::apple_name(&helper, &about).await.1.or(own)
         } else {
             None
         };
         let title = new.clone().unwrap_or_else(|| now.clone());
-        let symbol =
-            symbols::pick(Some(&helper), &http, None, &title, &first, &answer, &cancel).await;
+        let symbol = symbols::pick(Some(&helper), &http, None, &title, &about, &cancel).await;
         let (symbol, group) = match symbol {
             Some(Some(s)) => (s, symbols::group_of(s).unwrap().name),
             Some(None) => ("bubble.left", "nothing fits"),

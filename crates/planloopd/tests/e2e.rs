@@ -120,7 +120,7 @@ async fn completions(State(st): State<MockState>, headers: HeaderMap, body: Byte
         .filter(|c| c.starts_with("Pick the "));
     if let Some(ask) = picking {
         let answer = if ask.starts_with("Pick the group") {
-            "shopping"
+            "money_and_shopping"
         } else {
             "creditcard"
         };
@@ -2237,17 +2237,13 @@ async fn the_model_names_a_conversation_after_its_first_reply_unless_you_did() {
         let said = |i: usize| req.1["messages"][i]["content"].as_str().unwrap();
         assert!(said(0).starts_with(starts));
         assert!(said(1).contains("The chat is called: Billing test fix"));
-        assert!(said(1).contains("Hello there."), "the answer too");
+        assert!(!said(1).contains("Hello there."), "the message says it all");
     }
     let naming = &reqs[1].1["messages"];
     assert!(naming[1]["content"]
         .as_str()
         .unwrap()
         .contains("Fix the failing billing test please"));
-    assert!(naming[1]["content"]
-        .as_str()
-        .unwrap()
-        .contains("Hello there."));
     let evs = trace_events(dir.path(), &r.conv);
     assert_eq!(
         evs.iter().filter(|e| e["type"] == "model.request").count(),
