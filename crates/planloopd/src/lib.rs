@@ -34,6 +34,7 @@ pub mod macs;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod model;
+pub mod model_lines;
 pub mod opening_line;
 pub mod people;
 pub mod spaces;

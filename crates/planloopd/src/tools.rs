@@ -1121,7 +1121,7 @@ fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
         ));
     }
     if switch {
-        p.push_str(" When the user asks to use another model, call kip__switch_model with its alias: Kip shows them a Switch button, and the conversation switches when they tap it. Don't say it has switched before they tap. If they ask for a model that isn't listed, say it isn't set up on their Mac and name the ones that are.");
+        p.push_str(" When the user asks to use another model, call kip__switch_model with its alias: Kip shows them a Switch button, and the conversation switches when they tap it. Don't say it has switched before they tap. If they ask for a model that isn't listed, call it with the name they gave: their services may offer more than the ones here. If Kip can't find it either, say so and name the ones that are listed.");
     }
     p
 }
@@ -1137,12 +1137,12 @@ fn kip_guide_spec() -> Value {
 }
 
 fn kip_switch_spec(models: &[ModelChoice]) -> Value {
-    let aliases: Vec<&str> = models.iter().map(|m| m.alias.as_str()).collect();
+    let listed = models.first().map_or("", |m| m.alias.as_str());
     json!({"type": "function", "function": {
         "name": function_name(KIP_SWITCH_MODEL),
         "description": "Show the user a Switch button that moves this conversation to another model. Use it when they ask to use a different model. Nothing changes until they tap it.",
         "parameters": {"type": "object", "required": ["alias"], "properties": {
-            "alias": {"type": "string", "enum": aliases, "description": "The alias of the model to offer."}
+            "alias": {"type": "string", "description": format!("The alias of the model to offer, such as \"{listed}\", or for one that isn't listed the name they gave, with its version.")}
         }}
     }})
 }
