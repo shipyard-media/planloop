@@ -10,6 +10,8 @@ added when it is tagged.
 
 ### Added
 
+- An answer longer than about 250 words can come as a short answer and a document, with a
+  `# 📄 Title` line between them, which Kip shows as a card to open (shipyard-media/kip#230).
 - `GET /v1/access`, `PUT /v1/access/new-sites` and `POST /v1/access/update`: how new websites are
   treated (ask about each, or open any), and what a Mac set up earlier still lacks. Changed on the
   owner's Mac only, and the settings file is never rewritten (planloop#171, shipyard-media/kip#222).

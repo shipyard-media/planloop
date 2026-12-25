@@ -119,6 +119,11 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 - Ask for a story, such as a bedtime story, and it comes as a book. Read opens it one page at a time in large type: swipe, or use the arrow keys. It works without a connection.
 
+## Long answers
+
+- A long answer comes as a short one with a document on a card under it. Tap the card to read all of it: full screen on iPhone, or beside the conversation on the Mac and iPad. Share sends the text, and Copy under the reply copies the whole document.
+- Ask Kip to change it and only the newest version keeps its card. To have everything in the chat instead, ask for a shorter answer.
+
 ## While you were away
 
 - After two hours or more away, a card says what came back: what needs the user first, then what couldn't finish, what's finished and reminders that went off. It's above the list on iPhone, and on the New Message screen on the Mac and iPad. It goes once they open something or close it.
