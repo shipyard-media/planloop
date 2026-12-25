@@ -29,7 +29,7 @@ pub const MAX_RUN_TEXT: usize = 256 * 1024;
 pub enum Change {
     /// A step that started, or that has more to say. The whole row.
     Step(Value),
-    /// The run ended: `{run, state, ms, waited_ms}`.
+    /// The run ended: `{run, state, ms, waited_ms, by?}`.
     Run(Value),
 }
 
@@ -47,6 +47,8 @@ struct Run {
     waiting_since: Option<i128>,
     waited: i128,
     text: usize,
+    /// Who answered in place of the conversation's model ("Claude Code").
+    by: Option<String>,
     end: Option<Value>,
 }
 
@@ -76,6 +78,11 @@ impl Fold {
         match ty {
             "run.start" => {
                 run.started = Some(now);
+                Vec::new()
+            }
+            // The name goes when the chat's own model took over again.
+            crate::right_model::HANDOVER_EVENT => {
+                run.by = ev["name"].as_str().map(str::to_string);
                 Vec::new()
             }
             "run.end" => run.finish(id, ev, now),
@@ -184,6 +191,16 @@ impl Fold {
         self.runs.get(run).map_or(0, |r| r.text)
     }
 
+    /// The run's work so far: how many tools it started, and the first of them with when that
+    /// was. None before the first, and while the run waits for the person.
+    pub fn at_work(&self, run: &str) -> Option<(usize, String, String)> {
+        let run = self.runs.get(run).filter(|r| r.waiting.is_empty())?;
+        let tools = || run.rows.iter().filter(|r| r["kind"] == "tool");
+        let first = tools().next()?;
+        let of = |k: &str| first[k].as_str().unwrap_or("").to_string();
+        Some((tools().count(), of("tool"), of("ts")))
+    }
+
     /// The stage of a coding job that is open in the run ("code").
     pub fn open_stage(&self, run: &str) -> Option<&str> {
         self.runs.get(run)?.stage.as_ref().map(|s| s.1.as_str())
@@ -284,9 +301,18 @@ impl Run {
             out.push(Change::Step(self.rows[i].clone()));
         }
         let mut end = json!({"run": id, "state": ev["status"]});
+        if let Some(by) = &self.by {
+            end["by"] = json!(by);
+        }
         if let Some(started) = self.started {
             end["ms"] = json!(ms(started, now));
             end["waited_ms"] = json!(ms(0, self.waited));
+        }
+        // Why it ended early, so the card about it is still there when a chat is opened later.
+        for k in ["early_stop", "limit"] {
+            if ev[k].is_object() {
+                end[k] = ev[k].clone();
+            }
         }
         self.end = Some(end.clone());
         out.push(Change::Run(end));

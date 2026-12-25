@@ -136,6 +136,36 @@ impl Voice {
         )
     }
 
+    /// What a product voice is told about the start of long work: one line on what it's about to
+    /// do, before the first tool, so the person isn't left with only "Kip is on it"
+    /// (shipyard-media/kip#215). For an agent whose words show as it writes them. Empty for
+    /// Planloop.
+    pub fn first_line_rule(self) -> String {
+        self.first_line("Write it as text before your first tool call, never start with a tool, then go straight on in the same turn: don't stop or wait for an answer.")
+    }
+
+    /// Like [Self::first_line_rule], for an agent whose words only show at the end: it sends the
+    /// line with the tool `notify`.
+    pub fn first_line_rule_with(self, notify: &str) -> String {
+        self.first_line(&format!("Send it with {notify} before you use another tool, then go straight on: don't wait for an answer or repeat it in your reply."))
+    }
+
+    fn first_line(self, how: &str) -> String {
+        if !self.is_product() {
+            return String::new();
+        }
+        format!("\n\nBefore work that takes several steps (looking through a project, research, making a page or file, a coding task), first tell the user in one short, plain sentence what you're about to do, as you understood the request, such as \"I'll read through this codebase and tell you how it fits together.\" {how} Say it once, in the user's language, and never say how long it will take. When you can answer right away, or after one quick look or small action, skip it and just answer.")
+    }
+
+    /// The same for a coding job, whose planner writes for the job: one marked line, which
+    /// `workflow::take_opening` takes out and the chat shows. Empty for Planloop.
+    pub fn planner_opening_rule(self) -> &'static str {
+        if !self.is_product() {
+            return "";
+        }
+        "\n\nBefore anything else, and before you read any file, write one line that starts with \"For the user:\" and says in one short, plain sentence what is about to be done, as you understood the request, such as \"For the user: I'll make the title green and check that the page still works.\" It is shown to the user on its own; everything after it is the plan. Write the sentence in the user's language, keep \"For the user:\" in English, and never say how long it will take or mention plans, stages or reviews."
+    }
+
     /// A plan file's text as the model reads it: a product voice gets its own name in the line
     /// every plan opens with (plan files written before keep Planloop's line on disk).
     pub fn plan_text(self, body: &str) -> String {
@@ -159,9 +189,18 @@ impl Voice {
     }
 }
 
-/// The two shapes a reply can take that an app shows as more than text (kip#161, kip#164): a list
-/// to tick off, and a story to open as a book. Both read as plain Markdown anywhere else.
-pub const REPLY_SHAPES: &str = "When the user asks for a list of things to buy, pack, bring or do, write each thing on its own line as \"- [ ] thing\", so they can tick it off in the app. Just write the list in your reply: it needs no file, page or tool. \"- [x] thing\" in an earlier message of yours means the user has ticked it since. Don't use these boxes for anything else, such as your own steps.\n\nWhen the user asks for a story to read, such as a bedtime story, write it in your reply so the app can open it as a book: first a line \"# 📖 \" and the title, then the story in pages of 40 to 120 words, with a line holding only \"---\" between pages, and nothing after the last page. It needs no file or tool either. An essay, an article or a recipe is not a story: write those as usual.";
+/// The shapes a reply can take that an app shows as more than text: a list to tick off
+/// (kip#161), a story to open as a book (kip#164) and a few picks to choose from (kip#224). All
+/// read as plain Markdown anywhere else. Kip reads the picks in KipKit's `Picks.swift`.
+pub const REPLY_SHAPES: &str = "When the user asks for a list of things to buy, pack, bring or do, write each thing on its own line as \"- [ ] thing\", so they can tick it off in the app. Just write the list in your reply: it needs no file, page or tool. \"- [x] thing\" in an earlier message of yours means the user has ticked it since. Don't use these boxes for anything else, such as your own steps.\n\nWhen the user asks for a story to read, such as a bedtime story, write it in your reply so the app can open it as a book: first a line \"# 📖 \" and the title, then the story in pages of 40 to 120 words, with a line holding only \"---\" between pages, and nothing after the last page. It needs no file or tool either. An essay, an article or a recipe is not a story: write those as usual.\n\nWhen the user is choosing between things (gifts, places, products) and you have two to five to offer, say which one you'd take and why in a sentence or two, then list them, yours first, each on one line exactly like this, which the app shows as a card: \"- 🎁 **[Name](https://…)** · about $40 · who or what it's for\" (an emoji, the name, the price or other deciding fact, one short line; no link if you have no page). Only if they fall into groups, put a heading like \"### Together\" above each. Use this for nothing else, such as steps or plans.\n\nWhen a good answer is longer than about 250 words, write one to three sentences that answer by themselves, then a line \"# 📄 \" and a short title of its own, then the whole answer with \"##\" headings. The app keeps the sentences in the chat and opens the rest as a document. To change it, write all of it again under the same title. A draft or anything else the user asked to see goes in the chat, not in a document.";
+
+/// What a product voice's model is told when search needs a key. The app says so in a line under
+/// the reply, with a button that turns it on, so the reply doesn't have to (kip#225).
+pub const SEARCH_LINE: &str =
+    "Don't tell the user how to turn search on: a line under your reply does that.";
+
+/// And whenever search can't run, so nothing made up reads as looked up.
+pub const NO_SEARCH: &str = "Don't search again in this reply. Answer from what you know as well as you can, write prices as estimates, such as \"about $40\", and don't give links you haven't opened.";
 
 /// The coding agents `exeat.run` offers, by the names people know them by.
 pub fn agent_name(agent: &str) -> String {
@@ -574,5 +613,42 @@ mod tests {
         // Ordinary text is left alone.
         assert_eq!(plain("line 403 of main.rs"), "line 403 of main.rs");
         assert_eq!(Voice::Planloop.words("exeat said 403"), "exeat said 403");
+    }
+
+    /// kip#224: the shape KipKit's `Picks.swift` reads, which has the same line in its tests.
+    #[test]
+    fn picks_are_asked_for_in_the_shape_kip_reads() {
+        assert!(REPLY_SHAPES
+            .contains("\"- 🎁 **[Name](https://…)** · about $40 · who or what it's for\""));
+        // kip#230: `ReplyDocument.swift` looks for this line.
+        assert!(REPLY_SHAPES.contains("then a line \"# 📄 \" and a short title of its own"));
+        assert_plain(REPLY_SHAPES);
+        assert_plain(SEARCH_LINE);
+        assert_plain(NO_SEARCH);
+    }
+
+    /// kip#215: one line before long work, in Kip's voice only.
+    #[test]
+    fn only_a_product_voice_says_a_line_before_long_work() {
+        assert_eq!(Voice::Planloop.first_line_rule(), "");
+        assert_eq!(Voice::Planloop.first_line_rule_with("user__notify"), "");
+        assert_eq!(Voice::Planloop.planner_opening_rule(), "");
+        let rules = [
+            Voice::Kip.first_line_rule(),
+            Voice::Kip.first_line_rule_with("user__notify"),
+            Voice::Kip.planner_opening_rule().to_string(),
+        ];
+        for r in &rules {
+            assert!(r.contains("one short, plain sentence"), "{r}");
+            assert!(r.contains("ever say how long it will take"), "{r}");
+            for leak in LEAKS {
+                assert!(!r.to_lowercase().contains(leak), "{leak}: {r}");
+            }
+        }
+        for r in &rules[..2] {
+            assert!(r.contains("just answer"), "{r}");
+        }
+        assert!(rules[1].contains("Send it with user__notify"));
+        assert!(rules[2].contains(crate::workflow::OPENING));
     }
 }

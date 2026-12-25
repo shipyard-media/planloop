@@ -158,8 +158,35 @@ async fn events_sse(State(st): State<MockExeat>) -> Response {
         .unwrap()
 }
 
+/// The words exeat refuses a task with that is over its limit (`validate_prompt`).
+fn over_the_limit(bytes: usize) -> Response {
+    let error = format!("the task is {bytes} bytes; the limit is 8192");
+    (StatusCode::BAD_REQUEST, axum::Json(json!({"error": error}))).into_response()
+}
+
+/// The text of `/attachments/message.txt` in the latest run that had one.
+static LONG_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
+/// Refuse the next run as exeat does a task that is too long.
+static REFUSE_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 async fn start_run(State(st): State<MockExeat>, axum::Json(body): axum::Json<Value>) -> Response {
     st.run_requests.lock().unwrap().push(body.clone());
+    let bytes = body["prompt"].as_str().unwrap_or("").len();
+    if bytes > 8 * 1024 {
+        return over_the_limit(bytes);
+    }
+    if REFUSE_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return over_the_limit(8237);
+    }
+    if let Some(src) = body["mounts"]
+        .as_array()
+        .and_then(|m| m.iter().find(|m| m["target"] == "/attachments"))
+        .and_then(|m| m["source"].as_str())
+    {
+        if let Ok(text) = std::fs::read_to_string(Path::new(src).join("message.txt")) {
+            *LONG_MESSAGE.lock().unwrap() = Some(text);
+        }
+    }
     if let Some(m) = body["mounts"]
         .as_array()
         .and_then(|m| m.iter().find(|m| m["target"] == "/run/planloop-mcp"))
@@ -911,5 +938,98 @@ async fn capability_probe_failure_fails_turn_and_probes_once_per_turn() {
         post_and_wait_or_refusal(d.socket.clone(), &conv, json!({"content": "unreachable"})).await;
     assert_ne!(fin["state"], "success", "{fin}");
     assert!(!trap.exists(), "host agy must never be spawned");
+    d.stop().await;
+}
+
+/// The smallest picture there is.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// #177: a long chat with a photo in it keeps answering, a chat that was refused once answers
+/// the next time, and #178: a message too long for a task goes along whole.
+#[tokio::test]
+async fn a_long_chat_with_a_photo_keeps_answering() {
+    let _g = ENV_LOCK.lock().await;
+    LEGACY_SETUP.store(false, std::sync::atomic::Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let exeat_sock = root.join("exeat.sock");
+    let ex = start_mock_exeat(&exeat_sock).await;
+    *ex.require_approval.lock().unwrap() = false;
+    HEALTH_CAPS.lock().unwrap().clear();
+    SETUP_BRIDGE.store(true, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        std::env::set_var("EXEAT_SOCKET", &exeat_sock);
+    }
+    write_cfg(&root, "agent/claude");
+    let d = Daemon::start(&root).await;
+    let conv = new_conv(d.socket.clone(), "agent/claude").await;
+
+    let mut ids = Vec::new();
+    for name in ["Küchenplan für die Wohnung.png", "台所の写真.png"] {
+        let att = planloopd::attachments::store(
+            &Paths::under(&root),
+            &conv,
+            name,
+            Some("image/png"),
+            PNG,
+        )
+        .unwrap();
+        ids.push(att.id);
+    }
+    let body = json!({"content": "Which shelf fits this kitchen?", "attachments": ids});
+    let fin = post_and_wait(d.socket.clone(), &conv, body).await;
+    assert_eq!(fin["state"], "success", "{fin}");
+
+    // Different lengths, so what's trimmed leaves a different gap each time.
+    for i in 0..10usize {
+        let text = format!(
+            "Question {i} about the shelf: {}",
+            "größer ".repeat(60 + i * 9)
+        );
+        let fin = post_and_wait(d.socket.clone(), &conv, json!({"content": text})).await;
+        assert_eq!(fin["state"], "success", "message {i}: {fin}");
+        let reqs = ex.run_requests.lock().unwrap().clone();
+        let prompt = reqs.last().unwrap()["prompt"].as_str().unwrap();
+        assert!(prompt.contains(text.trim()), "{prompt}");
+        assert!(prompt.contains("台所の写真.png"), "{prompt}");
+    }
+
+    // Refused once, as every message in such a chat was: the words are the Mac's own, and the
+    // chat isn't kept broken by it.
+    REFUSE_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+    let fin = post_and_wait(d.socket.clone(), &conv, json!({"content": "And in oak?"})).await;
+    assert_eq!(fin["state"], "error", "{fin}");
+    let error = fin["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("Claude Code couldn't start on this Mac ("),
+        "{error}"
+    );
+    let fin = post_and_wait(d.socket.clone(), &conv, json!({"content": "And in oak?"})).await;
+    assert_eq!(fin["state"], "success", "{fin}");
+
+    // Too long for a task: all of it is in the file, and the task shows the question at the end.
+    let long = format!(
+        "Here is my list.\n{}\nWhich of these do I buy first?",
+        "- ein Regal für die Küche\n".repeat(900)
+    );
+    let fin = post_and_wait(d.socket.clone(), &conv, json!({"content": long})).await;
+    assert_eq!(fin["state"], "success", "{fin}");
+    assert_eq!(LONG_MESSAGE.lock().unwrap().take().unwrap(), long);
+    let reqs = ex.run_requests.lock().unwrap().clone();
+    let prompt = reqs.last().unwrap()["prompt"].as_str().unwrap();
+    assert!(prompt.starts_with("[Session context]"), "{prompt}");
+    assert!(prompt.contains("/attachments/message.txt"), "{prompt}");
+    assert!(prompt.contains("Here is my list."), "{prompt}");
+    assert!(
+        prompt.contains("Which of these do I buy first?"),
+        "{prompt}"
+    );
+
     d.stop().await;
 }

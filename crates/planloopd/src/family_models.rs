@@ -1,15 +1,18 @@
 //! The model a family member's Kip answers with (kip#202).
 //!
-//! The owner's plan is only for the owner, so a family member uses a model behind one of the
-//! household's keys. The owner's `config.yaml` names a local model by default, and on most Macs
+//! A plan is only for the person who signed in to it. A family member with one of their own
+//! (`plans`) uses it for jobs that suit it, like code (`right_model`), and answers quick
+//! questions with a model behind one of the household's keys, as everyone else does. The owner's `config.yaml` names a local model by default, and on most Macs
 //! nothing serves it: left at that, someone just added would write a first message to a model
 //! that isn't there. So the default of a family member's space is, in order:
 //!
+//! 0. a model on their own plan, when they picked one, until they sign out
 //! 1. what was picked for them, or by them, while a saved key or a local model serves it
 //! 2. the owner's own Default Model, when it isn't from a plan and can answer
 //! 3. `config.yaml`'s default, when a saved key serves it
 //! 4. an everyday model from the first service with a key
 //! 5. `config.yaml`'s default, with no key saved: a local model, if one runs
+//! 6. their own plan, when none of these can answer
 
 use std::path::Path;
 use std::time::Duration;
@@ -58,16 +61,45 @@ impl Engine {
     pub(crate) async fn default_alias(&self, cfg: &Config, egress: &[String]) -> String {
         match spaces::owner_config() {
             Some(owner) => {
-                self.member_default(
-                    cfg,
-                    Some(&settings::settings_path(&self.paths)),
-                    &owner.with_file_name("settings.json"),
-                    egress,
-                )
-                .await
+                if let Some(a) = settings::plan_choice(&settings::settings_path(&self.paths)) {
+                    return a;
+                }
+                let shared = self
+                    .member_default(
+                        cfg,
+                        Some(&settings::settings_path(&self.paths)),
+                        &owner.with_file_name("settings.json"),
+                        egress,
+                    )
+                    .await;
+                if shared_model_answers(cfg, &shared, egress).await {
+                    return shared;
+                }
+                match self.my_plans().await.first() {
+                    Some(plan) => format!("agent/{}", plan.id),
+                    None => shared,
+                }
             }
             None => settings::effective_default_for_egress(&self.paths, cfg, egress),
         }
+    }
+
+    /// A model that answers without a plan: what someone with none of their own gets, when it can
+    /// answer. For whoever this planloopd serves.
+    pub(crate) async fn model_without_a_plan(
+        &self,
+        cfg: &Config,
+        egress: &[String],
+    ) -> Option<String> {
+        let mine = settings::settings_path(&self.paths);
+        let (member, owner) = match spaces::owner_config() {
+            Some(c) => (Some(mine.as_path()), c.with_file_name("settings.json")),
+            None => (None, mine.clone()),
+        };
+        let alias = self.member_default(cfg, member, &owner, egress).await;
+        shared_model_answers(cfg, &alias, egress)
+            .await
+            .then_some(alias)
     }
 
     /// See the module's list. `member` is their `settings.json`, and `owner` the owner's.
@@ -146,6 +178,12 @@ impl Engine {
 
     async fn family_model(&self, cfg: &Config, id: Option<&str>, egress: &[String]) -> Value {
         let member = id.map(|id| settings::settings_path(&spaces::member_paths(&self.paths, id)));
+        // Which plan is theirs to know.
+        let own_plan = member.as_deref().is_some_and(crate::plans::has_plan);
+        let only_theirs = json!({"alias": null, "can_chat": true, "own_plan": true});
+        if own_plan && member.as_deref().and_then(settings::plan_choice).is_some() {
+            return only_theirs;
+        }
         let alias = self
             .member_default(
                 cfg,
@@ -154,14 +192,14 @@ impl Engine {
                 egress,
             )
             .await;
-        let service = uses_a_key(cfg, &alias);
-        let can_chat = match &service {
-            Some(p) => egress.contains(p),
-            None => local_model_answers(cfg, &alias).await,
-        };
-        if !can_chat {
-            return json!({"alias": null, "can_chat": false});
+        if !shared_model_answers(cfg, &alias, egress).await {
+            return if own_plan {
+                only_theirs
+            } else {
+                json!({"alias": null, "can_chat": false})
+            };
         }
+        let service = uses_a_key(cfg, &alias);
         let shown = match (cfg.models.aliases.get(&alias), &service) {
             (Some(a), _) => a.clone(),
             (None, Some(p)) => config::Alias::discovered(p, &alias[p.len() + 1..]),
@@ -173,6 +211,7 @@ impl Engine {
             "provider": service,
             "provider_name": settings::provider_label(&shown),
             "can_chat": true,
+            "own_plan": own_plan,
         })
     }
 
@@ -182,10 +221,13 @@ impl Engine {
         let Ok(cfg) = self.load_config() else {
             return false;
         };
+        let member = settings::settings_path(&spaces::member_paths(&self.paths, person));
+        if crate::plans::has_plan(&member) {
+            return true;
+        }
         if !self.egress_providers(&cfg).await.is_empty() {
             return true;
         }
-        let member = settings::settings_path(&spaces::member_paths(&self.paths, person));
         let alias = self
             .member_default(
                 &cfg,
@@ -215,11 +257,26 @@ impl Engine {
         model: Option<(&str, &str)>,
     ) -> Result<(), ApiError> {
         let paths = spaces::member_paths(&self.paths, person);
+        let file = settings::settings_path(&paths);
+        if crate::plans::has_plan(&file) && settings::plan_choice(&file).is_some() {
+            return Err(ApiError::new(
+                409,
+                "Their Kip answers with a plan of their own. Only they can change that.",
+            ));
+        }
         spaces::prepare(&paths)
             .and_then(|()| {
                 settings::set_default_with_source(&paths, model.map(|m| m.0), model.map(|m| m.1))
             })
             .map_err(|e| ApiError::new(500, e))
+    }
+}
+
+/// Whether `alias` can answer without a plan: its key is saved, or its local server runs.
+async fn shared_model_answers(cfg: &Config, alias: &str, egress: &[String]) -> bool {
+    match uses_a_key(cfg, alias) {
+        Some(p) => egress.contains(&p),
+        None => local_model_answers(cfg, alias).await,
     }
 }
 

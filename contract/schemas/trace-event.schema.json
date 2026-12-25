@@ -156,6 +156,9 @@
             "minLength": 1,
             "maxLength": 128
           },
+          "opening": {
+            "type": "boolean"
+          },
           "disposition": {
             "enum": [
               "started",
@@ -476,6 +479,9 @@
             "type": "string",
             "minLength": 1,
             "description": "PROPOSED: a message the model sent the person with user.notify."
+          },
+          "opening": {
+            "type": "boolean"
           }
         }
       }

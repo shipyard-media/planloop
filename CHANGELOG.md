@@ -14,6 +14,38 @@ added when it is tagged.
   (shipyard-media/kip#184). The `config.yaml` Kip writes names a local model that most Macs don't
   run, so the first message failed even after signing in. It happens once, only while nobody has
   picked a model or changed `config.yaml`'s, and never once that local model has answered.
+- An answer longer than about 250 words can come as a short answer and a document, with a
+  `# 📄 Title` line between them, which Kip shows as a card to open (shipyard-media/kip#230).
+- `GET /v1/access`, `PUT /v1/access/new-sites` and `POST /v1/access/update`: how new websites are
+  treated (ask about each, or open any), and what a Mac set up earlier still lacks. Changed on the
+  owner's Mac only, and the settings file is never rewritten (planloop#171, shipyard-media/kip#222).
+- Saving a search or model key also allows its service, with no restart. A search key saved earlier
+  is put right on the next search. `GET /v1/web-search` says why search is off (`state`).
+- When a site is refused, the model hears whether this Mac's settings block it, the person said no,
+  nobody answered, nobody could be asked, or the site itself didn't answer, and is told never to
+  promise a question that isn't coming. A model service the agent may not use is no longer offered.
+
+- `mac.run`: a person can let one command run on their own Mac (shipyard-media/kip#226, #172). A card
+  shows the exact command, folder, Mac and reason, every time. Kip for Mac runs it, in that person's
+  own login, after checking their OK itself with `planloopd run-on-this-mac`; the daemon only passes
+  it along. No administrator commands, scheduled tasks, coding jobs or plain CLI. `GET /v1/macs` is
+  the one place to ask whether someone has their own Kip for Mac open, by a real check at that
+  moment. A family member's command never runs in the owner's login, or the other way round.
+- Each person signs in to their own plan, from their own iPhone or Mac (shipyard-media/kip#137):
+  `GET /v1/plans`, `/v1/plans/{id}/sign-in` and `POST /v1/plans/{id}/tool`, which adds what a plan
+  signs in with. A family member's plan takes the jobs that suit it, never anyone else's, and
+  answers everything when no key is saved; quick questions keep the model behind the family's key.
+  The owner sees that someone has a plan (`own_plan`) and not which. A family member with no plan
+  is offered one of their own after a job that would suit it (`plans.offer`, until
+  `POST /v1/plans/offer/dismiss`). A sign-in that ended is said once (`plans.sign_in_ended`) and
+  gets no jobs until they sign in again. `GET /v1/people` gives each person's number of `devices`. The owner's sign-ins and a
+  Kip with one person in it are as they were. Needs an exeat with `person_sign_in`; with an older
+  one a family member has no plans, as before.
+- When someone's own plan reaches its limit, Kip carries on: with another plan of theirs, or else
+  with the saved key or the model on the Mac. It says so once, with the time the plan is ready again
+  when the plan says one (`plans.at_limit`), and leaves the plan alone until then. Before, a chat on
+  a plan stopped, and a job handed to one came back without a word. With nothing else to answer,
+  `POST /v1/plans/{id}/later` does the request when the plan is ready.
 - A family member answers with a model behind one of the household's keys from their first message
   (shipyard-media/kip#202). Before, a new space took `models.default` from the owner's
   `config.yaml`, on most Macs a local model that nothing serves. `POST /v1/people` takes an
@@ -33,6 +65,11 @@ added when it is tagged.
   changes go only through the socket and the Mac's own door, like sign-ins. A saved key now brings
   its models to `GET /v1/models` when `config.yaml` names no `via: exeat` model at all, which is how
   Kip sets up a new Mac; before, they didn't show and couldn't be chosen.
+- An amount for one request, $5 unless changed (shipyard-media/kip#219). Near it, the run is held
+  where it is and asks the person: add as much again, remove the limit for this request, set a
+  total, or finish now. The same run then goes on; after 30 minutes without an answer it ends with
+  what it found. `request_limit` in `GET /v1/usage` has the amount and
+  `PUT /v1/usage/request-limit` sets it or turns it off. It holds beside the daily limit.
 - Signing in to a connector on the service's own page (shipyard-media/kip#178). Paired devices can call `POST /v1/connections/mcp/{name}/sign-in`, `POST …/sign-in/finish`, `DELETE …/sign-in` and `DELETE /v1/connections/mcp/{name}`, passed through to exeat, which keeps the tokens and only takes names from its own list or servers the Mac added. The connector list carries `services`, `title`, `signed_in` and `needs_sign_in`. A remote server that is signed out or can't be reached is a note for the model, in planloopd's own words, instead of a system line in every run.
 - A starter set of six skills for Kip runs, built into planloopd (shipyard-media/kip#36): split the
   check, plan dinners, plan my week, read this for me, write a reply and compare before buying. The
@@ -46,6 +83,22 @@ added when it is tagged.
   Sums that are off are sent back, never made to fit. A receipt photo with "split this bill" goes
   straight to the skill, without the decision step and never to the coding workflow. With the skill
   off, the request takes the same path as before.
+- The right model for each request, in Kip runs (shipyard-media/kip#220). In a conversation on an API
+  model, a request to read code, long or hard work the model isn't known to be strong at, and photos
+  it can't see are answered on the person's own plan, for that one reply. No project folder is
+  needed. The conversation keeps its model, and answers itself when the plan's agent fails before
+  doing anything. A small model judges what a message needs: two more routes in the decision step,
+  or the same kind of question on its own when the chat's folder has files or it works in a project;
+  nothing is asked for small talk, when the words already say it, or when the answer could change
+  nothing. A model picked for the conversation or the message stays, except for photos. A request
+  about code with none in reach (no source files in the folder, no link, GitHub not connected) is
+  answered by asking for it. The trace says who took over with `model.handover` (`why`: `code`,
+  `hard` or `pictures`), and a run in `runs` and the `run.time` step event carries `by`
+  ("Claude Code"). A switch that costs more or goes online is only suggested, after the answer, with
+  a `model.offer` that has `suggested`, `why`, `on_plan`, `costs_more` and `goes_online`: once per
+  conversation, and not again for a week when it isn't taken. It is in the conversation's messages
+  as `model_offer` until `POST /v1/conversations/{id}/model-offers/{tc}/dismiss`. Whose plans count
+  is asked in one place, `Engine::own_plans`.
 - Forgetting: a memory server's `memory.delete` always waits for the person's OK, like
   `memory.write`, and the card names the note by its title. Kip's guide says how remembering and
   forgetting work, and a chat on a subscription is told to look in memory before it says it doesn't
@@ -61,6 +114,13 @@ added when it is tagged.
 
 - `GET /v1/models` lists a local model as `available` only when something answers at its address
   (shipyard-media/kip#184). It was always available, whether or not anything ran it.
+- Long jobs have no fixed number of model calls (shipyard-media/kip#219). A run goes on until its
+  work is done. When the model can hold no more, or says a request is too long, the older work of
+  the run is summed up into notes and it goes on. It ends early at the daily limit, at the amount
+  set for one request when nobody says to go on, when there is no room left, or after ten rounds of tool calls that brought nothing new. It then still answers with
+  what it found and what is left, and `early_stop` on `run.end`, the run record and the history's
+  `runs` says why. `tools.max_steps` is a limit only when set to something other than 25 or 100,
+  the old defaults, which the README's example config carried into people's own.
 - Kip's own tools work in a chat on a Claude subscription: Claude Code is now allowed to call the
   `planloop` MCP server, in chat, coding and single-file turns alike. It refused every one of
   them, reminders included. planloopd still checks each call against its approvals and asks the
@@ -106,6 +166,21 @@ added when it is tagged.
   (was 25) and can be set up to 500 (was 200); `tools.approval_timeout_secs` defaults to 1800
   (30 minutes, was 300), so an unanswered approval or question waits half an hour before it is
   refused. When no config is loaded, the engine uses the same 30-minute default.
+
+- Kip says one line before long work (shipyard-media/kip#215). Kip runs are told to say in a
+  sentence what they are about to do before several steps of work, and not for a quick answer. It
+  is a message of its own: what a Claude plan writes before it uses a tool now ends there, in the
+  history and in the event stream (a `message` with `content`), instead of being joined to the
+  final reply. An agent whose output only comes at the end sends the line with `user.notify`. A
+  coding job's planner writes it as `For the user:`, which is taken out of the plan and shown in
+  the chat. When an agent goes to work without a word (three steps, or five seconds), planloopd says
+  a simpler line itself, for requests in English. Runs from planloop's own CLI get neither.
+- The line before long work says so: `opening: true` on its message or note, live and in the
+  history, so an app can put it away once the answer is there (shipyard-media/kip#225).
+- Kip runs are told to write two to five things to choose from as one kind of list, which the app
+  shows as a card (shipyard-media/kip#224). Anywhere else it is an ordinary list.
+- When web search is off, a Kip run answers with estimates and leaves the way to turn it on to the
+  app, which has it in a line under the reply (shipyard-media/kip#225).
 
 ### Added
 
@@ -153,6 +228,14 @@ added when it is tagged.
   mode would do the work, so it refused. Now they name the tools and say Kip asks when a step needs
   an OK. A project folder, a chat without the shell, and the answer after a declined edit stay
   read-only.
+- A long chat with a photo on a plan answers again (planloop#177). The note that lists the photos was
+  added after the conversation was trimmed to exeat's 8 KiB limit, so every message was refused. A
+  chat that was refused before needs nothing done to it.
+- A message too long for a plan's agent goes to it whole, as a file beside the photos, and the task
+  shows how it starts and ends (planloop#178). It lost its end without a word before. The same goes
+  for the steps of a coding job, whose plans and diffs are often that long.
+- When a plan's agent isn't started, the error no longer reads "model server answered"
+  (shipyard-media/kip#237): no model service saw the request.
 - A check that names `python`, `python3` or `pytest` runs with the project's own `.venv` or `venv`
   when there is one, and with `python3` where there is no `python`. Finished Python work failed its
   check five times over because the workspace names only `python3`. When pytest itself is missing,

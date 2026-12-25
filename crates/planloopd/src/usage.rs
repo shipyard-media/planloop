@@ -9,6 +9,8 @@
 //!   `{"daily_tokens": null}` goes back to the standard limit (the one in exeat's policy).
 //! - `POST /v1/usage/raise` `{"tokens": 1000000}`: more tokens for today only.
 //!
+//! - `PUT /v1/usage/request-limit`: how much one request may use ([`crate::request_limit`]).
+//!
 //! A change reaches every app on the event stream as `usage`.
 
 use crate::config::{self, Config};
@@ -195,6 +197,23 @@ impl Engine {
         Ok(r.json())
     }
 
+    /// Today's use against today's limit, for a run looking ahead ([`crate::long_run`]). `None`
+    /// when exeat can't say; its own limit holds all the same.
+    pub(crate) async fn usage_left(&self) -> Option<Left> {
+        let r = exeat::Client::from_env()?
+            .request("GET", "/v1/usage", None)
+            .await
+            .ok()
+            .filter(|r| r.ok())?;
+        let v = r.json();
+        let client = v["clients"].get(exeat::CLIENT)?;
+        Some(Left {
+            limit: client["limit"].as_u64(),
+            used: client["tokens"].as_u64().unwrap_or(0),
+            resets_at: v["resets_at"].as_str().unwrap_or("").to_string(),
+        })
+    }
+
     fn usage_shape(&self, exeat: &Value) -> Value {
         let cfg = config::load(&self.paths.config()).ok();
         let default_model = cfg.as_ref().and_then(|c| {
@@ -205,7 +224,9 @@ impl Engine {
                 .map(|a| a.model.clone())
                 .or_else(|| config::parse_discovered_alias(&alias).map(|(_, m)| m.to_string()))
         });
-        shape(exeat, cfg.as_ref(), default_model.as_deref())
+        let mut out = shape(exeat, cfg.as_ref(), default_model.as_deref());
+        out["request_limit"] = crate::request_limit::view(&self.paths);
+        out
     }
 
     /// `GET /v1/usage`.
@@ -235,6 +256,13 @@ impl Engine {
         self.emit("", "", json!({"type": "usage", "usage": out}));
         Ok(out)
     }
+}
+
+/// Tokens used today, and today's limit when there is one.
+pub(crate) struct Left {
+    pub limit: Option<u64>,
+    pub used: u64,
+    pub resets_at: String,
 }
 
 /// exeat's range message, without its name.

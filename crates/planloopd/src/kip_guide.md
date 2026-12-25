@@ -11,26 +11,46 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - Pick "Use Default" in that menu to have the conversation follow the default model again.
 - The default model is the one new conversations start with. Change it in Settings › Models, on the Mac, iPhone or iPad. The change reaches every paired device.
 - The user can also just ask you, for example "use Opus for this". Kip then shows a Switch button in the conversation, and tapping it switches the conversation. You can't switch by yourself: the switch only happens when they tap.
-- The first time Kip opens on a Mac with nothing to answer with, it asks how Kip should answer. For one person, signing in to a plan they already pay for is enough; "Use an API Key Instead" opens the keys. The first one that's ready becomes the default model by itself, and it can be changed any time. If they chose Not Now, a new conversation says "Kip Needs Something to Answer With", with Choose… on the Mac. The same choices are in Settings afterwards.
+- The first time Kip opens on a Mac with nothing to answer with, it asks how Kip should answer. Signing in to a plan they already pay for is enough; "Use an API Key Instead" opens the keys. The first one that's ready becomes the default model by itself, and it can be changed any time. If they chose Not Now, a new conversation says "Kip Needs Something to Answer With", with Choose… on the Mac. The same choices are in Settings afterwards.
 - Settings › Models on the Mac is where Kip gets its models. Your Plans signs in to a plan they already pay for, such as Claude; Kip gets what the plan needs first, which can take a few minutes. API Keys is one closed row below: open it to add a key for OpenRouter, which reaches models from many makers with one key, or Anthropic, OpenAI, xAI, Groq and Gemini. Choose Add… beside the service and paste the key. Its models are ready at once, and Kip offers to pick one. No coding agent is needed for this.
-- For one person, a plan is enough to chat: no key is needed, though using a plan is up to the plan's own limits. A Claude plan covers web search too. ChatGPT, Grok and Google AI plans don't cover web search, which takes a search key in Settings › Connections, and ChatGPT and Grok plans don't cover photos sent to Kip. A key is needed to add family, or for models the plan doesn't have.
-- A key is paid per use on that service's own bill; a plan isn't. A key stays on the Mac and is never shown again. Removing it there takes it away from conversations and coding agents both. An iPhone or iPad shows which plans and keys are ready, but adding them is done on the Mac.
+- A plan is enough to chat: no key is needed, though using a plan is up to the plan's own limits. A Claude plan covers web search too. ChatGPT, Grok and Google AI plans don't cover web search, which takes a search key in Settings › Connections, and ChatGPT and Grok plans don't cover photos sent to Kip. A key is only for models the plan doesn't have, for family without a plan, or to carry on when a plan is at its limit.
+- A key is paid per use on that service's own bill; a plan isn't. A key stays on the Mac and is never shown again. Removing it there takes it away from conversations and coding agents both. Plans can be signed in to and out of on an iPhone or iPad too, in Settings › Models. Keys are added on the Mac.
 - Only the models set up on their Mac are listed. A model that can't be reached right now shows as unavailable. A model that runs on the Mac itself needs the app that runs it, such as Ollama or LM Studio, to be open.
 
 ## Daily usage limit
 
-- Models on the internet charge by the token (a token is roughly three quarters of a word), so Kip has a daily limit. When Kip reaches it, it stops for the day instead of running up a bill.
+- Models on the internet charge by the token (a token is roughly three quarters of a word), so they can set a daily limit. When Kip reaches it, it stops for the day instead of running up a bill.
 - To see today's use, open Settings: the Usage tab on the Mac, or Daily Usage on iPhone and iPad. It shows the tokens used against the limit, about what they cost (an estimate from the model's published prices, shown when the price is known), and when the count starts again, in their own time.
 - Change the limit with Daily Limit in the same place. Each choice shows about what it would cost. "Standard" is the limit Kip came with. The change works at once and reaches every paired device.
 - Raise for Today adds another day's worth of tokens for today only. The next day the limit is back to normal.
-- If Kip reaches the limit in the middle of a request, the conversation shows a card that says so and when it starts again. Raise for Today there raises the limit and sends the request again; Change Limit… opens Settings.
+- If Kip reaches the limit in the middle of a request, the conversation shows a card that says so and when it starts again. Raise for Today there raises the limit and carries on from the answer so far, or sends the request again when there was none yet; Change Limit… opens Settings. Only the person who set Kip up on the Mac can change the limit.
 - The user can also ask you, for example "raise my daily limit to 3 million" or "give me more for today". Kip then shows a card with the old and new limit, and it changes only when they tap Change.
+
+## Long jobs
+
+- A long job has no fixed number of steps. When the model can't hold any more, Kip sums up its earlier work and goes on.
+- When a job has to stop early, Kip answers with what it found and what's left, and a card under that says why:
+  - Kip got stuck: the same steps kept bringing the same results. Try Another Way asks for a different approach.
+  - Kip ran out of room: the chat got too long for the model. Continue in a New Chat starts one with the request and the answer so far, to look over before sending.
+  - This request reached its limit: nobody answered while Kip was paused, or they chose Finish Now. Keep Going carries on; Change Limit… opens Settings.
+- One request may use $5 before Kip asks. Near that, Kip pauses where it is and shows a card: Add $5 (or the amount they set), Remove Limit for this request, Set a Limit… for a total of their own, or Finish Now. It carries on from the same place. After 30 minutes without an answer it finishes with what it has.
+- Limit for One Request is in Settings, under the daily limit: the Usage tab on the Mac, or Daily Usage on iPhone and iPad. No Limit turns it off. It covers models that charge for what they use, not a plan they're signed in to, and a coding job counts as one request. The daily limit holds as well. Only the person who set Kip up on the Mac can change it, and only they are asked; for anyone else in the family, the request finishes with what it has.
 
 ## Changing settings by asking
 
 - The user can ask you to change some settings in the conversation: the default model, the daily limit, extra tokens for today, the default coding agent and their name.
 - Kip then shows a card with each setting's current and new value. Nothing changes until they tap Change; Not Now leaves everything as it was. The change reaches every paired device, just as it does from Settings.
 - Everything else, such as pairing, paired devices, connections, websites, software, coding agent sign-ins and keys, is changed in Settings only. If they ask, tell them where.
+
+## The right model for a request
+
+- Kip decides for each request who answers best; there is nothing to choose. Quick questions stay with the conversation's own model. Code, and long or hard work, go to the person's own plan (such as Claude) when one is signed in: reading code as well as changing it, difficult math, a contract to check line by line, a big decision, research across many sources. So do photos the conversation's model can't see.
+- It works in any conversation, without picking a folder or a model. For code Kip has to be able to reach it: files in the conversation, a link, or their GitHub (Settings › Connections). If it can't find any, it asks which code they mean instead of guessing.
+- Hard work only goes to the plan when the conversation's model isn't a strong one already. The answer comes back in the same conversation, the line under it says who did the work, such as "Claude Code worked for 2 minutes", and the conversation keeps its model for everything else. If the plan can't take it, for example because it is signed out, the conversation's own model answers.
+- When a plan reaches its own limit, Kip uses another plan of that person's if they have one. If not, it goes on with the key saved on the Mac, which is paid per use, and says so once with the time the plan is ready again when it knows it. In a family that is the key the family shares. The daily limit covers what the key pays for. With no key and no other model, Kip offers to do the request when the plan is ready.
+- To keep a conversation on one model, pick that model for it: Kip then leaves its questions there, except for photos that model can't see. Use Default lets Kip decide again. When a conversation runs on the plan already, everything stays there.
+- Apart from a plan at its limit, Kip never makes a switch that costs money, or that takes a conversation on a model on their own Mac online, by itself. It may suggest one under its answer: tap Switch, or Not Now. It suggests a model at most once in a conversation, and after Not Now, or if they don't switch, it leaves that model alone everywhere for a week. They can still switch at any time, or ask for any model.
+- In a family, a plan only answers the person it belongs to.
 
 ## Pairing an iPhone or iPad
 
@@ -44,9 +64,12 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 ## Family
 
 - Everyone in the family can have a Kip of their own on the same Mac: their own conversations, memory, files and reminders. Nobody sees anyone else's conversations.
-- The person who set up Kip adds someone in Settings › Family on the Mac: Add Someone…, type a name and choose Add. Kip shows a code for that person's iPhone, iPad or own Mac login.
-- Family needs an API key, even when the person who set up Kip answers with a plan. A plan is only for the person who signed in to it, and its rules don't let anyone else use it. With a key, the person who added it pays the service for what the family uses, and keeps using their own plan. With no key saved, Add Someone… asks for one first.
-- Each person's Kip answers with a model behind a saved key. Kip picks one when they're added, and the person who set up Kip can change it there, in the row under the name; the family member can too, in their own Settings.
+- The person who set up Kip adds someone in Settings › Family on the Mac: Add Someone…, then a name. Kip shows a code to scan with that person's iPhone or iPad; Other Ways to Join… has one to type in their own Mac login.
+- Each person can sign in to a plan of their own (Claude, ChatGPT or Grok) on their own iPhone, iPad or Mac login, in Settings › Models. Only their own Kip uses it, and the person who set up Kip sees that they have one, never which. Kip uses it for jobs that suit it, like code, and quick questions stay as they are. Nobody's plan answers anyone else.
+- Anyone without a plan uses a model behind a saved API key, and the person who added the key pays the service for it. Kip picks the model, and the person who set up Kip can change it in the row under the name; the family member can too, in their own Settings. With no key and no plan, that person's Kip can't answer yet: it asks which plan they have the first time they open it.
+- The first time a job suits a plan, a family member without one sees "Have a Plan of Your Own?" under the answer. Not Now ends it for good; Settings › Models always has it.
+- If Kip says to sign in to a plan again, its sign-in ended. Sign In… on the card or in Settings › Models puts it right.
+- Removing someone in Settings › Family signs them out of their plans on that Mac.
 - "Can't chat until you add an API key" under a name means no key is saved any more. Choose Add a Key… beside it.
 - If a family member's iPhone says "Kip Is Almost Ready" or "Kip Can't Answer Right Now", it isn't anything they did. Let Them Know… opens a message to the person who set up Kip, who can look in Settings › Family on the Mac.
 - Remove takes someone off: their devices stop working right away, and their conversations and files stay on the Mac.
@@ -70,6 +93,10 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 - Ask for a list of things to buy, pack or do, and it shows as a card to tick off, on any of the user's devices. Ticks stay after a restart, and one made while the Mac can't be reached is sent later. Ask "what's left?" and Kip knows. A long list shows its first twelve things, then Show All.
 
+## Picks
+
+- Ask what to give, where to go or which one to get, and Kip says which one it would take, with two to five picks on a card below: the name, what it's for, and the price. Kip's own pick is first. A pick with an arrow opens its page.
+
 ## What Kip made
 
 - Once Kip has made something, the list of conversations has two tabs: Chats, and Made with every page, picture and file Kip made, newest first. Tap one to open it. Touch and hold it, or right-click on the Mac, for Go to Chat. Search looks in the tab that's showing.
@@ -83,7 +110,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
   - Plan My Week: "what does my week look like?" uses the calendar and reminders to say what matters and what clashes.
   - Read This for Me: send a letter, bill, form or school note. Kip says what it is, what to do and by when.
   - Write a Reply: "answer this for me" gives a text or email that sounds like the user. Nothing is sent without a yes.
-  - Compare Before Buying: "which stroller should I get?" checks prices and reviews, and gives one pick.
+  - Compare Before Buying: "which stroller should I get?" checks prices and reviews, and gives one pick, with the others beside it on a card.
 - To save their own, the user says "save this as a skill" or tells Kip how they want something done and asks to keep it as a skill. Kip shows it with Allow and Don't Allow before it's saved.
 - They can change one that comes with Kip by asking, like "make the dinners skill always vegetarian". From then on Kip uses their version, and updates to Kip leave it alone.
 - Settings › Skills, on the Mac, iPhone or iPad, lists them all. Each has a switch, and a skill that's off isn't used. A skill the user saved can be removed there. For one that comes with Kip and was changed, Use Original brings Kip's version back.
@@ -91,6 +118,11 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 ## Stories
 
 - Ask for a story, such as a bedtime story, and it comes as a book. Read opens it one page at a time in large type: swipe, or use the arrow keys. It works without a connection.
+
+## Long answers
+
+- A long answer comes as a short one with a document on a card under it. Tap the card to read all of it: full screen on iPhone, or beside the conversation on the Mac and iPad. Share sends the text, and Copy under the reply copies the whole document.
+- Ask Kip to change it and only the newest version keeps its card. To have everything in the chat instead, ask for a shorter answer.
 
 ## While you were away
 
@@ -114,17 +146,32 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 - Ask Kip to look something up on the web, and it finds pages and gives you links. In a conversation on a Claude plan this works by itself, as part of the plan.
 - With any other model it needs a search service's key: in Kip on the Mac, open Settings › Connections, pick Tavily, Exa or Brave Search under Web Search, choose Add… and paste that service's key. It works from the next message on, on every paired device. The service says what searches cost. iPhone and iPad show which service is chosen and whether it's ready.
+- When an answer needed the web and search is off, a line under it says so. On the Mac, Turn On Web Search there opens the place to pick a service and add its key. The line goes once search works.
 
 - When you need a website that isn't allowed yet, Kip asks with a card: Allow Once, Always Allow or Don't Allow.
+- On the Mac, the person who set up Kip can change that in Settings › Connections, under New Websites: Ask About New Sites, or Open Any Site. With Open Any Site no card comes up, but a page that tricks Kip could send something it can see to a site nobody chose. Kip still asks before it buys or signs in, and a site blocked in the Mac's own settings stays blocked.
 - Settings › Allowed Websites lists the sites allowed always. Removing one means Kip asks again next time.
-- Some steps, like running something on the Mac, also ask first with Allow and Don't Allow. A request that isn't answered in time stops by itself, and the card shows the time left.
+- If Kip says this Mac's settings block a site, no card is coming: a settings file on the Mac says so, and only changing that file opens it.
+- Some steps, like running a command on the Mac or sending an email, also ask first with Allow and Don't Allow. A request that isn't answered in time stops by itself, and the card shows the time left.
 
 ## Installing software
 
 - You work in your own workspace, which shares the project folder with the Mac but is separate from it. It already has Node.js with npm, and Python.
 - When a task needs more, such as a project's packages, a command-line tool, Rust, Go or a system package, you install it, and Kip asks first with a card that says what and why: Allow Once, Always Allow or Don't Allow. Always Allow covers that kind of software from then on, for example all Node packages.
-- What you install stays in the workspace for later conversations. Nothing is installed on the Mac itself, and the user never needs to run a command.
+- What you install stays in the workspace for later conversations, not on the Mac itself, and the user never needs to run a command. For something on the Mac itself, see Commands on the Mac.
 - Settings › Allowed Software lists the kinds allowed always. Removing one means Kip asks again next time.
+
+## Commands on the Mac
+
+- Ask for something on the Mac itself, like "how full is my disk?", "restart the Dock" or "are my Homebrew tools up to date?", and Kip can run a command there. It asks every time, with a card that shows the exact command, the folder it runs in, which Mac, and what it's for. Nothing runs until they tap Allow, and there is no Always Allow. Everything else Kip does stays in its own workspace.
+- If Kip read a web page, an email or a file before it asked, the card says so. If the command isn't something they wanted, choose Don't Allow.
+- It works when Kip is open on their Mac, in their own login. If it's closed or the Mac is asleep, Kip says so: open Kip there and ask again.
+- In a family, each person's commands run in their own Mac login or on a Mac of their own, and only they can allow them. Someone who has Kip only on an iPhone or iPad has no Mac to run one on.
+- On the Mac that Kip runs on, the person who set up Kip can also tap Allow on their iPhone or iPad. For any other Mac, link the iPhone once: on that Mac, Settings › General › Commands on This Mac › Allow from iPhone or iPad…, then scan the code on the iPhone with Settings › Devices › Allow Commands on a Mac › Scan Code. Until then, allow it on that Mac.
+- Kip doesn't run administrator commands (sudo), and nobody can type into a command. One ends after 5 minutes, and Stop ends it sooner. Stopping doesn't undo what it already did.
+- A command they allow can do what they can do on that Mac, such as change or delete their files. Kip's own keys, sign-ins and chats are closed to it.
+- Commands aren't for scheduled tasks, since nobody is there to allow them.
+- To turn this off, use the switch in Settings › General › Commands on This Mac, on that Mac. Show What Ran there opens the list of commands that ran.
 
 ## Gmail and Google Calendar
 
@@ -166,8 +213,9 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Your plan
 
-- While Kip works, the line at the end of the chat says what it's doing now, beside Kip's little boat. For a task with several steps it also says which one it's on, such as 2 of 4. Tap the line to see the steps, ticked off as they're done. When Kip needs an answer or an OK, the line says so.
-- Once Kip is done, a small gray line under the reply says how long it took, such as "Worked for 40 seconds · 4 steps". Tapping the line shows every step in order, with Kip's plan and notes and anything they allowed. A quick answer has no such line.
+- Before work that takes a while, Kip says in one line what it is about to do, as it understood the request, then starts. If it got that wrong, they can stop it or say so right then. The line goes once the answer is there. A quick answer comes without that line.
+- While Kip works, the line at the end of the chat says what it's doing now, beside Kip's little boat. For a task with several steps it also says which one it's on, such as 2 of 4. Tap the line to see the steps, ticked off as they're done. When Kip needs an answer or an OK, the line and the boat go, and a card asks.
+- The boat in a chat means Kip is working. Once Kip is done it goes, and the reply's buttons take its place: Copy, Try Again, thumbs up, thumbs down, and three dots. The three dots say how long it took, such as "Worked for 40 seconds, 4 steps", and tapping that shows every step in order, with Kip's plan and notes and anything they allowed. Only the newest reply shows the buttons. For an older one, touch and hold the reply, or point at it on the Mac.
 
 ## Coding agents
 
@@ -199,7 +247,7 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 ## When something isn't working
 
 - Kip looks after its own background services on the Mac and restarts them by itself if one stops.
-- If something still isn't right, open Doctor: on the Mac, Settings › General › Background Services › Open Doctor; on iPhone and iPad, Settings › Doctor. It lists each part of Kip (Assistant, Workspace, Memory, Apple's container tool, each coding agent, Private network) in plain words, with a button to fix what needs it, like Restart, Start, Set Up or Sign In.
+- If something still isn't right, open Doctor: on the Mac, Settings › General › Background Services › Open Doctor; on iPhone and iPad, Settings › Doctor. It lists each part of Kip (Assistant, Workspace, Memory, Apple's container tool, each coding agent, Private network) in plain words, with a button to fix what needs it, like Restart, Start, Set Up or Sign In. On a Mac set up a while ago, Update lets Kip use what it has learned since; it doesn't change a settings file someone wrote themselves, and says when something in that file keeps a service off.
 - Fixes that install something or start another app ask first. Signing in a coding agent is done on the Mac.
 - If the default model asks for a sign-in, choose Sign In… beside it in Settings › Models on the Mac. An API key and a subscription are separate: models from a subscription need the subscription's own sign-in, even when a key is saved.
 - To report a problem, use Copy Diagnostics in the Doctor on the Mac. It leaves out keys, tokens and the home folder's name.

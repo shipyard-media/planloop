@@ -284,7 +284,16 @@ impl Spaces {
         tokio::spawn(async move {
             let _ = conn.await;
         });
+        // Which of their devices asks, for what only a certain one may do (`macs`).
+        let device = req
+            .extensions()
+            .get::<crate::devices::Caller>()
+            .and_then(|c| HeaderValue::from_str(&c.id).ok());
         let headers = req.headers_mut();
+        headers.remove(crate::macs::DEVICE_HEADER);
+        if let Some(device) = device {
+            headers.insert(crate::macs::DEVICE_HEADER, device);
+        }
         headers.remove(header::AUTHORIZATION);
         headers.insert(header::HOST, HeaderValue::from_static("planloop"));
         match sender.send_request(req).await {

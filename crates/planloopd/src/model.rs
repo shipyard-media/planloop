@@ -189,6 +189,9 @@ pub enum ModelError {
     /// Could not connect at all; the next fallback alias may work.
     Connect(String),
     Status(u16, String),
+    /// A plan's agent wasn't started on this Mac, so no model service saw the request. The
+    /// words say so themselves (shipyard-media/kip#237).
+    NotStarted(String),
     Stream(String),
     Cancelled,
     /// exeat refused the call (403 `egress_denied`). Never retried.
@@ -211,6 +214,8 @@ pub enum ModelError {
     },
     /// plan.done refused the same step for the same reason too many times in a row.
     StepStuck(String),
+    /// The run ended early (`long_run`): out of usage or room, repeating itself, …
+    Stopped(crate::long_run::Stop),
 }
 
 impl ModelError {
@@ -221,6 +226,7 @@ impl ModelError {
             Self::CapReached { code, .. } => Some(format!("egress_cap_exceeded:{code}")),
             Self::Upstream { code, .. } => Some(format!("egress_upstream:{code}")),
             Self::StepStuck(_) => Some("step_refused_repeatedly".into()),
+            Self::Stopped(s) => Some(format!("stopped_early:{}", s.why())),
             _ => None,
         }
     }
@@ -231,7 +237,8 @@ impl std::fmt::Display for ModelError {
         match self {
             Self::Connect(e) => write!(f, "cannot reach the model server: {e}"),
             Self::Status(s, b) => write!(f, "model server answered {s}: {b}"),
-            Self::StepStuck(e) => write!(f, "{e}"),
+            Self::NotStarted(e) | Self::StepStuck(e) => write!(f, "{e}"),
+            Self::Stopped(s) => write!(f, "{}", s.words()),
             Self::Stream(e) => write!(f, "model stream failed: {e}"),
             Self::Cancelled => write!(f, "cancelled"),
             Self::EgressDenied { code, message } => {

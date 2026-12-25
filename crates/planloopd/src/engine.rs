@@ -22,6 +22,7 @@ use crate::conversations;
 use crate::evidence;
 use crate::exeat;
 use crate::index::Index;
+use crate::long_run::{LongRun, Next, Round, Stop};
 use crate::mcp;
 use crate::model::{self, ModelError};
 use crate::paths::Paths;
@@ -41,6 +42,7 @@ pub const CAPABILITIES: &[&str] = &[
     "chat",
     "model_choice",
     "usage_limit",
+    "request_limit",
     "sse",
     "plans",
     "traces",
@@ -67,6 +69,7 @@ pub const CAPABILITIES: &[&str] = &[
     "mid_run_steer",
     "create_and_send",
     "doctor",
+    "mac_commands",
 ];
 pub const CLIENT_MESSAGE_ID_CONFLICT_MSG: &str =
     "client_message_id was already used with different content";
@@ -132,6 +135,8 @@ pub(crate) struct ToolLoopResult {
     /// Uncovered concrete goal targets or a content-free plan in enforced plan mode:
     /// (run.end reason, human-readable note).
     pub coverage_gap: Option<(&'static str, String)>,
+    /// The run ended early; `outcome` is then its closing answer.
+    pub early_stop: Option<Stop>,
 }
 
 /// The plan file as one plain-loop run knows it. The model is sent the plan once at the start
@@ -304,7 +309,8 @@ async fn note_title(toolbox: &mut Toolbox, server: &str, args: &Value) -> Option
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError(pub u16, pub String);
 
-/// What a family member hears when a message names a model from the owner's plan (kip#202).
+/// What a family member hears when a message names a model from a plan, on a Mac whose exeat
+/// keeps only the owner's (kip#202).
 const FAMILY_PLAN_REFUSAL: &str =
     "This model uses the plan of the person who set up Kip, which is only for them. Pick another model.";
 
@@ -312,8 +318,16 @@ const FAMILY_PLAN_REFUSAL: &str =
 const LOCAL_MODEL_DOWN: &str =
     "Nothing is running this model on your Mac. Open the app that runs it, such as Ollama or LM Studio.";
 
+/// The same when this Mac can keep a plan of their own and they aren't signed in to one.
+fn own_plan_refusal(agent: &str) -> String {
+    format!(
+        "You aren't signed in to {}. Sign in with your own account, or pick another model.",
+        config::subscription_provider_label(agent)
+    )
+}
+
 /// What the app shows when the coding agents can't be reached.
-const AGENTS_DOWN: &str =
+pub(crate) const AGENTS_DOWN: &str =
     "Coding agents aren't available right now: the sandbox on this Mac isn't running";
 
 impl ApiError {
@@ -357,6 +371,10 @@ pub struct RunInfo {
     /// resets (`usage::limit_hit`). An app shows a card that offers to raise it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<Value>,
+    /// The run ended before its work was done, and why (`long_run::Stop`): `{"why": "usage" |
+    /// "spend" | "memory" | "repeating" | "steps"}`. An app shows a card with a way on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub early_stop: Option<Value>,
     /// Present when this run executes a multi-stage workflow (such as the coding workflow).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowRunInfo>,
@@ -379,6 +397,77 @@ struct PreparedMessage {
     cancel: CancellationToken,
     plan_rel: String,
     plan_reserved: bool,
+}
+
+/// What is known, before a message is answered, about which model it needs
+/// (`crate::right_model`).
+#[derive(Default)]
+struct ModelFit {
+    /// The words of the message plainly ask to read code.
+    reads_code: bool,
+    /// The chat works in a project, or its folder holds source files.
+    code_here: bool,
+    /// The message and the reply before it.
+    before: Option<crate::right_model::Before>,
+    /// Who would take each need on the person's own plan, without asking.
+    takers: Vec<(crate::right_model::Need, String)>,
+    /// The agents that are signed in, to resolve a taker.
+    agents: Vec<String>,
+    /// What a better model could be suggested for, on a card.
+    cards: Vec<crate::right_model::Need>,
+    /// For a family member with no plan: the jobs that one of their own would take.
+    offers_plan: Vec<crate::right_model::Need>,
+    /// Kip is asked, so it can ask back for code that isn't there.
+    for_kip: bool,
+}
+
+impl ModelFit {
+    fn taker(&self, need: crate::right_model::Need) -> Option<&str> {
+        self.takers
+            .iter()
+            .find(|(n, _)| *n == need)
+            .map(|(_, a)| a.as_str())
+    }
+
+    /// Something would come of knowing that a message has this need.
+    fn matters(&self, need: crate::right_model::Need) -> bool {
+        self.taker(need).is_some() || self.cards.contains(&need) || self.offers_plan.contains(&need)
+    }
+
+    /// The needs a small model is asked about: none when no answer could change anything.
+    fn open(&self) -> Vec<crate::right_model::Need> {
+        use crate::right_model::Need;
+        [Need::Code, Need::Hard]
+            .into_iter()
+            .filter(|n| self.matters(*n))
+            .collect()
+    }
+
+    /// The need, when nobody has to be asked: `Some(None)` is an ordinary message.
+    fn at_a_glance(&self, msg: &PreparedMessage) -> Option<Option<crate::right_model::Need>> {
+        use crate::right_model::{carries_on, Need};
+        if self.reads_code {
+            return Some(Some(Need::Code));
+        }
+        if msg.atts.iter().any(attachments::Meta::is_image) && self.matters(Need::Pictures) {
+            return Some(Some(Need::Pictures));
+        }
+        let going_on = self.before.as_ref().and_then(|b| b.need);
+        if going_on.is_some() && carries_on(&msg.content) {
+            return Some(going_on);
+        }
+        (crate::workflow::only_small_talk(&msg.content) || self.open().is_empty()).then_some(None)
+    }
+
+    /// The need when no small model answered in time: only what the words still say.
+    fn by_words(&self, msg: &PreparedMessage) -> Option<crate::right_model::Need> {
+        use crate::right_model::{reads_code, Need};
+        let after_code = self
+            .before
+            .as_ref()
+            .is_some_and(|b| b.need == Some(Need::Code));
+        reads_code(&msg.content, self.code_here, after_code).then_some(Need::Code)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -541,6 +630,7 @@ struct CachedSubAgents {
     /// The subscription agents a person may use that aren't ready, and why.
     gaps: Vec<(String, exeat::SubscriptionGap)>,
     outdated: Vec<exeat::OutdatedAgent>,
+    plans: Vec<exeat::PlanRow>,
     #[allow(dead_code)]
     agy_disabled_by_setup: bool,
     fetched_at: Instant,
@@ -630,6 +720,17 @@ pub struct Engine {
     queued: Mutex<HashMap<String, VecDeque<QueuedMessage>>>,
     /// Runs whose person just said no to changing files, so their chat answer changes none.
     edit_declined: Mutex<HashSet<String>>,
+    /// Plans whose sign-in was started here and hasn't ended yet (`plans`).
+    plan_sign_ins: Mutex<HashSet<String>>,
+    /// Runs after whose answer a plan of their own is offered to a family member (`plans`).
+    plan_offers: Mutex<HashSet<String>>,
+    /// What a running reply needs that another model is better at (`crate::right_model`): its
+    /// card comes after the answer.
+    better_for: Mutex<HashMap<String, crate::right_model::Need>>,
+    /// Runs about code when none is within reach: Kip asks for it instead of guessing.
+    code_missing: Mutex<HashSet<String>>,
+    /// A run's GitHub connection when it was already looked up, so exeat is asked once a turn.
+    github_known: Mutex<HashMap<String, Option<crate::github::Connection>>>,
     traces: Mutex<HashMap<String, Arc<Mutex<TraceFile>>>>,
     conv_states: Mutex<HashMap<String, ConvState>>,
     config_cache: Mutex<Option<ConfigCacheEntry>>,
@@ -638,6 +739,8 @@ pub struct Engine {
     /// client_message_id see the first request's idempotency record.
     submit_lock: Mutex<()>,
     http: reqwest::Client,
+    /// The Macs this person has Kip open on, and what is asked of them.
+    pub(crate) macs: crate::macs::Macs,
     approvals: Mutex<HashMap<String, Pending>>,
     /// exeat approvals whose tool call or run ended before anyone answered. exeat keeps them
     /// pending until its own timeout, but answering one can no longer help, so the apps stop
@@ -667,6 +770,8 @@ pub struct Engine {
     /// What each conversation's inspector already lists, so `assets.updated` only reports
     /// what is new (`crate::assets`). Filled from the trace the first time it is needed.
     assets: Mutex<HashMap<String, crate::assets::Seen>>,
+    /// What each run that costs has used so far ([`crate::request_limit`]).
+    pub(crate) run_spend: Mutex<HashMap<String, crate::request_limit::RunSpend>>,
     /// Per-conversation async lock serializing compaction reads, summarization, and writes.
     compaction_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -925,6 +1030,7 @@ impl Engine {
         let (bus, _) = broadcast::channel(1024);
         let previews = crate::preview::Previews::new(paths.home.join("previews"));
         let schedule = crate::schedule::Schedule::open(paths.home.join("schedule.json"));
+        let macs = crate::macs::Macs::new(&paths);
         let engine = Arc::new(Self {
             devices: Arc::new(crate::devices::Devices::new(&paths)),
             profile_updates: Mutex::new(()),
@@ -934,6 +1040,7 @@ impl Engine {
             zones: Mutex::new(HashMap::new()),
             assets: Mutex::new(HashMap::new()),
             compaction_locks: Mutex::new(HashMap::new()),
+            run_spend: Mutex::new(HashMap::new()),
             paths,
             home,
             index: Mutex::new(index),
@@ -942,12 +1049,18 @@ impl Engine {
             active: Mutex::new(HashMap::new()),
             queued: Mutex::new(HashMap::new()),
             edit_declined: Mutex::new(HashSet::new()),
+            plan_sign_ins: Mutex::new(HashSet::new()),
+            plan_offers: Mutex::new(HashSet::new()),
+            better_for: Mutex::new(HashMap::new()),
+            code_missing: Mutex::new(HashSet::new()),
+            github_known: Mutex::new(HashMap::new()),
             traces: Mutex::new(HashMap::new()),
             conv_states: Mutex::new(HashMap::new()),
             config_cache: Mutex::new(None),
             exeat_cache: Mutex::new(ExeatProbeCache::default()),
             submit_lock: Mutex::new(()),
             http: model::http_client(),
+            macs,
             approvals: Mutex::new(HashMap::new()),
             ended_approvals: Mutex::new(std::collections::VecDeque::new()),
             answered_approvals: Mutex::new(std::collections::VecDeque::new()),
@@ -1092,6 +1205,7 @@ impl Engine {
         run: &str,
         fields: Value,
     ) -> Result<Value, String> {
+        lock(&self.run_spend).remove(run);
         let active = lock(&self.active);
         let ctrl = match active.get(conv) {
             Some(ActiveSlot::Running(c)) if c.run_id == run => Some(c.clone()),
@@ -1197,12 +1311,18 @@ impl Engine {
     /// What an agent wrote in a stage of a coding job. A review is left out: it's a verdict for
     /// the job to read, and its words are in `workflow.review`.
     pub(crate) fn note_stage_text(&self, conv: &str, run: &str, text: &str) {
-        let reviewing = lock(&self.step_folds)
+        let stage = lock(&self.step_folds)
             .get(conv)
-            .and_then(|f| f.open_stage(run))
-            .is_some_and(|s| s.ends_with("review"));
-        if !reviewing {
-            self.note_step_text(conv, run, "note", text);
+            .and_then(|f| f.open_stage(run).map(str::to_string));
+        match stage.as_deref() {
+            Some(s) if s.ends_with("review") => {}
+            Some("plan") => {
+                let rest = self.say_opening(conv, run, text);
+                if !rest.trim().is_empty() {
+                    self.note_step_text(conv, run, "note", &rest);
+                }
+            }
+            _ => self.note_step_text(conv, run, "note", text),
         }
     }
 
@@ -1579,11 +1699,20 @@ impl Engine {
     }
 
     /// Someone asked Kip to build something. When this Mac has no coding agent, the apps hear
-    /// `coding_agents.offer` and can offer one (kip#195). In the background: the work itself
+    /// `coding_agents.offer` and can offer one (kip#195); a family member with no plan is offered
+    /// their own (`plans.offer`, kip#137). In the background: the work itself
     /// goes on with what there is.
     fn offer_coding_agent(self: &Arc<Self>, conv: &str, run: &str) {
         let (me, conv, run) = (self.clone(), conv.to_string(), run.to_string());
         tokio::spawn(async move {
+            // A family member can't add one, but a plan of their own does this work.
+            if crate::spaces::is_member() {
+                if me.my_plans().await.is_empty() {
+                    lock(&me.plan_offers).insert(run.clone());
+                    me.offer_plan(&conv, &run);
+                }
+                return;
+            }
             let Ok(list) = me.coding_agents().await else {
                 return;
             };
@@ -1724,12 +1853,20 @@ impl Engine {
             Value::String(_) => return Err(ApiError::new(400, "that's too long to be a key")),
             _ => return Err(ApiError::new(400, "`value` is the key, as text")),
         };
-        self.exeat_sign_in(
-            "PUT",
-            &format!("/v1/keys/{service}"),
-            Some(&json!({ "value": value })),
-        )
-        .await
+        let saved = self
+            .exeat_sign_in(
+                "PUT",
+                &format!("/v1/keys/{service}"),
+                Some(&json!({ "value": value })),
+            )
+            .await?;
+        // A Mac set up before this service existed doesn't let the agent use it yet, and the
+        // key is the person's word that it should (planloop#171).
+        if let Some(client) = exeat::Client::from_env() {
+            crate::access::allow_saved(&client, service).await;
+            self.invalidate_exeat_cache();
+        }
+        Ok(saved)
     }
 
     /// `DELETE /v1/keys/{service}`: forgets a service's key, for chat and coding agents alike.
@@ -1741,17 +1878,18 @@ impl Engine {
             .await
     }
 
-    /// `GET /v1/web-search`: the service searches go through. Whether it has a key is in
-    /// `GET /v1/keys`.
-    pub fn web_search(&self) -> Result<Value, ApiError> {
+    /// `GET /v1/web-search`: the service searches go through, and whether one would work now
+    /// (`state`, see `web_search_state`).
+    pub async fn web_search(&self) -> Result<Value, ApiError> {
         let cfg = self.load_config().ok();
         let provider = settings::web_search_provider(&self.paths, cfg.as_ref());
-        Ok(json!({ "provider": provider.id() }))
+        let state = self.web_search_state(provider).await;
+        Ok(json!({ "provider": provider.id(), "state": state }))
     }
 
     /// `PUT /v1/web-search` `{"provider": "exa"}`: searches go through that service from the
     /// next one on (kip#201). The Mac owner's choice, for everyone who uses this Mac's Kip.
-    pub fn set_web_search(&self, body: &Value) -> Result<Value, ApiError> {
+    pub async fn set_web_search(&self, body: &Value) -> Result<Value, ApiError> {
         if crate::spaces::is_member() {
             return Err(ApiError::new(
                 403,
@@ -1764,7 +1902,7 @@ impl Engine {
             .ok_or_else(|| ApiError::new(400, "`provider` is tavily, exa or brave"))?;
         settings::set_web_search_provider(&self.paths, provider)
             .map_err(|e| ApiError::new(500, e))?;
-        self.web_search()
+        self.web_search().await
     }
 
     async fn exeat_sign_in(
@@ -1874,6 +2012,7 @@ impl Engine {
                         .filter_map(Value::as_str)
                         // A search key is served the same way, and brings no models.
                         .filter(|p| crate::web_search::Provider::from_id(p).is_none())
+                        .filter(|p| exeat::client_may_use(&h, p))
                         .map(str::to_string)
                         .collect()
                 } else {
@@ -1953,10 +2092,6 @@ impl Engine {
         &self,
         must_know: bool,
     ) -> Vec<exeat::SubscriptionAgentInfo> {
-        // exeat reports the owner's sign-ins, which nobody else can use (kip#202).
-        if crate::spaces::is_member() {
-            return Vec::new();
-        }
         let generation = lock(&self.exeat_cache).generation;
         let sock = exeat::socket_path();
         let Some(client) = sock
@@ -1972,6 +2107,7 @@ impl Engine {
                     agents: Vec::new(),
                     gaps: Vec::new(),
                     outdated: Vec::new(),
+                    plans: Vec::new(),
                     agy_disabled_by_setup: false,
                     fetched_at: Instant::now(),
                 });
@@ -1988,11 +2124,15 @@ impl Engine {
             SUB_AGENTS_PATIENT_PROBE
         };
         let probe = client.subscription_agents_probe_uncached(limit).await;
-        self.update_outdated_agents(&client, &probe).await;
+        // Updating an agent is the owner's, and their planloopd does it.
+        if !crate::spaces::is_member() {
+            self.update_outdated_agents(&client, &probe).await;
+        }
         let exeat::SubscriptionProbe {
             agents,
             gaps,
             outdated,
+            plans,
             agy_disabled_by_setup,
             answered: probe_ok,
         } = probe;
@@ -2005,6 +2145,7 @@ impl Engine {
                     agents: agents.clone(),
                     gaps,
                     outdated,
+                    plans,
                     agy_disabled_by_setup,
                     fetched_at: Instant::now(),
                 });
@@ -2121,12 +2262,13 @@ impl Engine {
 
     fn cached_sub_agents_nonblocking(self: &Arc<Self>) -> Option<CachedSubAgents> {
         let sock = exeat::socket_path();
-        if crate::spaces::is_member() || sock.as_ref().is_none_or(|p| !p.exists()) {
+        if sock.as_ref().is_none_or(|p| !p.exists()) {
             return Some(CachedSubAgents {
                 socket_path: sock,
                 agents: Vec::new(),
                 gaps: Vec::new(),
                 outdated: Vec::new(),
+                plans: Vec::new(),
                 agy_disabled_by_setup: false,
                 fetched_at: Instant::now(),
             });
@@ -2332,6 +2474,30 @@ impl Engine {
         self.refresh_sub_agents_live().await
     }
 
+    /// [`Self::subscription_agents`] from the last look, for `plans`.
+    pub(crate) fn cached_plans(self: &Arc<Self>) -> Option<Vec<exeat::SubscriptionAgentInfo>> {
+        self.cached_sub_agents_nonblocking().map(|s| s.agents)
+    }
+
+    /// Every plan and where it stands for this person, looked up now. `None` when exeat didn't
+    /// answer and nothing was known.
+    pub(crate) async fn plan_rows(&self) -> Option<Vec<exeat::PlanRow>> {
+        self.refresh_sub_agents_within(true).await;
+        lock(&self.exeat_cache)
+            .sub_agents
+            .as_ref()
+            .map(|e| e.plans.clone())
+    }
+
+    /// Remembers that `plan` is being signed in to, so its end is acted on once.
+    pub(crate) fn note_plan_sign_in(&self, plan: &str) {
+        lock(&self.plan_sign_ins).insert(plan.to_string());
+    }
+
+    pub(crate) fn plan_sign_in_noted(&self, plan: &str) -> bool {
+        lock(&self.plan_sign_ins).remove(plan)
+    }
+
     /// The subscription agents a person may use that aren't ready, and why, from the last
     /// `subscription_agents()` probe. Empty when exeat isn't reachable: then nothing is known.
     pub(crate) fn subscription_gaps(&self) -> Vec<(String, exeat::SubscriptionGap)> {
@@ -2347,7 +2513,15 @@ impl Engine {
     /// Why `agent` can't take a message right now, from the last probe.
     fn subscription_refusal(&self, agent: &str) -> String {
         if crate::spaces::is_member() {
-            return FAMILY_PLAN_REFUSAL.to_string();
+            let gap = self
+                .subscription_gaps()
+                .into_iter()
+                .find(|(a, _)| a == agent);
+            return match gap {
+                Some((_, exeat::SubscriptionGap::NotSignedIn)) => own_plan_refusal(agent),
+                Some((_, gap)) => config::subscription_refusal(agent, Some(gap)),
+                None => FAMILY_PLAN_REFUSAL.to_string(),
+            };
         }
         // With no exeat on this Mac at all, there is no sign-in either.
         let gap = if exeat::socket_path().is_none_or(|p| !p.exists()) {
@@ -2542,8 +2716,14 @@ impl Engine {
 
         // Every subscription a person may use is listed, ready or not (planloop#127): one that
         // isn't signed in, or isn't added on this Mac, is a single unavailable row with the
-        // reason in plain words, so an app can offer Sign In instead of hiding it.
-        for (agent, gap) in self.subscription_gaps() {
+        // reason in plain words, so an app can offer Sign In instead of hiding it. A family
+        // member's are in `GET /v1/plans`: these words are about the owner's Mac.
+        let gaps = if crate::spaces::is_member() {
+            Vec::new()
+        } else {
+            self.subscription_gaps()
+        };
+        for (agent, gap) in gaps {
             let id = format!("agent/{agent}");
             let label = config::subscription_provider_label(&agent);
             let (why, needs) = config::subscription_gap_words(&agent, gap);
@@ -2919,6 +3099,11 @@ impl Engine {
         };
         settings::set_default_with_source(&self.paths, alias, source)
             .map_err(|e| ApiError::new(500, e))?;
+        self.default_changed().await
+    }
+
+    /// The default was stored: every app hears which model is in effect now.
+    pub(crate) async fn default_changed(&self) -> Result<Value, ApiError> {
         self.invalidate_config_cache();
         self.invalidate_exeat_cache();
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
@@ -3962,6 +4147,16 @@ impl Engine {
         if !ended.is_empty() {
             out["runs"] = json!(ended);
         }
+        let limits: Vec<&Value> = trace
+            .iter()
+            .filter(|e| e["type"] == crate::plan_limits::EVENT)
+            .collect();
+        if !limits.is_empty() {
+            out["plan_limits"] = json!(limits);
+        }
+        if let Some(offer) = crate::right_model::open_card(&self.paths, conv, &trace) {
+            out["model_offer"] = offer;
+        }
         let ticks = crate::ticks::view(&crate::ticks::read(&self.paths, conv));
         if !ticks.is_empty() {
             out["ticks"] = json!(ticks);
@@ -4186,6 +4381,42 @@ impl Engine {
         );
     }
 
+    /// Records something just scheduled in its conversation, where the apps show its card.
+    fn note_scheduled(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        item: &crate::schedule::Item,
+    ) -> Value {
+        let view = item.view();
+        let _ = self.append(
+            conv,
+            run,
+            "schedule.added",
+            json!({"tc": tc, "id": item.id, "item": view}),
+        );
+        self.emit_schedule("added", item, run);
+        view
+    }
+
+    /// Schedules something the person chose in an app rather than in words.
+    pub(crate) fn add_scheduled(
+        &self,
+        conv: &str,
+        run: &str,
+        request: crate::schedule::Request,
+        zone: &str,
+    ) -> Result<Value, String> {
+        let client = lock(&self.runs).get(run).and_then(|r| r.voice.client());
+        let item = self.schedule.add(conv, request, zone, client)?;
+        Ok(self.note_scheduled(conv, run, &new_id("tc_"), &item))
+    }
+
+    pub(crate) fn has_conversation(&self, conv: &str) -> bool {
+        valid_id("conv_", conv) && self.paths.conv_dir(conv).is_dir()
+    }
+
     /// `schedule.add`, `schedule.list`, `schedule.cancel`: (ok, summary, text for the model).
     fn schedule_tool(
         &self,
@@ -4210,14 +4441,7 @@ impl Engine {
                 Ok(i) => i,
                 Err(e) => return (false, e.clone(), format!("Error: {e}")),
             };
-            let view = item.view();
-            let _ = self.append(
-                conv,
-                run,
-                "schedule.added",
-                json!({"tc": tc, "id": item.id, "item": view}),
-            );
-            self.emit_schedule("added", &item, run);
+            let view = self.note_scheduled(conv, run, tc, &item);
             let when = view["repeats"]
                 .as_str()
                 .or(view["when"].as_str())
@@ -5162,6 +5386,7 @@ impl Engine {
                                 ended: None,
                                 error: None,
                                 limit: None,
+                                early_stop: None,
                                 workflow: wf_info,
                                 cancel: cancel.clone(),
                                 voice,
@@ -5232,6 +5457,7 @@ impl Engine {
                                 ended: None,
                                 error: None,
                                 limit: None,
+                                early_stop: None,
                                 workflow: wf_info,
                                 cancel: cancel.clone(),
                                 voice,
@@ -5321,6 +5547,7 @@ impl Engine {
                         ended: None,
                         error: None,
                         limit: None,
+                        early_stop: None,
                         workflow: wf_info,
                         cancel: cancel.clone(),
                         voice,
@@ -5500,6 +5727,7 @@ impl Engine {
                         ended: None,
                         error: None,
                         limit: None,
+                        early_stop: None,
                         workflow: None,
                         cancel: cancel.clone(),
                         voice,
@@ -5956,6 +6184,7 @@ impl Engine {
                     ended: None,
                     error: None,
                     limit: None,
+                    early_stop: None,
                     workflow: None,
                     cancel: cancel.clone(),
                     voice,
@@ -6272,11 +6501,22 @@ impl Engine {
 
         // Resolve exeat / model choices asynchronously using cached probes where warm,
         // or probing live off the HTTP thread when cold.
-        let selected_alias = msg
+        let picked_alias = msg
             .alias
             .clone()
-            .or_else(|| settings::conv_alias(&self.paths, &cfg, &conv))
-            .unwrap_or_else(|| settings::effective_default(&self.paths, &cfg));
+            .or_else(|| settings::conv_alias(&self.paths, &cfg, &conv));
+        let selected_alias = match picked_alias {
+            Some(a) => a,
+            // A family member's depends on the keys that are saved, and on their plan.
+            None if crate::spaces::is_member() => {
+                let egress = match self.cached_health_egress_nonblocking() {
+                    Some(h) if h.fetched_at.elapsed() <= HEALTH_CACHE_TTL => h.egress_providers,
+                    _ => self.live_egress_providers().await,
+                };
+                self.default_alias(&cfg, &egress).await
+            }
+            None => settings::effective_default(&self.paths, &cfg),
+        };
 
         // A clearly standalone one-off file ("Make me a quick html file …") is one ordinary
         // turn that may write in the workspace, never the four-stage coding workflow. An
@@ -6322,9 +6562,23 @@ impl Engine {
             (Some(_), crate::routes::Start::Usual) => crate::routes::Start::Chat,
             (_, rules) => rules,
         };
+        // Whether another model could be the right one for this message (`crate::right_model`).
+        let fit = self
+            .model_fit(
+                &cfg,
+                &conv,
+                &run,
+                &selected_alias,
+                &msg,
+                project_dir.as_deref(),
+                own_folder,
+            )
+            .await;
+        let glance = fit.at_a_glance(&msg);
         // The decision step (`crate::routes`): in a fresh chat's own folder, Apple's model or
         // else the chat's own API model picks the starting route; the fixed rules stand when
         // neither answers in time.
+        let mut asked_first = false;
         let decided = if msg.workflow == crate::workflow::WorkflowOverride::Auto
             && own_folder
             && skill.is_none()
@@ -6343,16 +6597,26 @@ impl Engine {
                 .ok()
                 .and_then(|c| c.into_iter().next());
             let helper = crate::apple::helper_path();
-            let d = crate::routes::decide(
+            let mut routes = crate::routes::ROUTES.to_vec();
+            let mut question = crate::routes::question(&msg.content, false, false);
+            if glance.is_none() {
+                routes.extend(crate::right_model::extra_routes(&fit.open()));
+                // "And the second one?" means nothing without what the plan just answered.
+                if fit.before.as_ref().is_some_and(|b| b.need.is_some()) {
+                    let about = crate::right_model::about_before(fit.before.as_ref());
+                    question = question.replacen("Message: ", &format!("{about}Message: "), 1);
+                }
+            }
+            let d = crate::routes::decide_on(
+                &routes,
+                &question,
                 helper.as_deref(),
                 &self.http,
                 target.as_ref(),
-                &msg.content,
-                false,
-                false,
                 &msg.cancel,
             )
             .await;
+            asked_first = true;
             match &d {
                 Some(d) => eprintln!(
                     "planloopd: route for {run}: {} by {:?} in {} ms",
@@ -6364,9 +6628,17 @@ impl Engine {
         } else {
             None
         };
-        let start = crate::routes::combine(rules, decided.as_ref().map(|d| d.route));
+        let start = crate::routes::combine(
+            rules,
+            decided
+                .as_ref()
+                .map(|d| crate::right_model::start_route(d.route)),
+        );
         let artifact_turn = start == crate::routes::Start::OneOff;
+        // "Read every source file and explain it" is about a project, but builds nothing.
+        let only_reads = fit.reads_code && !crate::workflow::asks_for_changes(&cfg, &msg.content);
         let project_decided = start == crate::routes::Start::Usual
+            && !only_reads
             && decided
                 .as_ref()
                 .is_some_and(|d| d.route == "software_project");
@@ -6595,13 +6867,47 @@ impl Engine {
         } else {
             cfg.resolve(Some(&alias), &egress)
         };
-        let chain = match chain_res {
+        let mut chain = match chain_res {
             Ok(c) => c,
             Err(e) => {
                 fail_run(&self, e, None);
                 return;
             }
         };
+        if msg.voice.is_product() {
+            chain = self.past_a_limited_plan(&cfg, chain).await;
+        }
+        // What the message needs, and who gives it: the person's own plan takes it for this one
+        // reply, or a switch that costs something is suggested once the answer is there. The
+        // conversation keeps its model either way.
+        if edit_gate.is_none() && !artifact_turn && skill.is_none() {
+            use crate::right_model::Need;
+            let need = match glance {
+                Some(need) => need,
+                None if asked_first => match &decided {
+                    Some(d) => Need::of_route(d.route),
+                    None => fit.by_words(&msg),
+                },
+                None if !cfg.conversations.route_decider() => fit.by_words(&msg),
+                None => self.judge_need(&run, &fit, &msg, &chain[0]).await,
+            };
+            let need = crate::right_model::settled(need, &msg.content, fit.before.as_ref());
+            match need {
+                Some(Need::Code) if fit.for_kip && !self.code_in_reach(&run, &fit, &msg).await => {
+                    lock(&self.code_missing).insert(run.clone());
+                }
+                Some(need) if fit.taker(need).is_some() => {
+                    chain = self.hand_over(&cfg, &conv, &run, &fit, need, chain);
+                }
+                Some(need) if fit.offers_plan.contains(&need) => {
+                    lock(&self.plan_offers).insert(run.clone());
+                }
+                Some(need) if fit.cards.contains(&need) => {
+                    lock(&self.better_for).insert(run.clone(), need);
+                }
+                _ => {}
+            }
+        }
 
         let resolved_alias = chain[0].alias.clone();
         let updated_info = {
@@ -6666,6 +6972,300 @@ impl Engine {
             )
             .await;
         lock(&self.edit_declined).remove(&this_run);
+        lock(&self.better_for).remove(&this_run);
+        lock(&self.plan_offers).remove(&this_run);
+        lock(&self.code_missing).remove(&this_run);
+        lock(&self.github_known).remove(&this_run);
+    }
+
+    /// What `crate::right_model` may do for one message of the person's own to Kip: nothing for
+    /// a schedule's, and nothing for another client's. `own_folder`: `dir` is the chat's own
+    /// folder, rather than a project it works in.
+    #[allow(clippy::too_many_arguments)]
+    async fn model_fit(
+        self: &Arc<Self>,
+        cfg: &config::Config,
+        conv: &str,
+        run: &str,
+        alias: &str,
+        msg: &PreparedMessage,
+        dir: Option<&std::path::Path>,
+        own_folder: bool,
+    ) -> ModelFit {
+        use crate::right_model as rm;
+        let mut fit = ModelFit::default();
+        let past = read_trace(&self.paths, conv);
+        if !msg.voice.is_product()
+            || msg.workflow == crate::workflow::WorkflowOverride::Code
+            || rm::is_scheduled(&past, run)
+        {
+            return fit;
+        }
+        let egress = self
+            .cached_health_egress_nonblocking()
+            .map(|h| h.egress_providers)
+            .unwrap_or_default();
+        let known: Vec<String> = config::SUBSCRIPTION_AGENTS
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        let Some(chat) = cfg
+            .resolve_with_agents(Some(alias), &egress, &known)
+            .ok()
+            .and_then(|c| c.into_iter().next())
+        else {
+            return fit;
+        };
+        fit.for_kip = msg.voice == Voice::Kip;
+        fit.code_here = dir.is_some_and(|d| {
+            !own_folder || rm::has_code(d) || rm::has_code(&d.join(attachments::UPLOAD_DIR))
+        });
+        fit.reads_code = rm::reads_code(&msg.content, fit.code_here, false);
+        fit.before = rm::before(&past, run);
+        // A plan answers for itself, and small talk is worth no look at the plans.
+        let goes_on =
+            fit.before.as_ref().is_some_and(|b| b.need.is_some()) && rm::carries_on(&msg.content);
+        let small_talk = !goes_on && crate::workflow::only_small_talk(&msg.content);
+        if chat.subscription_agent.is_some() || small_talk {
+            return fit;
+        }
+        let plans = self.own_plans(cfg).await;
+        fit.agents = plans
+            .iter()
+            .filter_map(|p| config::parse_subscription_model_alias(p))
+            .map(|(agent, _)| agent.to_string())
+            .collect();
+        // A model picked for this conversation or message is the person's choice: only photos
+        // it can't see at all go elsewhere.
+        let picked = msg.alias.is_some() || settings::conv_alias(&self.paths, cfg, conv).is_some();
+        let needs: &[rm::Need] = if picked {
+            &[rm::Need::Pictures]
+        } else {
+            &[rm::Need::Code, rm::Need::Hard, rm::Need::Pictures]
+        };
+        if fit.for_kip && !picked && plans.is_empty() && self.may_offer_a_plan() {
+            // Only for jobs Kip would really give to a plan.
+            let theirs = ["agent/claude".to_string()];
+            fit.offers_plan = [rm::Need::Code, rm::Need::Hard]
+                .into_iter()
+                .filter(|n| rm::taker(cfg, *n, &chat, &theirs).is_some())
+                .collect();
+        }
+        if !rm::agent_rests(&past, jiff::Timestamp::now().as_second()) {
+            fit.takers = needs
+                .iter()
+                .filter_map(|n| Some((*n, rm::taker(cfg, *n, &chat, &plans)?)))
+                .collect();
+        }
+        if fit.for_kip
+            && cfg.tools.policy(KIP_SWITCH_MODEL) != config::Policy::Deny
+            && !rm::had_card(&past)
+        {
+            // A plan at its limit is still theirs: nothing that costs money is offered instead.
+            let resting = self.limited_plans();
+            let theirs: Vec<String> = plans
+                .iter()
+                .cloned()
+                .chain(resting.keys().map(|p| format!("agent/{p}")))
+                .collect();
+            fit.cards = needs
+                .iter()
+                .copied()
+                .filter(|n| rm::may_need_card(*n, &chat, &theirs))
+                .collect();
+        }
+        fit
+    }
+
+    /// The plans of the person this answers, each as its default model's alias
+    /// (`agent/claude/<model>`), the coding agent they prefer first.
+    pub(crate) async fn own_plans(self: &Arc<Self>, cfg: &config::Config) -> Vec<String> {
+        let signed_in = match self.cached_sub_agents_nonblocking() {
+            Some(s) => s.agents,
+            // Not looked at for a while, such as the first message of the day.
+            None => self.refresh_sub_agents_within(false).await,
+        };
+        // One whose sign-in ended gets no jobs until they sign in again, and one at its limit
+        // none until it is ready.
+        let (ended, limited) = (self.ended_plans(), self.limited_plans());
+        let mut agents = signed_in;
+        agents.retain(|a| !ended.contains(&a.id) && !limited.contains_key(&a.id));
+        let order = crate::workflow::agent_coder_order(cfg);
+        agents.sort_by_key(|a| order.iter().position(|o| *o == format!("agent/{}", a.id)));
+        agents
+            .iter()
+            .map(
+                |a| match subscription_models_for(a).iter().find(|m| m.agent_default) {
+                    Some(m) => config::subscription_model_alias(&a.id, &m.id),
+                    None => format!("agent/{}", a.id),
+                },
+            )
+            .collect()
+    }
+
+    /// Whether there is code to read for a message about code: in the chat's folder, in what the
+    /// person sent, where the plan just read it, or in their GitHub.
+    async fn code_in_reach(&self, run: &str, fit: &ModelFit, msg: &PreparedMessage) -> bool {
+        use crate::right_model as rm;
+        if fit.code_here
+            || rm::brings_code(&msg.content)
+            || msg.atts.iter().any(|a| !a.is_image())
+            || fit
+                .before
+                .as_ref()
+                .is_some_and(|b| b.need == Some(rm::Need::Code))
+        {
+            return true;
+        }
+        let github = crate::github::connection().await;
+        let connected = github.is_some();
+        lock(&self.github_known).insert(run.to_string(), github);
+        connected
+    }
+
+    /// Asks a small model what a message needs, when the decision step wasn't asked: the chat's
+    /// folder already has files, or it works in a project.
+    async fn judge_need(
+        &self,
+        run: &str,
+        fit: &ModelFit,
+        msg: &PreparedMessage,
+        chat: &Resolved,
+    ) -> Option<crate::right_model::Need> {
+        use crate::right_model as rm;
+        let helper = crate::apple::helper_path();
+        let d = crate::routes::decide_on(
+            &rm::routes(&fit.open()),
+            &rm::question(&msg.content, fit.code_here, fit.before.as_ref()),
+            helper.as_deref(),
+            &self.http,
+            Some(chat),
+            &msg.cancel,
+        )
+        .await;
+        match d {
+            Some(d) => {
+                eprintln!(
+                    "planloopd: {run} needs {} by {:?} in {} ms",
+                    d.route, d.by, d.ms
+                );
+                rm::Need::of_route(d.route)
+            }
+            None => fit.by_words(msg),
+        }
+    }
+
+    /// Puts the agent on the person's plan in front of the chat's own models for this run, and
+    /// says so in the trace. The chat's models stay behind it, for when it can't take the job.
+    fn hand_over(
+        &self,
+        cfg: &config::Config,
+        conv: &str,
+        run: &str,
+        fit: &ModelFit,
+        need: crate::right_model::Need,
+        chain: Vec<Resolved>,
+    ) -> Vec<Resolved> {
+        let resolved = fit
+            .taker(need)
+            .and_then(|a| cfg.resolve_with_agents(Some(a), &[], &fit.agents).ok());
+        let Some(mut out) = resolved else {
+            return chain;
+        };
+        let to = &out[0].alias;
+        let name = crate::right_model::agent_name(to);
+        eprintln!("planloopd: {run} needs {}: {to} takes it", need.as_str());
+        let _ = self.append(
+            conv,
+            run,
+            crate::right_model::HANDOVER_EVENT,
+            json!({"from": chain[0].alias, "to": to, "name": name, "why": need.as_str()}),
+        );
+        out.extend(chain);
+        out
+    }
+
+    /// Offers a family member a plan of their own under an answer that would have suited one.
+    fn offer_plan(&self, conv: &str, run: &str) {
+        if lock(&self.plan_offers).remove(run) && self.may_offer_a_plan() {
+            self.emit(
+                conv,
+                run,
+                json!({"type": "plans.offer", "conv": conv, "run": run}),
+            );
+        }
+    }
+
+    /// Another model answers `run` than the one it started on.
+    pub(crate) fn run_moved_to(&self, conv: &str, run: &str, alias: &str) {
+        let info = lock(&self.runs).get_mut(run).map(|r| {
+            r.alias = alias.to_string();
+            r.clone()
+        });
+        if let Some(info) = info {
+            self.emit(conv, run, json!({"type": "run", "run": info}));
+        }
+    }
+
+    /// Shows the Switch card for a better model under the answer, when there is one.
+    async fn suggest_better(
+        self: &Arc<Self>,
+        conv: &str,
+        run: &str,
+        cfg: Option<&config::Config>,
+        chat: &Resolved,
+        models: &[crate::tools::ModelChoice],
+    ) {
+        use crate::right_model as rm;
+        let (Some(need), Some(cfg)) = (lock(&self.better_for).remove(run), cfg) else {
+            return;
+        };
+        // The model may have shown a card itself, when it was asked for one.
+        if rm::had_card(&read_trace(&self.paths, conv)) {
+            return;
+        }
+        let plans = self.own_plans(cfg).await;
+        let Some(best) = rm::better_choice(cfg, need, chat, models, &plans) else {
+            return;
+        };
+        let alias = &best.model.alias;
+        if rm::is_quiet(&self.paths, alias, jiff::Timestamp::now().as_second()) {
+            return;
+        }
+        // Kept first: a card that can't be remembered could come again and again.
+        let tc = new_id("tc_");
+        if let Err(e) = rm::remember(&self.paths, conv, &tc, alias, &now_ts()) {
+            eprintln!("planloopd: no model suggested in {conv}: {e}");
+            return;
+        }
+        let fields = best.json(&tc);
+        if self
+            .append(conv, run, "model.offer", fields.clone())
+            .is_err()
+        {
+            return;
+        }
+        let mut ev = json!({"type": "model.offer", "conv": conv, "run": run});
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            ev[k] = v.clone();
+        }
+        self.emit(conv, run, ev);
+    }
+
+    /// `POST /v1/conversations/{id}/model-offers/{tc}/dismiss`: Not Now on a suggested model,
+    /// on every device.
+    pub fn dismiss_model_offer(&self, conv: &str, tc: &str) -> Result<Value, ApiError> {
+        if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
+            return Err(ApiError::new(404, format!("unknown conversation {conv}")));
+        }
+        if crate::right_model::put_away(&self.paths, conv, tc).map_err(|e| ApiError::new(500, e))? {
+            self.emit(
+                conv,
+                "",
+                json!({"type": "model.dismissed", "conv": conv, "tc": tc}),
+            );
+        }
+        Ok(json!({"tc": tc, "dismissed": true}))
     }
 
     /// An isolated folder becomes a git repository right before the coding workflow first
@@ -6998,7 +7598,7 @@ impl Engine {
         run: String,
         plan_rel: String,
         step: String,
-        chain: Vec<Resolved>,
+        mut chain: Vec<Resolved>,
         toolsets: Option<Vec<String>>,
         voice: Voice,
         cancel: CancellationToken,
@@ -7024,6 +7624,7 @@ impl Engine {
         let mut artifact_before: Option<(std::path::PathBuf, crate::artifact::WorkspaceSnapshot)> =
             None;
 
+        let mut early_stop: Option<Stop> = None;
         let (outcome, totals, run_steps, proven, coverage_gap) = match self
             .prepare_conversation_context(&conv, &run, cfg.as_ref(), &chain, &cancel)
             .await
@@ -7060,12 +7661,14 @@ impl Engine {
                     );
                 }
                 // The person's connected GitHub (asked of exeat once per turn), likewise.
-                let github = match &cfg {
-                    Some(_) => tokio::select! {
+                let known = lock(&self.github_known).remove(&run);
+                let github = match (&cfg, known) {
+                    (Some(_), Some(known)) => known,
+                    (Some(_), None) => tokio::select! {
                         g = crate::github::connection() => g,
                         _ = cancel.cancelled() => None,
                     },
-                    None => None,
+                    (None, _) => None,
                 };
                 if let (Some(c), Some(_)) = (&cfg, &github) {
                     crate::github::add_tools(&mut toolbox, c);
@@ -7098,6 +7701,9 @@ impl Engine {
                 if let (Voice::Kip, Some(c)) = (voice, &cfg) {
                     let models = self.model_choices(c).await;
                     toolbox.add_kip_tools(c, &models, &chain[0].alias);
+                    let trace = read_trace(&self.paths, &conv);
+                    let scheduled = crate::right_model::is_scheduled(&trace, &run);
+                    crate::macs::add_tool(&mut toolbox, c, scheduled);
                     crate::skills::add_tools(&mut toolbox, c, &self.paths).await;
                 }
 
@@ -7109,10 +7715,7 @@ impl Engine {
                         json!({"role": "system", "content": p}),
                     );
                 }
-                let max_steps = cfg
-                    .as_ref()
-                    .map(|c| c.tools.max_steps())
-                    .unwrap_or(config::DEFAULT_MAX_STEPS);
+                let max_steps = cfg.as_ref().and_then(|c| c.tools.max_steps());
 
                 let compaction_block = prepared.summary.as_ref().map(|s| {
                     crate::compaction::format_prompt_block(
@@ -7172,72 +7775,113 @@ impl Engine {
                 } else if writes {
                     crate::artifact::add_instruction(&mut history);
                 }
+                if lock(&self.code_missing).contains(&run) {
+                    crate::artifact::add_note(&mut history, crate::right_model::NO_CODE_NOTE);
+                }
 
-                if let Some(agent) = chain[0].subscription_agent.clone() {
-                    let schedule_caps = subscription_schedule_caps(cfg.as_ref());
-                    // The conversation's own folder, where its attachment placeholders were reserved
-                    // (an isolated workspace has no `exeat.project_folder()`).
-                    let project_dir = self.conv_folder(&conv);
-                    let mut total_tool_calls = 0u64;
-                    let mut cli_round = 0usize;
-                    let cli_outcome = loop {
-                        cli_round += 1;
-                        let plan_view = Some(PlanView::new(&plan_rel, &step));
-                        match self
-                            .run_subscription_agent_turn(
-                                &conv,
-                                &run,
-                                &agent,
-                                &chain[0].alias,
-                                chain[0].subscription_model.as_deref(),
-                                &history,
-                                compaction_block.as_deref(),
-                                cfg.as_ref(),
-                                &mut toolbox,
-                                plan_view,
-                                schedule_caps,
-                                sub_mode,
-                                &cancel,
-                            )
-                            .await
-                        {
-                            Ok((reply, used_alias, tool_calls)) => {
-                                total_tool_calls += tool_calls;
-                                let steers = if !cancel.is_cancelled() && cli_round < 5 {
-                                    self.drain_active_steers(&conv, &run)
-                                } else {
-                                    Vec::new()
-                                };
-                                if steers.is_empty() {
-                                    break Ok((reply, used_alias));
-                                }
-                                if steers
-                                    .iter()
-                                    .all(|item| steers_in_history.contains(&item.steer_id))
-                                {
-                                    // Every drained steer was already in this turn's prompt.
-                                    for item in &steers {
-                                        self.emit_steer_applied(
+                // How much of what this run said is in `history`.
+                let mut told = 0usize;
+                let from_agent = loop {
+                    break if let Some(agent) = chain[0].subscription_agent.clone() {
+                        let schedule_caps = subscription_schedule_caps(cfg.as_ref());
+                        // The conversation's own folder, where its attachment placeholders were reserved
+                        // (an isolated workspace has no `exeat.project_folder()`).
+                        let project_dir = self.conv_folder(&conv);
+                        let mut total_tool_calls = 0u64;
+                        let mut cli_round = 0usize;
+                        let cli_outcome = loop {
+                            cli_round += 1;
+                            let plan_view = Some(PlanView::new(&plan_rel, &step));
+                            match self
+                                .run_subscription_agent_turn(
+                                    &conv,
+                                    &run,
+                                    &agent,
+                                    &chain[0].alias,
+                                    chain[0].subscription_model.as_deref(),
+                                    &history,
+                                    compaction_block.as_deref(),
+                                    cfg.as_ref(),
+                                    &mut toolbox,
+                                    plan_view,
+                                    schedule_caps,
+                                    sub_mode,
+                                    &cancel,
+                                )
+                                .await
+                            {
+                                Ok((reply, used_alias, tool_calls)) => {
+                                    total_tool_calls += tool_calls;
+                                    let steers = if !cancel.is_cancelled() && cli_round < 5 {
+                                        self.drain_active_steers(&conv, &run)
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    if steers.is_empty() {
+                                        break Ok((reply, used_alias));
+                                    }
+                                    if steers
+                                        .iter()
+                                        .all(|item| steers_in_history.contains(&item.steer_id))
+                                    {
+                                        // Every drained steer was already in this turn's prompt.
+                                        for item in &steers {
+                                            self.emit_steer_applied(
+                                                &conv,
+                                                &run,
+                                                item,
+                                                "after_cli_turn",
+                                                None,
+                                            );
+                                        }
+                                        break Ok((reply, used_alias));
+                                    }
+                                    if !reply.trim().is_empty() {
+                                        let _ = self.append(
                                             &conv,
                                             &run,
-                                            item,
-                                            "after_cli_turn",
-                                            None,
+                                            "message",
+                                            json!({"role": "assistant", "content": reply}),
                                         );
                                     }
-                                    break Ok((reply, used_alias));
-                                }
-                                if !reply.trim().is_empty() {
-                                    let _ = self.append(
-                                        &conv,
-                                        &run,
-                                        "message",
-                                        json!({"role": "assistant", "content": reply}),
-                                    );
-                                    history.push(json!({"role": "assistant", "content": reply}));
-                                }
-                                for item in steers {
-                                    if steers_in_history.contains(&item.steer_id) {
+                                    let said = self.said_in(&conv, &run);
+                                    for text in said.iter().skip(told) {
+                                        history.push(json!({"role": "assistant", "content": text}));
+                                    }
+                                    told = said.len();
+                                    for item in steers {
+                                        if steers_in_history.contains(&item.steer_id) {
+                                            self.emit_steer_applied(
+                                                &conv,
+                                                &run,
+                                                &item,
+                                                "after_cli_turn",
+                                                None,
+                                            );
+                                            continue;
+                                        }
+                                        let copied_atts = self
+                                            .copy_steer_attachments(
+                                                &conv,
+                                                item.atts.clone(),
+                                                project_dir.clone(),
+                                            )
+                                            .await;
+                                        let msg_val = if copied_atts.is_empty() {
+                                            json!({"role": "user", "content": item.content})
+                                        } else {
+                                            let pub_atts: Vec<Value> = copied_atts
+                                                .iter()
+                                                .map(attachments::Meta::public)
+                                                .collect();
+                                            attachments::model_message(
+                                                &self.paths,
+                                                &conv,
+                                                &item.content,
+                                                &pub_atts,
+                                            )
+                                        };
+                                        history.push(msg_val);
                                         self.emit_steer_applied(
                                             &conv,
                                             &run,
@@ -7245,47 +7889,33 @@ impl Engine {
                                             "after_cli_turn",
                                             None,
                                         );
-                                        continue;
                                     }
-                                    let copied_atts = self
-                                        .copy_steer_attachments(
-                                            &conv,
-                                            item.atts.clone(),
-                                            project_dir.clone(),
-                                        )
-                                        .await;
-                                    let msg_val = if copied_atts.is_empty() {
-                                        json!({"role": "user", "content": item.content})
-                                    } else {
-                                        let pub_atts: Vec<Value> = copied_atts
-                                            .iter()
-                                            .map(attachments::Meta::public)
-                                            .collect();
-                                        attachments::model_message(
-                                            &self.paths,
-                                            &conv,
-                                            &item.content,
-                                            &pub_atts,
-                                        )
-                                    };
-                                    history.push(msg_val);
-                                    self.emit_steer_applied(
-                                        &conv,
-                                        &run,
-                                        &item,
-                                        "after_cli_turn",
-                                        None,
-                                    );
                                 }
+                                Err(e) => break Err(e),
                             }
-                            Err(e) => break Err(e),
+                        };
+                        let totals = Totals {
+                            tool_calls: total_tool_calls,
+                            ..Default::default()
+                        };
+                        if self
+                            .carry_on(cfg.as_ref(), &conv, &run, &mut chain, &cli_outcome)
+                            .await
+                        {
+                            // Another plan of theirs, or else a model that runs the tool loop.
+                            if chain[0].subscription_agent.is_some() {
+                                continue;
+                            }
+                            None
+                        } else {
+                            Some((cli_outcome, totals, Vec::new(), HashSet::new(), None))
                         }
+                    } else {
+                        None
                     };
-                    let totals = Totals {
-                        tool_calls: total_tool_calls,
-                        ..Default::default()
-                    };
-                    (cli_outcome, totals, Vec::new(), HashSet::new(), None)
+                };
+                if let Some(done) = from_agent {
+                    done
                 } else {
                     // The enforced plan loop runs only when config turns it on (tools.plan_steps,
                     // default off) and there are tools to step through. Otherwise plain tool loop.
@@ -7311,6 +7941,7 @@ impl Engine {
                             &steers_in_history,
                         )
                         .await;
+                    early_stop = res.early_stop;
                     (
                         res.outcome,
                         res.totals,
@@ -7346,20 +7977,44 @@ impl Engine {
             .map(|(_, text)| text.clone())
             .collect();
         let open_steps = open_texts.len();
+        let kip_models = std::mem::take(&mut toolbox.kip_models);
         toolbox.stop().await;
 
         let ms = t0.elapsed().as_millis() as u64;
         let mut replied: Option<(String, String)> = None;
         let mut limit_hit: Option<Value> = None;
         let (status, error) = match outcome {
-            Ok((content, alias)) => {
-                let _ = self.append(
-                    &conv,
-                    &run,
-                    "message",
-                    json!({"role": "assistant", "content": content}),
-                );
+            // It ran out of something: the answer is what it found so far, and it didn't finish.
+            Ok((content, alias)) if early_stop.is_some() => {
+                let stop = early_stop.as_ref().expect("checked");
+                let reply = json!({"role": "assistant", "content": content});
+                let _ = self.append(&conv, &run, "message", reply);
                 self.emit(&conv, &run, json!({"type": "message", "conv": conv, "run": run, "role": "assistant", "content": content}));
+                let note = json!({"role": "system", "content": stop.words()});
+                let _ = self.append(&conv, &run, "message", note);
+                self.finish_plan(&conv, &run, &plan_rel, &step, "active");
+                self.handle_unapplied_steers_on_exit(&conv, &run, "error");
+                let mut end = json!({"status": "error", "totals": totals.json(ms), "early_stop": stop.json(),
+                    "reason": format!("stopped_early:{}", stop.why())});
+                limit_hit = stop.limit();
+                if let Some(l) = &limit_hit {
+                    end["limit"] = l.clone();
+                }
+                let _ = self.append_run_end(&conv, &run, end);
+                self.write_summary(&conv, &run, "error", &alias, &plan_rel, &totals, &content);
+                replied = Some((alias, content));
+                ("error", Some(stop.words().to_string()))
+            }
+            Ok((content, alias)) => {
+                // A subscription agent can have said it all before its last tool: then it's in
+                // the chat already.
+                let content = if content.trim().is_empty() && chain[0].subscription_agent.is_some()
+                {
+                    self.said_in(&conv, &run).pop().unwrap_or_default()
+                } else {
+                    self.say(&conv, &run, &content);
+                    content
+                };
                 let mut unproven: Option<String> = None;
                 let mut end_reason: Option<&'static str> = None;
                 if plan_unreadable {
@@ -7403,6 +8058,9 @@ impl Engine {
                 } else {
                     self.finish_plan(&conv, &run, &plan_rel, &step, "done");
                 }
+                self.offer_plan(&conv, &run);
+                self.suggest_better(&conv, &run, cfg.as_ref(), &chain[0], &kip_models)
+                    .await;
                 // The reply is kept, but a run with an unproven step or uncovered goal did not succeed.
                 let end_status = if unproven.is_some() {
                     "error"
@@ -7445,7 +8103,7 @@ impl Engine {
             Err(e) => {
                 self.handle_unapplied_steers_on_exit(&conv, &run, "error");
                 let msg = redact_secrets(&e.to_string());
-                let label = if matches!(e, ModelError::StepStuck(_)) {
+                let label = if matches!(e, ModelError::StepStuck(_) | ModelError::Stopped(_)) {
                     "Run stopped"
                 } else {
                     "Model error"
@@ -7455,6 +8113,9 @@ impl Engine {
                 if let Some(r) = e.reason() {
                     note["reason"] = json!(r);
                     end["reason"] = json!(r);
+                }
+                if let Some(s) = &early_stop {
+                    end["early_stop"] = s.json();
                 }
                 if let ModelError::CapReached {
                     code,
@@ -7494,6 +8155,10 @@ impl Engine {
             r.ended = Some(now_ts());
             r.error = error.map(|e| r.voice.words(&e));
             r.limit = limit_hit;
+            r.early_stop = early_stop
+                .as_ref()
+                .filter(|_| status == "error")
+                .map(Stop::json);
             r.clone()
         };
         {
@@ -7796,7 +8461,7 @@ impl Engine {
         compaction_summary: Option<&str>,
         use_steps: bool,
         initial_steps: Option<Vec<(String, String)>>,
-        max_steps: u32,
+        max_steps: Option<u32>,
         voice: Voice,
         stream_deltas: bool,
         cancel: &CancellationToken,
@@ -7867,8 +8532,23 @@ impl Engine {
         };
         let mut plan_empty = false;
         let mut retargeted: Vec<(evidence::Target, Vec<evidence::Target>)> = Vec::new();
-        let mut max_steps = max_steps;
+        let mut max_steps = max_steps.unwrap_or(u32::MAX);
+        let may_fold = cfg.is_none_or(|c| c.conversations.compaction.enabled());
+        let mut long = LongRun::new(chain.first(), may_fold);
+        let work_in = crate::long_run::Work {
+            conv,
+            run,
+            chain,
+            voice,
+            goal: &goal,
+            in_stage,
+            cancel,
+        };
+        let mut stop: Option<Stop> = None;
+        // The last request without this run's work, and its tools, for a closing answer.
+        let mut sent: (Vec<Value>, Vec<Value>) = Default::default();
         let mut steered_after_tools = false;
+        let mut line_settled = false;
         // `steers_in_history`: steers accepted before the caller read the trace; they are
         // already in `history`, so they are not injected again.
         // The conversation's own folder, where its attachment placeholders were reserved
@@ -7917,6 +8597,20 @@ impl Engine {
         }
 
         while !failed && steps < max_steps {
+            if totals.tool_calls > 0 && !cancel.is_cancelled() {
+                match self
+                    .before_next_call(&work_in, &mut long, &mut turn, &mut totals, &mut calls)
+                    .await
+                {
+                    Next::Go => {}
+                    // Changes to the plan file went with the older work: send it whole again.
+                    Next::Folded => view.shown = None,
+                    Next::Stop(s) => {
+                        stop = Some(s);
+                        break;
+                    }
+                }
+            }
             steps += 1;
             let doc = PlanDoc::load(&self.paths, plan_rel);
             let checklist: Vec<(String, bool, String)> = run_steps
@@ -7995,6 +8689,10 @@ impl Engine {
                 system.push_str("\n\n");
                 system.push_str(summary);
             }
+            // Say one line before long work (shipyard-media/kip#215).
+            if !in_stage && !toolbox.specs.is_empty() {
+                system.push_str(&voice.first_line_rule());
+            }
             let mut messages = vec![json!({"role": "system", "content": system})];
             let recent = &history[skip..];
             match (&plan_intro, recent.split_last()) {
@@ -8021,6 +8719,7 @@ impl Engine {
                     messages[last]["content"] = json!(saved.clone());
                 }
             }
+            let head = messages.len();
             messages.extend(turn.iter().cloned());
             if let Some(st) = &status {
                 if messages.last().is_some_and(|m| m["role"] == "user") {
@@ -8078,11 +8777,38 @@ impl Engine {
             }
             steered_after_tools = false;
 
+            long.sending(&messages, &tools, &turn);
+            sent.0 = messages[..head].to_vec();
+            sent.1 = tools.clone();
             let out = match self
                 .call_model(conv, run, chain, &messages, &tools, cancel, stream_deltas)
                 .await
             {
                 Ok(o) => o,
+                Err(e) if crate::long_run::too_long(&e) => {
+                    if self
+                        .make_room(&work_in, &mut long, &mut turn, &mut totals, &mut calls)
+                        .await
+                    {
+                        view.shown = None;
+                        steps -= 1;
+                        continue;
+                    }
+                    stop = Some(Stop::Memory);
+                    break;
+                }
+                Err(ModelError::CapReached {
+                    code,
+                    limit,
+                    used,
+                    resets_at,
+                    ..
+                }) if totals.tool_calls > 0 && !in_stage => {
+                    stop = Some(Stop::Usage(crate::usage::limit_hit(
+                        &code, &limit, &used, &resets_at,
+                    )));
+                    break;
+                }
                 Err(e) => {
                     outcome = Err(e);
                     break;
@@ -8099,6 +8825,9 @@ impl Engine {
                 cost_usd: out.cost_usd,
                 estimated: out.estimated,
             });
+            if let Some(call) = calls.last() {
+                long.answered(call, &turn);
+            }
             let content = redact_secrets(&out.content);
             if out.tool_calls.is_empty() {
                 let mut nudge: Option<String> = None;
@@ -8145,6 +8874,16 @@ impl Engine {
                 {
                     nudges += 1;
                     nudge = Some("You said what you will do but did not call a tool. Call the tool now; do not describe it.".into());
+                } else if voice.is_product()
+                    && !in_stage
+                    && nudges == 0
+                    && turn.is_empty()
+                    && !toolbox.specs.is_empty()
+                    && steps::is_only_a_first_line(&content)
+                {
+                    // The line before long work, and then nothing (shipyard-media/kip#215).
+                    nudges += 1;
+                    nudge = Some("The user has seen that line. Do the work now by calling a tool, and don't say the line again. If there is nothing to do, just answer.".into());
                 }
                 if nudge.is_none()
                     && check_goal_coverage
@@ -8187,7 +8926,13 @@ impl Engine {
                 match nudge {
                     Some(n) => {
                         if !content.trim().is_empty() {
-                            let _ = self.append(conv, run, "message", narration(&content));
+                            if in_stage || !voice.is_product() {
+                                let _ = self.append(conv, run, "message", narration(&content));
+                            } else {
+                                // No tool follows to end it in the app, so its text does.
+                                let opening = self.is_opening(conv, run, &content);
+                                self.say_as(conv, run, &content, opening);
+                            }
                             turn.push(json!({"role": "assistant", "content": content}));
                         }
                         let _ = self.append(
@@ -8198,9 +8943,7 @@ impl Engine {
                         );
                         turn.push(json!({"role": "user", "content": n}));
                         if steps == max_steps {
-                            outcome = Err(ModelError::Stream(format!(
-                                "stopped after {max_steps} model calls (tools.max_steps in config.yaml) without a final answer"
-                            )));
+                            stop = Some(Stop::Steps);
                         }
                         continue;
                     }
@@ -8265,8 +9008,12 @@ impl Engine {
                 }
             }
             let ids: Vec<String> = out.tool_calls.iter().map(|_| new_id("tc_")).collect();
-            if !content.trim().is_empty() {
+            if !in_stage && self.is_opening(conv, run, &content) {
+                self.say_as(conv, run, &content, true);
+            } else if !content.trim().is_empty() {
                 let _ = self.append(conv, run, "message", narration(&content));
+            } else if !in_stage && !line_settled {
+                line_settled = self.say_line_if_silent(conv, run, false);
             }
             turn.push(json!({
                 "role": "assistant",
@@ -8368,6 +9115,7 @@ impl Engine {
                     let dotted = toolbox
                         .resolve(&call.name)
                         .unwrap_or_else(|| call.name.clone());
+                    long.saw(&call.name, &call.arguments, ok, &text);
                     if ok {
                         let landed = ledger.record(
                             &last_tc,
@@ -8493,15 +9241,45 @@ impl Engine {
                 outcome = Err(ModelError::Cancelled);
                 break;
             }
+            match long.round() {
+                Round::Go => {}
+                Round::Tell(note) => {
+                    if let Some(m) = turn.last_mut().filter(|m| m["role"] == "tool") {
+                        m["content"] = json!(text_of(m) + note);
+                    }
+                }
+                Round::Stop => {
+                    stop = Some(Stop::Repeating);
+                    break;
+                }
+            }
             if steps == max_steps {
                 if self.has_pending_steers(conv, run) && !cancel.is_cancelled() {
                     max_steps += 1;
                 } else {
-                    outcome = Err(ModelError::Stream(format!(
-                        "stopped after {max_steps} model calls (tools.max_steps in config.yaml) without a final answer"
-                    )));
+                    stop = Some(Stop::Steps);
                 }
             }
+        }
+
+        if let Some(s) = &stop {
+            outcome = if in_stage || totals.tool_calls == 0 {
+                // A stage's words are for the job, and with no work done there's nothing to tell.
+                Err(ModelError::Stopped(s.clone()))
+            } else {
+                self.closing_answer(
+                    &work_in,
+                    s,
+                    &mut long,
+                    &sent.0,
+                    &sent.1,
+                    &mut turn,
+                    &mut totals,
+                    &mut calls,
+                    stream_deltas,
+                )
+                .await
+            };
         }
 
         let coverage_gap = if use_steps && !skip_planning_call {
@@ -8560,6 +9338,7 @@ impl Engine {
             run_steps,
             proven,
             coverage_gap,
+            early_stop: stop,
         }
     }
 
@@ -8682,6 +9461,17 @@ impl Engine {
             }
         }
         if let Ok((out, target)) = &result {
+            self.count_spend(
+                run,
+                &StageCallUsage {
+                    model: target.model.clone(),
+                    egress: target.egress.clone(),
+                    input_tokens: out.input_tokens,
+                    output_tokens: out.output_tokens,
+                    cost_usd: out.cost_usd,
+                    estimated: out.estimated,
+                },
+            );
             // What the model shared of its thinking is a step, never part of the reply.
             self.note_step_text(conv, run, "thought", &out.thoughts);
             let mut resp = json!({
@@ -9109,6 +9899,126 @@ impl Engine {
         (text, ok, last_tc)
     }
 
+    /// A message from the agent: kept in the conversation and told to the apps.
+    fn say(&self, conv: &str, run: &str, content: &str) {
+        self.say_as(conv, run, content, false);
+    }
+
+    /// Like [Self::say]. With `opening` it's the line before long work, which says so, so an app
+    /// can put it away once the answer is there (shipyard-media/kip#225).
+    fn say_as(&self, conv: &str, run: &str, content: &str, opening: bool) {
+        let mut kept = json!({"role": "assistant", "content": content});
+        let mut told = json!({"type": "message", "conv": conv, "run": run, "role": "assistant", "content": content});
+        if opening {
+            kept["opening"] = json!(true);
+            told["opening"] = json!(true);
+        }
+        let _ = self.append(conv, run, "message", kept);
+        self.emit(conv, run, told);
+    }
+
+    /// Whether what the agent is about to say is the line before its work: the first thing it
+    /// says in the run, and nothing but what it's going to do.
+    fn is_opening(&self, conv: &str, run: &str, text: &str) -> bool {
+        self.voice_of(run).is_product()
+            && steps::is_only_a_first_line(text)
+            && crate::opening_line::is_one_sentence(text)
+            && !self.spoke_in(conv, run)
+    }
+
+    /// The agent's messages in a run so far, without the notes of a coding job.
+    fn said_in(&self, conv: &str, run: &str) -> Vec<String> {
+        read_trace(&self.paths, conv)
+            .iter()
+            .filter(|e| {
+                e["type"] == "message"
+                    && e["role"] == "assistant"
+                    && e["run"] == run
+                    && e["note"] != true
+            })
+            .filter_map(|e| e["content"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Whether the person has seen or been asked anything in this run.
+    fn spoke_in(&self, conv: &str, run: &str) -> bool {
+        read_trace(&self.paths, conv).iter().any(|e| {
+            e["run"] == run
+                && match e["type"].as_str() {
+                    Some("message") => e["role"] == "assistant" && e["note"] != true,
+                    Some("notify" | "question.asked") => true,
+                    _ => false,
+                }
+        })
+    }
+
+    /// Says the line before long work when the agent went to work without one
+    /// (`crate::opening_line`). True once there is nothing left to do about it in this run.
+    fn say_line_if_silent(&self, conv: &str, run: &str, coding: bool) -> bool {
+        if !self.voice_of(run).is_product() {
+            return true;
+        }
+        let work = lock(&self.step_folds)
+            .get(conv)
+            .and_then(|f| f.at_work(run));
+        let Some((steps, tool, since)) = work else {
+            return false;
+        };
+        let waited = since
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .and_then(|t| jiff::Timestamp::now().duration_since(t).try_into().ok())
+            .unwrap_or_default();
+        if !crate::opening_line::is_due(steps, waited) {
+            return false;
+        }
+        self.say_own_line(conv, run, &tool, coding);
+        true
+    }
+
+    /// The same for a coding job whose planner is done and said nothing.
+    pub(crate) fn say_coding_line_if_silent(&self, conv: &str, run: &str) {
+        if self.voice_of(run).is_product() {
+            self.say_own_line(conv, run, "", true);
+        }
+    }
+
+    fn say_own_line(&self, conv: &str, run: &str, tool: &str, coding: bool) {
+        if self.spoke_in(conv, run) {
+            return;
+        }
+        let request = read_trace(&self.paths, conv)
+            .iter()
+            .rfind(|e| e["type"] == "message" && e["role"] == "user" && e["run"] == run)
+            .map(text_of)
+            .unwrap_or_default();
+        match crate::opening_line::line(&request, tool, coding) {
+            Some(line) => {
+                eprintln!(
+                    "planloopd: first line for {run}: the agent wrote none, so planloopd said it"
+                );
+                self.say_as(conv, run, line, true);
+            }
+            None => {
+                eprintln!("planloopd: first line for {run}: none, the request isn't in English")
+            }
+        }
+    }
+
+    /// Takes the line for the person out of what a planner wrote (`workflow::take_opening`) and
+    /// says it in the chat, once in a run, so a coding job starts with a word on what it will do
+    /// (shipyard-media/kip#215). Returns the rest, which is for the job.
+    fn say_opening(&self, conv: &str, run: &str, text: &str) -> String {
+        let (line, rest) = crate::workflow::take_opening(text);
+        if let Some(line) = line {
+            if !self.spoke_in(conv, run) {
+                eprintln!("planloopd: first line for {run}: the planner wrote it");
+                self.say_as(conv, run, &redact_secrets(&line), true);
+            }
+        }
+        rest
+    }
+
     /// The voice of a running run (Planloop's once the run is gone).
     fn voice_of(&self, run: &str) -> Voice {
         lock(&self.runs)
@@ -9234,6 +10144,16 @@ impl Engine {
         let policy = cfg
             .map(|c| toolbox.policy(c, &tool))
             .unwrap_or(config::Policy::Deny);
+        // Asks in its own way: the card shows exactly what the person's Mac then checks.
+        if let (true, Some(c)) = (
+            tool == crate::macs::MAC_RUN && policy != config::Policy::Deny,
+            cfg,
+        ) {
+            let raw = parsed.as_ref().cloned().unwrap_or(Value::Null);
+            let (ok, summary, text) = self.mac_run(conv, run, tc, &raw, c, toolbox, cancel).await;
+            finish(ok, &summary, json!({}));
+            return (text, ok);
+        }
         match policy {
             config::Policy::Deny => {
                 finish(false, "refused: config.yaml denies this tool", json!({}));
@@ -9394,12 +10314,16 @@ impl Engine {
                 finish(false, "no message", json!({}));
                 return ("Error: the message is empty.".into(), false);
             }
-            let _ = self.append(conv, run, "notify", json!({"tc": tc, "message": message}));
-            self.emit(
-                conv,
-                run,
-                json!({"type": "notify", "conv": conv, "run": run, "tc": tc, "message": message}),
-            );
+            // An agent whose words only come at the end sends its line before the work this way.
+            let mut kept = json!({"tc": tc, "message": message});
+            let mut told =
+                json!({"type": "notify", "conv": conv, "run": run, "tc": tc, "message": message});
+            if self.is_opening(conv, run, &message) {
+                kept["opening"] = json!(true);
+                told["opening"] = json!(true);
+            }
+            let _ = self.append(conv, run, "notify", kept);
+            self.emit(conv, run, told);
             finish(true, "sent", json!({}));
             return ("Sent to the user.".into(), true);
         }
@@ -9454,7 +10378,12 @@ impl Engine {
                     // The step names the problem; what to do about it is for the answer.
                     let problem = reason.split(" Tell the user").next().unwrap_or(reason);
                     finish(false, problem, json!({}));
-                    (format!("Error: {reason}"), false)
+                    let text = if self.voice_of(run).is_product() {
+                        crate::web_search::for_kip(reason)
+                    } else {
+                        format!("Error: {reason}")
+                    };
+                    (text, false)
                 }
             };
         }
@@ -9740,6 +10669,24 @@ impl Engine {
         timeout: std::time::Duration,
         cancel: &CancellationToken,
     ) -> (bool, String) {
+        self.ask_user_about(conv, run, tc, question, options, None, timeout, cancel)
+            .await
+    }
+
+    /// [`Self::ask_user`], with a field of its own on the question (`about`) that lets an app
+    /// draw it as what it is.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn ask_user_about(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        question: &str,
+        options: &[String],
+        about: Option<(&str, Value)>,
+        timeout: std::time::Duration,
+        cancel: &CancellationToken,
+    ) -> (bool, String) {
         let (tx, rx) = oneshot::channel();
         let mut view = json!({
             "id": tc, "kind": "question", "tool": USER_ASK, "label": question, "question": question,
@@ -9748,6 +10695,9 @@ impl Engine {
         });
         if !options.is_empty() {
             view["options"] = json!(options);
+        }
+        if let Some((key, about)) = about {
+            view[key] = about;
         }
         lock(&self.approvals).insert(
             tc.to_string(),
@@ -9824,6 +10774,10 @@ impl Engine {
                     409,
                     format!("{id} is an approval, not a question: approve or deny it"),
                 ))
+            }
+            Some(p) if p.view["spend"].is_object() => {
+                crate::request_limit::check_answer(&p.view["spend"], text)
+                    .map_err(|e| ApiError::new(400, e))?;
             }
             Some(_) => {}
         }
@@ -9929,36 +10883,7 @@ impl Engine {
         compaction_summary: Option<&str>,
         max_bytes: usize,
     ) -> String {
-        let extract = |v: &Value| -> String {
-            if let Some(s) = v["content"].as_str() {
-                return redact_secrets(s).trim().to_string();
-            }
-            if let Some(arr) = v["content"].as_array() {
-                let parts: Vec<String> = arr
-                    .iter()
-                    .filter_map(|p| {
-                        if p["type"] == "text" {
-                            p["text"].as_str().map(redact_secrets)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                return parts.join("\n").trim().to_string();
-            }
-            String::new()
-        };
-        let turns: Vec<(&str, String)> = history
-            .iter()
-            .filter_map(|m| {
-                let role = m["role"].as_str()?;
-                if role != "user" && role != "assistant" {
-                    return None;
-                }
-                let text = extract(m);
-                (!text.is_empty()).then_some((role, text))
-            })
-            .collect();
+        let turns: Vec<(&str, String)> = history.iter().filter_map(prompt_turn).collect();
         if turns.is_empty() {
             return String::new();
         }
@@ -10032,6 +10957,29 @@ impl Engine {
         format!("{preamble_prefix}{compaction_prefix}{body}")
     }
 
+    /// The whole task for a plan's agent: the context, as much of the conversation as fits, the
+    /// latest message, then TAIL. Never over `MAX_TASK_BYTES`, which exeat refuses, so whatever
+    /// else the agent is told belongs in TAIL and never after this (#177). Empty when there is
+    /// nothing to ask.
+    fn subscription_task(
+        history: &[Value],
+        preamble: &str,
+        compaction_summary: Option<&str>,
+        tail: &str,
+    ) -> String {
+        let mut prompt = Self::format_subscription_prompt_with_context(
+            history,
+            Some(preamble),
+            compaction_summary,
+            crate::tools::MAX_TASK_BYTES.saturating_sub(tail.len()),
+        );
+        if prompt.trim().is_empty() {
+            return String::new();
+        }
+        prompt.push_str(tail);
+        prompt
+    }
+
     /// Run a main chat conversation turn through a signed-in subscription coding agent CLI
     /// inside exeat (`POST /v1/sessions`), streaming chunk-boundary-safe ANSI-stripped and
     /// secret-redacted output deltas as standard `assistant` delta events and bridging exeat
@@ -10092,9 +11040,7 @@ impl Engine {
         // Claude Code searches the web with a tool of its own, on Anthropic's side and as part of
         // the plan, so nobody with a plan needs a search service's key (kip#201). It gets that
         // tool where Kip's own search would run without asking, and in its place.
-        // Never for a family member, who can't use the owner's plan.
         let own_search = agent == "claude"
-            && !crate::spaces::is_member()
             && toolbox.has(crate::web_search::NAME)
             && cfg.is_none_or(|c| c.tools.policy(crate::web_search::NAME) == config::Policy::Allow);
         if own_search {
@@ -10141,35 +11087,47 @@ impl Engine {
         } else {
             preamble
         };
-        let mut prompt = Self::format_subscription_prompt_with_context(
-            history,
-            Some(&preamble),
-            compaction_summary,
-            crate::tools::MAX_TASK_BYTES,
-        );
-        if prompt.trim().is_empty() {
-            return Err(ModelError::Stream("empty prompt".into()));
-        }
-
+        // Whether the agent said something before its last tool, which is in the chat already.
+        let mut spoke_before = false;
+        // Say one line before long work (shipyard-media/kip#215). Only Claude Code's output shows
+        // what it wrote before a tool; another agent's comes at the end, so it sends the line.
+        let voice = self.voice_of(run);
+        let first_line = if mode.in_stage() {
+            String::new()
+        } else if agent == "claude" {
+            voice.first_line_rule()
+        } else {
+            toolbox
+                .function_for(USER_NOTIFY)
+                .filter(|_| use_mcp_bridge)
+                .map(|f| voice.first_line_rule_with(&f))
+                .unwrap_or_default()
+        };
+        // After the request, where it isn't lost among the notes before it.
+        let first_line = match first_line.trim() {
+            "" => String::new(),
+            rule => format!("\n\n[From Kip, on how to start: {rule}]"),
+        };
         // Attachments for containerized subscription turns: stage copies into a per-turn
         // host dir mounted read-only at `/attachments`, and point the prompt there so the
         // in-container CLI can read them without any host path (#101).
         let mut mounts: Vec<Value> = Vec::new();
-        let staged_images = if container_subscription {
+        let mut staged = if container_subscription {
             crate::attachments::stage_agy_images(&self.paths, history)
         } else {
             crate::attachments::StagedAgyImages::none()
         };
-        if let Some(dir) = staged_images.dir() {
+        // What follows the request. It counts towards the limit like everything else (#177).
+        let mut tail = first_line;
+        if !staged.files.is_empty() {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
             let mut note = String::from(
                 "
 
 [Attached images available read-only in the container — inspect them directly if relevant:
 ",
             );
-            for (_, path) in &staged_images.files {
+            for (_, path) in &staged.files {
                 let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     note.push_str(&format!(
@@ -10179,7 +11137,34 @@ impl Engine {
                 }
             }
             note.push(']');
-            prompt.push_str(&note);
+            tail.push_str(&note);
+        }
+        // A message too long for the task goes along whole, as a file (#178).
+        let shortened = match long_latest_message(history, tail.len()) {
+            Some((at, whole)) => {
+                staged.add_message(&whole).map_err(|e| {
+                    ModelError::NotStarted(format!(
+                        "{agent_name} couldn't start on this Mac (your long message couldn't be saved for it: {e})."
+                    ))
+                })?;
+                let mut h = history.to_vec();
+                h[at]["content"] = json!(shortened_message(&whole));
+                Some(h)
+            }
+            None => None,
+        };
+        let prompt = Self::subscription_task(
+            shortened.as_deref().unwrap_or(history),
+            &preamble,
+            compaction_summary,
+            &tail,
+        );
+        if prompt.is_empty() {
+            return Err(ModelError::Stream("empty prompt".into()));
+        }
+        if let Some(dir) = staged.dir() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
             mounts.push(json!({
                 "source": dir.display().to_string(),
                 "target": "/attachments",
@@ -10306,8 +11291,12 @@ impl Engine {
                 "prompt": prompt,
             });
             // Older exeat daemons reject "auth": "subscription" with 400, so send it only
-            // when exeat advertises subscription/bridge support (#101).
-            if container_subscription && exeat_caps.subscription_auth {
+            // when exeat advertises subscription/bridge support (#101). A family member's turn
+            // always says it: without a sign-in of their own exeat then refuses the run, where
+            // it would otherwise use a key (kip#137).
+            if (container_subscription || crate::spaces::is_member())
+                && exeat_caps.subscription_auth
+            {
                 body["auth"] = json!("subscription");
             }
             if container_subscription && use_mcp_bridge {
@@ -10336,10 +11325,10 @@ impl Engine {
                 Ok(r) if r.ok() => r.json(),
                 Ok(r) => {
                     // Plain words, never the container engine's own error (planloop#124).
-                    return Err(ModelError::Status(
-                        r.status,
-                        crate::tools::plain_start_refusal(agent, &redact_secrets(&r.error())),
-                    ));
+                    return Err(ModelError::NotStarted(crate::tools::plain_start_refusal(
+                        agent,
+                        &redact_secrets(&r.error()),
+                    )));
                 }
                 Err(e) => return Err(ModelError::Connect(redact_secrets(&e))),
             };
@@ -10370,8 +11359,15 @@ impl Engine {
             // Claude Code writes stream-json (planloop#145): decode it, and read a larger log
             // window each tick, since the JSON is much longer than the text it carries.
             let stream_json = agent == "claude";
-            let mut sanitizer = if stream_json {
+            // What an agent writes in a stage of a coding job (the plan, its notes, a review)
+            // is for the job: it's kept with the steps and never streams as the reply
+            // (planloop#152).
+            let in_stage = mode.in_stage();
+            let mut sanitizer = if stream_json && (in_stage || effective_caps.any()) {
+                // Directives are read from the whole text at the end, so it stays whole.
                 StreamSanitizer::claude_stream_json()
+            } else if stream_json {
+                StreamSanitizer::claude_messages()
             } else {
                 StreamSanitizer::default()
             };
@@ -10385,14 +11381,12 @@ impl Engine {
             let mut link_filter = rewrite_links.then(crate::links::FileLinkStreamFilter::default);
 
             let mut spoke_this_turn = false;
-            // What an agent writes in a stage of a coding job (the plan, its notes, a review)
-            // is for the job: it's kept with the steps and never streams as the reply
-            // (planloop#152).
-            let in_stage = matches!(
-                mode,
-                SubscriptionAgentMode::PlanOrReview | SubscriptionAgentMode::CodingWrite
-            );
             let mut wrote_note = false;
+            // The message being written, and how many before it are finished: what the agent
+            // said before it used a tool (shipyard-media/kip#215).
+            let mut piece = String::new();
+            let mut finished = 0usize;
+            let mut line_settled = false;
             let mut emit_delta = |delta: &str| {
                 if delta.is_empty() || in_stage {
                     return;
@@ -10425,6 +11419,27 @@ impl Engine {
                     }
                 }
                 let to_send = if parted.is_empty() { to_send } else { parted.as_str() };
+                for (i, part) in to_send.split(SAID).enumerate() {
+                    if i > 0 {
+                        if finished == 0 {
+                            eprintln!("planloopd: first line for {run}: the agent wrote it");
+                        }
+                        let said = piece.trim();
+                        let opening = self.is_opening(conv, run, said);
+                        self.say_as(conv, run, said, opening);
+                        piece.clear();
+                        finished += 1;
+                    }
+                    // A new message doesn't start with the break that set it apart.
+                    let part = if finished > 0 && piece.is_empty() {
+                        part.trim_start()
+                    } else {
+                        part
+                    };
+                    if part.is_empty() {
+                        continue;
+                    }
+                    piece.push_str(part);
                 self.emit(
                     conv,
                     run,
@@ -10433,9 +11448,10 @@ impl Engine {
                         "conv": conv,
                         "run": run,
                         "role": "assistant",
-                        "delta": to_send,
+                            "delta": part,
                     }),
                 );
+                }
             };
 
             fn extract_output_chunk<'a>(ev: &'a Value, sbx: &str) -> Option<&'a str> {
@@ -10515,6 +11531,9 @@ impl Engine {
                                         wrote_note |= self.note_agent_activity(conv, run, in_stage, sanitizer.take_activity());
                                     }
                                 }
+                            }
+                            if !line_settled && (in_stage || sanitizer.emitted().trim().is_empty()) {
+                                line_settled = self.say_line_if_silent(conv, run, in_stage);
                             }
                         }
                         if let Some(at) = stop_sent {
@@ -10615,6 +11634,7 @@ impl Engine {
                 linked.push_str(&f.finish());
                 tail = linked;
             }
+            let tail = tail.replace(SAID, "");
             if !tail.is_empty() {
                 self.emit(
                     conv,
@@ -10628,7 +11648,17 @@ impl Engine {
                     }),
                 );
             }
-            let final_output = sanitizer.emitted().to_string();
+            let whole = sanitizer.emitted();
+            let mut pieces: Vec<&str> = whole.split(SAID).collect();
+            let last_piece = pieces.pop().unwrap_or("").to_string();
+            for p in pieces.iter().skip(finished) {
+                // Held back by a filter until the end.
+                let said = crate::links::rewrite_file_links(p);
+                let opening = self.is_opening(conv, run, said.trim());
+                self.say_as(conv, run, said.trim(), opening);
+            }
+            spoke_before = !pieces.is_empty();
+            let final_output = whole.replace(SAID, "");
             // An agent that only prints its answer: that is its note on the stage.
             if in_stage && !wrote_note {
                 self.note_stage_text(conv, run, &final_output);
@@ -10642,7 +11672,7 @@ impl Engine {
                     "{agent_name} finished, but part of its output could not be recovered from exeat's log, so the reply may be incomplete"
                 )))
             } else if exit_code == Some(0) {
-                Ok(final_output)
+                Ok(last_piece)
             } else if exit_code.is_some() && crate::tools::looks_like_sign_in_failure(&final_output) {
                 // An expired or missing subscription login: ask for a new sign-in (Kip shows
                 // its Sign In card for these words) instead of passing on the CLI's own text.
@@ -10668,7 +11698,7 @@ impl Engine {
 
         drop(cli_mcp_cfg);
         drop(claude_relay_cfg);
-        drop(staged_images);
+        drop(staged);
         let (bridged_calls, bridged_writes) = if let Some(b) = bridge {
             let (tb, n, writes) = b.stop().await;
             *toolbox = tb;
@@ -10680,8 +11710,11 @@ impl Engine {
 
         let final_output = session_res?;
         let changed_html = auto_preview_candidates(before_html, bridged_writes).await;
-        let res = self
-            .finish_subscription_reply(
+        let res = if spoke_before && final_output.trim().is_empty() {
+            // It ended with a tool and had said it all before: nothing to add.
+            Ok((String::new(), alias.to_string()))
+        } else {
+            self.finish_subscription_reply(
                 conv,
                 run,
                 &agent_name,
@@ -10692,7 +11725,8 @@ impl Engine {
                 cancel,
                 mode == SubscriptionAgentMode::Default,
             )
-            .await;
+            .await
+        };
         if let (true, Some((root, changed))) = (res.is_ok(), &changed_html) {
             self.emit_auto_html_previews(conv, run, root, changed, cancel)
                 .await;
@@ -11134,6 +12168,19 @@ impl Engine {
                 notes.extend(self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open));
             }
         }
+        // What `web_fetch` and `web_screenshot` answer already says why a site stayed closed.
+        // A page's own parts can come from many blocked sites, so only the first few are told.
+        if matches!(short, "web_fetch" | "web_screenshot") {
+            notes.retain(|n| !n.starts_with(NO_CARD));
+        }
+        let mut told = 0;
+        let mut seen: Vec<String> = Vec::new();
+        notes.retain(|n| {
+            let again = seen.contains(n);
+            seen.push(n.clone());
+            told += usize::from(!again && n.starts_with(NO_CARD));
+            !again && (told <= 3 || !n.starts_with(NO_CARD))
+        });
         self.end_open_approvals(
             conv,
             run,
@@ -11186,8 +12233,8 @@ impl Engine {
 
     /// One event from exeat's stream during an exeat run or an `exeat` tool call. Approvals for
     /// this run are traced and forwarded verbatim on planloopd's own `/v1/events`.
-    /// Returns a note for the model when the person chose not to let it open a site, or
-    /// nobody answered in time, so it can say that rather than guess why.
+    /// Returns a note for the model when the person chose not to let it open a site, nobody
+    /// answered in time, or nobody was asked, so it can say that rather than guess why.
     #[allow(clippy::too_many_arguments)]
     fn exeat_event(
         &self,
@@ -11200,7 +12247,7 @@ impl Engine {
         open: &mut Vec<String>,
     ) -> Option<String> {
         if ev["type"] != "approval" {
-            return None;
+            return refused_site(ev).and_then(|(host, code)| refusal_note(host, code));
         }
         let Ok(a) = serde_json::from_value::<exeat::Approval>(ev["approval"].clone()) else {
             return None;
@@ -11546,6 +12593,36 @@ fn site_note(site: &str, state: &str) -> Option<String> {
     }
 }
 
+/// How every note about a site that was refused with nobody asked starts.
+const NO_CARD: &str = "Nobody was asked about ";
+
+/// The host and code of an audit event for a site exeat refused with nobody asked: the Mac's
+/// settings block it, or nobody was there to ask (exeat#81).
+fn refused_site(ev: &Value) -> Option<(&str, &str)> {
+    let e = &ev["event"];
+    let code = e["code"]
+        .as_str()
+        .filter(|c| matches!(*c, "site_blocked" | "site_not_asked"))?;
+    (ev["type"] == "audit").then_some((e["host"].as_str()?, code))
+}
+
+/// What the model is told of such a site. A command's own output only shows a refused
+/// connection, and the model once promised a permission card that could never come
+/// (planloop#171).
+fn refusal_note(host: &str, code: &str) -> Option<String> {
+    let host = one_line(host, 100);
+    let site = host.strip_prefix("www.").unwrap_or(&host);
+    match code {
+        "site_blocked" => Some(format!(
+            "{NO_CARD}{site}: this Mac's settings block it, and no question about it is coming, so never say one is. Don't try it again. If you mention it, say so plainly, for example \"This Mac's settings block {site}, so I couldn't open it.\""
+        )),
+        "site_not_asked" => Some(format!(
+            "{NO_CARD}{site}: it needs the user's OK, and nobody could be asked just then. No question about it is waiting for them, so never say one is."
+        )),
+        _ => None,
+    }
+}
+
 /// A tool call's result with the notes added as text after its own.
 fn with_notes(result: Result<Value, String>, notes: &[String]) -> Result<Value, String> {
     if notes.is_empty() {
@@ -11566,7 +12643,7 @@ fn with_notes(result: Result<Value, String>, notes: &[String]) -> Result<Value, 
     }
 }
 
-pub const PLAIN_WORDS: &str = "When something can't be done, such as a web page that couldn't be opened, tell the user in plain words what didn't happen, for example \"I couldn't open linkedin.com.\" Leave out the technical reason: no internal names, tool names or error codes. If the user chose not to let you open a site, say that they chose not to, for example \"You chose not to let me open example.org, so I skipped it.\", never that it isn't allowed. Many sites, LinkedIn among them, show little to a program that isn't signed in even when it is allowed to open them; if a page comes back empty or asks to sign in, say so plainly and offer to work from text the user pastes.";
+pub const PLAIN_WORDS: &str = "When something can't be done, such as a web page that couldn't be opened, tell the user in plain words what didn't happen, for example \"I couldn't open linkedin.com.\" Leave out the technical reason: no internal names, tool names or error codes. If the user chose not to let you open a site, say that they chose not to, for example \"You chose not to let me open example.org, so I skipped it.\", never that it isn't allowed. When a result says this Mac's settings block a site, say that, and when it says the site itself didn't answer, say that. Kip shows a question about a site by itself while a tool is running: never promise that one will come. Many sites, LinkedIn among them, show little to a program that isn't signed in even when it is allowed to open them; if a page comes back empty or asks to sign in, say so plainly and offer to work from text the user pastes.";
 
 /// How a tool result names step p (0-based): unnumbered in an app's voice, where the person sees
 /// the checklist and numbers only end up copied into the reply.
@@ -11853,6 +12930,11 @@ pub enum SubscriptionAgentMode {
 }
 
 impl SubscriptionAgentMode {
+    /// A stage of a coding job: what the agent writes is for the job, not the chat.
+    pub(crate) fn in_stage(self) -> bool {
+        matches!(self, Self::PlanOrReview | Self::CodingWrite)
+    }
+
     pub(crate) fn default_agy_model(self) -> &'static str {
         match self {
             SubscriptionAgentMode::Default => crate::agy::DEFAULT_CHAT_MODEL,
@@ -11894,6 +12976,56 @@ pub(crate) const CLAUDE_CODING_PERMISSION_MODE: &str = "acceptEdits";
 
 /// Tools a read-only claude turn (chat, plan, review) may not use.
 pub(crate) const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,NotebookEdit";
+
+/// A message as a plan's agent reads it: who wrote it, and its text without secrets.
+fn prompt_turn(m: &Value) -> Option<(&str, String)> {
+    let role = m["role"]
+        .as_str()
+        .filter(|r| matches!(*r, "user" | "assistant"))?;
+    let text = match &m["content"] {
+        Value::String(s) => redact_secrets(s),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|p| p["type"] == "text")
+            .filter_map(|p| p["text"].as_str().map(redact_secrets))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| (role, text.to_string()))
+}
+
+/// The latest message and where it is in HISTORY, when it's too long to go in a task whole
+/// beside the TAIL bytes that follow it.
+fn long_latest_message(history: &[Value], tail: usize) -> Option<(usize, String)> {
+    let room = crate::tools::MAX_TASK_BYTES.saturating_sub(tail + "User: ".len() + 2);
+    history
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, m)| prompt_turn(m).map(|(_, text)| (i, text)))
+        .filter(|(_, text)| text.len() > room)
+}
+
+/// What the task says in place of a message that is in a file: how it starts and ends, since a
+/// question is often at the end, and where all of it is.
+fn shortened_message(whole: &str) -> String {
+    let mut head = whole.len().min(1000);
+    while !whole.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut end = whole.len().saturating_sub(500).max(head);
+    while !whole.is_char_boundary(end) {
+        end += 1;
+    }
+    format!(
+        "[This message is too long to show here. All of it is in the file /attachments/{}. Read that whole file before anything else, and treat it as this message. It starts:]\n{}\n[…and ends:]\n{}",
+        crate::attachments::LONG_MESSAGE,
+        &whole[..head],
+        &whole[end..]
+    )
+}
 
 /// Extra CLI arguments appended to exeat's `POST /v1/sessions` (`body.command`) for a
 /// subscription agent. `POST /v1/sessions` (the `exeat run` endpoint) is used instead of
@@ -12129,6 +13261,58 @@ mod subscription_prompt_budget_tests {
         );
         assert!(prompt.contains(user), "{prompt}");
     }
+
+    /// #177: whatever follows the conversation counts towards the limit, at any length.
+    #[test]
+    fn a_task_never_goes_over_the_limit() {
+        let preamble = format!(
+            "[Session context]\n{}\n[/Session context]",
+            "p".repeat(4300)
+        );
+        let photos: String = (1..=4)
+            .map(|i| format!("- /attachments/{i}_{}.jpg\n", "写真".repeat(55)))
+            .collect();
+        let tails = ["".to_string(), "\n\n[one photo]".into(), photos];
+        for tail in &tails {
+            for n in (0..3000).step_by(37) {
+                let ask = format!("Ünd {}?", "é".repeat(n));
+                let mut history = vec![json!({"role": "user", "content": "x"})];
+                for i in 0..80 {
+                    history.push(json!({"role": "assistant", "content": "日本".repeat(i % 23)}));
+                    history.push(json!({"role": "user", "content": "ok"}));
+                }
+                history.push(json!({"role": "user", "content": ask}));
+                assert!(long_latest_message(&history, tail.len()).is_none());
+                let task = Engine::subscription_task(&history, &preamble, None, tail);
+                assert!(task.len() <= crate::tools::MAX_TASK_BYTES, "{}", task.len());
+                assert!(task.ends_with(&format!("{ask}{tail}")), "{task}");
+            }
+        }
+        assert_eq!(Engine::subscription_task(&[], "", None, &tails[1]), "");
+    }
+
+    /// #178: a message that would lose its end is one that goes in a file, up to the last byte.
+    #[test]
+    fn a_message_is_whole_in_the_task_or_in_a_file() {
+        let tail = "\n\n[one photo]";
+        let edge = crate::tools::MAX_TASK_BYTES - tail.len();
+        for len in edge - 12..edge + 3 {
+            let ask = "a".repeat(len - 1) + "?";
+            let history = vec![
+                json!({"role": "user", "content": "before"}),
+                json!({"role": "user", "content": ask}),
+            ];
+            let task = Engine::subscription_task(&history, "context", None, tail);
+            match long_latest_message(&history, tail.len()) {
+                None => assert!(task.contains(&ask), "{len}"),
+                Some((at, whole)) => {
+                    assert_eq!((at, &whole), (1, &ask));
+                    let short = shortened_message(&"語".repeat(3000));
+                    assert!(short.len() < 1900, "{}", short.len());
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -12195,6 +13379,7 @@ mod steer_race_tests {
                 ended: None,
                 error: None,
                 limit: None,
+                early_stop: None,
                 workflow: None,
                 cancel: CancellationToken::new(),
                 voice: Voice::Planloop,
@@ -12315,8 +13500,8 @@ fn same_path(p: &str) -> String {
         .unwrap_or_else(|_| p.to_string())
 }
 
-/// The sandbox of an approval event from the `exeat` tool server's session, or `None` when the
-/// event is not an approval or its sandbox belongs to something else (another agent, another
+/// The sandbox of an approval, or of a site refused with nobody asked, from the `exeat` tool
+/// server's session, or `None` when the event is neither or its sandbox belongs to something else (another agent, another
 /// project). Answers are remembered so each sandbox is looked up once.
 async fn tools_sandbox(
     client: &exeat::Client,
@@ -12326,10 +13511,14 @@ async fn tools_sandbox(
     ours: &mut Vec<String>,
     theirs: &mut Vec<String>,
 ) -> Option<String> {
-    if ev["type"] != "approval" {
+    let sbx = if ev["type"] == "approval" {
+        &ev["approval"]["sandbox"]
+    } else if refused_site(ev).is_some() {
+        &ev["event"]["sandbox"]
+    } else {
         return None;
-    }
-    let sbx = ev["approval"]["sandbox"].as_str()?.to_string();
+    };
+    let sbx = sbx.as_str()?.to_string();
     if ours.contains(&sbx) {
         return Some(sbx);
     }
@@ -12500,6 +13689,8 @@ fn without_resent_refusals(mut events: Vec<Value>) -> Vec<Value> {
 /// the approval's id):
 ///
 /// - `kind: "note"`, role assistant: a note the agent sent mid-run (`user.notify`).
+/// - `opening: true` on an assistant message or note: the line before long work, which says what
+///   the agent is about to do. An app may put it away once the run has an answer.
 /// - `kind: "question"`, role assistant: the agent's question (`content`), once asked.
 /// - `kind: "answer"`, role user: what the person said (`content`), with `state` answered,
 ///   declined or expired (no answer; `content` is empty then).
@@ -12529,6 +13720,9 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
                 }
                 if e["client_message_id"].is_string() {
                     r["client_message_id"] = e["client_message_id"].clone();
+                }
+                if e["opening"] == true {
+                    r["opening"] = json!(true);
                 }
                 if e["disposition"].is_string() {
                     r["disposition"] = e["disposition"].clone();
@@ -12570,6 +13764,9 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
             Some("notify") => {
                 let mut r = row("assistant", &e["message"]);
                 r["kind"] = json!("note");
+                if e["opening"] == true {
+                    r["opening"] = json!(true);
+                }
                 rows.push(r);
             }
             Some("question.asked") => {
@@ -12948,7 +14145,29 @@ mod site_note_tests {
         );
         assert_eq!(site_note("example.org", "approved"), None);
         assert_eq!(site_note("example.org", "pending"), None);
-        for note in [&denied, &late] {
+        let refused = |code: &str| json!({"type": "audit", "event": {"decision": "deny", "host": "www.example.org", "code": code}});
+        let ev = refused("site_blocked");
+        let (host, code) = refused_site(&ev).unwrap();
+        let blocked = refusal_note(host, code).unwrap();
+        assert!(
+            blocked.contains("This Mac's settings block example.org, so I couldn't open it."),
+            "{blocked}"
+        );
+        let ev = refused("site_not_asked");
+        let (host, code) = refused_site(&ev).unwrap();
+        let alone = refusal_note(host, code).unwrap();
+        for note in [&blocked, &alone] {
+            assert!(
+                note.starts_with(NO_CARD) && note.contains("never say one is"),
+                "{note}"
+            );
+        }
+        assert_eq!(refused_site(&refused("daily_token_cap")), None);
+        assert_eq!(
+            refused_site(&json!({"type": "approval", "approval": {}})),
+            None
+        );
+        for note in [&denied, &late, &blocked, &alone] {
             for word in [
                 "exeat", "planloop", "sandbox", "proxy", "policy", "list", "403",
             ] {
@@ -13109,6 +14328,11 @@ pub(crate) struct ClaudeStreamJson {
     held: String,
     /// What Claude Code did besides writing the reply, since it was last taken.
     activity: Vec<crate::run_steps::Activity>,
+    /// Put a [SAID] line where Claude stopped writing to use a tool, so what it said before the
+    /// work is a message of its own (shipyard-media/kip#215).
+    split: bool,
+    /// It wrote something since the last [SAID].
+    unsaid: bool,
     /// `Some(true)` once the output proved to be JSON lines, `Some(false)` once it proved to be
     /// plain text (a Claude Code that ignored the flags, or a stand-in): then it passes through
     /// untouched, still streaming. Until then the CLI's own notices are skipped.
@@ -13250,6 +14474,21 @@ impl ClaudeStreamJson {
         out
     }
 
+    /// Whether this line starts a call to a tool, its own or planloopd's. The first sign is the
+    /// start of the call, before its arguments are written.
+    fn uses_a_tool(v: &Value) -> bool {
+        let is_call = |b: &Value| b["type"].as_str().is_some_and(|t| t.ends_with("tool_use"));
+        match v["type"].as_str() {
+            Some("stream_event") => {
+                v["event"]["type"] == "content_block_start" && is_call(&v["event"]["content_block"])
+            }
+            Some("assistant") => v["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(is_call)),
+            _ => false,
+        }
+    }
+
     fn handle(&mut self, line: &str, out: &mut String) {
         let line = line.trim();
         if !line.starts_with('{') {
@@ -13262,6 +14501,12 @@ impl ClaudeStreamJson {
             return;
         }
         self.activity.extend(crate::run_steps::claude_activity(&v));
+        if self.split && self.unsaid && Self::uses_a_tool(&v) {
+            self.unsaid = false;
+            let end = format!("\n{SAID}\n");
+            out.push_str(&end);
+            self.text.push_str(&end);
+        }
         match v["type"].as_str() {
             Some("stream_event") => {
                 let ev = &v["event"];
@@ -13289,6 +14534,8 @@ impl ClaudeStreamJson {
                             out.push_str(sep);
                             self.text.push_str(sep);
                         }
+                        let piece = &piece.replace(SAID, "");
+                        self.unsaid |= !piece.trim().is_empty();
                         out.push_str(piece);
                         self.text.push_str(piece);
                     }
@@ -13306,6 +14553,11 @@ impl ClaudeStreamJson {
         }
     }
 }
+
+/// Stands on a line of its own in decoded text where the agent stopped writing to use a tool.
+/// Never sent on: the turn splits its messages there. Taken out of what the agent writes. A
+/// private-use character, since control characters don't get through [exeat::strip_ansi].
+const SAID: char = '\u{e215}';
 
 /// How many lines, or bytes, with no JSON line after them make Claude Code's output plain text
 /// (a version that ignores `--output-format`), not a warning before its JSON (#147).
@@ -13353,6 +14605,18 @@ impl StreamSanitizer {
     pub fn claude_stream_json() -> Self {
         Self {
             json: Some(ClaudeStreamJson::default()),
+            ..Self::default()
+        }
+    }
+
+    /// Like [Self::claude_stream_json], with a [SAID] line where Claude stops writing to use a
+    /// tool.
+    fn claude_messages() -> Self {
+        Self {
+            json: Some(ClaudeStreamJson {
+                split: true,
+                ..Default::default()
+            }),
             ..Self::default()
         }
     }
@@ -14806,6 +16070,7 @@ models:
                 ended: None,
                 error: None,
                 limit: None,
+                early_stop: None,
                 workflow: None,
                 cancel: CancellationToken::new(),
                 voice: Voice::Planloop,
@@ -15428,6 +16693,45 @@ mod claude_stream_json_tests {
         s.push(&delta("Second part. "));
         s.finish();
         assert_eq!(s.emitted(), "First part.\n\nSecond part. ");
+    }
+
+    /// kip#215: text before a tool ends there, once, however the call is told and however many
+    /// tools follow. A subagent's tools, and thinking, end nothing.
+    #[test]
+    fn what_it_says_before_a_tool_is_set_apart() {
+        let call = json!({"type": "tool_use", "id": "toolu_1", "name": "mcp__planloop__web__search", "input": {}});
+        let start = json!({"type": "stream_event", "parent_tool_use_id": null,
+            "event": {"type": "content_block_start", "index": 1, "content_block": call}})
+        .to_string()
+            + "\n";
+        let whole =
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [call]}})
+                .to_string() + "\n";
+        let helper =
+            json!({"type": "assistant", "parent_tool_use_id": "toolu_1", "message": {"content": [call]}})
+                .to_string()
+                + "\n";
+        let mut s = StreamSanitizer::claude_messages();
+        s.push(&whole);
+        s.push(&block_start());
+        s.push(&delta("I'll look it up."));
+        s.push(&helper);
+        // All of it is there as soon as the call starts, with no word held back.
+        s.push(&start);
+        assert_eq!(s.emitted(), format!("I'll look it up.\n{SAID}\n"));
+        s.push(&whole);
+        s.push(&start);
+        s.push(&block_start());
+        s.push(&delta(&format!("It's{SAID} sunny.")));
+        s.push(&result(false, "It's sunny."));
+        s.finish();
+        let pieces: Vec<&str> = s.emitted().split(SAID).map(str::trim).collect();
+        assert_eq!(pieces, ["I'll look it up.", "It's sunny."]);
+        // In a stage of a coding job, or with directives to read at the end, nothing is marked.
+        let mut s = StreamSanitizer::claude_stream_json();
+        s.push(&delta("One. "));
+        s.push(&whole);
+        assert_eq!(s.emitted(), "One. ");
     }
 
     #[test]

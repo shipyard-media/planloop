@@ -30,8 +30,26 @@ fn default_count() -> usize {
 /// put it right (kip#201).
 const NOT_SET_UP: &str = "Web search isn't set up yet. Tell the user to open Settings › Connections in Kip on the Mac, choose a service under Web Search and add its key.";
 const KEY_REFUSED: &str = "The web search service didn't accept its key. Tell the user to open Settings › Connections in Kip on the Mac and replace the key under Web Search.";
-const NOT_ALLOWED: &str = "Web search isn't turned on for this Mac yet. Tell the user to open the Doctor in Kip on the Mac and choose Update.";
+/// A key is saved, and the Mac's settings don't let the agent use it. Saving a key allows its
+/// service, and `search` puts right one saved before that, so these are what's left. Nobody is
+/// asked in any of them.
+const BLOCKED: &str = "Web search is blocked by a rule in this Mac's own settings file. Tell the user so. Another service may work: they can choose one in Settings › Connections in Kip on the Mac, under Web Search.";
+const NOT_ALLOWED: &str = "Web search isn't turned on for this Mac yet. Tell the user that the person who set up Kip can turn it on: in the Doctor in Kip on the Mac, or by adding the key again in Settings › Connections.";
+const NEEDS_UPDATE: &str = "Web search can't be turned on with the version of Kip's workspace on this Mac. Tell the user to update Kip on the Mac.";
 const UNREACHABLE: &str = "Web search can't be reached right now, because Kip's workspace isn't answering. Tell the user the Doctor in Kip can restart it.";
+
+/// Why a search couldn't run, as Kip's model hears it. Where a key puts it right, the app shows
+/// the way under the reply. Everywhere else the reply still has to say it.
+pub fn for_kip(reason: &str) -> String {
+    use crate::voice::{NO_SEARCH, SEARCH_LINE};
+    match reason.split_once(" Tell the user") {
+        Some((problem, _)) if [NOT_SET_UP, KEY_REFUSED].contains(&reason) => {
+            format!("Error: {problem} {SEARCH_LINE} {NO_SEARCH}")
+        }
+        Some(_) => format!("Error: {reason} {NO_SEARCH}"),
+        None => format!("Error: {reason}"),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -162,7 +180,28 @@ pub async fn search(provider: Provider, args: &Value) -> Result<String, &'static
     }
     let req = provider.request(q, args.count);
     let client = crate::exeat::Client::from_env().ok_or(UNREACHABLE)?;
-    execute(&client, provider, req, args.count, Duration::from_secs(15)).await
+    let limit = Duration::from_secs(15);
+    let result = execute(&client, provider, req, args.count, limit).await;
+    if result != Err(NOT_ALLOWED) {
+        return result;
+    }
+    // The key was saved before saving one also allowed its service (planloop#171). The person
+    // already said they want it, so allow it now and search again.
+    match crate::access::allow(&client, provider.id()).await {
+        Ok(()) => {
+            let req = provider.request(q, args.count);
+            execute(&client, provider, req, args.count, limit).await
+        }
+        Err(why) => Err(refused(why)),
+    }
+}
+
+fn refused(why: crate::access::Refused) -> &'static str {
+    match why {
+        crate::access::Refused::Blocked => BLOCKED,
+        crate::access::Refused::NotOwner => NOT_ALLOWED,
+        crate::access::Refused::CantChange => NEEDS_UPDATE,
+    }
 }
 
 async fn execute(
@@ -329,7 +368,25 @@ mod tests {
 
     #[test]
     fn what_stops_a_search_is_said_in_kips_words() {
-        for text in [NOT_SET_UP, KEY_REFUSED, NOT_ALLOWED, UNREACHABLE] {
+        // The app has a button where a key helps. The rest only the reply can say.
+        for text in [NOT_SET_UP, KEY_REFUSED] {
+            assert!(!for_kip(text).contains("Tell the user"), "{text}");
+        }
+        for text in [BLOCKED, NOT_ALLOWED, NEEDS_UPDATE, UNREACHABLE] {
+            assert!(for_kip(text).contains(text), "{text}");
+        }
+        assert_eq!(
+            for_kip("Search is unavailable."),
+            "Error: Search is unavailable."
+        );
+        for text in [
+            NOT_SET_UP,
+            KEY_REFUSED,
+            BLOCKED,
+            NOT_ALLOWED,
+            NEEDS_UPDATE,
+            UNREACHABLE,
+        ] {
             for word in [
                 "planloop",
                 "exeat",

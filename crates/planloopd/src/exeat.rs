@@ -42,6 +42,19 @@ pub struct SubscriptionProbe {
     pub outdated: Vec<OutdatedAgent>,
     pub agy_disabled_by_setup: bool,
     pub answered: bool,
+    /// Every plan a person may use, and what stands between them and it (`plans`).
+    pub plans: Vec<PlanRow>,
+}
+
+/// One plan in exeat's answers, for the person who asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanRow {
+    pub id: String,
+    pub signed_in: bool,
+    /// Its tool is on this Mac. `None` when nobody could say in time.
+    pub installed: Option<bool>,
+    pub building: bool,
+    pub can_sign_in: bool,
 }
 
 /// An agent whose image was built from an older recipe than this exeat ships. It still
@@ -117,6 +130,14 @@ pub struct Response {
     pub link: Option<String>,
     pub ratelimit_remaining: Option<String>,
     pub body: Vec<u8>,
+}
+
+/// Whether exeat lets planloopd use the service `id`, from its health answer. An exeat that
+/// doesn't say (before exeat#81) finds out on the call.
+pub fn client_may_use(health: &Value, id: &str) -> bool {
+    health["egress"]["clients"][CLIENT]
+        .as_array()
+        .is_none_or(|a| a.iter().any(|p| p == id))
 }
 
 /// Remove ANSI escape sequences (CSI, OSC and two-byte escapes) and other control
@@ -376,6 +397,17 @@ pub fn person_header() -> Option<String> {
     std::env::var(crate::spaces::EXEAT_PERSON_ENV)
         .ok()
         .filter(|p| p != crate::people::OWNER && crate::people::valid_id(p))
+}
+
+/// exeat's answer when it is about the person who asked. exeat names the family member it
+/// answers for; one from before that would be reporting the owner's sign-ins, so to a family
+/// member's space it says nothing (kip#137).
+fn theirs(answer: Value) -> Option<Value> {
+    named_for(answer, person_header().as_deref())
+}
+
+fn named_for(answer: Value, me: Option<&str>) -> Option<Value> {
+    (me.is_none() || answer["person"].as_str() == me).then_some(answer)
 }
 
 pub struct Client {
@@ -777,12 +809,16 @@ impl Client {
             self.request_within("GET", "/v1/addons", None, limit),
         );
         let answered = setup_res.is_ok() || addons_res.is_ok();
-        let setup_ok = setup_res.as_ref().ok().filter(|r| r.ok()).map(|r| r.json());
+        let setup_ok = setup_res
+            .as_ref()
+            .ok()
+            .filter(|r| r.ok())
+            .and_then(|r| theirs(r.json()));
         let addons_ok = addons_res
             .as_ref()
             .ok()
             .filter(|r| r.ok())
-            .map(|r| r.json());
+            .and_then(|r| theirs(r.json()));
         let socket_exists = self.socket.exists();
         let agy_disabled_by_setup = match &setup_res {
             Ok(r) if r.ok() => match setup_ok.as_ref().and_then(|s| s["agents"].as_array()) {
@@ -795,12 +831,19 @@ impl Client {
             Ok(_) => true,
             Err(_) => socket_exists || addons_res.is_ok(),
         };
+        // Nothing about this family member in either answer, so nothing to tell them.
+        let unnamed = setup_ok.is_none() && addons_ok.is_none() && person_header().is_some();
         SubscriptionProbe {
             agents: parse_subscription_agents(setup_ok.as_ref(), addons_ok.as_ref()),
-            gaps: parse_subscription_gaps(setup_ok.as_ref(), addons_ok.as_ref()),
+            gaps: if unnamed {
+                Vec::new()
+            } else {
+                parse_subscription_gaps(setup_ok.as_ref(), addons_ok.as_ref())
+            },
             outdated: parse_outdated_agents(addons_ok.as_ref()),
             agy_disabled_by_setup,
             answered,
+            plans: parse_plans(setup_ok.as_ref(), addons_ok.as_ref()),
         }
     }
 
@@ -821,12 +864,16 @@ impl Client {
             setup_fut,
             self.request_within("GET", "/v1/addons", None, Duration::from_secs(2)),
         );
-        let setup_ok = setup_res.as_ref().ok().filter(|r| r.ok()).map(|r| r.json());
+        let setup_ok = setup_res
+            .as_ref()
+            .ok()
+            .filter(|r| r.ok())
+            .and_then(|r| theirs(r.json()));
         let addons_ok = addons_res
             .as_ref()
             .ok()
             .filter(|r| r.ok())
-            .map(|r| r.json());
+            .and_then(|r| theirs(r.json()));
         let agents = parse_subscription_agents(setup_ok.as_ref(), addons_ok.as_ref());
         let agy_disabled_by_setup = match &setup_res {
             Ok(r) if r.ok() => match setup_ok.as_ref().and_then(|s| s["agents"].as_array()) {
@@ -934,7 +981,9 @@ impl Client {
             .as_array()
             .map(|a| {
                 a.iter()
-                    .filter_map(|p| p.as_str().map(str::to_string))
+                    .filter_map(Value::as_str)
+                    .filter(|p| client_may_use(&h, p))
+                    .map(str::to_string)
                     .collect()
             })
             .unwrap_or_default()
@@ -1267,6 +1316,40 @@ pub fn parse_subscription_gaps(
         .collect()
 }
 
+/// Every plan in `config::SUBSCRIPTION_AGENTS` order, or none when neither answer is about this
+/// person. `can_sign_in` is newer than the rest: without it, every agent exeat runs can be.
+fn parse_plans(setup: Option<&Value>, addons: Option<&Value>) -> Vec<PlanRow> {
+    if setup.is_none() && addons.is_none() {
+        return Vec::new();
+    }
+    let row = |v: Option<&Value>, id: &str| {
+        v.and_then(|v| v["agents"].as_array())
+            .and_then(|a| a.iter().find(|r| r["name"].as_str() == Some(id)))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    crate::config::SUBSCRIPTION_AGENTS
+        .iter()
+        .map(|&id| {
+            let (s, a) = (row(setup, id), row(addons, id));
+            let signed_in = s["subscription_signed_in"]
+                .as_bool()
+                .or_else(|| a["subscription_signed_in"].as_bool())
+                // Grok's, for the owner: exeat says it in `auth`.
+                .unwrap_or_else(|| s["auth"].as_str() == Some("subscription"));
+            PlanRow {
+                id: id.to_string(),
+                signed_in,
+                installed: a["installed"].as_bool(),
+                building: a["build"]["state"].as_str() == Some("building"),
+                can_sign_in: a["can_sign_in"]
+                    .as_bool()
+                    .unwrap_or_else(|| s["available"].as_bool() != Some(false)),
+            }
+        })
+        .collect()
+}
+
 /// exeat's own agents that `/v1/addons` marks `outdated`.
 pub fn parse_outdated_agents(addons: Option<&Value>) -> Vec<OutdatedAgent> {
     addons
@@ -1331,6 +1414,21 @@ pub fn parse_subscription_agents(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_about_someone_else_says_nothing_to_a_family_member() {
+        use serde_json::json;
+        let old = json!({"agents": [{"name": "claude", "subscription_signed_in": true}]});
+        let mut sams = old.clone();
+        sams["person"] = json!("p_sam1");
+        assert!(
+            named_for(old.clone(), None).is_some(),
+            "the owner's, as ever"
+        );
+        assert!(named_for(old, Some("p_sam1")).is_none());
+        assert!(named_for(sams.clone(), Some("p_alex1")).is_none());
+        assert!(named_for(sams, Some("p_sam1")).is_some());
+    }
 
     #[test]
     fn strips_ansi_and_keeps_text() {
