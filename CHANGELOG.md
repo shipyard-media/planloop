@@ -10,6 +10,15 @@ added when it is tagged.
 
 ### Added
 
+- New models show up without an update (planloop#173). `GET /v1/models` still lists a few of each
+  service's models in `aliases`, now chosen by reading the family and version from the id, so a
+  model newer than planloop leads its line. Everything else the service offers is in `more`, for a
+  search, and can be picked and used like the rest. Picking one also allows that one model in the
+  sandbox, when the families allowed there don't cover its maker. `legacy` on a row says whether a
+  newer model took its place. A service that doesn't answer in 10 seconds keeps the list it last
+  sent and doesn't hold up the others.
+- A plan's models are the ones its own tool reports, when exeat passes them on (exeat#82). The
+  model someone chose stays chosen: a new model is never made the default.
 - `GET /v1/access`, `PUT /v1/access/new-sites` and `POST /v1/access/update`: how new websites are
   treated (ask about each, or open any), and what a Mac set up earlier still lacks. Changed on the
   owner's Mac only, and the settings file is never rewritten (planloop#171, shipyard-media/kip#222).

@@ -88,6 +88,11 @@ fn models_of(service: &str) -> &'static [&'static str] {
         .map_or(&[], |(_, models)| models)
 }
 
+/// Whether the families `service` brings cover `model`, so that a Mac set up by Kip allows it.
+pub fn families_cover(service: &str, model: &str) -> bool {
+    covered(model, models_of(service))
+}
+
 /// The families of the services in `saved` that `have` leaves out. A list the person narrowed
 /// stays narrow for a service they have no key for.
 fn missing_models(saved: &[String], have: &[&str]) -> Vec<&'static str> {
@@ -149,6 +154,29 @@ pub async fn allow(client: &exeat::Client, service: &str) -> Result<(), Refused>
         Ok(())
     } else {
         Err(Refused::Blocked)
+    }
+}
+
+/// Allows the agent one model of `service`'s, by its exact id, when nothing the Mac allows
+/// covers it yet. Best effort. An id with a wildcard in it would allow more than was picked.
+pub async fn allow_model(client: &exeat::Client, service: &str, model: &str) {
+    if crate::spaces::is_member() || model.contains(['*', '?', '[', ']', '{', '}']) {
+        return;
+    }
+    // An exeat too old to keep this beside the file has no such route.
+    let access = match client.request("GET", "/v1/access", None).await {
+        Ok(r) if r.ok() => r.json(),
+        _ => return,
+    };
+    if covered(model, &list(&access["clients"][exeat::CLIENT]["models"])) {
+        return;
+    }
+    let path = format!("/v1/access/clients/{}", exeat::CLIENT);
+    let body = json!({ "providers": [service], "models": [model] });
+    match client.request("POST", &path, Some(&body)).await {
+        Ok(r) if r.ok() => {}
+        Ok(r) => eprintln!("planloopd: {model} wasn't allowed: exeat said {}", r.status),
+        Err(_) => eprintln!("planloopd: {model} wasn't allowed: exeat didn't answer"),
     }
 }
 
