@@ -748,6 +748,8 @@ pub struct Engine {
     /// pending until its own timeout, but answering one can no longer help, so the apps stop
     /// showing them (`GET /v1/approvals` leaves them out). The newest few hundred are kept.
     ended_approvals: Mutex<std::collections::VecDeque<String>>,
+    /// `(run, site)` of website asks nobody answered in time.
+    unanswered_sites: Mutex<std::collections::VecDeque<(String, String)>>,
     /// exeat approvals the person answered through planloopd, with "approved" or "denied". An
     /// exeat that sends no event for a decision would otherwise leave them open until the call
     /// ends, and they would be reported as expired. The newest few hundred are kept.
@@ -999,11 +1001,12 @@ impl Drop for PendingWaitGuard<'_> {
                 self.conv,
                 self.run,
                 "approval.resolved",
-                json!({"approval": self.tc, "state": "expired", "by": by}),
+                json!({"approval": self.tc, "state": "expired", "ended": true, "by": by}),
             );
         }
         let mut done = self.view.clone();
         done["state"] = json!("expired");
+        done["ended"] = json!(true);
         if !self.question {
             done["by"] = json!(by);
         }
@@ -1090,6 +1093,7 @@ impl Engine {
             macs,
             approvals: Mutex::new(HashMap::new()),
             ended_approvals: Mutex::new(std::collections::VecDeque::new()),
+            unanswered_sites: Mutex::new(std::collections::VecDeque::new()),
             answered_approvals: Mutex::new(std::collections::VecDeque::new()),
             exeat_lock: tokio::sync::Mutex::new(()),
             lists: Mutex::new(()),
@@ -10935,6 +10939,9 @@ impl Engine {
         let _ = self.append(conv, run, "question.answered", ev);
         let mut done = view;
         done["state"] = json!(state);
+        if state == "expired" && cancel.is_cancelled() {
+            done["ended"] = json!(true);
+        }
         self.emit(
             conv,
             run,
@@ -11039,15 +11046,16 @@ impl Engine {
         guard.armed = false;
         drop(guard);
         lock(&self.approvals).remove(tc);
-        let _ = self.append(
-            conv,
-            run,
-            "approval.resolved",
-            json!({"approval": tc, "state": state, "by": by}),
-        );
+        let ended = state == "expired" && cancel.is_cancelled();
+        let mut resolved = json!({"approval": tc, "state": state, "by": by});
         let mut done = view;
         done["state"] = json!(state);
         done["by"] = json!(by);
+        if ended {
+            resolved["ended"] = json!(true);
+            done["ended"] = json!(true);
+        }
+        let _ = self.append(conv, run, "approval.resolved", resolved);
         self.emit(
             conv,
             run,
@@ -12318,6 +12326,8 @@ impl Engine {
         let mut theirs: Vec<String> = Vec::new();
         let mut open: Vec<String> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
+        // The website asks of this call, by approval id.
+        let mut sites: std::collections::HashMap<String, String> = Default::default();
         // Two clocks: the call's own time (its `timeout_secs` and a margin) runs only while no
         // approval of this call is open. While one is, the person's time is exeat's approval
         // window, up to `mcp::APPROVAL_WAIT_CAP` in all; exeat pauses the command the same way.
@@ -12342,6 +12352,7 @@ impl Engine {
                 ev = events.recv(), if events_open => match ev {
                     Some(ev) => {
                         if let Some(sbx) = tools_sandbox(&client, &ev, &profile, &project, &mut ours, &mut theirs).await {
+                            sites.extend(site_ask(&ev));
                             notes.extend(self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open));
                         }
                     }
@@ -12354,7 +12365,42 @@ impl Engine {
             if let Some(sbx) =
                 tools_sandbox(&client, &ev, &profile, &project, &mut ours, &mut theirs).await
             {
+                sites.extend(site_ask(&ev));
                 notes.extend(self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open));
+            }
+        }
+        // A command can give up on a site long before the person had time to answer (a short
+        // `--max-time`, a program that goes on without it). The card stays up for the time it
+        // promises, and the step with it, so an answer is never taken back (planloop#175). Once
+        // per site: one left unanswered before doesn't hold up another step.
+        while open.iter().any(|id| {
+            // An exeat that sends no event for an answer leaves it here only.
+            let answered = lock(&self.answered_approvals).iter().any(|(a, _)| a == id);
+            !answered
+                && sites
+                    .get(id)
+                    .is_some_and(|site| !self.went_unanswered(run, site))
+        }) {
+            let ev = tokio::select! {
+                ev = events.recv() => ev,
+                _ = cancel.cancelled() => None,
+                _ = tokio::time::sleep_until(clock.ceiling) => None,
+                _ = tokio::time::sleep(EXEAT_POLL) => continue,
+            };
+            let Some(ev) = ev else { break };
+            let Some(sbx) =
+                tools_sandbox(&client, &ev, &profile, &project, &mut ours, &mut theirs).await
+            else {
+                continue;
+            };
+            sites.extend(site_ask(&ev));
+            notes.extend(self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open));
+            let id = ev["approval"]["id"].as_str().unwrap_or_default();
+            if let (Some(site), "approved") = (
+                sites.get(id),
+                ev["approval"]["state"].as_str().unwrap_or_default(),
+            ) {
+                notes.push(late_yes(site));
             }
         }
         // What `web_fetch` and `web_screenshot` answer already says why a site stayed closed.
@@ -12380,7 +12426,8 @@ impl Engine {
     }
 
     /// exeat approvals still open when their run or tool call ends: traced as expired, sent on
-    /// `/v1/events` as expired so the apps take the card down, and left out of
+    /// `/v1/events` as expired so the apps take the card down, with `ended` because nobody ran
+    /// out of time to answer (planloop#175), and left out of
     /// `GET /v1/approvals` from now on. exeat itself is not told: planloopd never answers an
     /// approval for the person, and exeat expires it on its own clock. One the person already
     /// answered through planloopd, with no event from exeat to say so, is closed with that
@@ -12414,10 +12461,17 @@ impl Engine {
                 conv,
                 run,
                 "approval.resolved",
-                json!({"approval": ap, "state": "expired", "by": by}),
+                json!({"approval": ap, "state": "expired", "ended": true, "by": by}),
             );
-            self.emit(conv, run, json!({"type": "approval", "conv": conv, "run": run, "approval": {"id": ap, "state": "expired"}}));
+            self.emit(conv, run, json!({"type": "approval", "conv": conv, "run": run, "approval": {"id": ap, "state": "expired", "ended": true}}));
         }
+    }
+
+    /// Whether an ask about `site` already ran out of time in this run.
+    fn went_unanswered(&self, run: &str, site: &str) -> bool {
+        lock(&self.unanswered_sites)
+            .iter()
+            .any(|(r, s)| r == run && s == site)
     }
 
     /// One event from exeat's stream during an exeat run or an `exeat` tool call. Approvals for
@@ -12477,7 +12531,15 @@ impl Engine {
                         json!({"approval": a.id, "state": a.state, "by": "exeat"}),
                     );
                     open.retain(|x| *x != a.id);
+                    // The browser says it itself for the files of a page (`a.sites`).
                     note = a.site.as_deref().and_then(|site| site_note(site, &a.state));
+                    if let (Some(site), "expired") = (&a.site, a.state.as_str()) {
+                        let mut unanswered = lock(&self.unanswered_sites);
+                        unanswered.push_back((run.to_string(), site.clone()));
+                        while unanswered.len() > 256 {
+                            unanswered.pop_front();
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -12782,6 +12844,20 @@ fn site_note(site: &str, state: &str) -> Option<String> {
     }
 }
 
+/// The id and site of a new "open this site?" ask.
+fn site_ask(ev: &Value) -> Option<(String, String)> {
+    let a = &ev["approval"];
+    (ev["type"] == "approval" && a["state"] == "pending")
+        .then(|| Some((a["id"].as_str()?.into(), a["site"].as_str()?.into())))?
+}
+
+/// What the model is told when the person allowed a site after the command that wanted it had
+/// already ended.
+fn late_yes(site: &str) -> String {
+    let site = one_line(site, 100);
+    format!("The user allowed {site} after this had already gone on without it. If you still need {site}, do this step again now; it will open without another question.")
+}
+
 /// How every note about a site that was refused with nobody asked starts.
 const NO_CARD: &str = "Nobody was asked about ";
 
@@ -12938,7 +13014,7 @@ pub fn recover(paths: &Paths) -> Result<usize, String> {
         }
         for run in open {
             for (_, ap) in open_ap.iter().filter(|(r, _)| *r == run) {
-                tf.append(&run, "approval.resolved", json!({"approval": ap, "state": "expired", "by": "planloopd stopped before this was answered"}))?;
+                tf.append(&run, "approval.resolved", json!({"approval": ap, "state": "expired", "ended": true, "by": "planloopd stopped before this was answered"}))?;
             }
             for (_, tc) in open_tc.iter().filter(|(r, _)| *r == run) {
                 tf.append(&run, "tool.result", json!({"tc": tc, "ok": false, "ms": 0, "summary": "planloopd stopped during this call"}))?;
@@ -13986,6 +14062,10 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
                     continue;
                 };
                 let (tool, label) = asked.remove(id).unwrap_or((Value::Null, Value::Null));
+                // It went away with its step or its run: nobody left it unanswered.
+                if e["ended"] == true {
+                    continue;
+                }
                 let mut r = row("user", &json!(""));
                 r["kind"] = json!("approval");
                 r["id"] = json!(id);

@@ -148,7 +148,8 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - With any other model it needs a search service's key: in Kip on the Mac, open Settings › Connections, pick Tavily, Exa or Brave Search under Web Search, choose Add… and paste that service's key. It works from the next message on, on every paired device. The service says what searches cost. iPhone and iPad show which service is chosen and whether it's ready.
 - When an answer needed the web and search is off, a line under it says so. On the Mac, Turn On Web Search there opens the place to pick a service and add its key. The line goes once search works.
 
-- When you need a website that isn't allowed yet, Kip asks with a card: Allow Once, Always Allow or Don't Allow.
+- When you need a website that isn't allowed yet, Kip asks with a card: Allow Once, Always Allow or Don't Allow. You wait until they answer or its time runs out.
+- The card is only about the page you open. What that page loads from other websites is left out without a question. If the page doesn't work without it, one card asks about all of those websites at once.
 - On the Mac, the person who set up Kip can change that in Settings › Connections, under New Websites: Ask About New Sites, or Open Any Site. With Open Any Site no card comes up, but a page that tricks Kip could send something it can see to a site nobody chose. Kip still asks before it buys or signs in, and a site blocked in the Mac's own settings stays blocked.
 - Settings › Allowed Websites lists the sites allowed always. Removing one means Kip asks again next time.
 - If Kip says this Mac's settings block a site, no card is coming: a settings file on the Mac says so, and only changing that file opens it.
