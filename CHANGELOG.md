@@ -14,6 +14,13 @@ added when it is tagged.
   message and first answer: the group first, then the symbol. One the person named gets one too, and
   older conversations are picked again once, by Apple's on-device model only
   (shipyard-media/kip#232).
+- A tool call no longer ends under a website card. When the command gave up on the site first (a
+  short `--max-time`, a program that goes on without it), the step stays open until the person
+  answers or the card's own time runs out, and a late yes tells the model to do the step again. A
+  site left unanswered once in a run doesn't hold up another step (planloop#175).
+- An approval that goes away with its step or its run carries `ended: true` beside
+  `state: "expired"`, on `/v1/events` and in the trace, and is left out of the conversation's
+  messages, so no app says that nobody answered in time (planloop#175, shipyard-media/kip#233).
 - An answer longer than about 250 words can come as a short answer and a document, with a
   `# 📄 Title` line between them, which Kip shows as a card to open (shipyard-media/kip#230).
 - New models show up without an update (planloop#173). `GET /v1/models` still lists a few of each
