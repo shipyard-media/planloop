@@ -10,6 +10,12 @@ added when it is tagged.
 
 ### Added
 
+- A conversation's `symbol` comes from 132 SF Symbols in 11 groups, picked from its name, first
+  message and first answer: the group first, then the symbol. One the person named gets one too, and
+  older conversations are picked again once, by Apple's on-device model only
+  (shipyard-media/kip#232).
+- An answer longer than about 250 words can come as a short answer and a document, with a
+  `# 📄 Title` line between them, which Kip shows as a card to open (shipyard-media/kip#230).
 - `GET /v1/access`, `PUT /v1/access/new-sites` and `POST /v1/access/update`: how new websites are
   treated (ask about each, or open any), and what a Mac set up earlier still lacks. Changed on the
   owner's Mac only, and the settings file is never rewritten (planloop#171, shipyard-media/kip#222).
@@ -226,6 +232,9 @@ added when it is tagged.
 
 ### Fixed
 
+- A chat that a plan answered, or took a photo over for, kept the start of its first message as its
+  name. The chat's own API model names it now, else Apple's on-device model, and a name that is still
+  missing is asked for again after the next reply (#174, #144).
 - A family member's space no longer lists or offers the models of the plan the owner signed in to
   (shipyard-media/kip#202). They were shown as ready, and using one was refused.
 - A chat on a Claude plan installs, runs and makes things in the conversation's own folder. It has

@@ -302,41 +302,60 @@ async fn need_eval() {
     );
 }
 
-/// Real chat names and the pictures that would make sense for each.
+/// Chat names and the pictures that would make sense for each.
 const CHATS: &[(&str, &[&str])] = &[
-    ("Taco night groceries", &["fork.knife", "cart"]),
-    ("Best ramen nearby", &["fork.knife"]),
-    ("New couch options", &["house", "cart"]),
-    ("Leaky kitchen faucet", &["hammer", "house"]),
+    ("Taco night groceries", &["fork.knife", "cart", "carrot"]),
+    ("Which skillet to buy", &["frying.pan", "cart"]),
+    ("Labeled muffin photo", &["birthday.cake", "photo"]),
+    ("Backup disk is full", &["internaldrive"]),
+    ("Capital of Peru", &["globe", "building.2", "map"]),
+    ("Comparing two suppliers", &["briefcase", "shippingbox"]),
+    (
+        "Failing unit test",
+        &["chevron.left.forwardslash.chevron.right", "ladybug"],
+    ),
+    ("New couch options", &["sofa", "cart"]),
+    (
+        "Leaky kitchen faucet",
+        &["wrench.and.screwdriver", "drop", "shower"],
+    ),
     ("Tomato plants dying", &["leaf"]),
     ("Puppy crate training", &["pawprint"]),
-    ("Red wine stain on shirt", &["tshirt"]),
-    ("Weekend plans with the kids", &["person.2", "checklist"]),
-    ("Anniversary dinner ideas", &["heart", "fork.knife", "gift"]),
-    ("Birthday present for Mom", &["gift"]),
-    ("Dentist next week", &["stethoscope"]),
+    (
+        "Red wine stain on shirt",
+        &["tshirt", "washer", "wineglass"],
+    ),
+    ("Birthday present for Mom", &["gift", "balloon.2"]),
+    ("Dentist next week", &["stethoscope", "calendar"]),
     ("Beginner lifting routine", &["dumbbell"]),
     ("Falling asleep faster", &["bed.double"]),
     ("Hello there", &["hand.wave"]),
     ("Flights to Lisbon", &["airplane"]),
-    ("Car won't start", &["car"]),
-    ("Surf spots in Baja", &["mountain.2", "map"]),
+    ("Car won't start", &["car", "wrench.and.screwdriver"]),
+    ("Surf spots in Baja", &["beach.umbrella", "map"]),
     ("Rain on Saturday", &["cloud.sun"]),
-    ("Warriors season recap", &["trophy"]),
-    ("Splitting the dinner bill", &["creditcard", "fork.knife"]),
-    ("Quarterly team update", &["briefcase", "chart.bar"]),
+    (
+        "Splitting the dinner bill",
+        &["creditcard", "fork.knife", "dollarsign.circle", "percent"],
+    ),
+    (
+        "Quarterly team update",
+        &["briefcase", "chart.bar", "person.3"],
+    ),
     ("Email to the landlord", &["envelope", "house"]),
-    ("Mac running slow", &["desktopcomputer"]),
     ("Book club pick", &["book"]),
-    ("Algebra homework help", &["x.squareroot", "graduationcap"]),
-    ("Poem about the sea", &["scroll", "pencil"]),
-    ("Why the sky is blue", &["atom", "cloud.sun"]),
+    ("Algebra homework help", &["function", "graduationcap"]),
+    ("Poem about the sea", &["scroll", "pencil.and.outline"]),
+    (
+        "Why the sky is blue",
+        &["atom", "cloud.sun", "questionmark.circle"],
+    ),
     (
         "Spanish for the airport",
         &["character.book.closed", "airplane"],
     ),
     ("Songs for a road trip", &["music.note", "car"]),
-    ("Movie for tonight", &["film"]),
+    ("Movie for tonight", &["film", "popcorn"]),
 ];
 
 /// How many chats get a sensible picture. Run like the test above.
@@ -348,11 +367,74 @@ async fn symbol_eval() {
     let cancel = CancellationToken::new();
     let mut right = 0;
     for (title, good) in CHATS {
-        let got = planloopd::symbols::pick(Some(&helper), &http, None, title, title, &cancel).await;
-        let ok = got.is_some_and(|g| good.contains(&g));
+        let got =
+            planloopd::symbols::pick(Some(&helper), &http, None, title, title, "", &cancel).await;
+        let ok = got.flatten().is_some_and(|g| good.contains(&g));
         right += usize::from(ok);
         println!("{} {title}: {got:?}", if ok { "ok  " } else { "MISS" });
     }
     println!("{right} of {} sensible", CHATS.len());
     assert!(right * 10 >= CHATS.len() * 7, "{right} of {}", CHATS.len());
+}
+
+/// What the finished list would show for the conversations on this Mac, newest first: the name
+/// now, the name it would get, its symbol and the symbol's group. It only reads. What it prints
+/// is private, so it stays on the Mac.
+///
+///   CHAT_LIST_HOME=<planloop home> KIP_CONNECTIONS_BIN=/path/to/kip-connections \
+///     cargo test -p planloopd --test route_eval chat_list_preview -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "reads the conversations in CHAT_LIST_HOME: set it and KIP_CONNECTIONS_BIN"]
+async fn chat_list_preview() {
+    use planloopd::{conversations, routes, symbols};
+    let helper = PathBuf::from(std::env::var("KIP_CONNECTIONS_BIN").unwrap());
+    let home = PathBuf::from(std::env::var("CHAT_LIST_HOME").unwrap());
+    let paths = planloopd::paths::Paths::under(&home);
+    let http = reqwest::Client::new();
+    let cancel = CancellationToken::new();
+    let mut ids: Vec<String> = std::fs::read_dir(paths.sessions())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("conv_"))
+        .collect();
+    ids.sort();
+    ids.reverse();
+    println!("NAME NOW | NEW NAME | SYMBOL | GROUP");
+    for id in ids.iter().take(60) {
+        let trace: Vec<serde_json::Value> = std::fs::read_to_string(paths.trace(id))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let Some((first, answer)) = conversations::first_exchange(&trace) else {
+            continue;
+        };
+        let meta = conversations::read_meta(&paths, id);
+        let now = meta
+            .title
+            .clone()
+            .or(meta.auto_title.clone())
+            .unwrap_or_else(|| first.chars().take(60).collect());
+        let new = if meta.needs_name(&first) {
+            let question = conversations::naming_question(&first, &answer);
+            routes::apple_title(&helper, conversations::NAMING, &question)
+                .await
+                .and_then(|t| conversations::clean_auto_title(&t))
+        } else {
+            None
+        };
+        let title = new.clone().unwrap_or_else(|| now.clone());
+        let symbol =
+            symbols::pick(Some(&helper), &http, None, &title, &first, &answer, &cancel).await;
+        let (symbol, group) = match symbol {
+            Some(Some(s)) => (s, symbols::group_of(s).unwrap().name),
+            Some(None) => ("bubble.left", "nothing fits"),
+            None => ("bubble.left", "no answer"),
+        };
+        println!(
+            "{now} | {} | {symbol} | {group}",
+            new.as_deref().unwrap_or("(same)")
+        );
+    }
 }
