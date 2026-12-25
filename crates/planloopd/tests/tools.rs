@@ -1483,6 +1483,117 @@ async fn start_exeat(sock: &Path) -> ExeatState {
     st
 }
 
+/// Stands in for `exeat mcp`: a command that gives up after a second, whatever it was waiting for.
+const IMPATIENT_EXEAT: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"exeat","version":"0"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"exec","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}]}}\n' "$id" ;;
+    *'"tools/call"'*) echo x >> "$dir/called"; sleep 1; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"gave up waiting"}],"isError":true}}\n' "$id" ;;
+  esac
+done
+"#;
+
+/// planloop#175: a website card stays up, and its step with it, after the command gave up. A card
+/// that does go away with its step never reads as unanswered.
+async fn website_cards_wait_for_the_person(ex: &ExeatState) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let model = start_model().await;
+    let script = root.join("fake-exeat.sh");
+    std::fs::write(&script, IMPATIENT_EXEAT).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_config(
+        &root,
+        &model,
+        &format!(
+            "tools:\n  approvals:\n    exeat.exec: allow\nexeat:\n  tools: {{ project: /Users/me/app, command: \"{}\" }}\n",
+            script.display()
+        ),
+    );
+    model.push(call(
+        "exeat__exec",
+        json!({"command": "curl -m 1 a.example"}),
+    ));
+    model.push(call("exeat__exec", json!({"command": "git push"})));
+    model.push(Turn::Text("Done."));
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let chat = tokio::spawn(blocking(move || {
+        c.chat(None, None, "open a.example", |_| {}).unwrap()
+    }));
+    let called = |n: usize| {
+        let file = root.join("called");
+        async move {
+            for _ in 0..200 {
+                if std::fs::read_to_string(&file).is_ok_and(|s| s.lines().count() == n) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("the command never ran");
+        }
+    };
+    let ask = |id: &str, state: &str, site: Option<&str>| {
+        let mut a = json!({"id": id, "sandbox": "sbx_tools", "label": "x", "state": state});
+        if let Some(site) = site {
+            a["site"] = json!(site);
+        }
+        ex.tx
+            .send(json!({"type": "approval", "approval": a}))
+            .unwrap();
+    };
+    called(1).await;
+    let workspace = std::fs::read_dir(root.join("workspaces"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    ex.sessions.lock().unwrap().push(json!({
+        "id": "sbx_tools", "status": "running", "agent": "tools", "project": workspace
+    }));
+    ask("ap_00aa11", "pending", Some("a.example"));
+    // The command gave up two seconds ago; the step is still the person's to answer.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(model.requests().len(), 1, "the step ended under the card");
+    ask("ap_00aa11", "approved", Some("a.example"));
+    called(2).await;
+    let after = model.requests()[1].to_string();
+    assert!(
+        after.contains("The user allowed a.example after this had already gone on"),
+        "{after}"
+    );
+    // Not a website: allowing it later couldn't help, so it goes with its step, and says so.
+    ask("ap_00bb22", "pending", None);
+    let r = chat.await.unwrap();
+    assert_eq!(r.state, "success", "{:?}", r.error);
+    let evs = trace(&root, &r.conv);
+    let ends = of_type(&evs, "approval.resolved");
+    assert_eq!(ends[0]["state"], "approved");
+    assert!(ends[0]["ended"].is_null());
+    assert_eq!(ends[1]["state"], "expired");
+    assert_eq!(ends[1]["ended"], true);
+    let c = d.client();
+    let conv = r.conv.clone();
+    let shown = blocking(move || {
+        c.call("GET", &format!("/v1/conversations/{conv}/messages"), None)
+            .unwrap()
+    })
+    .await;
+    let cards: Vec<_> = shown["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["kind"] == "approval")
+        .map(|m| m["id"].clone())
+        .collect();
+    assert_eq!(cards, ["ap_00aa11"]);
+    d.stop().await;
+}
+
 /// One test for every exeat scenario: EXEAT_SOCKET is process-wide.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exeat_run_end_to_end_against_a_mock_daemon() {
@@ -2093,6 +2204,7 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
         "{res}"
     );
     d.stop().await;
+    website_cards_wait_for_the_person(&ex).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
