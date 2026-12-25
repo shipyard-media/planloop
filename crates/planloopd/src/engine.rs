@@ -655,6 +655,8 @@ struct ExeatProbeCache {
     sub_agents: Option<CachedSubAgents>,
     sub_refreshing: bool,
     model_lists: HashMap<String, CachedModelList>,
+    /// The last list each service sent, however old, for when it doesn't answer.
+    last_lists: HashMap<String, (Option<PathBuf>, Vec<String>)>,
     model_lists_refreshing: HashSet<String>,
     /// Agents whose outdated image this planloopd already asked exeat to rebuild.
     updates_started: HashSet<String>,
@@ -833,10 +835,10 @@ struct SubscriptionModel {
     agent_default: bool,
 }
 
-/// Curated models per subscription CLI, checked against the CLIs installed on Dec 19 2026:
-/// Claude Code 2.1.337 (`--model` takes `opus`/`sonnet`/`fable`/`haiku` or a full name such as
-/// `claude-opus-5-5`), Codex 0.172.0 (`codex exec -m`, its model cache), Antigravity CLI 1.6.1
-/// (`agy models`) and Grok Build 1.0.97 (`grok models`). `(id, name, cli default)`.
+/// What a subscription CLI is taken to run until it has said so itself: exeat asks each one and
+/// lists the answer (exeat#82), so nothing is added here for a new model. Every one of these ran
+/// on the CLIs installed on Dec 19 2026: Claude Code 2.1.337, Codex 0.172.0, Antigravity CLI
+/// 1.6.1 and Grok Build 1.0.97. `(id, name, cli default)`.
 fn curated_subscription_models(agent: &str) -> &'static [(&'static str, &'static str, bool)] {
     match agent {
         "claude" => &[
@@ -927,7 +929,13 @@ fn subscription_model_name(agent: &str, id: &str, given: Option<&str>) -> String
 fn subscription_models_for(sa: &exeat::SubscriptionAgentInfo) -> Vec<SubscriptionModel> {
     if !sa.models.is_empty() {
         let any_default = sa.models.iter().any(|m| m.default);
-        return sa
+        // Antigravity doesn't say which one it runs by default.
+        let first = sa
+            .models
+            .iter()
+            .position(|m| sa.id == "agy" && m.id == "gemini-4-neon-high")
+            .unwrap_or(0);
+        let mut out: Vec<SubscriptionModel> = sa
             .models
             .iter()
             .filter(|m| !model::is_non_chat_variant(&m.id))
@@ -938,12 +946,26 @@ fn subscription_models_for(sa: &exeat::SubscriptionAgentInfo) -> Vec<Subscriptio
             })
             .enumerate()
             .map(|(i, mut m)| {
-                if !any_default && i == 0 {
+                if !any_default && i == first {
                     m.agent_default = true;
                 }
                 m
             })
             .collect();
+        // Claude Code lists only the newest of each line and still runs the ones before by
+        // their full names, so what someone picked keeps its place.
+        if sa.id == "claude" {
+            for (id, name, _) in curated_subscription_models(&sa.id) {
+                if !out.iter().any(|m| m.id == *id) {
+                    out.push(SubscriptionModel {
+                        id: (*id).to_string(),
+                        name: (*name).to_string(),
+                        agent_default: false,
+                    });
+                }
+            }
+        }
+        return out;
     }
     curated_subscription_models(&sa.id)
         .iter()
@@ -1106,9 +1128,11 @@ impl Engine {
         let mut cache = lock(&self.exeat_cache);
         let generation = cache.generation.wrapping_add(1);
         let updates_started = std::mem::take(&mut cache.updates_started);
+        let last_lists = std::mem::take(&mut cache.last_lists);
         *cache = ExeatProbeCache {
             generation,
             updates_started,
+            last_lists,
             ..Default::default()
         };
     }
@@ -2199,17 +2223,12 @@ impl Engine {
         let generation = lock(&self.exeat_cache).generation;
         let sock = exeat::socket_path();
         let futs = providers.iter().map(|p| async move {
-            let res = model::egress_models(p).await.map(|list| {
-                list["data"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-                    .collect::<Vec<_>>()
-            });
+            let res = model::egress_models(p)
+                .await
+                .map(|list| model::newest_first(&list));
             (p.clone(), res)
         });
-        let fetched = futures_util::future::join_all(futs).await;
+        let mut fetched = futures_util::future::join_all(futs).await;
         let mut cache = lock(&self.exeat_cache);
         let now = Instant::now();
         if cache.generation == generation {
@@ -2227,6 +2246,22 @@ impl Engine {
                         fetched_at: now,
                     },
                 );
+            }
+        }
+        // A service that doesn't answer now still has the models it listed before.
+        for (p, res) in &mut fetched {
+            match res {
+                Ok(ids) => {
+                    cache
+                        .last_lists
+                        .insert(p.clone(), (sock.clone(), ids.clone()));
+                }
+                Err(e) if e.is_denied() => {}
+                Err(_) => {
+                    if let Some((_, ids)) = cache.last_lists.get(p).filter(|l| l.0 == sock) {
+                        *res = Ok(ids.clone());
+                    }
+                }
             }
         }
         fetched
@@ -2573,6 +2608,11 @@ impl Engine {
 
     /// `GET /v1/models`: every configured alias plus curated usable models auto-discovered from
     /// every active exeat egress provider (`GET /v1/egress/{provider}/v1/models`).
+    ///
+    /// `aliases` is what a picker shows by itself. `more` has every other usable model of the
+    /// same services, for its search: `{alias, model, name, provider, provider_name, kind,
+    /// source, available, legacy}`. It is a list of its own so that an app from before it doesn't
+    /// show hundreds of rows. `legacy` says that a newer model took this one's place.
     pub async fn models(&self) -> Result<Value, ApiError> {
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let (egress, sub_agents) =
@@ -2613,7 +2653,7 @@ impl Engine {
             aliases.push(v);
         }
 
-        let mut fetched = self.fetch_egress_model_lists(&egress).await;
+        let mut fetched = self.recent_egress_model_lists(&egress).await;
         // Raw `:batch` / `:tee` variants never show in the picker, not even in the raw lists.
         for (_, res) in &mut fetched {
             if let Ok(ids) = res {
@@ -2621,6 +2661,9 @@ impl Engine {
             }
         }
         let mut providers = serde_json::Map::new();
+        let mut usable: Vec<(String, Vec<String>)> = Vec::new();
+        let mut older: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         for (p, res) in fetched {
             let upstream_ids = match &res {
                 Ok(ids) => {
@@ -2639,6 +2682,17 @@ impl Engine {
                     None
                 }
             };
+            let mut all = model::usable_models(&p, upstream_ids.unwrap_or_default());
+            // Only the owner's pick can allow a model the sandbox settings leave out.
+            if crate::spaces::is_member() {
+                all.retain(|id| crate::access::families_cover(&p, id));
+            }
+            for (id, old) in all.iter().zip(crate::model_lines::older(&all)) {
+                if old {
+                    older.insert((p.clone(), id.clone()));
+                }
+            }
+            usable.push((p.clone(), all));
             for model_id in model::curated_provider_models(&p, upstream_ids) {
                 let id = format!("{p}/{model_id}");
                 if seen_aliases.contains(&id)
@@ -2689,8 +2743,9 @@ impl Engine {
                 }));
                 seen_aliases.insert(id.clone());
             }
+            let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
             let mut models_json = Vec::new();
-            for m in &models {
+            for (m, old) in models.iter().zip(crate::model_lines::older(&ids)) {
                 let mid = config::subscription_model_alias(&sa.id, &m.id);
                 models_json.push(json!({
                     "alias": mid,
@@ -2701,7 +2756,7 @@ impl Engine {
                 if seen_aliases.contains(&mid) || cfg.models.aliases.contains_key(&mid) {
                     continue;
                 }
-                let mut row = json!({
+                aliases.push(json!({
                     "alias": mid,
                     "model": m.id,
                     "default": mid == default,
@@ -2716,11 +2771,8 @@ impl Engine {
                     "source": "subscription",
                     "kind": "subscription",
                     "agent_default": m.agent_default,
-                });
-                if model::is_legacy_model(&m.id) {
-                    row["legacy"] = json!(true);
-                }
-                aliases.push(row);
+                    "legacy": old,
+                }));
                 seen_aliases.insert(mid);
             }
             subscription_agents_json.push(json!({
@@ -2854,16 +2906,39 @@ impl Engine {
                 row["provider"] = json!("local");
             }
             if row["kind"] == "api" {
-                if let Some(m) = row["model"].as_str() {
-                    if model::is_legacy_model(m) {
-                        row["legacy"] = json!(true);
-                    }
+                let field = |k: &str| row[k].as_str().unwrap_or_default().to_string();
+                let old = older.contains(&(field("provider"), field("model")));
+                row["legacy"] = json!(old);
+            }
+        }
+
+        seen_aliases.insert(default.clone());
+        let mut more = Vec::new();
+        for (p, ids) in &usable {
+            for model_id in ids {
+                let id = format!("{p}/{model_id}");
+                let pair = (p.clone(), model_id.clone());
+                if seen_aliases.contains(&id) || configured_pairs.contains(&pair) {
+                    continue;
                 }
+                let synth = config::Alias::discovered(p, model_id);
+                more.push(json!({
+                    "alias": id,
+                    "model": model_id,
+                    "name": settings::display_name(&synth),
+                    "provider": p,
+                    "provider_name": settings::provider_label(&synth),
+                    "kind": "api",
+                    "source": "discovered",
+                    "available": true,
+                    "legacy": older.contains(&pair),
+                }));
             }
         }
 
         Ok(json!({
             "aliases": aliases,
+            "more": more,
             "default": default,
             "config_default": cfg.models.default,
             "egress": {"providers": egress, "models": providers},
@@ -2951,6 +3026,52 @@ impl Engine {
         out
     }
 
+    /// A model by alias, id or name among everything the services offer, for one a person asks
+    /// for that isn't on the short list.
+    pub(crate) async fn find_model(&self, asked: &str) -> Option<crate::tools::ModelChoice> {
+        let cfg = self.load_config().ok()?;
+        let egress = self.egress_providers(&cfg).await;
+        let all: Vec<crate::tools::ModelChoice> = self
+            .recent_egress_model_lists(&egress)
+            .await
+            .into_iter()
+            .filter_map(|(p, list)| Some((model::usable_models(&p, &list.ok()?), p)))
+            .flat_map(|(ids, p)| {
+                ids.into_iter().map(move |id| {
+                    let synth = config::Alias::discovered(&p, &id);
+                    crate::tools::ModelChoice {
+                        alias: format!("{p}/{id}"),
+                        name: settings::display_name(&synth),
+                        provider: settings::provider_label(&synth),
+                    }
+                })
+            })
+            .collect();
+        crate::tools::Toolbox::kip_model(&all, asked).cloned()
+    }
+
+    /// Picking a model is the person's word that the agent may use it. The sandbox settings name
+    /// families of models, and a service such as OpenRouter has makers that none of them covers.
+    /// Only for a model the service lists; the choice stands if this can't be done, and the
+    /// first message then says why it was refused.
+    async fn allow_picked(&self, provider: &str, model_id: &str) {
+        if crate::spaces::is_member() {
+            return;
+        }
+        let service = [provider.to_string()];
+        let listed = self
+            .recent_egress_model_lists(&service)
+            .await
+            .into_iter()
+            .any(|(_, list)| list.is_ok_and(|ids| ids.iter().any(|id| id == model_id)));
+        if !listed {
+            return;
+        }
+        if let Some(client) = exeat::Client::from_env() {
+            crate::access::allow_model(&client, provider, model_id).await;
+        }
+    }
+
     /// The model choices a person may make in an app: a known config alias or an
     /// auto-discovered `{provider}/{model}` from an active exeat egress provider.
     /// Returns the selection's source (`"config"` or `"discovered"`).
@@ -2984,6 +3105,7 @@ impl Engine {
                     ));
                 }
                 if active {
+                    self.allow_picked(provider, model_id).await;
                     return Ok("discovered");
                 }
                 let synth = config::Alias::discovered(provider, model_id);
@@ -10388,7 +10510,11 @@ impl Engine {
         }
         if tool == KIP_SWITCH_MODEL {
             let asked = args["alias"].as_str().unwrap_or("");
-            let Some(m) = Toolbox::kip_model(&toolbox.kip_models, asked).cloned() else {
+            let found = match Toolbox::kip_model(&toolbox.kip_models, asked) {
+                Some(m) => Some(m.clone()),
+                None => self.find_model(asked).await,
+            };
+            let Some(m) = found else {
                 let names: Vec<String> =
                     toolbox.kip_models.iter().map(|m| m.name.clone()).collect();
                 finish(false, "not a model Kip can offer", json!({}));
@@ -10418,7 +10544,12 @@ impl Engine {
             || tool == crate::app_settings::KIP_CHANGE_SETTINGS
         {
             // The redacted arguments: anything that looks like a key never reaches a setting.
-            let models = toolbox.kip_models.clone();
+            let mut models = toolbox.kip_models.clone();
+            for asked in crate::app_settings::models_asked(&args) {
+                if Toolbox::kip_model(&models, asked).is_none() {
+                    models.extend(self.find_model(asked).await);
+                }
+            }
             let (ok, summary, text) = self
                 .kip_settings_tool(conv, run, tc, &tool, &args, &models)
                 .await;
