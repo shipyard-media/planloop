@@ -222,6 +222,14 @@ added when it is tagged.
   mode would do the work, so it refused. Now they name the tools and say Kip asks when a step needs
   an OK. A project folder, a chat without the shell, and the answer after a declined edit stay
   read-only.
+- A long chat with a photo on a plan answers again (planloop#177). The note that lists the photos was
+  added after the conversation was trimmed to exeat's 8 KiB limit, so every message was refused. A
+  chat that was refused before needs nothing done to it.
+- A message too long for a plan's agent goes to it whole, as a file beside the photos, and the task
+  shows how it starts and ends (planloop#178). It lost its end without a word before. The same goes
+  for the steps of a coding job, whose plans and diffs are often that long.
+- When a plan's agent isn't started, the error no longer reads "model server answered"
+  (shipyard-media/kip#237): no model service saw the request.
 - A check that names `python`, `python3` or `pytest` runs with the project's own `.venv` or `venv`
   when there is one, and with `python3` where there is no `python`. Finished Python work failed its
   check five times over because the workspace names only `python3`. When pytest itself is missing,

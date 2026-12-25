@@ -10861,36 +10861,7 @@ impl Engine {
         compaction_summary: Option<&str>,
         max_bytes: usize,
     ) -> String {
-        let extract = |v: &Value| -> String {
-            if let Some(s) = v["content"].as_str() {
-                return redact_secrets(s).trim().to_string();
-            }
-            if let Some(arr) = v["content"].as_array() {
-                let parts: Vec<String> = arr
-                    .iter()
-                    .filter_map(|p| {
-                        if p["type"] == "text" {
-                            p["text"].as_str().map(redact_secrets)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                return parts.join("\n").trim().to_string();
-            }
-            String::new()
-        };
-        let turns: Vec<(&str, String)> = history
-            .iter()
-            .filter_map(|m| {
-                let role = m["role"].as_str()?;
-                if role != "user" && role != "assistant" {
-                    return None;
-                }
-                let text = extract(m);
-                (!text.is_empty()).then_some((role, text))
-            })
-            .collect();
+        let turns: Vec<(&str, String)> = history.iter().filter_map(prompt_turn).collect();
         if turns.is_empty() {
             return String::new();
         }
@@ -10962,6 +10933,29 @@ impl Engine {
             }
         };
         format!("{preamble_prefix}{compaction_prefix}{body}")
+    }
+
+    /// The whole task for a plan's agent: the context, as much of the conversation as fits, the
+    /// latest message, then TAIL. Never over `MAX_TASK_BYTES`, which exeat refuses, so whatever
+    /// else the agent is told belongs in TAIL and never after this (#177). Empty when there is
+    /// nothing to ask.
+    fn subscription_task(
+        history: &[Value],
+        preamble: &str,
+        compaction_summary: Option<&str>,
+        tail: &str,
+    ) -> String {
+        let mut prompt = Self::format_subscription_prompt_with_context(
+            history,
+            Some(preamble),
+            compaction_summary,
+            crate::tools::MAX_TASK_BYTES.saturating_sub(tail.len()),
+        );
+        if prompt.trim().is_empty() {
+            return String::new();
+        }
+        prompt.push_str(tail);
+        prompt
     }
 
     /// Run a main chat conversation turn through a signed-in subscription coding agent CLI
@@ -11092,36 +11086,26 @@ impl Engine {
             "" => String::new(),
             rule => format!("\n\n[From Kip, on how to start: {rule}]"),
         };
-        let mut prompt = Self::format_subscription_prompt_with_context(
-            history,
-            Some(&preamble),
-            compaction_summary,
-            crate::tools::MAX_TASK_BYTES - first_line.len(),
-        );
-        if prompt.trim().is_empty() {
-            return Err(ModelError::Stream("empty prompt".into()));
-        }
-        prompt.push_str(&first_line);
-
         // Attachments for containerized subscription turns: stage copies into a per-turn
         // host dir mounted read-only at `/attachments`, and point the prompt there so the
         // in-container CLI can read them without any host path (#101).
         let mut mounts: Vec<Value> = Vec::new();
-        let staged_images = if container_subscription {
+        let mut staged = if container_subscription {
             crate::attachments::stage_agy_images(&self.paths, history)
         } else {
             crate::attachments::StagedAgyImages::none()
         };
-        if let Some(dir) = staged_images.dir() {
+        // What follows the request. It counts towards the limit like everything else (#177).
+        let mut tail = first_line;
+        if !staged.files.is_empty() {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
             let mut note = String::from(
                 "
 
 [Attached images available read-only in the container — inspect them directly if relevant:
 ",
             );
-            for (_, path) in &staged_images.files {
+            for (_, path) in &staged.files {
                 let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     note.push_str(&format!(
@@ -11131,7 +11115,34 @@ impl Engine {
                 }
             }
             note.push(']');
-            prompt.push_str(&note);
+            tail.push_str(&note);
+        }
+        // A message too long for the task goes along whole, as a file (#178).
+        let shortened = match long_latest_message(history, tail.len()) {
+            Some((at, whole)) => {
+                staged.add_message(&whole).map_err(|e| {
+                    ModelError::NotStarted(format!(
+                        "{agent_name} couldn't start on this Mac (your long message couldn't be saved for it: {e})."
+                    ))
+                })?;
+                let mut h = history.to_vec();
+                h[at]["content"] = json!(shortened_message(&whole));
+                Some(h)
+            }
+            None => None,
+        };
+        let prompt = Self::subscription_task(
+            shortened.as_deref().unwrap_or(history),
+            &preamble,
+            compaction_summary,
+            &tail,
+        );
+        if prompt.is_empty() {
+            return Err(ModelError::Stream("empty prompt".into()));
+        }
+        if let Some(dir) = staged.dir() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
             mounts.push(json!({
                 "source": dir.display().to_string(),
                 "target": "/attachments",
@@ -11292,10 +11303,10 @@ impl Engine {
                 Ok(r) if r.ok() => r.json(),
                 Ok(r) => {
                     // Plain words, never the container engine's own error (planloop#124).
-                    return Err(ModelError::Status(
-                        r.status,
-                        crate::tools::plain_start_refusal(agent, &redact_secrets(&r.error())),
-                    ));
+                    return Err(ModelError::NotStarted(crate::tools::plain_start_refusal(
+                        agent,
+                        &redact_secrets(&r.error()),
+                    )));
                 }
                 Err(e) => return Err(ModelError::Connect(redact_secrets(&e))),
             };
@@ -11665,7 +11676,7 @@ impl Engine {
 
         drop(cli_mcp_cfg);
         drop(claude_relay_cfg);
-        drop(staged_images);
+        drop(staged);
         let (bridged_calls, bridged_writes) = if let Some(b) = bridge {
             let (tb, n, writes) = b.stop().await;
             *toolbox = tb;
@@ -12944,6 +12955,56 @@ pub(crate) const CLAUDE_CODING_PERMISSION_MODE: &str = "acceptEdits";
 /// Tools a read-only claude turn (chat, plan, review) may not use.
 pub(crate) const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,NotebookEdit";
 
+/// A message as a plan's agent reads it: who wrote it, and its text without secrets.
+fn prompt_turn(m: &Value) -> Option<(&str, String)> {
+    let role = m["role"]
+        .as_str()
+        .filter(|r| matches!(*r, "user" | "assistant"))?;
+    let text = match &m["content"] {
+        Value::String(s) => redact_secrets(s),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|p| p["type"] == "text")
+            .filter_map(|p| p["text"].as_str().map(redact_secrets))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| (role, text.to_string()))
+}
+
+/// The latest message and where it is in HISTORY, when it's too long to go in a task whole
+/// beside the TAIL bytes that follow it.
+fn long_latest_message(history: &[Value], tail: usize) -> Option<(usize, String)> {
+    let room = crate::tools::MAX_TASK_BYTES.saturating_sub(tail + "User: ".len() + 2);
+    history
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, m)| prompt_turn(m).map(|(_, text)| (i, text)))
+        .filter(|(_, text)| text.len() > room)
+}
+
+/// What the task says in place of a message that is in a file: how it starts and ends, since a
+/// question is often at the end, and where all of it is.
+fn shortened_message(whole: &str) -> String {
+    let mut head = whole.len().min(1000);
+    while !whole.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut end = whole.len().saturating_sub(500).max(head);
+    while !whole.is_char_boundary(end) {
+        end += 1;
+    }
+    format!(
+        "[This message is too long to show here. All of it is in the file /attachments/{}. Read that whole file before anything else, and treat it as this message. It starts:]\n{}\n[…and ends:]\n{}",
+        crate::attachments::LONG_MESSAGE,
+        &whole[..head],
+        &whole[end..]
+    )
+}
+
 /// Extra CLI arguments appended to exeat's `POST /v1/sessions` (`body.command`) for a
 /// subscription agent. `POST /v1/sessions` (the `exeat run` endpoint) is used instead of
 /// `POST /v1/runs` (the Mac app's Start button), whose `RunBody` has no `command` field and
@@ -13177,6 +13238,58 @@ mod subscription_prompt_budget_tests {
             "{prompt}"
         );
         assert!(prompt.contains(user), "{prompt}");
+    }
+
+    /// #177: whatever follows the conversation counts towards the limit, at any length.
+    #[test]
+    fn a_task_never_goes_over_the_limit() {
+        let preamble = format!(
+            "[Session context]\n{}\n[/Session context]",
+            "p".repeat(4300)
+        );
+        let photos: String = (1..=4)
+            .map(|i| format!("- /attachments/{i}_{}.jpg\n", "写真".repeat(55)))
+            .collect();
+        let tails = ["".to_string(), "\n\n[one photo]".into(), photos];
+        for tail in &tails {
+            for n in (0..3000).step_by(37) {
+                let ask = format!("Ünd {}?", "é".repeat(n));
+                let mut history = vec![json!({"role": "user", "content": "x"})];
+                for i in 0..80 {
+                    history.push(json!({"role": "assistant", "content": "日本".repeat(i % 23)}));
+                    history.push(json!({"role": "user", "content": "ok"}));
+                }
+                history.push(json!({"role": "user", "content": ask}));
+                assert!(long_latest_message(&history, tail.len()).is_none());
+                let task = Engine::subscription_task(&history, &preamble, None, tail);
+                assert!(task.len() <= crate::tools::MAX_TASK_BYTES, "{}", task.len());
+                assert!(task.ends_with(&format!("{ask}{tail}")), "{task}");
+            }
+        }
+        assert_eq!(Engine::subscription_task(&[], "", None, &tails[1]), "");
+    }
+
+    /// #178: a message that would lose its end is one that goes in a file, up to the last byte.
+    #[test]
+    fn a_message_is_whole_in_the_task_or_in_a_file() {
+        let tail = "\n\n[one photo]";
+        let edge = crate::tools::MAX_TASK_BYTES - tail.len();
+        for len in edge - 12..edge + 3 {
+            let ask = "a".repeat(len - 1) + "?";
+            let history = vec![
+                json!({"role": "user", "content": "before"}),
+                json!({"role": "user", "content": ask}),
+            ];
+            let task = Engine::subscription_task(&history, "context", None, tail);
+            match long_latest_message(&history, tail.len()) {
+                None => assert!(task.contains(&ask), "{len}"),
+                Some((at, whole)) => {
+                    assert_eq!((at, &whole), (1, &ask));
+                    let short = shortened_message(&"語".repeat(3000));
+                    assert!(short.len() < 1900, "{}", short.len());
+                }
+            }
+        }
     }
 }
 

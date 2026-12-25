@@ -51,6 +51,9 @@ pub const UPLOAD_DIR: &str = ".kip/uploads";
 const STALE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The key on a history message that carries its pictures to `for_model`. Never sent.
 const IMAGES_KEY: &str = "planloop_images";
+/// The file a message too long for a task goes in, beside the staged pictures (their names start
+/// with a number, so none is ever called this).
+pub const LONG_MESSAGE: &str = "message.txt";
 /// Picture types every provider takes as input.
 const MODEL_IMAGE_TYPES: &[&str] = &["image/jpeg", "image/png", "image/gif", "image/webp"];
 
@@ -927,6 +930,8 @@ pub struct StagedAgyImages {
     _dir: Option<tempfile::TempDir>,
     pub files: Vec<(String, PathBuf)>,
     pub extra_dirs: Vec<PathBuf>,
+    /// Whether `LONG_MESSAGE` is there too.
+    message: bool,
 }
 
 impl StagedAgyImages {
@@ -936,16 +941,34 @@ impl StagedAgyImages {
             _dir: None,
             files: Vec::new(),
             extra_dirs: Vec::new(),
+            message: false,
         }
     }
 
     /// The per-turn staging directory, when any attachment was staged.
     pub fn dir(&self) -> Option<&Path> {
-        if self.files.is_empty() {
+        if self.files.is_empty() && !self.message {
             None
         } else {
             self._dir.as_ref().map(|d| d.path())
         }
+    }
+
+    /// Put a message too long for the task in `LONG_MESSAGE`, readable in the container.
+    pub fn add_message(&mut self, text: &str) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = match self._dir.take() {
+            Some(d) => d,
+            None => tempfile::Builder::new()
+                .prefix("planloop-message-")
+                .tempdir()?,
+        };
+        let path = dir.path().join(LONG_MESSAGE);
+        self._dir = Some(dir);
+        std::fs::write(&path, text)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        self.message = true;
+        Ok(())
     }
 }
 
@@ -1075,6 +1098,7 @@ pub fn stage_agy_images(paths: &Paths, history: &[Value]) -> StagedAgyImages {
             _dir: None,
             files: Vec::new(),
             extra_dirs: Vec::new(),
+            message: false,
         };
     }
 
@@ -1086,6 +1110,7 @@ pub fn stage_agy_images(paths: &Paths, history: &[Value]) -> StagedAgyImages {
             _dir: None,
             files: Vec::new(),
             extra_dirs: Vec::new(),
+            message: false,
         };
     };
 
@@ -1095,6 +1120,7 @@ pub fn stage_agy_images(paths: &Paths, history: &[Value]) -> StagedAgyImages {
             _dir: None,
             files: Vec::new(),
             extra_dirs: Vec::new(),
+            message: false,
         };
     };
     let Ok(stage_c) = cstr(stage_root_str) else {
@@ -1102,6 +1128,7 @@ pub fn stage_agy_images(paths: &Paths, history: &[Value]) -> StagedAgyImages {
             _dir: None,
             files: Vec::new(),
             extra_dirs: Vec::new(),
+            message: false,
         };
     };
     // SAFETY: open our freshly created tempdir with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
@@ -1115,6 +1142,7 @@ pub fn stage_agy_images(paths: &Paths, history: &[Value]) -> StagedAgyImages {
                 _dir: None,
                 files: Vec::new(),
                 extra_dirs: Vec::new(),
+                message: false,
             };
         }
         OwnedFd::from_raw_fd(fd)
@@ -1141,12 +1169,14 @@ pub fn stage_agy_images(paths: &Paths, history: &[Value]) -> StagedAgyImages {
             _dir: None,
             files: Vec::new(),
             extra_dirs: Vec::new(),
+            message: false,
         }
     } else {
         StagedAgyImages {
             _dir: Some(tempdir),
             files,
             extra_dirs: vec![stage_root],
+            message: false,
         }
     }
 }
