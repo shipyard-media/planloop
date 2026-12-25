@@ -1002,7 +1002,7 @@ const MAX_INLINE_ACTIVE_ITEMS: usize = 15;
 const MAX_ITEM_PREVIEW_CHARS: usize = 100;
 /// The whole preamble stays within this many bytes, so the conversation (and always the
 /// latest user message) keeps most of exeat's `MAX_TASK_BYTES` prompt budget.
-pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 4400;
+pub const MAX_SUBSCRIPTION_PREAMBLE_BYTES: usize = 4900;
 
 /// Format `now` in `tz_name` as an unambiguous local timestamp for prompts, e.g.
 /// `Saturday, Dec 19, 2026, 7:38 PM PST (America/Los_Angeles, UTC-08:00)`.
