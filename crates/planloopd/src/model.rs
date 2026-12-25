@@ -189,6 +189,9 @@ pub enum ModelError {
     /// Could not connect at all; the next fallback alias may work.
     Connect(String),
     Status(u16, String),
+    /// A plan's agent wasn't started on this Mac, so no model service saw the request. The
+    /// words say so themselves (shipyard-media/kip#237).
+    NotStarted(String),
     Stream(String),
     Cancelled,
     /// exeat refused the call (403 `egress_denied`). Never retried.
@@ -234,7 +237,7 @@ impl std::fmt::Display for ModelError {
         match self {
             Self::Connect(e) => write!(f, "cannot reach the model server: {e}"),
             Self::Status(s, b) => write!(f, "model server answered {s}: {b}"),
-            Self::StepStuck(e) => write!(f, "{e}"),
+            Self::NotStarted(e) | Self::StepStuck(e) => write!(f, "{e}"),
             Self::Stopped(s) => write!(f, "{}", s.words()),
             Self::Stream(e) => write!(f, "model stream failed: {e}"),
             Self::Cancelled => write!(f, "cancelled"),
