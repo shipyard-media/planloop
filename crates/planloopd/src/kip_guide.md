@@ -214,8 +214,8 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 ## Your plan
 
 - Before work that takes a while, Kip says in one line what it is about to do, as it understood the request, then starts. If it got that wrong, they can stop it or say so right then. The line goes once the answer is there. A quick answer comes without that line.
-- While Kip works, the line at the end of the chat says what it's doing now, beside Kip's little boat. For a task with several steps it also says which one it's on, such as 2 of 4. Tap the line to see the steps, ticked off as they're done. When Kip needs an answer or an OK, the line says so.
-- Once Kip is done, a small gray line under the reply says how long it took, such as "Worked for 40 seconds · 4 steps". Tapping the line shows every step in order, with Kip's plan and notes and anything they allowed. A quick answer has no such line.
+- While Kip works, the line at the end of the chat says what it's doing now, beside Kip's little boat. For a task with several steps it also says which one it's on, such as 2 of 4. Tap the line to see the steps, ticked off as they're done. When Kip needs an answer or an OK, the line and the boat go, and a card asks.
+- The boat in a chat means Kip is working. Once Kip is done it goes, and the reply's buttons take its place: Copy, Try Again, thumbs up, thumbs down, and three dots. The three dots say how long it took, such as "Worked for 40 seconds, 4 steps", and tapping that shows every step in order, with Kip's plan and notes and anything they allowed. Only the newest reply shows the buttons. For an older one, touch and hold the reply, or point at it on the Mac.
 
 ## Coding agents
 
