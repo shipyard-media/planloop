@@ -117,9 +117,14 @@ async fn completions(State(st): State<MockState>, headers: HeaderMap, body: Byte
     }
     let picking = v["messages"][0]["content"]
         .as_str()
-        .is_some_and(|c| c.starts_with("Pick the picture"));
-    if picking {
-        let mut chunks = vec![delta("creditcard")];
+        .filter(|c| c.starts_with("Pick the "));
+    if let Some(ask) = picking {
+        let answer = if ask.starts_with("Pick the group") {
+            "shopping"
+        } else {
+            "creditcard"
+        };
+        let mut chunks = vec![delta(answer)];
         chunks.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
         return event_stream(sse(chunks));
     }
@@ -2227,11 +2232,13 @@ async fn the_model_names_a_conversation_after_its_first_reply_unless_you_did() {
     // The naming call and the picture are small requests of their own, not part of the run's
     // trace.
     let reqs = mock.requests();
-    assert_eq!(reqs.len(), 3);
-    assert!(reqs[2].1["messages"][1]["content"]
-        .as_str()
-        .unwrap()
-        .contains("The chat is called: Billing test fix"));
+    assert_eq!(reqs.len(), 4);
+    for (req, starts) in reqs[2..].iter().zip(["Pick the group", "Pick the picture"]) {
+        let said = |i: usize| req.1["messages"][i]["content"].as_str().unwrap();
+        assert!(said(0).starts_with(starts));
+        assert!(said(1).contains("The chat is called: Billing test fix"));
+        assert!(said(1).contains("Hello there."), "the answer too");
+    }
     let naming = &reqs[1].1["messages"];
     assert!(naming[1]["content"]
         .as_str()
@@ -2261,7 +2268,7 @@ async fn the_model_names_a_conversation_after_its_first_reply_unless_you_did() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(mock.requests().len(), 4);
+    assert_eq!(mock.requests().len(), 5);
     assert_eq!(list(&d)[0]["title"], "Billing");
     // Clearing your name shows the suggested one again.
     let c = d.client();
@@ -2277,28 +2284,25 @@ async fn the_model_names_a_conversation_after_its_first_reply_unless_you_did() {
     .await;
     assert_eq!(row["title"], "Billing test fix");
 
-    // When naming fails, the first message stays the name.
+    // When naming fails, the start of the first message stands in, marked so that the next
+    // reply asks again. The symbol is still picked.
     let c = d.client();
     let r2 = blocking(move || c.chat(None, None, "NONAME hello", |_| {}).unwrap()).await;
+    let row = |id: &str| list(&d).into_iter().find(|v| v["id"] == json!(id)).unwrap();
     for _ in 0..50 {
-        if mock.requests().len() == 6 {
+        if row(&r2.conv).get("symbol").is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(mock.requests().len(), 6);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let row = list(&d)
-        .into_iter()
-        .find(|v| v["id"] == json!(r2.conv))
-        .unwrap();
-    assert_eq!(row["title"], "NONAME hello");
-    // meta.json keeps only where its files live (#104), no name.
+    assert_eq!(mock.requests().len(), 9);
+    assert_eq!(row(&r2.conv)["title"], "NONAME hello");
     let meta: Value = serde_json::from_slice(
         &std::fs::read(dir.path().join("sessions").join(&r2.conv).join("meta.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(meta, json!({"workspace": {"kind": "isolated"}}));
+    assert_eq!(meta["stand_in"], 1, "{meta}");
+    assert_eq!(meta["symbol"], "creditcard", "{meta}");
     d.stop().await;
 }
 

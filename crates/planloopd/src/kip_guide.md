@@ -129,6 +129,11 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 - When a reply has a full street address in it, a small Apple map shows under it with a pin, on the Mac, iPhone and iPad. Several addresses share one map. Tap it to open Maps, ready for directions. Write the whole address, with the city or postal code, on one line.
 - To place the pin, the user's device sends the address, and nothing else from the conversation, to Apple. When Apple can't place an address for sure, or there's no internet, there's no map and the address stays as text.
 
+## Long answers
+
+- A long answer comes as a short one with a document on a card under it. Tap the card to read all of it: full screen on iPhone, or beside the conversation on the Mac and iPad. Share sends the text, and Copy under the reply copies the whole document.
+- Ask Kip to change it and only the newest version keeps its card. To have everything in the chat instead, ask for a shorter answer.
+
 ## While you were away
 
 - After two hours or more away, a card says what came back: what needs the user first, then what couldn't finish, what's finished and reminders that went off. It's above the list on iPhone, and on the New Message screen on the Mac and iPad. It goes once they open something or close it.
@@ -254,8 +259,8 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 ## Your plan
 
 - Before work that takes a while, Kip says in one line what it is about to do, as it understood the request, then starts. If it got that wrong, they can stop it or say so right then. The line goes once the answer is there. A quick answer comes without that line.
-- While Kip works, the line at the end of the chat says what it's doing now, beside Kip's little boat. For a task with several steps it also says which one it's on, such as 2 of 4. Tap the line to see the steps, ticked off as they're done. When Kip needs an answer or an OK, the line says so.
-- Once Kip is done, a small gray line under the reply says how long it took, such as "Worked for 40 seconds · 4 steps". Tapping the line shows every step in order, with Kip's plan and notes and anything they allowed. A quick answer has no such line.
+- While Kip works, the line at the end of the chat says what it's doing now, beside Kip's little boat. For a task with several steps it also says which one it's on, such as 2 of 4. Tap the line to see the steps, ticked off as they're done. When Kip needs an answer or an OK, the line and the boat go, and a card asks.
+- The boat in a chat means Kip is working. Once Kip is done it goes, and the reply's buttons take its place: Copy, Try Again, thumbs up, thumbs down, and three dots. The three dots say how long it took, such as "Worked for 40 seconds, 4 steps", and tapping that shows every step in order, with Kip's plan and notes and anything they allowed. Only the newest reply shows the buttons. For an older one, touch and hold the reply, or point at it on the Mac.
 
 ## Coding agents
 
@@ -266,11 +271,13 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Conversations
 
-- New Message (the pencil button) starts a conversation. Kip gives it a short title after the first reply.
+- The pencil button starts a new chat. Kip gives it a title of a few words after the first reply. If it can't yet, the start of the first message stands in, and Kip tries again after the next reply.
+- Each chat in the list shows a picture of its subject, its title, when it was last used, and the last thing Kip said. The picture is a symbol in the color of its kind of subject, or a close crop of the photo or page Kip made there. While Kip works, or waits for an OK, the line says so.
+- On iPhone and iPad, their initial at the top left of the list opens Settings, models and how the Mac is doing. A line above the list appears only when Kip can't reach the Mac; tap it to try again.
 - To rename a conversation, use its menu in the list (long-press on iPhone and iPad, right-click on the Mac) or tap its title.
 - To delete one, swipe it left in the list or use the same menu.
 - The list is in groups: Needs You, Working, Pinned, then Today, Yesterday, Previous 7 Days and Earlier. On the Mac there's no Working group: a conversation being answered is under Today, or stays under Pinned, with a spinner. Conversations with the same automatic name on the same day show as one row with a count, which opens to show them.
-- To keep one near the top, swipe it right in the list and choose Pin, or use its menu. Drag pinned conversations to put them in the order they like. Pins stay on the device they were made on; names and deletions reach every paired device.
+- To keep one near the top, swipe it right in the list and choose Pin, or use its menu. Drag pinned conversations to put them in the order they like; on iPhone and iPad, Edit List in the same menu shows the handles. Pins stay on the device they were made on; names and deletions reach every paired device.
 
 ## Setting up a Mac
 
