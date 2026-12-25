@@ -2009,6 +2009,14 @@ pub async fn serve_with(
     let engine = Engine::open_with_home(paths.clone(), opts.home)?;
     // The clock that fires reminders and scheduled tasks.
     tokio::spawn(engine.clone().run_clock());
+    // Names and symbols for the conversations there already are, once the start is over.
+    {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            engine.tidy_list().await;
+        });
+    }
     // Create the socket 0600 from the start, so there is no window where it is open to other
     // users. The chmod below stays as belt-and-braces. See `bind_0600`: neither platform's way
     // disturbs files other threads create.

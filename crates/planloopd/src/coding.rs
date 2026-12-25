@@ -3814,7 +3814,7 @@ impl Engine {
                     &ctx.bare_egress,
                     &ctx.avail_agents,
                 ) {
-                    self.maybe_auto_title(&ctx.conv, &chain, &ctx.roles.planner, &reply);
+                    self.maybe_auto_title(&ctx.cfg, &ctx.conv, &chain, &ctx.roles.planner, &reply);
                 }
             }
         }
