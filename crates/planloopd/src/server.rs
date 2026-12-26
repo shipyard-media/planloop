@@ -878,7 +878,8 @@ async fn approvals(State(e): State<Arc<Engine>>) -> Api {
     ok(e.list_approvals().await)
 }
 
-/// Body optional: `{"always": true}` is "Always Allow" for an exeat ask.
+/// Body optional: `{"always": true}` is "Always Allow" for an exeat ask, `{"every": true}` keeps
+/// what it installs for every chat.
 async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Bytes) -> Api {
     let body = parse_body(&body)?;
     let always = body["always"].as_bool().unwrap_or(false);
@@ -886,7 +887,12 @@ async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Byt
     if let Some(proof) = body["proof"].as_str() {
         e.macs.note_proof(&id, proof);
     }
-    ok(e.decide_approval_with(&id, true, always).await?)
+    // "Allow All in This Chat" on the same card.
+    if body["chat"].is_object() || body["chat"] == true {
+        e.macs.note_chat(&id, &body["chat"]);
+    }
+    let every = body["every"].as_bool().unwrap_or(false);
+    ok(e.decide_approval_as(&id, true, always, every).await?)
 }
 
 async fn profile(

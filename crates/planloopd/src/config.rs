@@ -386,6 +386,7 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
 /// `tools.max_steps` values that were planloop's own default, and stood in the README's example
 /// config to be copied. Nobody can tell a copied one from a chosen one, so they set no limit.
 pub const OLD_DEFAULT_MAX_STEPS: [u32; 2] = [25, 100];
+pub const DEFAULT_CARD_WAIT_SECS: u64 = 12 * 3600;
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 1800;
 
 /// What happens when the model calls a tool.
@@ -442,6 +443,9 @@ pub struct Tools {
     pub max_steps: Option<u32>,
     #[serde(default)]
     pub approval_timeout_secs: Option<u64>,
+    /// How long a card in the app waits for the person, while nothing else runs.
+    #[serde(default)]
+    pub card_wait_secs: Option<u64>,
     /// The enforced plan loop: plan first, then work one checked step at a time (SPEC §5.2).
     /// Default false: the plain tool loop, where the model may keep its own checklist with
     /// `plan.update`. Only runs with tools use it.
@@ -521,6 +525,17 @@ impl Tools {
         self.max_steps
             .filter(|n| !OLD_DEFAULT_MAX_STEPS.contains(n))
             .map(|n| n.max(1))
+    }
+    /// How long a card waits when the person asked for the work in the app: half a day, so one
+    /// they didn't see in time is still there when they're back and the job goes on from it
+    /// (planloop#182). `approval_timeout` stays for scheduled tasks and the command line, where
+    /// nobody may be coming.
+    pub fn card_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.card_wait_secs
+                .unwrap_or(DEFAULT_CARD_WAIT_SECS)
+                .clamp(1, 86_400),
+        )
     }
     pub fn approval_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(

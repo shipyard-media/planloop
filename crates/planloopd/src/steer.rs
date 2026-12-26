@@ -168,6 +168,70 @@ pub fn is_stop_phrase(content: &str, has_attachments: bool) -> bool {
     STOP_LEXICON.contains(&norm.as_str())
 }
 
+/// The person typed, in so many words, that Kip needn't ask each time (planloop#181).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowAll {
+    /// That is the whole message.
+    Whole,
+    /// There is more in it to act on.
+    Among,
+}
+
+/// Reads "always allow", "allow all of these", "stop asking me every time" and the like. Only a
+/// sentence that says this and nothing else counts: a list of plain words may follow, so
+/// "always allow deleting my files" or "why didn't you always allow it" is an ordinary message.
+/// So is one in quotes.
+pub fn allow_all(content: &str) -> Option<AllowAll> {
+    static SAYS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static POLITE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if content.len() > 4000 {
+        return None;
+    }
+    let says = SAYS.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^(?:(?:please|ok|okay|yes|yeah|yep|sure|hey|kip|just|and|also|so|now|i said|",
+            r"(?:can|could|would|will) you|you (?:can|may|should)|i want you to|from now on)[, ]+)*",
+            r"(?:always (?:allow|approve|accept|say yes)|yes to (?:all|everything)|",
+            r"(?:allow|approve|accept) (?:all|everything|them all|it all|any|every)|",
+            r"stop asking(?: me)?(?: for (?:my )?(?:permissions?|approvals?))?|",
+            r"no need to (?:keep )?ask(?:ing)?|",
+            r"(?:don't|dont|do not) (?:(?:keep )?asking|ask)(?: me)?(?: for (?:my )?(?:permissions?|approvals?))?",
+            r" (?:again|every time|each time|any ?more|always))",
+            r"(?:,? (?:it|this|that|these|those|them|all|everything|the|my|mac|commands?|cards?|",
+            r"permissions?|requests?|approvals?|prompts?|stuff|things?|kinds?|types?|of|on|for|in|",
+            r"here|chat|conversation|session|job|task|project|builds?|again|every|each|time|now|",
+            r"please|thanks|thank you|from|any ?more|me|same|like|ok|okay))*$",
+        ))
+        .expect("valid pattern")
+    });
+    let polite = POLITE.get_or_init(|| {
+        regex::Regex::new(
+            r"^(?:(?:please|ok|okay|yes|yeah|yep|sure|hey|kip|thanks|thank you|thx)[, ]*)+$",
+        )
+        .expect("valid pattern")
+    });
+    let lower = content.replace('\u{2019}', "'").to_lowercase();
+    let mut said = false;
+    let mut more = false;
+    for sentence in lower.split(['.', '!', '?', ';', '\n']) {
+        let words = sentence.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = words.trim_matches([',', ' ']);
+        if words.is_empty() || polite.is_match(words) {
+            continue;
+        }
+        if says.is_match(words) {
+            said = true;
+        } else {
+            more = true;
+        }
+    }
+    said.then_some(if more {
+        AllowAll::Among
+    } else {
+        AllowAll::Whole
+    })
+}
+
 fn is_deferral_phrase(lower: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "after that",
@@ -579,6 +643,52 @@ mod triage_review_tests {
                 Disposition::Interrupted,
                 "{p}"
             );
+        }
+    }
+
+    #[test]
+    fn plain_words_that_allow_everything_count_and_others_do_not() {
+        for yes in [
+            "always allow",
+            "Always Allow!",
+            "Can you always allow these requests?",
+            "please just always allow all of this",
+            "allow all",
+            "Allow everything in this chat, please",
+            "yes to all",
+            "stop asking me",
+            "Stop asking for permission every time.",
+            "don\u{2019}t ask me again",
+            "Don't keep asking me for approval each time",
+            "from now on always allow commands on my Mac",
+            "OK. Always allow it. Thanks!",
+            "you can always allow this kind of thing",
+        ] {
+            assert_eq!(allow_all(yes), Some(AllowAll::Whole), "{yes}");
+        }
+        assert_eq!(
+            allow_all("Always allow these. Also make the column wider."),
+            Some(AllowAll::Among)
+        );
+        for no in [
+            "allow",
+            "yes",
+            "don't always allow",
+            "never always allow this",
+            "why didn't it always allow?",
+            "do you always allow this?",
+            "always allow deleting my files",
+            "always allow, but not git push",
+            "add an always allow button",
+            "\"always allow\"",
+            "> always allow",
+            "stop asking me questions",
+            "don't ask",
+            "don't ask me to run things",
+            "stop",
+            "The page says: always allow",
+        ] {
+            assert_eq!(allow_all(no), None, "{no}");
         }
     }
 }

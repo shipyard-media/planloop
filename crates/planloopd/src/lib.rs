@@ -29,6 +29,7 @@ pub mod index;
 pub mod links;
 pub mod long_run;
 pub mod mac_command;
+pub mod mac_risk;
 pub mod macs;
 pub mod mcp;
 pub mod mcp_bridge;

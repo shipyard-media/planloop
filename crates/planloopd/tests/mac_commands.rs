@@ -14,7 +14,7 @@ use axum::routing::post;
 use axum::Router;
 use futures_util::stream;
 use planloopd::devices::Devices;
-use planloopd::mac_command::{login_proof, read_login_key, Allowance};
+use planloopd::mac_command::{login_proof, read_login_key, Allowance, ChatOk};
 use planloopd::paths::Paths;
 use planloopd::remote::Remote;
 use planloopd::tailscale::Tailscale;
@@ -196,6 +196,7 @@ struct App {
     linked: Value,
     allowed_here: Arc<Mutex<Value>>,
     commands: bool,
+    asks: Option<&'static str>,
 }
 
 impl App {
@@ -208,6 +209,7 @@ impl App {
             linked: json!([]),
             allowed_here: Arc::default(),
             commands: true,
+            asks: None,
         }
     }
 
@@ -216,6 +218,9 @@ impl App {
         let (app, base, token) = (self.clone(), d.base.clone(), token.to_string());
         let mut hello =
             json!({"runner": app.runner, "name": "Studio", "login": "x", "commands": app.commands});
+        if let Some(asks) = app.asks {
+            hello["asks"] = json!(asks);
+        }
         if let Some(key) = app.login_key.as_deref().and_then(read_login_key) {
             hello["login_proof"] = json!(login_proof(&key, app.runner));
         }
@@ -233,10 +238,21 @@ impl App {
                         call(&base, &token, "POST", &path, json!({"state": "here"})).await;
                     }
                     "stop" => drop(running.lock().unwrap().take()),
+                    "forget" => {
+                        let chats = app.home.join("record/chats");
+                        std::fs::create_dir_all(&chats).unwrap();
+                        let file = format!("{}.json", job["chat"].as_str().unwrap());
+                        std::fs::write(chats.join(file), json!({"off": job["at"]}).to_string())
+                            .unwrap();
+                    }
                     "run" => {
                         call(&base, &token, "POST", &path, json!({"state": "started"})).await;
                         let mut order = json!({"ask": job["ask"], "mac": app.runner, "proofs": job["proofs"],
-                            "linked": app.linked, "log": app.home.join("record/ran.jsonl"), "login_key": app.login_key});
+                            "linked": app.linked, "log": app.home.join("record/ran.jsonl"), "login_key": app.login_key,
+                            "chat": job["chat"], "chat_ok": job["chat_ok"]});
+                        if job["chat_proofs"].is_object() {
+                            order["chat_proofs"] = job["chat_proofs"].clone();
+                        }
                         let here = app.allowed_here.lock().unwrap().clone();
                         if !here.is_null() {
                             order["allowed_here"] = here;
@@ -271,6 +287,11 @@ impl App {
 async fn ask(d: &Daemon, token: &str, text: &str, client: Option<&str>) -> (String, String) {
     let (_, conv) = d.call(token, "POST", "/v1/conversations", json!({})).await;
     let conv = conv["id"].as_str().unwrap().to_string();
+    let run = ask_in(d, token, &conv, text, client).await;
+    (conv, run)
+}
+
+async fn ask_in(d: &Daemon, token: &str, conv: &str, text: &str, client: Option<&str>) -> String {
     let mut body = json!({ "content": text });
     if let Some(c) = client {
         body["client"] = json!(c);
@@ -278,7 +299,30 @@ async fn ask(d: &Daemon, token: &str, text: &str, client: Option<&str>) -> (Stri
     let path = format!("/v1/conversations/{conv}/messages");
     let (s, v) = d.call(token, "POST", &path, body).await;
     assert_eq!(s, 202, "{v}");
-    (conv, v["run"].as_str().unwrap().to_string())
+    v["run"].as_str().unwrap().to_string()
+}
+
+/// The reply to the latest of `n` requests, and that no card came up meanwhile.
+async fn nth_reply(d: &Daemon, token: &str, conv: &str, n: usize) -> String {
+    let path = format!("/v1/conversations/{conv}/messages");
+    for _ in 0..800 {
+        let (_, v) = d.call(token, "GET", "/v1/approvals", Value::Null).await;
+        assert_eq!(v["approvals"], json!([]), "a card came up");
+        let (_, v) = d.call(token, "GET", &path, Value::Null).await;
+        let said: Vec<&str> = v["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["role"] == "assistant")
+            .filter_map(|m| m["content"].as_str())
+            .filter(|c| c.starts_with("SAW") || c.starts_with("PLAIN"))
+            .collect();
+        if said.len() >= n {
+            return said[n - 1].to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no reply {n} in {conv}");
 }
 
 async fn card(d: &Daemon, token: &str) -> Value {
@@ -532,5 +576,205 @@ async fn a_family_members_commands_run_only_in_their_own_login_on_their_own_word
     let (conv, _) = ask(&d, &phone, RUN, Some("kip")).await;
     let r = reply(&d, &phone, &conv).await;
     assert!(r.contains("isn't open right now on Studio"), "{r}");
+    d.stop().await;
+}
+
+fn run_in(folder: &str, command: &str) -> String {
+    format!(
+        "RUN {}",
+        json!({"command": command, "why": "Part of the job.", "folder": folder})
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_answer_covers_a_chats_ordinary_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let mut app = App::new("runner-todd", &dir.path().join("home"));
+    std::fs::create_dir_all(app.home.join("Code/site")).unwrap();
+    app.login_key = Some(d.paths.socket_dir().join("mac-login.key"));
+    app.asks = Some("every");
+    let _open = app.open(&d, &d.mac);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let site = "~/Code/site";
+
+    // The first card offers it; a risky command's says what's risky and doesn't.
+    let (risky, _) = ask(&d, &d.mac, &run_in(site, "git push"), Some("kip")).await;
+    let c = card(&d, &d.mac).await;
+    assert_eq!(c["args"]["risk"], "publishes");
+    assert!(c["args"].get("whole_chat").is_none());
+    assert!(c["timeout_secs"].as_u64().unwrap() > 11 * 3600, "{c}");
+    let path =
+        |c: &Value, what: &str| format!("/v1/approvals/{}/{what}", c["id"].as_str().unwrap());
+    // Allow All in This Chat on it does nothing but deny what follows: it was never offered.
+    d.call(&d.mac, "POST", &path(&c, "deny"), json!({"chat": {}}))
+        .await;
+    reply(&d, &d.mac, &risky).await;
+
+    let (conv, _) = ask(&d, &d.mac, &run_in(site, "echo one > a.txt"), Some("kip")).await;
+    let c = card(&d, &d.mac).await;
+    assert_eq!(c["args"]["whole_chat"], true);
+    assert!(c["args"].get("risk").is_none());
+    let (s, _) = d
+        .call(&d.mac, "POST", &path(&c, "approve"), json!({"chat": {}}))
+        .await;
+    assert_eq!(s, 200);
+    assert!(nth_reply(&d, &d.mac, &conv, 1).await.contains("finished"));
+    let commands = format!("/v1/conversations/{conv}/commands");
+    let (_, v) = d.call(&d.mac, "GET", &commands, Value::Null).await;
+    assert_eq!(v["allowed"], true);
+
+    // The next one runs with no card, and is recorded as allowed by that answer.
+    ask_in(&d, &d.mac, &conv, &run_in(site, "cat a.txt"), Some("kip")).await;
+    let r = nth_reply(&d, &d.mac, &conv, 2).await;
+    assert!(r.contains("one"), "{r}");
+    let log = std::fs::read_to_string(app.home.join("record/ran.jsonl")).unwrap();
+    assert!(log.contains("\"allowed_on\":\"this chat\""), "{log}");
+
+    // Another chat asks, and so does a risky one here.
+    let (other, _) = ask(&d, &d.mac, &run_in(site, "cat a.txt"), Some("kip")).await;
+    let c = card(&d, &d.mac).await;
+    d.call(&d.mac, "POST", &path(&c, "deny"), json!({})).await;
+    reply(&d, &d.mac, &other).await;
+    ask_in(&d, &d.mac, &conv, &run_in(site, "rm a.txt"), Some("kip")).await;
+    let c = card(&d, &d.mac).await;
+    assert_eq!(c["args"]["risk"], "deletes");
+    d.call(&d.mac, "POST", &path(&c, "deny"), json!({})).await;
+    nth_reply(&d, &d.mac, &conv, 3).await;
+    assert!(app.home.join("Code/site/a.txt").exists());
+
+    // Taken back: the Mac forgets it too, so an old answer can't be used again.
+    let (_, v) = d.call(&d.mac, "DELETE", &commands, Value::Null).await;
+    assert_eq!(v["allowed"], false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let kept = app.home.join(format!("record/chats/{conv}.json"));
+    assert!(std::fs::read_to_string(kept).unwrap().contains("off"));
+    ask_in(&d, &d.mac, &conv, &run_in(site, "cat a.txt"), Some("kip")).await;
+    let c = card(&d, &d.mac).await;
+    d.call(&d.mac, "POST", &path(&c, "deny"), json!({})).await;
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typing_always_allow_counts_at_once_and_is_not_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let mut app = App::new("runner-todd", &dir.path().join("home"));
+    std::fs::create_dir_all(app.home.join("Code/site")).unwrap();
+    app.login_key = Some(d.paths.socket_dir().join("mac-login.key"));
+    app.asks = Some("every");
+    let _open = app.open(&d, &d.mac);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (conv, run) = ask(
+        &d,
+        &d.mac,
+        &run_in("~/Code/site", "echo typed"),
+        Some("kip"),
+    )
+    .await;
+    card(&d, &d.mac).await;
+    let (s, v) = d
+        .call(
+            &d.mac,
+            "POST",
+            &format!("/v1/conversations/{conv}/messages"),
+            json!({"content": "Can you always allow these?", "client": "kip"}),
+        )
+        .await;
+    assert_eq!(s, 202, "{v}");
+    assert_eq!(v["disposition"], "allowed");
+    assert_eq!(v["allowed"], json!(["commands"]));
+    assert_eq!(v["run"], run.as_str(), "no request of its own");
+    let r = nth_reply(&d, &d.mac, &conv, 1).await;
+    assert!(r.contains("typed"), "{r}");
+    ask_in(
+        &d,
+        &d.mac,
+        &conv,
+        &run_in("~/Code/site", "echo again"),
+        Some("kip"),
+    )
+    .await;
+    assert!(nth_reply(&d, &d.mac, &conv, 2).await.contains("again"));
+
+    // With a risky command's card up, it doesn't answer that one.
+    ask_in(
+        &d,
+        &d.mac,
+        &conv,
+        &run_in("~/Code/site", "git push"),
+        Some("kip"),
+    )
+    .await;
+    let c = card(&d, &d.mac).await;
+    d.call(
+        &d.mac,
+        "POST",
+        &format!("/v1/conversations/{conv}/messages"),
+        json!({"content": "always allow", "client": "kip"}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(card(&d, &d.mac).await["id"], c["id"]);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_family_members_whole_chat_needs_their_own_devices_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let (phone, sams_mac) = d.add_sam().await;
+    let key = "5a".repeat(32);
+    let mut sam = App::new("runner-sam-1", &dir.path().join("sam"));
+    std::fs::create_dir_all(sam.home.join("Code/x")).unwrap();
+    sam.asks = Some("every");
+    sam.linked = json!([{"name": "Sam's iPhone", "key": key}]);
+    let _t = sam.open(&d, &sams_mac);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let approve = |c: &Value| format!("/v1/approvals/{}/approve", c["id"].as_str().unwrap());
+
+    // The owner's agent passes on "the whole chat" without a proof: this command ran on its own
+    // proof, and the next one asks again.
+    let (conv, _) = ask(&d, &phone, &run_in("~/Code/x", "echo one"), Some("kip")).await;
+    let c = card(&d, &phone).await;
+    let proof = allowance(&c).proof(&key);
+    d.call(
+        &phone,
+        "POST",
+        &approve(&c),
+        json!({"proof": proof, "chat": {}}),
+    )
+    .await;
+    assert!(nth_reply(&d, &phone, &conv, 1).await.contains("one"));
+    ask_in(
+        &d,
+        &phone,
+        &conv,
+        &run_in("~/Code/x", "echo two"),
+        Some("kip"),
+    )
+    .await;
+    let c = card(&d, &phone).await;
+
+    // With the iPhone's proof for the chat, it holds.
+    let ok = ChatOk::new(&conv, "runner-sam-1");
+    d.call(
+        &phone,
+        "POST",
+        &approve(&c),
+        json!({"proof": allowance(&c).proof(&key),
+               "chat": {"at": ok.at, "until": ok.until, "proof": ok.proof(&key)}}),
+    )
+    .await;
+    assert!(nth_reply(&d, &phone, &conv, 2).await.contains("two"));
+    ask_in(
+        &d,
+        &phone,
+        &conv,
+        &run_in("~/Code/x", "echo three"),
+        Some("kip"),
+    )
+    .await;
+    assert!(nth_reply(&d, &phone, &conv, 3).await.contains("three"));
     d.stop().await;
 }

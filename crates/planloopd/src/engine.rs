@@ -746,6 +746,9 @@ pub struct Engine {
     http: reqwest::Client,
     /// The Macs this person has Kip open on, and what is asked of them.
     pub(crate) macs: crate::macs::Macs,
+    /// exeat's asks that are up now and take Always Allow, by id: whose chat, and `site` or
+    /// `install`.
+    open_asks: Mutex<HashMap<String, (String, &'static str)>>,
     approvals: Mutex<HashMap<String, Pending>>,
     /// exeat approvals whose tool call or run ended before anyone answered. exeat keeps them
     /// pending until its own timeout, but answering one can no longer help, so the apps stop
@@ -1114,6 +1117,7 @@ impl Engine {
             submit_lock: Mutex::new(()),
             http: model::http_client(),
             macs,
+            open_asks: Mutex::default(),
             approvals: Mutex::new(HashMap::new()),
             ended_approvals: Mutex::new(std::collections::VecDeque::new()),
             unanswered_sites: Mutex::new(std::collections::VecDeque::new()),
@@ -3354,6 +3358,18 @@ impl Engine {
         approve: bool,
         always: bool,
     ) -> Result<Value, ApiError> {
+        self.decide_approval_as(id, approve, always, false).await
+    }
+
+    /// As [`Engine::decide_approval_with`]. `every` goes to exeat with an approve of an install:
+    /// it keeps that software for every chat (exeat#85). Ignored for anything else.
+    pub async fn decide_approval_as(
+        &self,
+        id: &str,
+        approve: bool,
+        always: bool,
+        every: bool,
+    ) -> Result<Value, ApiError> {
         if id.starts_with("tc_") {
             let mut pending = lock(&self.approvals);
             if approve
@@ -3393,11 +3409,13 @@ impl Engine {
             let c = exeat::Client::from_env()
                 .ok_or_else(|| ApiError::new(503, "cannot find exeat's socket"))?;
             let verb = if approve { "approve" } else { "deny" };
-            let body = if approve && always {
-                json!({"always": true})
-            } else {
-                json!({})
-            };
+            let mut body = json!({});
+            if approve && always {
+                body["always"] = json!(true);
+            }
+            if approve && every {
+                body["every"] = json!(true);
+            }
             let r = c
                 .request("POST", &format!("/v1/approvals/{id}/{verb}"), Some(&body))
                 .await
@@ -3468,21 +3486,27 @@ impl Engine {
     }
 
     /// `GET /v1/installs`: the kinds of software the person chose "Always Allow" for, from
-    /// exeat (`{"allowed": [{"kind": "npm", "what": "Node packages"}]}`). Empty when exeat is
-    /// not running or is too old to install software.
+    /// exeat (`{"allowed": [{"kind": "npm", "what": "Node packages"}]}`), and the software every
+    /// new chat starts with (`"kept": [{"id": "keep-…", "name": "Rust", "state": "ready"}]`,
+    /// exeat#85). Empty when exeat is not running or is too old to install software.
     pub async fn list_installs(&self) -> Result<Value, ApiError> {
         let Some(c) = exeat::Client::from_env() else {
             return Ok(json!({"allowed": []}));
         };
         match c.request("GET", "/v1/installs", None).await {
-            Ok(r) if r.ok() => Ok(json!({"allowed": r.json()["allowed"].clone()})),
+            Ok(r) if r.ok() => {
+                let v = r.json();
+                let kept = v["kept"].as_array().cloned().unwrap_or_default();
+                Ok(json!({"allowed": v["allowed"].clone(), "kept": kept}))
+            }
             Ok(r) if r.status == 404 => Ok(json!({"allowed": []})),
             Ok(r) => Err(ApiError::new(r.status, redact_secrets(&r.error()))),
             Err(e) => Err(ApiError::new(502, e)),
         }
     }
 
-    /// `DELETE /v1/installs/{kind}`: exeat asks again before that kind of install.
+    /// `DELETE /v1/installs/{kind}`: exeat asks again before that kind of install. With the id of
+    /// kept software, new chats no longer start with it.
     pub async fn remove_install(&self, kind: &str) -> Result<Value, ApiError> {
         let plain = !kind.is_empty()
             && kind.len() <= 32
@@ -3502,7 +3526,9 @@ impl Engine {
             .await
             .map_err(|e| ApiError::new(502, e))?;
         if r.ok() {
-            return Ok(json!({"allowed": r.json()["allowed"].clone()}));
+            let v = r.json();
+            let kept = v["kept"].as_array().cloned().unwrap_or_default();
+            return Ok(json!({"allowed": v["allowed"].clone(), "kept": kept}));
         }
         Err(ApiError::new(r.status, redact_secrets(&r.error())))
     }
@@ -3806,7 +3832,7 @@ impl Engine {
         Ok(ids)
     }
 
-    fn known_conversation(&self, conv: &str) -> Result<(), ApiError> {
+    pub(crate) fn known_conversation(&self, conv: &str) -> Result<(), ApiError> {
         if !valid_id("conv_", conv) || !self.paths.conv_dir(conv).is_dir() {
             return Err(ApiError::new(404, format!("unknown conversation {conv}")));
         }
@@ -5235,6 +5261,117 @@ impl Engine {
         self.emit(conv, run, ev);
     }
 
+    /// "Always allow", typed by the person instead of pressed (planloop#181): what the widest
+    /// button on the cards that are up would do, right away, though a coding agent only reads
+    /// the message once its turn ends. Commands on their Mac are then allowed for this chat; a
+    /// website or a kind of software, for good. Never what a card asks once by design, such as
+    /// a risky command, a message or a pull request. The receipt, when that was all it said and
+    /// a request runs: nothing is passed on to the agent then.
+    fn allow_typed(
+        self: &Arc<Self>,
+        conv: &str,
+        redacted: &str,
+        client_message_id: Option<&str>,
+        said: steer::AllowAll,
+    ) -> Option<Value> {
+        let mut allowed: Vec<&str> = Vec::new();
+        let cards: Vec<String> = lock(&self.approvals)
+            .iter()
+            .filter(|(_, p)| {
+                let a = &p.view["args"];
+                p.view["conv"] == conv
+                    && p.view["tool"] == crate::macs::MAC_RUN
+                    && a["whole_chat"] == true
+                    && a["mac"]["same_login"] == true
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in cards {
+            self.macs.note_chat(&id, &json!({}));
+            if let Some(p) = lock(&self.approvals).remove(&id) {
+                let _ = p.tx.send((true, "approved by you".to_string()));
+                allowed.push("commands");
+            }
+        }
+        // The card may have run out, or be about a risky one, when they typed it.
+        let used = || {
+            read_trace(&self.paths, conv)
+                .iter()
+                .any(|e| e["type"] == "approval.requested" && e["tool"] == crate::macs::MAC_RUN)
+        };
+        if allowed.is_empty() && used() && self.allow_chat_typed(conv) {
+            allowed.push("commands");
+        }
+        let asks: Vec<(String, &'static str)> = lock(&self.open_asks)
+            .iter()
+            .filter(|(_, (c, _))| c == conv)
+            .map(|(id, (_, what))| (id.clone(), *what))
+            .collect();
+        for (id, what) in asks {
+            allowed.push(what);
+            let me = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = me.decide_approval_with(&id, true, true).await {
+                    eprintln!("planloopd: could not allow {id}: {}", e.1);
+                }
+            });
+        }
+        allowed.dedup();
+        if allowed.is_empty() || said != steer::AllowAll::Whole {
+            return None;
+        }
+        // In the chat, but not for the agent: it's done.
+        let ts = now_ts();
+        let (run, alias) = {
+            let active = lock(&self.active);
+            let Some(ActiveSlot::Running(ctrl)) = active.get(conv) else {
+                return None;
+            };
+            let inner = lock(&ctrl.inner);
+            if inner.trace_ended || !inner.trace_ready {
+                return None;
+            }
+            let run = ctrl.run_id.clone();
+            let mut ev = json!({
+                "role": "user",
+                "content": redacted,
+                "disposition": "allowed",
+                "allowed": allowed,
+                "target_run": run,
+            });
+            if let Some(cid) = client_message_id {
+                ev["client_message_id"] = json!(cid);
+            }
+            self.append(conv, &run, "message", ev).ok()?;
+            let alias = lock(&self.runs).get(&run).map(|r| r.alias.clone());
+            (run, alias.unwrap_or_default())
+        };
+        self.emit_user_message_sse(
+            conv,
+            &run,
+            redacted,
+            client_message_id,
+            "allowed",
+            Some((&run, None)),
+            &[],
+            &ts,
+        );
+        let mut receipt = json!({
+            "run": run,
+            "conv": conv,
+            "disposition": "allowed",
+            "allowed": allowed,
+            "target_run": run,
+            "alias": alias,
+            "trace": self.paths.rel(&self.paths.trace(conv)),
+            "queued": false,
+        });
+        if let Some(cid) = client_message_id {
+            receipt["client_message_id"] = json!(cid);
+        }
+        Some(receipt)
+    }
+
     /// Sub-50ms fast-submit handler: validates locally, checks idempotency, claims attachment
     /// metadata without copying bytes, runs `<0.1ms` mid-run steering triage, persists intent,
     /// and spawns async setup/execution off the request thread. Zero exeat IPC, zero network
@@ -5311,6 +5448,25 @@ impl Engine {
                     return Ok(entry.receipt);
                 }
                 return Err(ApiError::new(409, CLIENT_MESSAGE_ID_CONFLICT_MSG));
+            }
+        }
+
+        if voice.is_product()
+            && scheduled.is_none()
+            && attachments.is_empty()
+            && parsed_mode == Mode::Auto
+        {
+            if let Some(said) = steer::allow_all(content) {
+                if let Some(receipt) = self.allow_typed(conv, &redacted, client_message_id, said) {
+                    self.record_idempotency(
+                        conv,
+                        client_message_id,
+                        &redacted,
+                        &att_id_set,
+                        &receipt,
+                    );
+                    return Ok(receipt);
+                }
             }
         }
 
@@ -7608,7 +7764,7 @@ impl Engine {
         cancel: &CancellationToken,
     ) -> bool {
         let tc = new_id("tc_");
-        let timeout = gate.cfg.tools.approval_timeout();
+        let timeout = self.person_wait(Some(&gate.cfg), conv, run);
         let (approved, _) = self
             .ask_person(
                 conv,
@@ -10395,7 +10551,34 @@ impl Engine {
     }
 
     /// The voice of a running run (Planloop's once the run is gone).
-    fn voice_of(&self, run: &str) -> Voice {
+    /// How long a card of this run waits for the person. Someone who asked for the work in the
+    /// app comes back to it, so the job stops there until they do (planloop#182). A scheduled
+    /// task, or a run from the command line, goes on without them.
+    pub(crate) fn person_wait(
+        &self,
+        cfg: Option<&config::Config>,
+        conv: &str,
+        run: &str,
+    ) -> std::time::Duration {
+        let short =
+            cfg.map(|c| c.tools.approval_timeout())
+                .unwrap_or(std::time::Duration::from_secs(
+                    config::DEFAULT_APPROVAL_TIMEOUT_SECS,
+                ));
+        if !self.voice_of(run).is_product()
+            || crate::right_model::is_scheduled(&read_trace(&self.paths, conv), run)
+        {
+            return short;
+        }
+        let long = cfg
+            .map(|c| c.tools.card_wait())
+            .unwrap_or(std::time::Duration::from_secs(
+                config::DEFAULT_CARD_WAIT_SECS,
+            ));
+        long.max(short)
+    }
+
+    pub(crate) fn voice_of(&self, run: &str) -> Voice {
         lock(&self.runs)
             .get(run)
             .map(|r| r.voice)
@@ -10550,9 +10733,7 @@ impl Engine {
                 );
             }
             config::Policy::Ask => {
-                let timeout = cfg.map(|c| c.tools.approval_timeout()).unwrap_or(
-                    std::time::Duration::from_secs(config::DEFAULT_APPROVAL_TIMEOUT_SECS),
-                );
+                let timeout = self.person_wait(cfg, conv, run);
                 // A note named only by its id says nothing on a card: show its title.
                 let note = if matches!(short, "memory.delete" | "memory.append") {
                     note_title(toolbox, server, &args).await
@@ -10756,11 +10937,7 @@ impl Engine {
                 finish(false, "no question", json!({}));
                 return ("Error: the question is empty.".into(), false);
             }
-            let timeout =
-                cfg.map(|c| c.tools.approval_timeout())
-                    .unwrap_or(std::time::Duration::from_secs(
-                        config::DEFAULT_APPROVAL_TIMEOUT_SECS,
-                    ));
+            let timeout = self.person_wait(cfg, conv, run);
             let (answered, text) = self
                 .ask_user(conv, run, tc, &question, &[], timeout, cancel)
                 .await;
@@ -11817,12 +11994,8 @@ impl Engine {
             .map_err(ModelError::Connect)?;
             // Bridged CLIs must wait at least as long as a person may take to answer an
             // approval (plus margin), or their own MCP tool timeouts cut the call off.
-            let bridge_tool_timeout = crate::mcp_bridge::bridged_tool_timeout(
-                cfg.map(|c| c.tools.approval_timeout())
-                    .unwrap_or(std::time::Duration::from_secs(
-                        config::DEFAULT_APPROVAL_TIMEOUT_SECS,
-                    )),
-            );
+            let bridge_tool_timeout =
+                crate::mcp_bridge::bridged_tool_timeout(self.person_wait(cfg, conv, run));
             let built = if container_subscription {
                 if agent == "claude" {
                     match crate::mcp_bridge::ContainerClaudeMcpConfig::new(
@@ -12378,9 +12551,7 @@ impl Engine {
                         continue;
                     }
                     crate::schedule::DirectiveAccess::Ask => {
-                        let timeout = cfg.map(|c| c.tools.approval_timeout()).unwrap_or(
-                            std::time::Duration::from_secs(config::DEFAULT_APPROVAL_TIMEOUT_SECS),
-                        );
+                        let timeout = self.person_wait(cfg, conv, run);
                         let label = approval_label(&dir.tool, &dir.args);
                         let (approved, by) = self
                             .ask_person(
@@ -12701,6 +12872,14 @@ impl Engine {
         if short == "exec" && args.get("timeout_secs").is_none() {
             args["timeout_secs"] = json!(EXEAT_EXEC_DEFAULT_SECS);
         }
+        // The person's answer to an install card is waited for as long as any other card's
+        // (`person_wait`); the job stands still without it.
+        let mut wait_cap = mcp::APPROVAL_WAIT_CAP;
+        if short == "install" {
+            let wait = self.person_wait(self.load_config().ok().as_ref(), conv, run);
+            wait_cap = wait_cap.max(wait);
+            args["wait_secs"] = json!(wait.as_secs());
+        }
         // Only commands, installs, fetches, screenshots and the browser reach the network, run `git push` or
         // ask to install; file tools never wait.
         let may_wait = matches!(short, "exec" | "install" | "web_fetch" | "web_screenshot")
@@ -12724,7 +12903,7 @@ impl Engine {
             // gets the whole allowance exeat gives it.
             let limit = own_time
                 + if may_wait {
-                    mcp::APPROVAL_WAIT_CAP
+                    wait_cap
                 } else {
                     std::time::Duration::ZERO
                 };
@@ -12746,10 +12925,10 @@ impl Engine {
         let mut sites: std::collections::HashMap<String, String> = Default::default();
         // Two clocks: the call's own time (its `timeout_secs` and a margin) runs only while no
         // approval of this call is open. While one is, the person's time is exeat's approval
-        // window, up to `mcp::APPROVAL_WAIT_CAP` in all; exeat pauses the command the same way.
+        // window, up to `wait_cap` in all; exeat pauses the command the same way.
         let server = session.name.clone();
         let own = own_time;
-        let mut clock = CallClock::new(tokio::time::Instant::now(), own, mcp::APPROVAL_WAIT_CAP);
+        let mut clock = CallClock::new(tokio::time::Instant::now(), own, wait_cap);
         let call = session.call_unbounded(short, args);
         tokio::pin!(call);
         let mut events_open = true;
@@ -12760,7 +12939,7 @@ impl Engine {
                 _ = cancel.cancelled() => break Err("cancelled".to_string()),
                 _ = tokio::time::sleep_until(clock.stop_at()) => {
                     break Err(if clock.is_paused() {
-                        format!("{server}.{short} was still waiting on an approval after {} minutes", mcp::APPROVAL_WAIT_CAP.as_secs() / 60)
+                        format!("{server}.{short} was still waiting on an approval after {} minutes", wait_cap.as_secs() / 60)
                     } else {
                         format!("{server}.{short} gave no answer within {}s", own.as_secs())
                     });
@@ -12850,6 +13029,7 @@ impl Engine {
     /// answer instead.
     fn end_open_approvals(&self, conv: &str, run: &str, open: Vec<String>, by: &str) {
         for ap in open {
+            lock(&self.open_asks).remove(&ap);
             let answer = lock(&self.answered_approvals)
                 .iter()
                 .find(|(a, _)| *a == ap)
@@ -12938,6 +13118,14 @@ impl Engine {
                     };
                     let _ = self.append(conv, run, "approval.requested", json!({"approval": a.id, "tc": tc, "tool": tool, "sandbox": sbx, "label": label}));
                     open.push(a.id.clone());
+                    let what = match (&ev["approval"]["site"], &ev["approval"]["install"]) {
+                        (Value::String(_), _) => Some("site"),
+                        (_, Value::Object(_)) => Some("install"),
+                        _ => None,
+                    };
+                    if let Some(what) = what {
+                        lock(&self.open_asks).insert(a.id.clone(), (conv.to_string(), what));
+                    }
                 }
                 "approved" | "denied" | "expired" if open.contains(&a.id) => {
                     let _ = self.append(
@@ -12947,6 +13135,7 @@ impl Engine {
                         json!({"approval": a.id, "state": a.state, "by": "exeat"}),
                     );
                     open.retain(|x| *x != a.id);
+                    lock(&self.open_asks).remove(&a.id);
                     // The browser says it itself for the files of a page (`a.sites`).
                     note = a.site.as_deref().and_then(|site| site_note(site, &a.state));
                     if let (Some(site), "expired") = (&a.site, a.state.as_str()) {

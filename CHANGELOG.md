@@ -10,6 +10,17 @@ added when it is tagged.
 
 ### Added
 
+- Fewer cards for commands on a Mac (shipyard-media/kip#238). "Allow All in This Chat" covers a
+  conversation's ordinary commands for up to 30 days, and a Mac can be set to ask only about risky
+  ones. The Mac itself decides what's risky and checks the answer; anything it can't fully read is
+  asked about. Commands that run this way can write only their project's folder, build caches and
+  temporary folders. `DELETE /v1/conversations/{id}/commands` takes it back.
+- "Always allow", typed by the person while a card is up, counts right away as the widest answer that
+  card offers (disposition `allowed`), and starts no request of its own (#181).
+- A card in an app conversation waits 12 hours (`tools.card_wait_secs`) with the job paused, instead
+  of the job going on without it after 30 minutes. Scheduled tasks and the CLI are as before (#182).
+- An install can be kept for every sandbox: approve with `{"every":true}` (shipyard-media/exeat#85).
+
 - Requests with tools ask Claude, and Alibaba's Qwen models on OpenRouter, to keep the prompt for the
   next few minutes, which makes a repeated part cost about a tenth (`prompt_cache`). OpenRouter gets a
   session id, so a conversation stays with one provider. `model.response` has `cached_input_tokens`

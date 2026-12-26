@@ -135,6 +135,7 @@ tools:
   # max_steps: 300         # at most this many model calls per run (default: no limit; 25 and 100,
                            # the old defaults, also mean no limit)
   approval_timeout_secs: 1800  # an unanswered ask or question is refused
+  card_wait_secs: 43200    # the same in an app conversation, where a card stays up: 12 hours
   toolsets:                # optional; add sets, or replace a built-in one
     mail: ["gmail.*"]
   default_toolsets: [files, memory, ask, notify]   # what a run gets when it names none; absent: every tool

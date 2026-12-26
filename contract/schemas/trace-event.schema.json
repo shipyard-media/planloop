@@ -165,8 +165,14 @@
               "steered",
               "interrupted",
               "stopped",
-              "queued"
+              "queued",
+              "allowed"
             ]
+          },
+          "allowed": {
+            "type": "array",
+            "items": { "enum": ["commands", "site", "install"] },
+            "description": "With disposition allowed: what the person's typed \"always allow\" covered."
           },
           "steered": {
             "type": "boolean"

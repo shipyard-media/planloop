@@ -4674,7 +4674,7 @@ Do not modify any files in the repository during planning; output only the markd
                             "workflow.verify",
                             &cmd,
                             &json!({"command": cmd}),
-                            ctx.cfg.tools.approval_timeout(),
+                            self.person_wait(Some(&ctx.cfg), &ctx.conv, &ctx.run),
                             &ctx.cancel,
                         )
                         .await;
@@ -5444,7 +5444,7 @@ Do not modify any files in the repository during review; return only the JSON ve
                 &tc,
                 &question,
                 &options,
-                ctx.cfg.tools.approval_timeout(),
+                self.person_wait(Some(&ctx.cfg), &ctx.conv, &ctx.run),
                 &ctx.cancel,
             )
             .await;
