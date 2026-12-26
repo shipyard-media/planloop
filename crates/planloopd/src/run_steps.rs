@@ -586,7 +586,10 @@ mod tests {
         ]));
         assert_eq!(f.ended()[0]["state"], "error");
         assert_eq!(f.ended()[0]["error"], "stopped after 25 model calls");
-        let ok = fold(&trace(vec![json!({"type": "run.start"}), json!({"type": "run.end", "status": "success"})]));
+        let ok = fold(&trace(vec![
+            json!({"type": "run.start"}),
+            json!({"type": "run.end", "status": "success"}),
+        ]));
         assert!(ok.ended()[0].get("error").is_none());
     }
 
