@@ -9,6 +9,9 @@
 //! - `settings.json` also keeps `{"default_agent": "…"}`, the coding agent `exeat.run` uses
 //!   when a request names none. It wins over `exeat.default_agent` in `config.yaml`.
 //!
+//! - `{"web_search_provider": "…"}` is the web search service picked in Settings. It wins over
+//!   `tools.web_search.provider` in `config.yaml`.
+//!
 //! - The optional owner display name lives alongside these choices in `settings.json`.
 //!
 //! Model choices are set through the API (`PUT /v1/models/default`, `PUT /v1/conversations/{id}/model`),
@@ -61,6 +64,11 @@ fn write_field(path: &Path, key: &str, value: Option<&str>) -> Result<(), String
 /// A field of `settings.json` as it is stored, or `null`.
 pub(crate) fn read_value(paths: &Paths, key: &str) -> Value {
     read_json(&settings_path(paths))[key].clone()
+}
+
+/// [`read_value`] in another person's `settings.json`, for the owner's planloopd.
+pub(crate) fn read_value_in(file: &Path, key: &str) -> Value {
+    read_json(file)[key].clone()
 }
 
 /// Sets `key` in `settings.json` to any JSON value (`None` removes it), keeping every other field.
@@ -131,6 +139,29 @@ pub fn stored_display_name(paths: &Paths) -> Option<String> {
 
 pub fn set_display_name(paths: &Paths, name: Option<&str>) -> Result<(), String> {
     write_field(&settings_path(paths), "display_name", name)
+}
+
+const WEB_SEARCH: &str = "web_search_provider";
+
+/// The web search service in effect: the one picked in Settings, else config.yaml's. Everyone
+/// in the family searches with the owner's, since the key is the owner's, so a member's space
+/// reads the owner's `settings.json`. Read for each search, so a change counts at once.
+pub fn web_search_provider(paths: &Paths, cfg: Option<&Config>) -> crate::web_search::Provider {
+    let file = crate::spaces::owner_config()
+        .map(|config| config.with_file_name("settings.json"))
+        .unwrap_or_else(|| settings_path(paths));
+    read_json(&file)[WEB_SEARCH]
+        .as_str()
+        .and_then(crate::web_search::Provider::from_id)
+        .or_else(|| cfg.map(|c| c.tools.web_search.provider))
+        .unwrap_or_default()
+}
+
+pub fn set_web_search_provider(
+    paths: &Paths,
+    provider: crate::web_search::Provider,
+) -> Result<(), String> {
+    write_field(&settings_path(paths), WEB_SEARCH, Some(provider.id()))
 }
 
 /// A conversation's own model, as stored.
@@ -341,6 +372,7 @@ fn selection_valid(
         return false;
     }
     if crate::config::parse_subscription_model_alias(alias).is_some() {
+        // One this person signed in to: `choosable` takes no other.
         return true;
     }
     if let Some((provider, model_id)) = crate::config::parse_discovered_alias(alias) {
@@ -372,6 +404,36 @@ pub fn effective_default_for_egress(paths: &Paths, cfg: &Config, egress: &[Strin
     stored_default(paths)
         .filter(|a| selection_valid(cfg, Some(egress), a, source.as_deref()))
         .unwrap_or_else(|| cfg.models.default.clone())
+}
+
+/// The default stored in the `settings.json` at `file`, when a family member can use it: a
+/// model behind a key that is saved now, or a local model. Never one from a plan, which is only
+/// for the person who signed in to it (kip#202).
+pub fn family_choice(file: &Path, cfg: &Config, egress: &[String]) -> Option<String> {
+    let v = read_json(file);
+    let alias = v["default_alias"].as_str()?;
+    let usable = match cfg.models.aliases.get(alias) {
+        Some(a) => match a.egress_provider() {
+            Some(p) => egress.iter().any(|e| e == p),
+            None => a.is_local(),
+        },
+        None => {
+            crate::config::parse_subscription_model_alias(alias).is_none()
+                && selection_valid(cfg, Some(egress), alias, v["default_source"].as_str())
+        }
+    };
+    usable.then(|| alias.to_string())
+}
+
+/// The plan model someone picked in `file`, their `settings.json` (`agent/claude`, say). It
+/// stands until they pick another or sign out: when the plan can't answer, Kip says so instead
+/// of moving to a key someone pays for.
+pub fn plan_choice(file: &Path) -> Option<String> {
+    let v = read_json(file);
+    let alias = v["default_alias"].as_str()?;
+    (v["default_source"] == "subscription"
+        && crate::config::parse_subscription_model_alias(alias).is_some())
+    .then(|| alias.to_string())
 }
 
 /// A conversation's own model while config.yaml still has it or it names a valid auto-discovered
@@ -474,21 +536,26 @@ pub fn display_name(a: &Alias) -> String {
 
 /// Who serves a model, in plain words: "Anthropic", or "On This Mac" for a local model.
 pub fn provider_label(a: &Alias) -> String {
-    match a.egress_provider() {
-        Some("anthropic") => "Anthropic".into(),
-        Some("openai") => "OpenAI".into(),
-        Some("xai") => "xAI".into(),
-        Some("google") | Some("gemini") => "Gemini".into(),
-        Some("groq") => "Groq".into(),
-        Some("openrouter") => "OpenRouter".into(),
-        Some(p) => {
+    a.egress_provider()
+        .map_or_else(|| "On This Mac".into(), service_name)
+}
+
+/// A model service by the name people know it by.
+pub fn service_name(provider: &str) -> String {
+    match provider {
+        "anthropic" => "Anthropic".into(),
+        "openai" => "OpenAI".into(),
+        "xai" => "xAI".into(),
+        "google" | "gemini" => "Gemini".into(),
+        "groq" => "Groq".into(),
+        "openrouter" => "OpenRouter".into(),
+        p => {
             let mut c = p.chars();
             match c.next() {
                 Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
                 None => String::new(),
             }
         }
-        None => "On This Mac".into(),
     }
 }
 

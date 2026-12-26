@@ -290,7 +290,7 @@ models:
     assert!(find("openai/whisper-1").is_none());
     assert!(find("openai/dall-e-3").is_none());
     // Upstream /v1/models 502 for gemini still falls back to curated gemini models.
-    let gem = find("gemini/gemini-2.5-pro").expect("gemini fallback discovered");
+    let gem = find("gemini/gemini-4-argon").expect("gemini fallback discovered");
     assert_eq!(gem["source"], "discovered");
     assert_eq!(gem["provider_name"], "Gemini");
 
@@ -480,6 +480,54 @@ models:
         assert_eq!(last.3["model"], "anthropic-model-a");
     }
 
+    d.stop().await;
+}
+
+/// The config.yaml Kip writes on a new Mac names no hosted model at all. A key saved in
+/// Settings must still bring its models (kip#195).
+#[tokio::test]
+async fn a_saved_key_lists_its_models_when_config_yaml_names_none() {
+    let _guard = env_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let exeat_sock = root.join("exeat.sock");
+    let _ex = start_exeat(&exeat_sock, vec!["groq".into()]).await;
+    // SAFETY: tests in this binary take env_lock.
+    unsafe {
+        std::env::set_var("EXEAT_SOCKET", &exeat_sock);
+    }
+    std::fs::write(
+        root.join("config.yaml"),
+        "schema: 1\nmodels:\n  default: local/coder\n  aliases:\n    local/coder: { base_url: \"http://127.0.0.1:9/v1\", model: q }\n",
+    )
+    .unwrap();
+    let d = Daemon::start(&root).await;
+    let c = d.client();
+    let (listed, chosen, after) = tokio::task::spawn_blocking(move || {
+        let listed = c.call("GET", "/v1/models", None).unwrap();
+        let chosen = c
+            .call(
+                "PUT",
+                "/v1/models/default",
+                Some(&json!({"alias": "groq/groq-model-a"})),
+            )
+            .unwrap();
+        let after = c.call("GET", "/v1/models", None).unwrap();
+        (listed, chosen, after)
+    })
+    .await
+    .unwrap();
+    let row = |m: &Value| {
+        m["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["alias"] == "groq/groq-model-a")
+            .cloned()
+    };
+    assert_eq!(row(&listed).expect("listed")["available"], true);
+    assert_eq!(chosen["default"], "groq/groq-model-a");
+    assert_eq!(after["default"], "groq/groq-model-a");
     d.stop().await;
 }
 

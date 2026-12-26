@@ -49,6 +49,7 @@ async fn the_door_passes_the_code_and_cancel_only_to_exeat() {
     let sock = root.join("exeat.sock");
     let app = Router::new()
         .route("/v1/sign-in/{*rest}", any(record))
+        .route("/v1/keys/{*rest}", any(record))
         .with_state(seen.clone());
     let exeat = tokio::net::UnixListener::bind(&sock).unwrap();
     tokio::spawn(async move { axum::serve(exeat, app).await.unwrap() });

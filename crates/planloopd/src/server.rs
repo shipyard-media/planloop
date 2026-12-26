@@ -459,6 +459,11 @@ async fn tick(State(e): State<Arc<Engine>>, Path(conv): Path<String>, body: Byte
     }
 }
 
+/// `PUT /v1/conversations/{id}/seen`: the conversation is on someone's screen.
+async fn seen(State(e): State<Arc<Engine>>, Path(conv): Path<String>) -> Api {
+    ok(e.seen(&conv)?)
+}
+
 /// `GET /v1/made?limit=&before=`: what the agent made, across conversations.
 async fn made(State(e): State<Arc<Engine>>, RawQuery(raw): RawQuery) -> Api {
     let q = query(raw);
@@ -629,15 +634,11 @@ async fn sign_in_coding_agent(
     }
 }
 
-async fn sign_out_coding_agent(
-    State(e): State<Arc<Engine>>,
-    Path((id, method)): Path<(String, String)>,
-    RawQuery(raw): RawQuery,
-) -> Api {
-    // `?cancel_only=true` stops a sign-in that is waiting without signing the agent out. Any
-    // other `cancel_only` value is refused rather than read as a full sign-out.
+/// `?cancel_only=true` stops a sign-in that is waiting without signing the agent out. Any other
+/// `cancel_only` value is refused rather than read as a full sign-out.
+fn cancel_only(raw: Option<&str>) -> Result<bool, ApiError> {
     let mut cancel_only = false;
-    for pair in raw.as_deref().unwrap_or("").split('&') {
+    for pair in raw.unwrap_or("").split('&') {
         if let Some(value) = pair.strip_prefix("cancel_only=") {
             match value {
                 "true" | "1" => cancel_only = true,
@@ -648,10 +649,74 @@ async fn sign_out_coding_agent(
             return Err(ApiError(400, "`cancel_only` is true or false".into()));
         }
     }
+    Ok(cancel_only)
+}
+
+async fn sign_out_coding_agent(
+    State(e): State<Arc<Engine>>,
+    Path((id, method)): Path<(String, String)>,
+    RawQuery(raw): RawQuery,
+) -> Api {
+    let cancel_only = cancel_only(raw.as_deref())?;
     ok(e.sign_out_coding_agent(&id, &method, cancel_only).await?)
 }
 
-/// The sign-in routes alone: what the Mac's loopback door serves.
+async fn model_keys(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.model_keys().await?)
+}
+
+/// Takes a model service's key. The socket and the Mac's own door only, like a sign-in.
+async fn save_model_key(
+    State(e): State<Arc<Engine>>,
+    Path(service): Path<String>,
+    body: Bytes,
+) -> Api {
+    let v = parse_body(&body)?;
+    drop(body);
+    ok(e.save_model_key(&service, &v).await?)
+}
+
+async fn remove_model_key(State(e): State<Arc<Engine>>, Path(service): Path<String>) -> Api {
+    ok(e.remove_model_key(&service).await?)
+}
+
+async fn web_search(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.web_search().await?)
+}
+
+async fn set_web_search(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    ok(e.set_web_search(&v).await?)
+}
+
+async fn access(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.access().await?)
+}
+
+/// What Kip may reach is chosen on the owner's Mac only: a choice that opens every website
+/// shouldn't be a tap away on a phone someone else picks up.
+fn mac_owner_only(caller: &CallerExt) -> Result<(), ApiError> {
+    if is_owner_mac(caller) {
+        return Ok(());
+    }
+    Err(ApiError(
+        403,
+        "this is changed with Kip on the Mac that runs it".into(),
+    ))
+}
+
+async fn set_new_sites(State(e): State<Arc<Engine>>, caller: CallerExt, body: Bytes) -> Api {
+    mac_owner_only(&caller)?;
+    let v = parse_body(&body)?;
+    ok(e.set_new_sites(&v).await?)
+}
+
+async fn update_access(State(e): State<Arc<Engine>>, caller: CallerExt) -> Api {
+    mac_owner_only(&caller)?;
+    ok(e.update_access().await?)
+}
+
+/// The sign-in and key routes alone: what the Mac's loopback door serves.
 fn sign_in_routes(engine: Arc<Engine>) -> Router {
     Router::new()
         .route(
@@ -662,7 +727,58 @@ fn sign_in_routes(engine: Arc<Engine>) -> Router {
             "/v1/coding-agents/{id}/sign-in/{method}",
             axum::routing::delete(sign_out_coding_agent),
         )
+        .route("/v1/keys", get(model_keys))
+        .route(
+            "/v1/keys/{service}",
+            put(save_model_key).delete(remove_model_key),
+        )
         .with_state(engine)
+}
+
+async fn plans(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.plans().await?)
+}
+
+async fn add_plan_tool(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Response {
+    match e.add_plan_tool(&id).await {
+        Ok(v) => (StatusCode::ACCEPTED, Json(v)).into_response(),
+        Err(err) => ApiError(err.0, err.1).into_response(),
+    }
+}
+
+async fn do_it_later(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    ok(e.do_it_later(&id, &v)?)
+}
+
+async fn answer_plan_offer(State(e): State<Arc<Engine>>) -> Api {
+    ok(e.answer_plan_offer()?)
+}
+
+async fn plan_sign_in(State(e): State<Arc<Engine>>, Path(id): Path<String>) -> Api {
+    ok(e.plan_sign_in(&id).await?)
+}
+
+async fn start_plan_sign_in(
+    State(e): State<Arc<Engine>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Api {
+    let v = if body.is_empty() {
+        json!({})
+    } else {
+        parse_body(&body)?
+    };
+    ok(e.start_plan_sign_in(&id, &v).await?)
+}
+
+async fn end_plan_sign_in(
+    State(e): State<Arc<Engine>>,
+    Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Api {
+    ok(e.end_plan_sign_in(&id, cancel_only(raw.as_deref())?)
+        .await?)
 }
 
 async fn models(State(e): State<Arc<Engine>>) -> Api {
@@ -734,6 +850,14 @@ async fn dismiss_settings_offer(
     ok(e.dismiss_settings_offer(&conv, &tc).await?)
 }
 
+/// Not Now on the card of a model Kip suggested (kip#220).
+async fn dismiss_model_offer(
+    State(e): State<Arc<Engine>>,
+    Path((conv, tc)): Path<(String, String)>,
+) -> Api {
+    ok(e.dismiss_model_offer(&conv, &tc)?)
+}
+
 async fn apple_connections(State(e): State<Arc<Engine>>) -> Api {
     ok(e.apple_connections().await?)
 }
@@ -756,7 +880,12 @@ async fn approvals(State(e): State<Arc<Engine>>) -> Api {
 
 /// Body optional: `{"always": true}` is "Always Allow" for an exeat ask.
 async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Bytes) -> Api {
-    let always = parse_body(&body)?["always"].as_bool().unwrap_or(false);
+    let body = parse_body(&body)?;
+    let always = body["always"].as_bool().unwrap_or(false);
+    // An iPhone's own proof of what it allowed, for the Mac that runs it (`mac.run`).
+    if let Some(proof) = body["proof"].as_str() {
+        e.macs.note_proof(&id, proof);
+    }
     ok(e.decide_approval_with(&id, true, always).await?)
 }
 
@@ -812,6 +941,17 @@ async fn set_usage_limit(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
         })?),
     };
     ok(e.set_usage_limit(tokens).await?)
+}
+
+/// `{"usd": 10}` for one request, or `{"usd": null}` for no limit.
+async fn set_request_limit(State(e): State<Arc<Engine>>, body: Bytes) -> Api {
+    let v = parse_body(&body)?;
+    let usd = match v.get("usd") {
+        Some(Value::Null) => None,
+        Some(n) if n.is_number() => n.as_f64(),
+        _ => return Err(ApiError(400, "`usd` must be a number or null".into())),
+    };
+    ok(e.set_request_limit(usd).await?)
 }
 
 /// `{"tokens": 1000000}`: more for today only.
@@ -1017,6 +1157,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         )
         .route("/v1/conversations/{id}/assets", get(conversation_assets))
         .route("/v1/conversations/{id}/ticks", axum::routing::put(tick))
+        .route("/v1/conversations/{id}/seen", axum::routing::put(seen))
         .route("/v1/made", get(made))
         .route("/v1/looked", get(looked).put(look))
         .route(
@@ -1045,6 +1186,10 @@ pub fn router(engine: Arc<Engine>) -> Router {
             "/v1/conversations/{id}/settings-offers/{tc}/dismiss",
             post(dismiss_settings_offer),
         )
+        .route(
+            "/v1/conversations/{id}/model-offers/{tc}/dismiss",
+            post(dismiss_model_offer),
+        )
         .route("/v1/tools", get(tools))
         .route(
             "/v1/coding-agents",
@@ -1055,8 +1200,22 @@ pub fn router(engine: Arc<Engine>) -> Router {
             axum::routing::delete(remove_coding_agent),
         )
         .route("/v1/coding-agents/{id}/update", post(update_coding_agent))
+        .route("/v1/plans", get(plans))
+        .route("/v1/plans/offer/dismiss", post(answer_plan_offer))
+        .route("/v1/plans/{id}/tool", post(add_plan_tool))
+        .route("/v1/plans/{id}/later", post(do_it_later))
+        .route(
+            "/v1/plans/{id}/sign-in",
+            get(plan_sign_in)
+                .post(start_plan_sign_in)
+                .delete(end_plan_sign_in),
+        )
         .route("/v1/models", get(models))
         .route("/v1/models/default", axum::routing::put(set_default_model))
+        .route("/v1/web-search", get(web_search).put(set_web_search))
+        .route("/v1/access", get(access))
+        .route("/v1/access/new-sites", axum::routing::put(set_new_sites))
+        .route("/v1/access/update", post(update_access))
         .route(
             "/v1/workflows/coding",
             get(get_coding_workflow).put(put_coding_workflow),
@@ -1072,6 +1231,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/usage", get(usage))
         .route("/v1/usage/limit", put(set_usage_limit))
         .route("/v1/usage/raise", post(raise_usage_limit))
+        .route("/v1/usage/request-limit", put(set_request_limit))
         .route("/v1/connections/apple", get(apple_connections))
         .route(
             "/v1/connections/apple/{id}",
@@ -1292,6 +1452,8 @@ async fn forward_to_space(
 /// points at.
 #[derive(Clone)]
 struct DeviceState {
+    /// The owner's engine, which knows the keys and models a family member can use.
+    engine: Arc<Engine>,
     devices: Arc<Devices>,
     /// The people on this Mac besides the owner, and the planloopd that serves each one's space.
     people: Arc<crate::people::People>,
@@ -1366,6 +1528,10 @@ fn device_router(state: DeviceState) -> Router {
             axum::routing::patch(rename_person).delete(remove_person),
         )
         .route("/v1/people/{id}/pairing", post(person_pairing_code))
+        .route(
+            "/v1/people/{id}/model",
+            axum::routing::put(set_person_model),
+        )
         .with_state(state)
 }
 
@@ -1412,7 +1578,15 @@ async fn me(State(s): State<DeviceState>, caller: CallerExt) -> Api {
     } else {
         s.people.get(&person).map(|p| p.name)
     };
+    // Whether Kip can answer this family member at all: until a key is saved, only the person
+    // who set Kip up can change that (kip#202).
+    let can_chat = if owner {
+        Value::Null
+    } else {
+        json!(s.engine.family_can_chat(&person).await)
+    };
     ok(json!({
+        "can_chat": can_chat,
         "person": {"id": person, "name": name, "owner": owner},
         "device": caller.as_ref().map(|c| json!({"id": c.0.id, "admin": c.0.admin})),
         "manages_people": manages_people(&caller),
@@ -1420,29 +1594,58 @@ async fn me(State(s): State<DeviceState>, caller: CallerExt) -> Api {
 }
 
 /// `GET /v1/people`: the owner and everyone else with a space here, by name, so sharing can
-/// offer them. Never anything of their spaces.
+/// offer them. Never anything of their spaces, but for the model each one's Kip answers with,
+/// which only those who manage people see: `model` on each person, and on `new_person` what
+/// someone added now would get (`null` alias and `can_chat: false` while no key is saved).
 async fn list_people(State(s): State<DeviceState>, caller: CallerExt) -> Api {
     let me = person_of(&caller);
     let mut out = vec![
         json!({"id": crate::people::OWNER, "name": null, "owner": true, "me": me == crate::people::OWNER}),
     ];
-    for p in s.people.list().map_err(|e| ApiError(500, e))? {
-        let mut v = person_json(&p);
+    let family = s.people.list().map_err(|e| ApiError(500, e))?;
+    let models = if manages_people(&caller) {
+        let ids: Vec<&str> = family.iter().map(|p| p.id.as_str()).collect();
+        Some(s.engine.family_models(&ids).await)
+    } else {
+        None
+    };
+    let devices = s.devices.list().unwrap_or_default();
+    for (i, p) in family.iter().enumerate() {
+        let mut v = person_json(p);
         v["me"] = json!(p.id == me);
+        if let Some((each, _)) = &models {
+            v["model"] = each[i].clone();
+            // How many devices they use Kip on, so an app sees a new one join.
+            v["devices"] = json!(devices.iter().filter(|d| d.person == p.id).count());
+        }
         out.push(v);
     }
-    ok(json!({ "people": out }))
+    let mut body = json!({ "people": out });
+    if let Some((_, new_person)) = models {
+        body["new_person"] = json!({ "model": new_person });
+    }
+    ok(body)
 }
 
 /// `POST /v1/people` `{"name": "Sam"}`: someone new gets a space, and a pairing code for their
 /// first device (Kip in their own Mac login, or their phone). Only the person who set up Kip.
+/// `alias` is the model their Kip answers with from the first message: one behind a saved key or
+/// a local one, never one from the owner's plan. Without it, Kip picks one (`family_models`).
 async fn add_person(State(s): State<DeviceState>, caller: CallerExt, body: Bytes) -> Api {
     if !manages_people(&caller) {
         return Err(owner_only());
     }
     let v = parse_body(&body)?;
     let name = v["name"].as_str().unwrap_or("");
+    let model = match v["alias"].as_str() {
+        Some(a) => Some((a, s.engine.family_choosable(a).await?)),
+        None => None,
+    };
     let person = s.people.add(name).map_err(|e| ApiError(400, e))?;
+    if let Some((alias, source)) = model {
+        s.engine
+            .set_family_model(&person.id, Some((alias, source)))?;
+    }
     if let Some(spaces) = &s.spaces {
         spaces.start(&person.id).map_err(|e| ApiError(500, e))?;
     }
@@ -1450,6 +1653,31 @@ async fn add_person(State(s): State<DeviceState>, caller: CallerExt, body: Bytes
     let mut out = person_json(&person);
     out["pairing"] = pairing;
     Ok((StatusCode::CREATED, Json(json!({ "person": out }))))
+}
+
+/// `PUT /v1/people/{id}/model` `{"alias": "…"}`: the model a family member's Kip answers with,
+/// under the same rule as `add_person`'s. `{"alias": null}` lets Kip pick one again.
+async fn set_person_model(
+    State(s): State<DeviceState>,
+    caller: CallerExt,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Api {
+    if !manages_people(&caller) {
+        return Err(owner_only());
+    }
+    if id == crate::people::OWNER || !s.people.exists(&id) {
+        return Err(ApiError(404, format!("no person {id}")));
+    }
+    let v = parse_body(&body)?;
+    let model = match &v["alias"] {
+        Value::String(a) => Some((a.as_str(), s.engine.family_choosable(a).await?)),
+        Value::Null if v.get("alias").is_some() => None,
+        _ => return Err(ApiError(400, "`alias` is a model, or null".into())),
+    };
+    s.engine.set_family_model(&id, model)?;
+    let (mut each, _) = s.engine.family_models(&[&id]).await;
+    ok(json!({ "model": each.remove(0) }))
 }
 
 async fn rename_person(
@@ -1472,7 +1700,8 @@ async fn rename_person(
     }
 }
 
-/// `DELETE /v1/people/{id}`: their devices stop working at once and their space stops. Their
+/// `DELETE /v1/people/{id}`: their devices stop working at once, their space stops, and their
+/// plans are signed out on this Mac (`plans`). Their
 /// conversations, memory and files stay on the Mac, in their space's folder.
 async fn remove_person(
     State(s): State<DeviceState>,
@@ -1485,16 +1714,23 @@ async fn remove_person(
     if id == crate::people::OWNER {
         return ApiError(409, "the Mac's owner can't be removed".into()).into_response();
     }
-    match s.people.remove(&id) {
-        Ok(true) => {}
-        Ok(false) => return ApiError(404, format!("no person {id}")).into_response(),
-        Err(e) => return ApiError(500, e).into_response(),
+    if !s.people.exists(&id) {
+        return ApiError(404, format!("no person {id}")).into_response();
     }
     if let Err(e) = s.devices.remove_person(&id) {
         return ApiError(500, e).into_response();
     }
     if let Some(spaces) = &s.spaces {
         spaces.stop(&id);
+    }
+    // Before the name goes: if this fails they are still listed, to be removed again.
+    if let Err(e) = s.engine.forget_plans_of(&id).await {
+        return ApiError(e.0, e.1).into_response();
+    }
+    match s.people.remove(&id) {
+        Ok(true) => {}
+        Ok(false) => return ApiError(404, format!("no person {id}")).into_response(),
+        Err(e) => return ApiError(500, e).into_response(),
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -1779,6 +2015,14 @@ pub async fn serve_with(
     let engine = Engine::open_with_home(paths.clone(), opts.home)?;
     // The clock that fires reminders and scheduled tasks.
     tokio::spawn(engine.clone().run_clock());
+    // Names and symbols for the conversations there already are, once the start is over.
+    {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            engine.tidy_list().await;
+        });
+    }
     // Create the socket 0600 from the start, so there is no window where it is open to other
     // users. The chmod below stays as belt-and-braces. See `bind_0600`: neither platform's way
     // disturbs files other threads create.
@@ -1823,6 +2067,7 @@ pub async fn serve_with(
         spaces
     });
     let dev_state = DeviceState {
+        engine: engine.clone(),
         people: people.clone(),
         spaces: spaces.clone(),
         devices: devices.clone(),
@@ -1841,6 +2086,8 @@ pub async fn serve_with(
             .merge(device_router(dev_state.clone()))
             .merge(connections_router())
             .merge(crate::preview::router(engine.clone()))
+            .merge(crate::shop::router(engine.clone()))
+            .merge(crate::macs::router(engine.clone()))
             .layer(axum::middleware::from_fn_with_state(
                 spaces.clone(),
                 forward_to_space,
@@ -1891,6 +2138,8 @@ pub async fn serve_with(
         .merge(device_router(dev_state.clone()))
         .merge(connections_router())
         .merge(crate::preview::router(engine.clone()))
+        .merge(crate::shop::router(engine.clone()))
+        .merge(crate::macs::router(engine.clone()))
         .merge(crate::preview::share_router(engine))
         .merge(pair_router(dev_state));
     let result = axum::serve(listener, socket_app)

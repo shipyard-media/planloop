@@ -211,6 +211,8 @@ pub enum ModelError {
     },
     /// plan.done refused the same step for the same reason too many times in a row.
     StepStuck(String),
+    /// The run ended early (`long_run`): out of usage or room, repeating itself, …
+    Stopped(crate::long_run::Stop),
 }
 
 impl ModelError {
@@ -221,6 +223,7 @@ impl ModelError {
             Self::CapReached { code, .. } => Some(format!("egress_cap_exceeded:{code}")),
             Self::Upstream { code, .. } => Some(format!("egress_upstream:{code}")),
             Self::StepStuck(_) => Some("step_refused_repeatedly".into()),
+            Self::Stopped(s) => Some(format!("stopped_early:{}", s.why())),
             _ => None,
         }
     }
@@ -232,6 +235,7 @@ impl std::fmt::Display for ModelError {
             Self::Connect(e) => write!(f, "cannot reach the model server: {e}"),
             Self::Status(s, b) => write!(f, "model server answered {s}: {b}"),
             Self::StepStuck(e) => write!(f, "{e}"),
+            Self::Stopped(s) => write!(f, "{}", s.words()),
             Self::Stream(e) => write!(f, "model stream failed: {e}"),
             Self::Cancelled => write!(f, "cancelled"),
             Self::EgressDenied { code, message } => {
@@ -834,32 +838,40 @@ async fn stream_egress(
     Ok(out)
 }
 
-/// Curated fallback models per known egress provider when the provider's `/v1/models`
-/// endpoint is unavailable or returns no usable chat models.
+/// What to offer of a service that has never sent its list, such as one that doesn't answer
+/// right after a start. Read from each maker's own pages in December 2026. It needs no
+/// updating to show new models: those come from the list itself.
 pub fn fallback_provider_models(provider: &str) -> &'static [&'static str] {
     match provider {
-        "anthropic" => &["claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5"],
-        "openai" => &[
-            "gpt-5.2",
-            "gpt-5.1",
-            "gpt-5-mini",
-            "gpt-4.1",
-            "o3",
-            "o4-mini",
+        "anthropic" => &[
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
         ],
-        "xai" => &["grok-4", "grok-4-fast", "grok-3", "grok-3-mini"],
-        "gemini" => &["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"],
+        "openai" => &[
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+        ],
+        "xai" => &["grok-4.7"],
+        "gemini" => &[
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-pro-preview",
+        ],
         "groq" => &[
-            "llama-3.3-70b-versatile",
-            "qwen/qwen3-32b",
             "openai/gpt-oss-120b",
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
         ],
         "openrouter" => &[
-            "anthropic/claude-sonnet-4.5",
-            "openai/gpt-5.2",
-            "x-ai/grok-4",
-            "google/gemini-2.5-pro",
-            "qwen/qwen3-coder",
+            "anthropic/claude-opus-5.6",
+            "anthropic/claude-sonnet-5.6",
+            "openai/gpt-6.3-astra",
+            "google/gemini-4-neon",
         ],
         _ => &[],
     }
@@ -889,6 +901,7 @@ pub fn is_usable_chat_model(_provider: &str, id: &str) -> bool {
         "grok-imagine",
         "-image",
         "image-gen",
+        "nano-banana",
         "moderation",
         "safeguard",
         "prompt-guard",
@@ -921,146 +934,70 @@ pub fn is_non_chat_variant(id: &str) -> bool {
         .any(|seg| matches!(seg.trim().to_ascii_lowercase().as_str(), "batch" | "tee"))
 }
 
-/// Whether a model id names an older version or a dated snapshot, so apps can tuck it behind
-/// search or an "Older models" group. Dated: an 8-digit `YYYYMMDD` or 4-digit `MMDD` segment.
-/// Older: a version family before the current flagship line of its maker.
-pub fn is_legacy_model(id: &str) -> bool {
-    let m = id.trim().to_ascii_lowercase();
-    let m = m.rsplit('/').next().unwrap_or(&m).to_string();
-    let parts: Vec<&str> = m.split(['-', '_', '@', '.']).collect();
-    if parts.iter().any(|p| {
-        (p.len() == 8 || p.len() == 4)
-            && p.chars().all(|c| c.is_ascii_digit())
-            && !p.starts_with('0')
-    }) {
-        return true;
-    }
-    // Version right after the family name, e.g. `claude-opus-4-8` -> 4.8, `gpt-5.2` -> 5.2.
-    let version_after = |family_idx: usize| -> Option<f64> {
-        let mut nums: Vec<&str> = Vec::new();
-        for p in parts.iter().skip(family_idx + 1) {
-            if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
-                nums.push(p);
-            } else {
-                break;
-            }
-        }
-        if nums.is_empty() {
-            return None;
-        }
-        let joined = if nums.len() > 1 && nums[0].len() == 1 {
-            format!("{}.{}", nums[0], nums[1])
-        } else {
-            nums[0].to_string()
-        };
-        joined.parse().ok()
-    };
-    if m.starts_with("claude-") {
-        for (i, p) in parts.iter().enumerate() {
-            if matches!(*p, "opus" | "sonnet" | "haiku" | "fable") {
-                return version_after(i).is_some_and(|v| v < 5.0);
-            }
-        }
-        return false;
-    }
-    if m.starts_with("gpt-") {
-        return version_after(0).is_some_and(|v| v < 5.0);
-    }
-    if m.starts_with("grok-") {
-        return version_after(0).is_some_and(|v| v < 4.5);
-    }
-    if m.starts_with("gemini-") {
-        return version_after(0).is_some_and(|v| v < 3.0);
-    }
-    false
-}
-
-fn is_preferred_curated_model(provider: &str, id: &str) -> bool {
-    let m = id.to_ascii_lowercase();
-    match provider {
-        "anthropic" => m.starts_with("claude-"),
-        "openai" => {
-            m.starts_with("gpt-5")
-                || m.starts_with("gpt-4.1")
-                || m.starts_with("gpt-4o")
-                || m.starts_with("o3")
-                || m.starts_with("o4")
-                || m.starts_with("o1")
-        }
-        "xai" => m.starts_with("grok-4") || m.starts_with("grok-3") || m.starts_with("grok-code"),
-        "gemini" => {
-            m.starts_with("gemini-2.5") || m.starts_with("gemini-2.0") || m.starts_with("gemini-3")
-        }
-        "groq" => {
-            m.contains("llama-3.3")
-                || m.contains("qwen")
-                || m.contains("gpt-oss")
-                || m.contains("deepseek")
-                || m.contains("kimi")
-        }
-        "openrouter" => {
-            m.starts_with("anthropic/claude-")
-                || m.starts_with("openai/gpt-5")
-                || m.starts_with("openai/o3")
-                || m.starts_with("openai/o4")
-                || m.starts_with("x-ai/grok-4")
-                || m.starts_with("google/gemini-2.5")
-                || m.starts_with("qwen/qwen3")
-                || m.starts_with("deepseek/deepseek-")
-        }
-        _ => true,
-    }
-}
-
-/// Curate usable chat/agent models for an active egress provider.
-/// - When `upstream_ids` is `Some`, filters out non-chat models and deduplicates.
-///   Small catalogs (<= 25 usable models) are kept in full; large catalogs prioritize
-///   curated/flagship models and cap at 20 entries so UI pickers stay clean.
-/// - When `upstream_ids` is `None` or yields no usable models, falls back to
-///   `fallback_provider_models(provider)`.
-pub fn curated_provider_models(provider: &str, upstream_ids: Option<&[String]>) -> Vec<String> {
-    const SMALL_CATALOG_LIMIT: usize = 25;
-    const LARGE_CATALOG_CAP: usize = 20;
-
-    let mut usable: Vec<String> = Vec::new();
-    if let Some(ids) = upstream_ids {
-        for raw in ids {
-            let id = raw.trim();
-            if is_usable_chat_model(provider, id)
+/// The usable chat models of a service's list, in its order and without repeats. Another name
+/// for a model that is in the list itself (`~maker/…-latest`) isn't one more model.
+pub fn usable_models(provider: &str, ids: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    ids.iter()
+        .map(|raw| raw.trim())
+        .filter(|id| {
+            is_usable_chat_model(provider, id)
                 && !is_non_chat_variant(id)
-                && !usable.iter().any(|x| x == id)
-            {
-                usable.push(id.to_string());
-            }
-        }
-    }
+                && !id.starts_with('~')
+                && seen.insert(id.to_string())
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The models of a service to show when nobody is searching: every usable one of a short list,
+/// and the newest of each maker's lines from a long one (`model_lines`). A service that sent
+/// no list, or nothing usable in it, gets `fallback_provider_models`.
+pub fn curated_provider_models(provider: &str, upstream_ids: Option<&[String]>) -> Vec<String> {
+    let usable = upstream_ids
+        .map(|ids| usable_models(provider, ids))
+        .unwrap_or_default();
     if usable.is_empty() {
         return fallback_provider_models(provider)
             .iter()
             .map(|s| (*s).to_string())
             .collect();
     }
-    if usable.len() <= SMALL_CATALOG_LIMIT {
-        return usable;
+    crate::model_lines::shown(&usable)
+}
+
+/// The ids in a service's `{"data": [...]}`, newest first when it dates every model, else in
+/// its own order. A row that says it makes something other than text, or can't use tools as
+/// every chat here does, is left out.
+pub fn newest_first(list: &Value) -> Vec<String> {
+    let rows = list["data"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let lists = |v: &Value, word: &str| {
+        v.as_array()
+            .map(|a| a.iter().any(|x| x.as_str() == Some(word)))
+    };
+    let chats = |m: &Value| {
+        let makes = &m["architecture"]["output_modalities"];
+        lists(makes, "text") != Some(false)
+            && !["image", "audio", "video"]
+                .iter()
+                .any(|kind| lists(makes, kind) == Some(true))
+            && lists(&m["supported_parameters"], "tools") != Some(false)
+    };
+    let made = |m: &Value| -> Option<i64> {
+        m["created"].as_i64().or_else(|| {
+            let at: jiff::Timestamp = m["created_at"].as_str()?.parse().ok()?;
+            Some(at.as_second())
+        })
+    };
+    let mut found: Vec<(Option<i64>, &str)> = rows
+        .iter()
+        .filter(|m| chats(m))
+        .filter_map(|m| Some((made(m), m["id"].as_str()?)))
+        .collect();
+    if found.iter().all(|(at, _)| at.is_some()) {
+        found.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
     }
-    let mut out: Vec<String> = Vec::new();
-    for id in &usable {
-        if is_preferred_curated_model(provider, id) {
-            out.push(id.clone());
-            if out.len() >= LARGE_CATALOG_CAP {
-                return out;
-            }
-        }
-    }
-    for id in usable {
-        if !out.contains(&id) {
-            out.push(id);
-            if out.len() >= LARGE_CATALOG_CAP {
-                break;
-            }
-        }
-    }
-    out
+    found.into_iter().map(|(_, id)| id.to_string()).collect()
 }
 
 /// Structured error for `GET /v1/egress/{provider}/v1/models`: distinguishes explicit
@@ -1083,8 +1020,17 @@ impl EgressModelsError {
     }
 }
 
+/// How long a service gets to send its list. The picker waits for all of them.
+const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// `GET /v1/egress/{provider}/v1/models` through exeat: the provider's model list, as is.
 pub async fn egress_models(provider: &str) -> Result<Value, EgressModelsError> {
+    tokio::time::timeout(MODEL_LIST_TIMEOUT, fetch_egress_models(provider))
+        .await
+        .unwrap_or_else(|_| Err(EgressModelsError::Other("no answer in time".into())))
+}
+
+async fn fetch_egress_models(provider: &str) -> Result<Value, EgressModelsError> {
     let client = crate::exeat::Client::from_env()
         .ok_or_else(|| EgressModelsError::Other("no HOME and no EXEAT_SOCKET".into()))?;
     let mut s = client
@@ -1137,14 +1083,15 @@ mod tests {
             vec!["gpt-5.2".to_string(), "o4-mini".to_string()]
         );
 
-        // Large catalog (>25) prioritizes curated models and caps at 20.
+        // A long one shows the newest of what it has, wherever it stands in the list.
         let mut large: Vec<String> = (0..30).map(|i| format!("misc-model-{i}")).collect();
         large.push("gpt-5.2".into());
-        large.push("o3".into());
+        large.push("gpt-6.3-astra".into());
         let curated = curated_provider_models("openai", Some(&large));
-        assert_eq!(curated.len(), 20);
-        assert_eq!(curated[0], "gpt-5.2");
-        assert_eq!(curated[1], "o3");
+        assert!(curated.len() < 20, "{curated:?}");
+        assert!(curated.contains(&"gpt-6.3-astra".to_string()));
+        assert!(curated.contains(&"misc-model-29".to_string()));
+        assert_eq!(usable_models("openai", &large).len(), large.len());
 
         // Missing or empty upstream falls back to built-in curated list.
         assert!(!curated_provider_models("gemini", None).is_empty());
@@ -1435,7 +1382,7 @@ mod hardening_tests {
     }
 
     #[test]
-    fn non_chat_variants_and_legacy_models_are_recognized() {
+    fn non_chat_variants_are_recognized() {
         assert!(is_non_chat_variant("claude-sonnet-5.5:batch"));
         assert!(is_non_chat_variant("deepseek/deepseek-v4.1-flash-1214:tee"));
         assert!(is_non_chat_variant("grok-4.7:batch"));
@@ -1452,31 +1399,34 @@ mod hardening_tests {
             vec!["claude-sonnet-5.5".to_string()]
         );
         assert!(is_usable_chat_model("anthropic", "claude-sonnet-5.5:batch"));
+    }
 
-        for old in [
-            "claude-opus-4-5-20251101",
-            "claude-sonnet-4.5",
-            "anthropic/claude-haiku-4.5",
-            "gpt-4.1",
-            "grok-4",
-            "grok-3-mini",
-            "gemini-2.5-pro",
-            "google/gemini-2.0-flash",
-        ] {
-            assert!(is_legacy_model(old), "{old}");
-        }
-        for current in [
-            "claude-opus-5-5",
-            "claude-sonnet-5.5",
-            "claude-fable-5-2",
-            "gpt-5.2",
-            "gpt-6.2-astra",
-            "grok-4.7",
-            "grok-4.5",
-            "gemini-4-neon-high",
-            "qwen3-coder",
-        ] {
-            assert!(!is_legacy_model(current), "{current}");
-        }
+    #[test]
+    fn a_dated_list_is_put_newest_first_and_only_chat_models_stay() {
+        let text = json!({"output_modalities": ["text"]});
+        let list = json!({"data": [
+            {"id": "a/old-1", "created": 10, "architecture": text, "supported_parameters": ["tools"]},
+            {"id": "a/new-2", "created": 30},
+            {"id": "a/pictures-2", "created": 40, "architecture": {"output_modalities": ["image", "text"]}},
+            {"id": "a/no-tools-2", "created": 40, "supported_parameters": ["temperature"]},
+            {"id": "a/mid-1", "created": 20},
+        ]});
+        assert_eq!(newest_first(&list), ["a/new-2", "a/mid-1", "a/old-1"]);
+        // Anthropic writes its dates out, and one without a date leaves the order alone.
+        let list = json!({"data": [
+            {"id": "claude-opus-5-5", "created_at": "2026-09-22T00:00:00Z"},
+            {"id": "claude-opus-5-6", "created_at": "2026-12-21T00:00:00Z"},
+        ]});
+        assert_eq!(newest_first(&list), ["claude-opus-5-6", "claude-opus-5-5"]);
+        let list = json!({"data": [{"id": "b"}, {"id": "a", "created": 1}]});
+        assert_eq!(newest_first(&list), ["b", "a"]);
+        assert!(newest_first(&json!({"error": "no"})).is_empty());
+        assert_eq!(
+            usable_models(
+                "openrouter",
+                &["~x/y-latest".into(), "x/y-1".into(), "x/y-1".into()]
+            ),
+            ["x/y-1"]
+        );
     }
 }

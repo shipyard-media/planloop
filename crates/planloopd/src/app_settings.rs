@@ -266,6 +266,17 @@ fn agent_name(agents: &Value, id: &str) -> String {
         .unwrap_or_else(|| crate::tools::agent_display_name(id))
 }
 
+/// The models a `kip.change_settings` request names.
+pub fn models_asked(args: &Value) -> Vec<&str> {
+    let changes = args["changes"].as_array().map(Vec::as_slice);
+    changes
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| c["setting"] == Setting::DefaultModel.key())
+        .filter_map(|c| c["value"].as_str())
+        .collect()
+}
+
 /// Checks one requested change against the settings as they are. `value` may be absent only
 /// for `extra_today` (as much again as the daily limit, like Raise for Today). The words of an
 /// error are for the model to pass on.
@@ -718,11 +729,7 @@ impl Engine {
         let default_alias = match &cfg {
             Some(c) => {
                 let egress = self.egress_providers(c).await;
-                Some(crate::settings::effective_default_for_egress(
-                    &self.paths,
-                    c,
-                    &egress,
-                ))
+                Some(self.default_alias(c, &egress).await)
             }
             None => None,
         };

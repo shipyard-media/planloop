@@ -52,7 +52,7 @@
           "propertyNames": { "$ref": "urn:planloop:schema:1:common#/$defs/toolRef" },
           "additionalProperties": { "enum": ["allow", "ask", "deny"] }
         },
-        "max_steps": { "type": "integer", "minimum": 1, "maximum": 500, "description": "PROPOSED: model calls per run (default 100)." },
+        "max_steps": { "type": "integer", "minimum": 1, "description": "PROPOSED: at most this many model calls per run. Default: no limit. 25 and 100, the old defaults, also mean no limit." },
         "plan_steps": { "type": "boolean", "description": "PROPOSED: the enforced plan loop: plan first, then work one checked step at a time (default false: the plain tool loop, where plan.update is a tool the model may call). Only runs with tools use it." },
         "approval_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "PROPOSED: an unanswered ask is refused after this (default 1800)." },
         "toolsets": {
@@ -96,7 +96,7 @@
       "description": "PROPOSED: the conversation list.",
       "type": "object",
       "properties": {
-        "auto_title": { "type": "boolean", "description": "After a conversation's first reply, ask the model that answered for a 2 to 5 word name in one small extra call (default true). A name the person gives always wins." },
+        "auto_title": { "type": "boolean", "description": "After a conversation's first reply, ask for a 2 to 4 word name and a symbol for the list in small extra calls, never on a plan (default true). A name the person gives always wins." },
         "workspace": { "enum": ["isolated", "shared"], "description": "Where a new conversation's files live. isolated (default): a folder of its own, PLANLOOP_HOME/workspaces/<conv>, that starts empty. shared: exeat.tools.project (else the first of exeat.projects) for every conversation. A conversation may still be attached to a configured project either way." },
         "compaction": { "$ref": "#/$defs/compaction" }
       }

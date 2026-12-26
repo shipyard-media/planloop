@@ -346,7 +346,22 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ),
         (
             "web",
-            &["web.search", "exeat.web_fetch", "exeat.web_screenshot"][..],
+            &[
+                "web.search",
+                "exeat.web_fetch",
+                "exeat.web_screenshot",
+                "exeat.browser_open",
+                "exeat.browser_read",
+                "exeat.browser_click",
+                "exeat.browser_type",
+                "exeat.browser_select",
+                "exeat.browser_scroll",
+                "exeat.browser_back",
+                "exeat.browser_screenshot",
+                "exeat.shop_search",
+                "exeat.shop_cart",
+                "user.show_cart",
+            ][..],
         ),
         ("exec", &["exeat.exec", "exeat.install"][..]),
         ("delegate", &["exeat.run"][..]),
@@ -358,14 +373,19 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ("transcript", &["transcript.*"][..]),
         ("github", &["github.*"][..]),
         ("google", &["google.*"][..]),
-        ("apple", &["contacts.*", "notes.*", "reminders.*"][..]),
+        (
+            "apple",
+            &["contacts.*", "notes.*", "reminders.*", "messages.*"][..],
+        ),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
     .collect()
 }
 
-pub const DEFAULT_MAX_STEPS: u32 = 100;
+/// `tools.max_steps` values that were planloop's own default, and stood in the README's example
+/// config to be copied. Nobody can tell a copied one from a chosen one, so they set no limit.
+pub const OLD_DEFAULT_MAX_STEPS: [u32; 2] = [25, 100];
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 1800;
 
 /// What happens when the model calls a tool.
@@ -438,7 +458,7 @@ pub struct Tools {
 
 impl Tools {
     /// Policy for a dotted tool name. Built-in asks (memory and skill writes, Hashmark exports,
-    /// `open_in_hashmark`, and changes to Apple Contacts, Notes and Reminders) can be tightened
+    /// `open_in_hashmark`, changes to Apple Contacts, Notes and Reminders, and texts) can be tightened
     /// to `deny` but never loosened to `allow`.
     pub fn policy(&self, tool: &str) -> Policy {
         let server = tool.split('.').next().unwrap_or("");
@@ -464,7 +484,8 @@ impl Tools {
                 .and_then(|s| parse_policy(s))
                 .filter(|p| !(remote && *p == Policy::Allow))
         });
-        let always_asks = builtin_ask(tool) || crate::apple::always_asks(tool);
+        let always_asks =
+            builtin_ask(tool) || crate::apple::always_asks(tool) || tool == crate::macs::MAC_RUN;
         match (always_asks, configured) {
             (true, Some(Policy::Deny)) => Policy::Deny,
             (true, _) => Policy::Ask,
@@ -494,8 +515,12 @@ impl Tools {
     pub fn plan_steps(&self) -> bool {
         self.plan_steps.unwrap_or(false)
     }
-    pub fn max_steps(&self) -> u32 {
-        self.max_steps.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 500)
+    /// The most model calls in one run, when the person set one themselves. Unset (the
+    /// default), a run is limited by usage and by what the model can hold (`long_run`).
+    pub fn max_steps(&self) -> Option<u32> {
+        self.max_steps
+            .filter(|n| !OLD_DEFAULT_MAX_STEPS.contains(n))
+            .map(|n| n.max(1))
     }
     pub fn approval_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(
@@ -699,7 +724,7 @@ pub fn subscription_gap_words(
         ),
         crate::exeat::SubscriptionGap::NotAdded => (
             format!(
-                "{name} isn't added on your Mac yet. Add it under Coding Agents in Kip's settings."
+                "{name} isn't added on your Mac yet. Set it up under Models in Kip's settings on the Mac."
             ),
             "add",
         ),
@@ -1178,6 +1203,17 @@ mod tests {
                 "web.search",
                 "exeat.web_fetch",
                 "exeat.web_screenshot",
+                "exeat.browser_open",
+                "exeat.browser_read",
+                "exeat.browser_click",
+                "exeat.browser_type",
+                "exeat.browser_select",
+                "exeat.browser_scroll",
+                "exeat.browser_back",
+                "exeat.browser_screenshot",
+                "exeat.shop_search",
+                "exeat.shop_cart",
+                "user.show_cart",
                 "user.ask"
             ]
         );
@@ -1259,30 +1295,34 @@ mod tests {
             serde_yaml_ng::from_str(&format!("{models}{extra}")).unwrap()
         };
         let cfg = parse("");
-        assert_eq!(DEFAULT_MAX_STEPS, 100);
         assert_eq!(DEFAULT_APPROVAL_TIMEOUT_SECS, 1800);
-        assert_eq!(cfg.tools.max_steps(), 100);
+        assert_eq!(cfg.tools.max_steps(), None);
         assert_eq!(
             cfg.tools.approval_timeout(),
             std::time::Duration::from_secs(1800)
         );
 
         let set = parse("tools:\n  max_steps: 300\n  approval_timeout_secs: 7200\n");
-        assert_eq!(set.tools.max_steps(), 300);
+        assert_eq!(set.tools.max_steps(), Some(300));
         assert_eq!(
             set.tools.approval_timeout(),
             std::time::Duration::from_secs(7200)
         );
 
         let high = parse("tools:\n  max_steps: 9999\n  approval_timeout_secs: 999999\n");
-        assert_eq!(high.tools.max_steps(), 500);
+        assert_eq!(high.tools.max_steps(), Some(9999));
         assert_eq!(
             high.tools.approval_timeout(),
             std::time::Duration::from_secs(86_400)
         );
 
         let low = parse("tools:\n  max_steps: 0\n  approval_timeout_secs: 0\n");
-        assert_eq!(low.tools.max_steps(), 1);
+        assert_eq!(low.tools.max_steps(), Some(1));
+        // The old defaults, copied from the example config, limit nothing (kip#219).
+        for old in [25, 100] {
+            let cfg = parse(&format!("tools:\n  max_steps: {old}\n"));
+            assert_eq!(cfg.tools.max_steps(), None);
+        }
         assert_eq!(
             low.tools.approval_timeout(),
             std::time::Duration::from_secs(1)

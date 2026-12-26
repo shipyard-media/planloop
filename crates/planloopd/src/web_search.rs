@@ -26,7 +26,32 @@ fn default_count() -> usize {
     5
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+/// What a person reads, through the model, when search can't run. Kip's own words for where to
+/// put it right (kip#201).
+const NOT_SET_UP: &str = "Web search isn't set up yet. Tell the user to open Settings › Connections in Kip on the Mac, choose a service under Web Search and add its key.";
+const KEY_REFUSED: &str = "The web search service didn't accept its key. Tell the user to open Settings › Connections in Kip on the Mac and replace the key under Web Search.";
+/// A key is saved, and the Mac's settings don't let the agent use it. Saving a key allows its
+/// service, and `search` puts right one saved before that, so these are what's left. Nobody is
+/// asked in any of them.
+const BLOCKED: &str = "Web search is blocked by a rule in this Mac's own settings file. Tell the user so. Another service may work: they can choose one in Settings › Connections in Kip on the Mac, under Web Search.";
+const NOT_ALLOWED: &str = "Web search isn't turned on for this Mac yet. Tell the user that the person who set up Kip can turn it on: in the Doctor in Kip on the Mac, or by adding the key again in Settings › Connections.";
+const NEEDS_UPDATE: &str = "Web search can't be turned on with the version of Kip's workspace on this Mac. Tell the user to update Kip on the Mac.";
+const UNREACHABLE: &str = "Web search can't be reached right now, because Kip's workspace isn't answering. Tell the user the Doctor in Kip can restart it.";
+
+/// Why a search couldn't run, as Kip's model hears it. Where a key puts it right, the app shows
+/// the way under the reply. Everywhere else the reply still has to say it.
+pub fn for_kip(reason: &str) -> String {
+    use crate::voice::{NO_SEARCH, SEARCH_LINE};
+    match reason.split_once(" Tell the user") {
+        Some((problem, _)) if [NOT_SET_UP, KEY_REFUSED].contains(&reason) => {
+            format!("Error: {problem} {SEARCH_LINE} {NO_SEARCH}")
+        }
+        Some(_) => format!("Error: {reason} {NO_SEARCH}"),
+        None => format!("Error: {reason}"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     #[default]
@@ -49,6 +74,21 @@ struct Request {
 }
 
 impl Provider {
+    pub const ALL: [Provider; 3] = [Self::Tavily, Self::Exa, Self::Brave];
+
+    /// The service's name in config.yaml, in `settings.json` and on exeat's egress.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Tavily => "tavily",
+            Self::Exa => "exa",
+            Self::Brave => "brave",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id() == id)
+    }
+
     fn request(self, q: &str, n: usize) -> Request {
         match self {
             Self::Tavily => Request {
@@ -139,9 +179,29 @@ pub async fn search(provider: Provider, args: &Value) -> Result<String, &'static
         return Err("Invalid search arguments.");
     }
     let req = provider.request(q, args.count);
-    let client = crate::exeat::Client::from_env()
-        .ok_or("Web search is not set up: the search service is unavailable.")?;
-    execute(&client, provider, req, args.count, Duration::from_secs(15)).await
+    let client = crate::exeat::Client::from_env().ok_or(UNREACHABLE)?;
+    let limit = Duration::from_secs(15);
+    let result = execute(&client, provider, req, args.count, limit).await;
+    if result != Err(NOT_ALLOWED) {
+        return result;
+    }
+    // The key was saved before saving one also allowed its service (planloop#171). The person
+    // already said they want it, so allow it now and search again.
+    match crate::access::allow(&client, provider.id()).await {
+        Ok(()) => {
+            let req = provider.request(q, args.count);
+            execute(&client, provider, req, args.count, limit).await
+        }
+        Err(why) => Err(refused(why)),
+    }
+}
+
+fn refused(why: crate::access::Refused) -> &'static str {
+    match why {
+        crate::access::Refused::Blocked => BLOCKED,
+        crate::access::Refused::NotOwner => NOT_ALLOWED,
+        crate::access::Refused::CantChange => NEEDS_UPDATE,
+    }
 }
 
 async fn execute(
@@ -163,7 +223,7 @@ async fn execute(
                 &req.body,
             )
             .await
-            .map_err(|_| "Web search is not set up: the search service is unavailable.")?;
+            .map_err(|_| UNREACHABLE)?;
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next_bounded(MAX_BYTES + 8192).await {
             let chunk = chunk.map_err(|_| "Could not read the search response.")?;
@@ -176,16 +236,11 @@ async fn execute(
         match stream.status {
             200 => provider.results(&v, count),
             403 => Err(match v["error"]["code"].as_str() {
-                Some("unknown_provider") => {
-                    "Web search is not set up: the service does not support this provider."
-                }
-                Some("no_upstream_key") => {
-                    "Web search is not set up: the provider credential is missing."
-                }
-                _ => "Web search is not set up: access to the provider was refused.",
+                Some("no_upstream_key") => NOT_SET_UP,
+                _ => NOT_ALLOWED,
             }),
-            404 => Err("Web search is not set up: the provider route is unavailable."),
-            401 => Err("Web search is not set up: the provider refused the credential."),
+            404 => Err(NOT_ALLOWED),
+            401 => Err(KEY_REFUSED),
             429 => Err("Too many searches. Try again later."),
             _ => Err("Search is unavailable."),
         }
@@ -312,6 +367,44 @@ mod tests {
     }
 
     #[test]
+    fn what_stops_a_search_is_said_in_kips_words() {
+        // The app has a button where a key helps. The rest only the reply can say.
+        for text in [NOT_SET_UP, KEY_REFUSED] {
+            assert!(!for_kip(text).contains("Tell the user"), "{text}");
+        }
+        for text in [BLOCKED, NOT_ALLOWED, NEEDS_UPDATE, UNREACHABLE] {
+            assert!(for_kip(text).contains(text), "{text}");
+        }
+        assert_eq!(
+            for_kip("Search is unavailable."),
+            "Error: Search is unavailable."
+        );
+        for text in [
+            NOT_SET_UP,
+            KEY_REFUSED,
+            BLOCKED,
+            NOT_ALLOWED,
+            NEEDS_UPDATE,
+            UNREACHABLE,
+        ] {
+            for word in [
+                "planloop",
+                "exeat",
+                "provider",
+                "credential",
+                "config",
+                "policy",
+            ] {
+                assert!(!text.to_lowercase().contains(word), "{text}");
+            }
+        }
+        for provider in Provider::ALL {
+            assert_eq!(Provider::from_id(provider.id()), Some(provider));
+        }
+        assert_eq!(Provider::from_id("openrouter"), None);
+    }
+
+    #[test]
     fn provider_setting_defaults_to_tavily_and_rejects_unknown_names() {
         let d: Settings = serde_json::from_value(json!({})).unwrap();
         assert!(matches!(d.provider, Provider::Tavily));
@@ -350,7 +443,7 @@ mod tests {
         assert!(run(Provider::Tavily, Duration::from_secs(1))
             .await
             .unwrap_err()
-            .contains("not set up"));
+            .contains("can't be reached"));
         let listener = tokio::net::UnixListener::bind(&client.socket).unwrap();
         let app=Router::new()
     .route("/v1/egress/tavily/search",post(||async{(axum::http::StatusCode::FORBIDDEN,axum::Json(json!({"error":{"code":"no_upstream_key","message":"sensitive upstream detail"}}))).into_response()}))
@@ -359,7 +452,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(
             run(Provider::Tavily, Duration::from_secs(1)).await,
-            Err("Web search is not set up: the provider credential is missing.")
+            Err(NOT_SET_UP)
         );
         assert_eq!(
             run(Provider::Exa, Duration::from_millis(50)).await,
@@ -376,36 +469,12 @@ mod tests {
         use axum::{response::IntoResponse, routing::any, Router};
         for provider in [Provider::Tavily, Provider::Exa, Provider::Brave] {
             for (status, code, want) in [
-                (
-                    403,
-                    "unknown_provider",
-                    "Web search is not set up: the service does not support this provider.",
-                ),
-                (
-                    403,
-                    "no_upstream_key",
-                    "Web search is not set up: the provider credential is missing.",
-                ),
-                (
-                    403,
-                    "provider_not_allowed",
-                    "Web search is not set up: access to the provider was refused.",
-                ),
-                (
-                    403,
-                    "client_not_allowed",
-                    "Web search is not set up: access to the provider was refused.",
-                ),
-                (
-                    404,
-                    "",
-                    "Web search is not set up: the provider route is unavailable.",
-                ),
-                (
-                    401,
-                    "",
-                    "Web search is not set up: the provider refused the credential.",
-                ),
+                (403, "unknown_provider", NOT_ALLOWED),
+                (403, "no_upstream_key", NOT_SET_UP),
+                (403, "provider_not_allowed", NOT_ALLOWED),
+                (403, "client_not_allowed", NOT_ALLOWED),
+                (404, "", NOT_ALLOWED),
+                (401, "", KEY_REFUSED),
                 (429, "", "Too many searches. Try again later."),
                 (500, "", "Search is unavailable."),
             ] {

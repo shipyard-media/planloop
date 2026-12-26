@@ -38,7 +38,7 @@ const DEFAULT_AGENT_CODERS: &[&str] = &["agent/claude", "agent/grok", "agent/cod
 
 /// The subscription coding agents in the order the coding workflow tries them: the person's
 /// default coding agent first, then `DEFAULT_AGENT_CODERS`.
-fn agent_coder_order(cfg: &Config) -> Vec<String> {
+pub(crate) fn agent_coder_order(cfg: &Config) -> Vec<String> {
     let mut order = Vec::new();
     let preferred = cfg.exeat.default_agent();
     if config::SUBSCRIPTION_AGENTS.contains(&preferred) {
@@ -284,6 +284,19 @@ pub fn may_ask_to_edit(content: &str) -> bool {
     !words
         .iter()
         .any(|w| matches!(*w, "don't" | "dont" | "not" | "never" | "without" | "leave"))
+}
+
+/// The message plainly wants code changed or built, whatever else it asks.
+pub(crate) fn asks_for_changes(cfg: &Config, content: &str) -> bool {
+    asks_to_edit(content)
+        || decide(cfg, content, WorkflowOverride::Auto, true, true) == Ok(Decision::Code)
+}
+
+/// Greetings, thanks and one-word replies, as a person typed them.
+pub(crate) fn only_small_talk(content: &str) -> bool {
+    let lower = normalize_intent(content);
+    let body = strip_greeting(&lower);
+    body.is_empty() || is_small_talk(body)
 }
 
 /// Whether a message is a question or asks for an explanation ("how do I write an html
@@ -1869,6 +1882,20 @@ pub fn looks_like_coding(content: &str) -> bool {
     }
     scan.end_clause(true);
     scan.decide()
+}
+
+/// "Remind me to …": about the reminder, whatever it is for.
+pub(crate) fn asks_for_reminder(content: &str) -> bool {
+    let lower = content.to_lowercase().replace('\u{2019}', "'");
+    REMINDER_PHRASES.iter().any(|p| lower.contains(p))
+}
+
+/// One of these lowercase words names something in code ("function", "tests").
+pub(crate) fn names_code(words: &[String]) -> bool {
+    words.iter().any(|w| {
+        let w = w.as_str();
+        CODE_NOUNS.contains(&w) || w.strip_suffix('s').is_some_and(|w| CODE_NOUNS.contains(&w))
+    })
 }
 
 /// Model vendor / training family used to enforce cross-family review independence.
@@ -3708,6 +3735,40 @@ Short goal and non-goals.\n\
 ## Steps\n\
 - [ ] Ordered implementation steps.\n\
 Keep the plan tightly scoped to the user's request and existing repository conventions."
+}
+
+/// What a planner puts before the one line that is for the person, not for the job.
+pub const OPENING: &str = "For the user:";
+
+/// The line for the person in what a planner wrote (`Voice::planner_opening_rule`), and the text
+/// without it. It counts only before the plan's first heading.
+pub fn take_opening(text: &str) -> (Option<String>, String) {
+    let bare = |l: &str| {
+        l.trim_start_matches(|c: char| c.is_whitespace() || "*_>`".contains(c))
+            .to_string()
+    };
+    let at = text
+        .lines()
+        .take_while(|l| !l.trim_start().starts_with('#'))
+        .position(|l| {
+            bare(l)
+                .get(..OPENING.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(OPENING))
+        });
+    let Some(at) = at else {
+        return (None, text.to_string());
+    };
+    let line = bare(text.lines().nth(at).unwrap_or(""))[OPENING.len()..]
+        .trim_matches(|c: char| c.is_whitespace() || "*_`".contains(c))
+        .to_string();
+    let rest: Vec<&str> = text
+        .lines()
+        .enumerate()
+        .filter(|(i, _)| *i != at)
+        .map(|(_, l)| l)
+        .collect();
+    let rest = rest.join("\n").trim_start_matches('\n').to_string();
+    (Some(line).filter(|l| !l.is_empty()), rest)
 }
 
 /// System prompt for the independent reviewer stage of the coding workflow.
@@ -6176,5 +6237,34 @@ workflows:
         assert!(!is_agy_selection(&cfg, "agent/claude"));
         assert!(!is_agy_selection(&cfg, "agent/agyz"));
         assert!(!is_agy_selection(&cfg, "frontier/haiku"));
+    }
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+
+    #[test]
+    fn the_line_for_the_person_comes_out_of_the_plan() {
+        let (line, rest) =
+            take_opening("For the user: I'll make the title green.\n\n## Goal\nGreen title.");
+        assert_eq!(line.as_deref(), Some("I'll make the title green."));
+        assert_eq!(rest, "## Goal\nGreen title.");
+        // In bold, and after a word to itself.
+        let (line, rest) = take_opening("Looking.\n**For the user:** Pinto el título.\n## Goal\nx");
+        assert_eq!(line.as_deref(), Some("Pinto el título."));
+        assert_eq!(rest, "Looking.\n## Goal\nx");
+    }
+
+    #[test]
+    fn a_plan_without_the_line_stays_as_it_is() {
+        for plan in [
+            "## Goal\nGreen title.\n",
+            "## Goal\nFor the user: a green title.",
+            "é",
+        ] {
+            assert_eq!(take_opening(plan), (None, plan.to_string()));
+        }
+        assert_eq!(take_opening("For the user:\n## Goal").0, None);
     }
 }

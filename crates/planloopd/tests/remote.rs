@@ -721,6 +721,8 @@ async fn keys_go_only_through_the_macs_loopback_door() {
             reqwest::Method::DELETE,
             "/v1/coding-agents/grok/sign-in/xai",
         ),
+        (reqwest::Method::PUT, "/v1/keys/openrouter"),
+        (reqwest::Method::DELETE, "/v1/keys/openrouter"),
     ] {
         let r = d
             .req(method, path)
@@ -776,7 +778,28 @@ async fn keys_go_only_through_the_macs_loopback_door() {
     assert_eq!(r.status(), 503);
     assert!(!r.text().await.unwrap().contains(key));
 
-    // The door serves sign-in and nothing else.
+    // A service's key goes through the same door, with no coding agent named.
+    let put = |token: String| {
+        http.put(format!("{door}/v1/keys/openrouter"))
+            .bearer_auth(token)
+            .json(&json!({ "value": key }))
+            .send()
+    };
+    let r = put(phone.token.clone()).await.unwrap();
+    assert_eq!(r.status(), 403);
+    let r = put(d.token.clone()).await.unwrap();
+    assert_eq!(r.status(), 503);
+    assert!(!r.text().await.unwrap().contains(key));
+    // A phone may ask which services have a key; it gets past the gate to the same answer.
+    let r = http
+        .get(format!("{}/v1/keys", d.base))
+        .bearer_auth(&phone.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 503);
+
+    // The door serves sign-ins and keys, and nothing else.
     let r = http
         .get(format!("{door}/v1/conversations"))
         .bearer_auth(&d.token)

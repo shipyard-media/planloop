@@ -15,7 +15,7 @@ Rust 1.89 or newer (`rusqlite` 0.41 needs it). `cargo deny check` checks advisor
 ## Ground rules
 
 - **No keys.** Never put a real API key in a commit, fixture, log or issue. The only key-shaped values allowed are the placeholders (`exeat-egress-{anthropic,openai,xai}-placeholder`, `exeat-placeholder-...`) and obviously fake test strings. planloop never reads `~/.exeat/secrets.env`.
-- **planloop never runs code and never approves anything.** Code runs through exeat; approvals belong to you or exeat.
+- **planloop never runs code and never approves anything.** Code runs through exeat; approvals belong to you or exeat. `mac.run` keeps to this: Kip for Mac runs the command and checks the OK (`mac_command.rs`), and the daemon must never start that program or make its proof up.
 - **Files on disk are the source of truth.** Markdown is written atomically (temp file, then rename). IDs use the prefixes `conv_`, `run_` and `tc_`.
 - **Schemas are a contract.** `contract/schemas` use ids `urn:planloop:schema:1:*`. `common` and `plan` are copied verbatim into Musterbook, so change them together with it.
 - **Config can only make tool policy stricter.** Memory write and append stay at `ask` or `deny`.

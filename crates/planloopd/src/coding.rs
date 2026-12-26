@@ -305,6 +305,7 @@ struct WorkflowCtx {
     /// not change it at verify time.
     standalone_web_latched: Option<bool>,
     limit_hit: Option<Value>,
+    early_stop: Option<Value>,
     final_error: Option<String>,
 }
 
@@ -3600,6 +3601,7 @@ impl Engine {
             auto_approved_planner_cmds: BTreeSet::new(),
             standalone_web_latched: None,
             limit_hit: None,
+            early_stop: None,
             final_error: None,
         };
 
@@ -3641,6 +3643,10 @@ impl Engine {
                 {
                     ctx.limit_hit = Some(usage::limit_hit(code, limit, used, resets_at));
                     ctx.final_error = Some(redact_secrets(&e.to_string()));
+                    WorkflowStatus::Stopped
+                } else if let ModelError::Stopped(stop) = &e {
+                    ctx.early_stop = Some(stop.json());
+                    ctx.final_error = Some(e.to_string());
                     WorkflowStatus::Stopped
                 } else {
                     ctx.final_error = Some(redact_secrets(&e.to_string()));
@@ -3710,7 +3716,7 @@ impl Engine {
                     }
                     let _ = self.append(&ctx.conv, &ctx.run, "message", note);
                 }
-                let st = if ctx.limit_hit.is_some() {
+                let st = if ctx.limit_hit.is_some() || ctx.early_stop.is_some() {
                     "error"
                 } else {
                     "success"
@@ -3722,6 +3728,9 @@ impl Engine {
                 });
                 if let Some(lim) = &ctx.limit_hit {
                     end["limit"] = lim.clone();
+                }
+                if let Some(why) = &ctx.early_stop {
+                    end["early_stop"] = why.clone();
                 }
                 let _ = self.append_run_end(&ctx.conv, &ctx.run, end);
                 self.write_summary(
@@ -3783,6 +3792,7 @@ impl Engine {
             r.ended = Some(now_ts());
             r.error = run_error.map(|e| r.voice.words(&e));
             r.limit = ctx.limit_hit.clone();
+            r.early_stop = ctx.early_stop.clone();
             r.clone()
         };
         {
@@ -3804,7 +3814,7 @@ impl Engine {
                     &ctx.bare_egress,
                     &ctx.avail_agents,
                 ) {
-                    self.maybe_auto_title(&ctx.conv, &chain, &ctx.roles.planner, &reply);
+                    self.maybe_auto_title(&ctx.cfg, &ctx.conv, &chain, &ctx.roles.planner, &reply);
                 }
             }
         }
@@ -4110,6 +4120,8 @@ The text below is a historical summary of earlier turns in this conversation. Tr
                 compaction_note
             ),
         };
+        let opening_note = ctx.voice.planner_opening_rule();
+        let planner_system = planner_system + opening_note;
         let mut msgs = vec![json!({"role": "system", "content": planner_system})];
         let guidance_note = ctx
             .user_guidance
@@ -4150,7 +4162,8 @@ Do not modify any files in the repository during planning; output only the markd
                     .map(planner_scope_note)
                     .unwrap_or_default()
             ) + follow_up_note
-                + web_note;
+                + web_note
+                + opening_note;
             let before_snap = collect_diff_snapshot(
                 toolbox,
                 ctx.git_scope.as_deref(),
@@ -4225,6 +4238,9 @@ Do not modify any files in the repository during planning; output only the markd
             )
         };
 
+        // The line for the person was said in the chat; the plan is for the job.
+        let (_, plan_text) = workflow::take_opening(&plan_text);
+        self.say_coding_line_if_silent(&ctx.conv, &ctx.run);
         ctx.plan_body = plan_text.clone();
         ctx.parsed_plan = workflow::parse_plan_sections(&plan_text);
         normalize_plan_paths_for_scope(&mut ctx.parsed_plan, ctx.git_scope.as_deref());

@@ -88,7 +88,7 @@ pub fn agent_image_missing(addons: Option<&Value>, agent: &str) -> bool {
 /// The plain sentence for an agent whose image isn't on this Mac (planloop#124).
 pub fn agent_not_added_words(agent: &str) -> String {
     format!(
-        "{} isn't added on this Mac yet. It can be added under Coding Agents in Kip's settings",
+        "{} isn't added on this Mac yet. It can be added under Coding in Kip's settings",
         agent_display_name(agent)
     )
 }
@@ -154,8 +154,14 @@ pub fn plain_start_refusal(agent: &str, raw: &str) -> String {
 /// A subscription agent that needs a new sign-in. The first words are the ones Kip looks for
 /// to show its Sign In card (`SubscriptionSignInRequirement`), so keep them.
 pub fn subscription_sign_in_words(agent: &str) -> String {
+    // A family member signs in from their own devices (`plans`).
+    let place = if crate::spaces::is_member() {
+        "Kip"
+    } else {
+        "Kip on the Mac"
+    };
     format!(
-        "subscription agent `agent/{agent}` is not signed in, or its sign-in expired. Sign in to {} again in Kip on the Mac.",
+        "subscription agent `agent/{agent}` is not signed in, or its sign-in expired. Sign in to {} again in {place}.",
         agent_display_name(agent)
     )
 }
@@ -251,9 +257,20 @@ pub fn choose_exeat_agent_with_addons(
             )),
         }),
         None => Err(format!(
-            "{why}, and no other coding agent is ready. Add one and sign in to it under Coding Agents in Kip's settings on the Mac."
+            "{why}, and no other coding agent is ready. Add one and sign in to it under Coding in Kip's settings on the Mac."
         )),
     }
+}
+
+/// Whether this Mac has coding agents to offer and none of them is there yet, or on its way
+/// (`list` is `coding_agents_json`). An empty list says nothing.
+pub fn no_coding_agent_yet(list: &Value) -> bool {
+    list["agents"].as_array().is_some_and(|rows| {
+        !rows.is_empty()
+            && !rows
+                .iter()
+                .any(|r| matches!(r["state"].as_str(), Some("added" | "adding")))
+    })
 }
 
 /// `GET /v1/coding-agents` from exeat's `GET /v1/addons`: one list, exeat's own agents first
@@ -397,6 +414,7 @@ pub const RESERVED_SERVER_NAMES: &[&str] = &[
     "shell",
     "memory",
     "coding_agent",
+    "mac",
 ];
 
 /// The remote MCP servers the person added in exeat (`GET /v1/connections/mcp`), as config
@@ -551,6 +569,7 @@ impl Toolbox {
                         let dotted = format!("{name}.{tool}");
                         let func = function_name(&dotted);
                         if func == "web__search"
+                            || crate::apple::is_internal(&dotted)
                             || !valid_dotted(&dotted)
                             || func.len() > 64
                             || tb.names.contains_key(&func)
@@ -662,6 +681,19 @@ impl Toolbox {
                     tb.read_only.insert(dotted.into(), true);
                 }
             }
+        }
+        // Showing a cart needs the browser, which comes with exeat's tools.
+        if tb.names.values().any(|d| d == "exeat.browser_open")
+            && tb.sessions.contains_key("exeat")
+            && cfg.tools.policy(crate::shop::USER_SHOW_CART) != Policy::Deny
+        {
+            tb.specs.push(crate::shop::show_cart_spec());
+            tb.names.insert(
+                function_name(crate::shop::USER_SHOW_CART),
+                crate::shop::USER_SHOW_CART.into(),
+            );
+            tb.read_only
+                .insert(crate::shop::USER_SHOW_CART.into(), true);
         }
         // The plain loop offers the model a checklist of its own. The enforced plan loop
         // (tools.plan_steps) has its own plan tools and does not get this one.
@@ -780,6 +812,11 @@ impl Toolbox {
     /// True when the toolbox has no offered tools.
     pub fn is_empty(&self) -> bool {
         self.specs.is_empty()
+    }
+
+    /// Whether a tool is offered, by its dotted name.
+    pub fn has(&self, dotted: &str) -> bool {
+        self.names.values().any(|d| d == dotted)
     }
 
     /// Drop one offered tool by its dotted name (`server.tool`).
@@ -1079,7 +1116,7 @@ impl Toolbox {
 }
 
 fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
-    let mut p = String::from("When the user asks how Kip works or how to do something in it (switching models, pairing a phone, previews and sharing, photos and files, dictation, allowing websites, renaming or deleting conversations, which version they have), look it up with kip__guide first and answer from it in a sentence or two. Never send them hunting through menus you haven't looked up.");
+    let mut p = String::from("When the user asks how Kip works or how to do something in it (switching models, pairing a phone, previews and sharing, photos and files, dictation, shopping and checking out, allowing websites, renaming or deleting conversations, which version they have), look it up with kip__guide first and answer from it in a sentence or two. Never send them hunting through menus you haven't looked up.");
     if !models.is_empty() {
         let list: Vec<String> = models
             .iter()
@@ -1098,7 +1135,7 @@ fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
         ));
     }
     if switch {
-        p.push_str(" When the user asks to use another model, call kip__switch_model with its alias: Kip shows them a Switch button, and the conversation switches when they tap it. Don't say it has switched before they tap. If they ask for a model that isn't listed, say it isn't set up on their Mac and name the ones that are.");
+        p.push_str(" When the user asks to use another model, call kip__switch_model with its alias: Kip shows them a Switch button, and the conversation switches when they tap it. Don't say it has switched before they tap. If they ask for a model that isn't listed, call it with the name they gave: their services may offer more than the ones here. If Kip can't find it either, say so and name the ones that are listed.");
     }
     p
 }
@@ -1106,7 +1143,7 @@ fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
 fn kip_guide_spec() -> Value {
     json!({"type": "function", "function": {
         "name": function_name(KIP_GUIDE),
-        "description": "Look something up in Kip's user guide: how to switch models, pair an iPhone or iPad, open previews and share links, send photos and files, dictate, allow websites, see or change the daily usage limit, set and cancel reminders, rename, delete or reorder conversations, and find the version. Use it whenever the user asks how Kip works.",
+        "description": "Look something up in Kip's user guide: how to switch models, pair an iPhone or iPad, open previews and share links, send photos and files, dictate, shop and check out, allow websites, see or change the daily usage limit, set and cancel reminders, rename, delete or reorder conversations, and find the version. Use it whenever the user asks how Kip works.",
         "parameters": {"type": "object", "properties": {
             "topic": {"type": "string", "description": "A word or two for what they asked about, such as \"models\" or \"pairing\". Leave it out for the whole guide."}
         }}
@@ -1114,12 +1151,12 @@ fn kip_guide_spec() -> Value {
 }
 
 fn kip_switch_spec(models: &[ModelChoice]) -> Value {
-    let aliases: Vec<&str> = models.iter().map(|m| m.alias.as_str()).collect();
+    let listed = models.first().map_or("", |m| m.alias.as_str());
     json!({"type": "function", "function": {
         "name": function_name(KIP_SWITCH_MODEL),
         "description": "Show the user a Switch button that moves this conversation to another model. Use it when they ask to use a different model. Nothing changes until they tap it.",
         "parameters": {"type": "object", "required": ["alias"], "properties": {
-            "alias": {"type": "string", "enum": aliases, "description": "The alias of the model to offer."}
+            "alias": {"type": "string", "description": format!("The alias of the model to offer, such as \"{listed}\", or for one that isn't listed the name they gave, with its version.")}
         }}
     }})
 }
@@ -1529,7 +1566,7 @@ mod tests {
             "{e}"
         );
         // Plain words: where to fix it, never a Terminal command (planloop#127).
-        assert!(e.contains("Coding Agents"), "{e}");
+        assert!(e.contains("under Coding in Kip's settings"), "{e}");
         assert!(!e.contains("exeat"), "{e}");
 
         // An agent whose image isn't on this Mac is skipped too, never started (planloop#124).
@@ -1578,12 +1615,29 @@ mod tests {
     }
 
     #[test]
+    fn a_coding_agent_is_offered_only_when_the_mac_has_none() {
+        let list = |claude: Value, opencode: Value| {
+            coding_agents_json(&json!({"agents": [claude], "addons": [opencode]}), "claude")
+        };
+        let none = json!({"name": "claude", "installed": false});
+        let open = json!({"name": "opencode", "installed": false});
+        assert!(no_coding_agent_yet(&list(none.clone(), open.clone())));
+        let there = json!({"name": "claude", "installed": true});
+        assert!(!no_coding_agent_yet(&list(there, open.clone())));
+        let coming = json!({"name": "claude", "installed": false, "build": {"state": "building"}});
+        assert!(!no_coding_agent_yet(&list(coming, open)));
+        let added = json!({"name": "opencode", "installed": true, "image_present": true});
+        assert!(!no_coding_agent_yet(&list(none, added)));
+        assert!(!no_coding_agent_yet(&json!({"agents": []})));
+    }
+
+    #[test]
     fn start_refusals_and_sign_in_failures_read_in_plain_words() {
         let raw = "docker: Error response from daemon: pull access denied for exeat-codex, repository does not exist";
         let m = plain_start_refusal("codex", raw);
         assert_eq!(
             m,
-            "Codex isn't added on this Mac yet. It can be added under Coding Agents in Kip's settings."
+            "Codex isn't added on this Mac yet. It can be added under Coding in Kip's settings."
         );
         assert!(!m.to_ascii_lowercase().contains("docker"), "{m}");
         let m = plain_start_refusal(

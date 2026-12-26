@@ -1211,12 +1211,15 @@ async fn subscription_agent_single_artifact_writes_with_accept_edits() {
             "stream-json",
             "--verbose",
             "--include-partial-messages",
+            "--no-session-persistence",
             "--permission-mode",
             "acceptEdits",
             "--allowedTools",
             "Edit,Write,Read,Glob,Grep",
             "--disallowedTools",
-            "Bash,NotebookEdit"
+            "Bash,NotebookEdit",
+            "--allowedTools",
+            "WebSearch"
         ]),
         "a single-artifact turn runs claude in ArtifactWrite mode (no shell): {}",
         reqs[0]

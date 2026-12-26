@@ -16,7 +16,7 @@ planloop is the loop at the center of a personal agent setup. [Musterbook](https
 - **Plan files on disk are the source of truth.** Each conversation gets `plans/<date>-<slug>.md`, a Markdown task list written atomically (temp file, then rename). Edit it while a run is going; your edits count.
 - **A local Rust daemon.** `planloopd` listens on a Unix socket (directory 0700, socket 0600) and speaks HTTP/1.1 with JSON and Server-Sent Events. There is no TCP listener.
 - **Tools go through MCP.** `planloopd` starts the MCP servers named in `config.yaml` over stdio. Without them it works the same, just with no tools.
-- **Risky execution and approvals go through exeat.** planloop never runs model-written commands itself (risky execution goes through exeat) and never approves anything. Code runs only through `exeat.run`, in exeat's sandbox, on project folders you list. Tool calls that need a yes pause until you answer (`planloop approve tc_…` / `planloop deny tc_…`).
+- **Risky execution and approvals go through exeat.** planloop never runs model-written commands itself (risky execution goes through exeat) and never approves anything. The one thing that can run on the Mac itself is a command a person allowed on a card, and Kip for Mac runs it after checking that OK itself ([SPEC.md §2](SPEC.md)). Code runs only through `exeat.run`, in exeat's sandbox, on project folders you list. Tool calls that need a yes pause until you answer (`planloop approve tc_…` / `planloop deny tc_…`).
 - **No keys.** Local aliases can only reach `http://127.0.0.1`. Frontier models (Anthropic, OpenAI, xAI) go through exeat's egress, which holds the real keys; planloop sends only fixed placeholders. Anything that looks like a key is replaced with `[redacted]` before it reaches a trace, a plan or the model.
 - **Plain files.** Traces are append-only `sessions/<conv_id>/trace.jsonl`. The SQLite index is derived and can be deleted at any time.
 
@@ -103,7 +103,7 @@ Continue a conversation with `planloop chat --conv conv_…`, pick a model with 
 1. planloop adds a step to the conversation's plan.
 2. It re-reads the plan just before the model call, so anything you edited counts.
 3. It streams the reply from the model alias you picked, offering the run's tools.
-4. When the model calls a tool, planloop checks the approval policy, calls it, and feeds the result back, up to `tools.max_steps` model calls (100).
+4. When the model calls a tool, planloop checks the approval policy, calls it, and feeds the result back, for as many model calls as the work takes. When the model can hold no more, older work is summed up. A run ends early only at the daily limit, at the amount set for one request ($5) when nobody says to go on, when there is no room left, or when it keeps repeating itself, and then it still answers with what it found.
 5. It appends each step to `sessions/<conv_id>/trace.jsonl`, then ticks the plan step.
 
 Each planned step starts with a tag that says what evidence it needs: `(read)` a successful tool call, `(change)` a write that landed on the file, URL or table the step names, `(reply)` the final answer, `(think)` nothing. planloop checks the step against that, not against the model's say-so. The planner writes the tags, and you can write them in steps you add. A step with no tag is judged from its wording, as before. If a step's wording reads like a change but its tag asks for less, planloop follows the tag and adds a note to the trace so you can check that step.
@@ -132,7 +132,8 @@ tools:
   approvals:               # optional; server.tool, server.* or * → allow | ask | deny
     musterbook.memory.write: ask        # memory writes and appends are always at least ask
     exeat.run: ask                   # ask before every sandbox run (default: allow)
-  max_steps: 100           # model calls per run
+  # max_steps: 300         # at most this many model calls per run (default: no limit; 25 and 100,
+                           # the old defaults, also mean no limit)
   approval_timeout_secs: 1800  # an unanswered ask or question is refused
   toolsets:                # optional; add sets, or replace a built-in one
     mail: ["gmail.*"]
@@ -299,6 +300,8 @@ A reply can hold a list to tick off: Markdown task items (`- [ ] Headlamp`), cou
 `GET /v1/made` lists the pages and files the agent showed or sent in every conversation, newest first, as `{conv, title, run, ts}` with a `preview` or an `attachment`. A page shown again is there once. `next` in the answer goes in `?before=` for the ones after.
 
 `PUT /v1/looked` notes that the person just looked at an app, and `GET` gives when that last was, on any device (`{"at": "…"}`), so what they read on one isn't news on another.
+
+`PUT /v1/conversations/{id}/seen` says a conversation is on someone's screen. Their apps get a `seen` event (`{conv}`), so the one that sends notifications to closed devices leaves that conversation out, or takes back a notification it already sent. planloopd keeps nothing about it.
 
 A conversation in `GET /v1/conversations` has `last_state`, how its last run went: `success`, `error`, `cancelled` or `running`.
 

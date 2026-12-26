@@ -210,7 +210,7 @@ fn names_made_thing(content: &str) -> bool {
 }
 
 /// A source file by name ("src/parser.rs", "split.js"): work on code, not a one-off.
-fn names_source_file(content: &str) -> bool {
+pub(crate) fn names_source_file(content: &str) -> bool {
     content
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '`' | '"' | '\''))
         .map(|w| w.trim_end_matches(['.', ':', '!', '?']))

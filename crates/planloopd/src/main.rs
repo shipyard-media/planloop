@@ -72,6 +72,12 @@ async fn main() {
         Some("mcp-bridge") => {
             std::process::exit(mcp_bridge_command(&args[1..]).await);
         }
+        Some("run-on-this-mac") => {
+            // Started by Kip for Mac in the login of whoever allowed the command, never by the
+            // daemon. It checks the person's OK itself (`mac_command`).
+            let code = tokio::task::spawn_blocking(planloopd::mac_command::run_from_stdin).await;
+            std::process::exit(code.unwrap_or(2));
+        }
         Some("--version") => {
             println!(
                 "planloopd {} (schema {})",
@@ -82,7 +88,7 @@ async fn main() {
         }
         None => {}
         Some(other) => {
-            eprintln!("planloopd: unknown argument {other}\nusage: planloopd [--print-paths | --pair | --version | devices (list | add --name <name> [--admin] | remove <id>) | mcp-bridge --socket <path>]\nenv: PLANLOOP_HOME (default ~/Planloop), PLANLOOP_SOCKET, PLANLOOP_CACHE, PLANLOOP_LISTEN, PLANLOOP_PUBLIC_URL, PLANLOOP_TAILSCALE");
+            eprintln!("planloopd: unknown argument {other}\nusage: planloopd [--print-paths | --pair | --version | devices (list | add --name <name> [--admin] | remove <id>) | mcp-bridge --socket <path> | run-on-this-mac]\nenv: PLANLOOP_HOME (default ~/Planloop), PLANLOOP_SOCKET, PLANLOOP_CACHE, PLANLOOP_LISTEN, PLANLOOP_PUBLIC_URL, PLANLOOP_TAILSCALE");
             std::process::exit(2);
         }
     }

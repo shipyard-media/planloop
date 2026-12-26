@@ -278,6 +278,12 @@ pub fn is_sign_in(path: &str) -> bool {
         .is_some_and(|rest| rest.split('/').nth(1) == Some("sign-in"))
 }
 
+/// Saving or removing a model service's key, refused on the network for the same reason. Which
+/// services have one (`GET /v1/keys`) is fine to read there: the answer holds no key.
+pub fn is_key_change(method: &axum::http::Method, path: &str) -> bool {
+    path.starts_with("/v1/keys") && method != axum::http::Method::GET
+}
+
 /// The loopback sign-in door: an admin device's token, and nothing else.
 pub async fn require_admin_device(
     State(devices): State<Arc<Devices>>,
@@ -342,6 +348,14 @@ pub async fn require_device(
             )
                 .into_response()
         }
+        Some(_) if is_key_change(req.method(), req.uri().path()) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "keys are added and removed with Kip on the Mac that runs it",
+                "code": "mac_only",
+            })),
+        )
+            .into_response(),
         Some(_) if is_sign_in(req.uri().path()) => (
             StatusCode::FORBIDDEN,
             Json(json!({

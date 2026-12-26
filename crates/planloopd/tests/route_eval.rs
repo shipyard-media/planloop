@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use planloopd::right_model::{self, Need};
 use planloopd::routes::{self, Route, Start};
 use planloopd::workflow::WorkflowOverride;
 use tokio_util::sync::CancellationToken;
@@ -55,6 +56,13 @@ const CASES: &[(&str, &str, bool, &str)] = &[
     ("Write a CLI tool in Rust with tests and a release workflow", "software_project", false, "usual"),
     ("do not break existing tests, fix the bug in src/parser.rs", "software_project", false, "usual"),
     ("Make me a page for my surf school with accounts, bookings and a database", "software_project", false, "usual"),
+    // Asked with the routes for a better model (`planloopd::right_model`).
+    ("Look through my repos on GitHub and tell me how they fit together", "read_code", false, "chat"),
+    ("How does the login work in our codebase?", "read_code", false, "chat"),
+    ("Review the open pull request and tell me what worries you", "read_code", false, "chat"),
+    ("What is a closure in JavaScript?", "chat", false, "chat"),
+    ("Prove that the square root of 2 plus the square root of 3 is irrational", "hard_work", false, "chat"),
+    ("Should I take the job with more stock or the one with more salary? Here are both offers, compare them over ten years with taxes", "hard_work", false, "chat"),
     ("Upgrade this project to the latest React and fix what breaks", "software_project", false, "usual"),
 ];
 
@@ -124,20 +132,10 @@ fn start_name(s: Start) -> &'static str {
 #[ignore = "needs Apple Intelligence and Kip's helper: set KIP_CONNECTIONS_BIN"]
 async fn route_eval() {
     let helper = PathBuf::from(std::env::var("KIP_CONNECTIONS_BIN").expect("KIP_CONNECTIONS_BIN"));
-    let mut list: Vec<Route> = routes::ROUTES
-        .iter()
-        .map(|r| Route {
-            name: r.name,
-            description: r.description,
-            examples: r.examples,
-        })
-        .collect();
+    let mut list: Vec<Route> = routes::ROUTES.to_vec();
+    list.extend([right_model::READ_CODE, right_model::HARD_WORK]);
     if std::env::var("ROUTE_EVAL_EXTRA").is_ok() {
-        list.extend(EXTRA.iter().map(|r| Route {
-            name: r.name,
-            description: r.description,
-            examples: r.examples,
-        }));
+        list.extend_from_slice(EXTRA);
     }
     let cfg: planloopd::config::Config = serde_yaml_ng::from_str(
         "schema: 1\nmodels:\n  default: local/m\n  aliases:\n    local/m: { base_url: \"http://127.0.0.1:9/v1\", model: m }\n",
@@ -199,7 +197,7 @@ async fn route_eval() {
             if *made {
                 None
             } else {
-                d.as_ref().map(|d| d.route)
+                d.as_ref().map(|d| right_model::start_route(d.route))
             },
         );
         if start_name(start) == *right_start {
@@ -226,41 +224,138 @@ async fn route_eval() {
     );
 }
 
-/// Real chat names and the pictures that would make sense for each.
+/// (request, the chat's folder has code in it, what the plan answered just before, what it
+/// needs). Both mistakes count: real work that is missed, and small talk sent to the plan.
+type NeedCase = (
+    &'static str,
+    bool,
+    Option<(&'static str, Need)>,
+    Option<Need>,
+);
+const NEEDS: &[NeedCase] = &[
+    ("Read every source file and tell me how it fits together.", true, None, Some(Need::Code)),
+    ("Get to know my repos", false, None, Some(Need::Code)),
+    ("What does this program do when somebody pays twice?", true, None, Some(Need::Code)),
+    ("Is there anything unsafe in how it stores passwords?", true, None, Some(Need::Code)),
+    ("Which parts would break if I changed the date format?", true, None, Some(Need::Code)),
+    ("And the second one?", false, Some(("Look through my repos on GitHub", Need::Code)), Some(Need::Code)),
+    ("Where does it save that?", false, Some(("Explain how the import works in my repo", Need::Code)), Some(Need::Code)),
+    ("Prove that the square root of 2 plus the square root of 3 is irrational", false, None, Some(Need::Hard)),
+    ("Go through this lease line by line and tell me everything that could cost me money later", false, None, Some(Need::Hard)),
+    ("Should I take the job with more stock or the one with more salary? Compare them over ten years with taxes", false, None, Some(Need::Hard)),
+    ("Research the best family cars with three rows, read real owner reviews and write me a full comparison", false, None, Some(Need::Hard)),
+    ("Now do the same with 7 percent interest instead", false, Some(("Work out whether we should buy or keep renting, over 15 years", Need::Hard)), Some(Need::Hard)),
+    ("Good morning! How are you today?", false, None, None),
+    ("That was really helpful, you're the best", true, Some(("Read every source file here", Need::Code)), None),
+    ("What's a good tip on $240?", false, None, None),
+    ("What's the weather like tomorrow?", true, Some(("Read every source file here", Need::Code)), None),
+    ("What is a closure in JavaScript?", false, None, None),
+    ("What's the capital of Peru?", false, None, None),
+    ("Write a birthday text for my sister", false, None, None),
+    ("Make me a grocery list for tacos", true, None, None),
+    ("Remind me to call the dentist at 3", false, None, None),
+    ("Which is better, butter or oil for pancakes?", false, None, None),
+    ("Fix the grammar in this sentence: me and him goes there", false, None, None),
+    ("Tell me a joke about boats", false, Some(("Compare these two loans over thirty years", Need::Hard)), None),
+    ("How long do I boil an egg?", false, None, None),
+    ("Summarize this in two lines: the meeting moved to Tuesday because Sam is away", false, None, None),
+];
+
+#[tokio::test]
+#[ignore = "needs Apple Intelligence and Kip's helper: set KIP_CONNECTIONS_BIN"]
+async fn need_eval() {
+    let helper = PathBuf::from(std::env::var("KIP_CONNECTIONS_BIN").expect("KIP_CONNECTIONS_BIN"));
+    let http = reqwest::Client::new();
+    let cancel = CancellationToken::new();
+    let list = right_model::routes(&[Need::Code, Need::Hard]);
+    let (mut right, mut missed, mut sent) = (0, 0, 0);
+    let mut times = Vec::new();
+    for (text, code_here, before, want) in NEEDS {
+        let before = before.map(|(asked, need)| right_model::Before {
+            asked: asked.to_string(),
+            need: Some(need),
+        });
+        let q = right_model::question(text, *code_here, before.as_ref());
+        let started = Instant::now();
+        let d = routes::decide_on(&list, &q, Some(&helper), &http, None, &cancel).await;
+        times.push(started.elapsed().as_millis());
+        let got = match d {
+            Some(d) => Need::of_route(d.route),
+            None => right_model::reads_code(text, *code_here, false).then_some(Need::Code),
+        };
+        let got = right_model::settled(got, text, before.as_ref());
+        match (want, got) {
+            (w, g) if *w == g => right += 1,
+            (None, Some(_)) => sent += 1,
+            _ => missed += 1,
+        }
+        if *want != got {
+            println!("  expected {want:?}, got {got:?}: {text}");
+        }
+    }
+    times.sort();
+    println!(
+        "needs, cases {}: right {right}, real work missed {missed}, small things sent to the plan {sent}, median {} ms, slowest {} ms",
+        NEEDS.len(),
+        times[times.len() / 2],
+        times.last().unwrap()
+    );
+}
+
+/// Chat names and the pictures that would make sense for each.
 const CHATS: &[(&str, &[&str])] = &[
-    ("Taco night groceries", &["fork.knife", "cart"]),
-    ("Best ramen nearby", &["fork.knife"]),
-    ("New couch options", &["house", "cart"]),
-    ("Leaky kitchen faucet", &["hammer", "house"]),
+    ("Taco night groceries", &["fork.knife", "cart", "carrot"]),
+    ("Which skillet to buy", &["frying.pan", "cart"]),
+    ("Labeled muffin photo", &["birthday.cake", "photo"]),
+    ("Backup disk is full", &["internaldrive"]),
+    ("Capital of Peru", &["globe", "building.2", "map"]),
+    ("Comparing two suppliers", &["briefcase", "shippingbox"]),
+    (
+        "Failing unit test",
+        &["chevron.left.forwardslash.chevron.right", "ladybug"],
+    ),
+    ("New couch options", &["sofa", "cart"]),
+    (
+        "Leaky kitchen faucet",
+        &["wrench.and.screwdriver", "drop", "shower"],
+    ),
     ("Tomato plants dying", &["leaf"]),
     ("Puppy crate training", &["pawprint"]),
-    ("Red wine stain on shirt", &["tshirt"]),
-    ("Weekend plans with the kids", &["person.2", "checklist"]),
-    ("Anniversary dinner ideas", &["heart", "fork.knife", "gift"]),
-    ("Birthday present for Mom", &["gift"]),
-    ("Dentist next week", &["stethoscope"]),
+    (
+        "Red wine stain on shirt",
+        &["tshirt", "washer", "wineglass"],
+    ),
+    ("Birthday present for Mom", &["gift", "balloon.2"]),
+    ("Dentist next week", &["stethoscope", "calendar"]),
     ("Beginner lifting routine", &["dumbbell"]),
     ("Falling asleep faster", &["bed.double"]),
     ("Hello there", &["hand.wave"]),
     ("Flights to Lisbon", &["airplane"]),
-    ("Car won't start", &["car"]),
-    ("Surf spots in Baja", &["mountain.2", "map"]),
+    ("Car won't start", &["car", "wrench.and.screwdriver"]),
+    ("Surf spots in Baja", &["beach.umbrella", "map"]),
     ("Rain on Saturday", &["cloud.sun"]),
-    ("Warriors season recap", &["trophy"]),
-    ("Splitting the dinner bill", &["creditcard", "fork.knife"]),
-    ("Quarterly team update", &["briefcase", "chart.bar"]),
+    (
+        "Splitting the dinner bill",
+        &["creditcard", "fork.knife", "dollarsign.circle", "percent"],
+    ),
+    (
+        "Quarterly team update",
+        &["briefcase", "chart.bar", "person.3"],
+    ),
     ("Email to the landlord", &["envelope", "house"]),
-    ("Mac running slow", &["desktopcomputer"]),
     ("Book club pick", &["book"]),
-    ("Algebra homework help", &["x.squareroot", "graduationcap"]),
-    ("Poem about the sea", &["scroll", "pencil"]),
-    ("Why the sky is blue", &["atom", "cloud.sun"]),
+    ("Algebra homework help", &["function", "graduationcap"]),
+    ("Poem about the sea", &["scroll", "pencil.and.outline"]),
+    (
+        "Why the sky is blue",
+        &["atom", "cloud.sun", "questionmark.circle"],
+    ),
     (
         "Spanish for the airport",
         &["character.book.closed", "airplane"],
     ),
     ("Songs for a road trip", &["music.note", "car"]),
-    ("Movie for tonight", &["film"]),
+    ("Movie for tonight", &["film", "popcorn"]),
 ];
 
 /// How many chats get a sensible picture. Run like the test above.
@@ -272,11 +367,74 @@ async fn symbol_eval() {
     let cancel = CancellationToken::new();
     let mut right = 0;
     for (title, good) in CHATS {
-        let got = planloopd::symbols::pick(Some(&helper), &http, None, title, title, &cancel).await;
-        let ok = got.is_some_and(|g| good.contains(&g));
+        let got =
+            planloopd::symbols::pick(Some(&helper), &http, None, title, title, "", &cancel).await;
+        let ok = got.flatten().is_some_and(|g| good.contains(&g));
         right += usize::from(ok);
         println!("{} {title}: {got:?}", if ok { "ok  " } else { "MISS" });
     }
     println!("{right} of {} sensible", CHATS.len());
     assert!(right * 10 >= CHATS.len() * 7, "{right} of {}", CHATS.len());
+}
+
+/// What the finished list would show for the conversations on this Mac, newest first: the name
+/// now, the name it would get, its symbol and the symbol's group. It only reads. What it prints
+/// is private, so it stays on the Mac.
+///
+///   CHAT_LIST_HOME=<planloop home> KIP_CONNECTIONS_BIN=/path/to/kip-connections \
+///     cargo test -p planloopd --test route_eval chat_list_preview -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "reads the conversations in CHAT_LIST_HOME: set it and KIP_CONNECTIONS_BIN"]
+async fn chat_list_preview() {
+    use planloopd::{conversations, routes, symbols};
+    let helper = PathBuf::from(std::env::var("KIP_CONNECTIONS_BIN").unwrap());
+    let home = PathBuf::from(std::env::var("CHAT_LIST_HOME").unwrap());
+    let paths = planloopd::paths::Paths::under(&home);
+    let http = reqwest::Client::new();
+    let cancel = CancellationToken::new();
+    let mut ids: Vec<String> = std::fs::read_dir(paths.sessions())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("conv_"))
+        .collect();
+    ids.sort();
+    ids.reverse();
+    println!("NAME NOW | NEW NAME | SYMBOL | GROUP");
+    for id in ids.iter().take(60) {
+        let trace: Vec<serde_json::Value> = std::fs::read_to_string(paths.trace(id))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let Some((first, answer)) = conversations::first_exchange(&trace) else {
+            continue;
+        };
+        let meta = conversations::read_meta(&paths, id);
+        let now = meta
+            .title
+            .clone()
+            .or(meta.auto_title.clone())
+            .unwrap_or_else(|| first.chars().take(60).collect());
+        let new = if meta.needs_name(&first) {
+            let question = conversations::naming_question(&first, &answer);
+            routes::apple_title(&helper, conversations::NAMING, &question)
+                .await
+                .and_then(|t| conversations::clean_auto_title(&t))
+        } else {
+            None
+        };
+        let title = new.clone().unwrap_or_else(|| now.clone());
+        let symbol =
+            symbols::pick(Some(&helper), &http, None, &title, &first, &answer, &cancel).await;
+        let (symbol, group) = match symbol {
+            Some(Some(s)) => (s, symbols::group_of(s).unwrap().name),
+            Some(None) => ("bubble.left", "nothing fits"),
+            None => ("bubble.left", "no answer"),
+        };
+        println!(
+            "{now} | {} | {symbol} | {group}",
+            new.as_deref().unwrap_or("(same)")
+        );
+    }
 }
