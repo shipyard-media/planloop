@@ -873,7 +873,7 @@ async fn approvals(State(e): State<Arc<Engine>>) -> Api {
     ok(e.list_approvals().await)
 }
 
-/// Body optional: `{"always": true}` is "Always Allow" for an exeat ask.
+/// Body optional: `{"always": true}` is "Always Allow", for an exeat ask or a command on the Mac.
 async fn approve(State(e): State<Arc<Engine>>, Path(id): Path<String>, body: Bytes) -> Api {
     let body = parse_body(&body)?;
     let always = body["always"].as_bool().unwrap_or(false);

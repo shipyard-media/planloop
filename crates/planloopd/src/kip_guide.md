@@ -164,7 +164,8 @@ The name in the bottom-left corner comes from Settings › General › Your Name
 
 ## Commands on the Mac
 
-- Ask for something on the Mac itself, like "how full is my disk?", "restart the Dock" or "are my Homebrew tools up to date?", and Kip can run a command there. It asks every time, with a card that shows the exact command, the folder it runs in, which Mac, and what it's for. Nothing runs until they tap Allow, and there is no Always Allow. Everything else Kip does stays in its own workspace.
+- Ask for something on the Mac itself, like "how full is my disk?", "restart the Dock" or "are my Homebrew tools up to date?", and Kip can run a command there. It asks first, with a card that shows the exact command, the folder it runs in, which Mac, and what it's for. Nothing runs until they allow it. Everything else Kip does stays in its own workspace.
+- On the Mac that Kip runs on, the person who set up Kip can also choose Always Allow. Then Kip runs commands there without asking, in that conversation only. It asks again after it reads something from outside, such as a web page, a search or an email, after Kip restarts, and after Don't Allow. To end it everywhere, choose Settings › General › Commands on This Mac › Ask for Every Command Again on that Mac.
 - If Kip read a web page, an email or a file before it asked, the card says so. If the command isn't something they wanted, choose Don't Allow.
 - It works when Kip is open on their Mac, in their own login. If it's closed or the Mac is asleep, Kip says so: open Kip there and ask again.
 - In a family, each person's commands run in their own Mac login or on a Mac of their own, and only they can allow them. Someone who has Kip only on an iPhone or iPad has no Mac to run one on.

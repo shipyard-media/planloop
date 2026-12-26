@@ -3342,7 +3342,8 @@ impl Engine {
 
     /// As [`Engine::decide_approval`]. `always` is passed on to exeat with an approve: for an
     /// ask about a site the policy does not list ("Always Allow"), exeat keeps the site; for
-    /// other exeat asks it lets the host through until exeat restarts. Ignored for tc_ ids.
+    /// other exeat asks it lets the host through until exeat restarts. For a tc_ id it only
+    /// counts on a command for the person's Mac whose card offered it (`can_always`).
     pub async fn decide_approval_with(
         &self,
         id: &str,
@@ -3365,6 +3366,14 @@ impl Engine {
                 return Err(ApiError::new(404, format!("no pending approval {id}")));
             };
             drop(pending);
+            if approve
+                && always
+                && p.view["tool"] == crate::macs::MAC_RUN
+                && p.view["args"]["can_always"] == true
+            {
+                // Before the answer goes out: `mac_run` looks for it right after.
+                self.macs.note_always(id);
+            }
             if p.view["kind"] == "question" {
                 let _ = p.tx.send((false, "declined by you".to_string()));
                 let mut v = p.view;
@@ -11114,6 +11123,32 @@ impl Engine {
         let mut v = p.view;
         v["state"] = json!("answered");
         Ok(v)
+    }
+
+    /// A call the person's earlier Always Allow covers: recorded like any other answer, so the
+    /// conversation shows it, without a card.
+    pub(crate) fn note_standing_ok(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        tool: &str,
+        label: &str,
+    ) -> (bool, String) {
+        let by = "always allowed by you in this conversation";
+        let _ = self.append(
+            conv,
+            run,
+            "approval.requested",
+            json!({"approval": tc, "tc": tc, "tool": tool, "label": label}),
+        );
+        let _ = self.append(
+            conv,
+            run,
+            "approval.resolved",
+            json!({"approval": tc, "state": "approved", "by": by}),
+        );
+        (true, format!("approved: {by}"))
     }
 
     /// A tool marked `ask`: record a pending approval keyed by the call's tc_ id and wait for

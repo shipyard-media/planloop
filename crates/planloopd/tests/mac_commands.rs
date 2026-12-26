@@ -534,3 +534,63 @@ async fn a_family_members_commands_run_only_in_their_own_login_on_their_own_word
     assert!(r.contains("isn't open right now on Studio"), "{r}");
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn always_allow_runs_the_next_command_in_that_conversation_without_a_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path()).await;
+    let mut app = App::new("runner-todd", &dir.path().join("home"));
+    app.login_key = Some(d.paths.socket_dir().join("mac-login.key"));
+    let _open = app.open(&d, &d.mac);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (conv, _) = ask(&d, &d.mac, RUN, Some("kip")).await;
+    let c = card(&d, &d.mac).await;
+    assert_eq!(c["args"]["can_always"], true);
+    let path = format!("/v1/approvals/{}/approve", c["id"].as_str().unwrap());
+    let (s, _) = d
+        .call(&d.mac, "POST", &path, json!({"always": true}))
+        .await;
+    assert_eq!(s, 200);
+    assert!(reply(&d, &d.mac, &conv).await.contains("It ran on Studio"));
+
+    // The same conversation: another command runs with nobody answering a card.
+    let again = r#"RUN {"command": "echo two > second.txt", "why": "Makes another."}"#;
+    let mut sent = 0;
+    for _ in 0..200 {
+        // 409 while the first run is still ending.
+        let (s, _) = d
+            .call(
+                &d.mac,
+                "POST",
+                &format!("/v1/conversations/{conv}/messages"),
+                json!({"content": again, "client": "kip"}),
+            )
+            .await;
+        sent = s;
+        if s == 202 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(sent, 202);
+    let second = app.home.join("second.txt");
+    for _ in 0..400 {
+        if second.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(second.exists());
+
+    // Another conversation asks, and so does everything once it's ended.
+    let (_, _) = ask(&d, &d.mac, RUN, Some("kip")).await;
+    let c = card(&d, &d.mac).await;
+    let path = format!("/v1/approvals/{}/deny", c["id"].as_str().unwrap());
+    d.call(&d.mac, "POST", &path, json!({})).await;
+    let (s, _) = d
+        .call(&d.mac, "DELETE", "/v1/macs/always", Value::Null)
+        .await;
+    assert_eq!(s, 200);
+    d.stop().await;
+}

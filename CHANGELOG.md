@@ -10,6 +10,8 @@ added when it is tagged.
 
 ### Added
 
+- Always Allow for commands on the owner's own Mac: one conversation, one Mac, until planloopd
+  restarts. Kip asks again after it reads something from outside. `DELETE /v1/macs/always` ends it.
 - The first plan signed in to, or key saved, on a new Mac becomes the Default Model
   (shipyard-media/kip#184). The `config.yaml` Kip writes names a local model that most Macs don't
   run, so the first message failed even after signing in. It happens once, only while nobody has
