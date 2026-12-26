@@ -290,7 +290,7 @@ models:
     assert!(find("openai/whisper-1").is_none());
     assert!(find("openai/dall-e-3").is_none());
     // Upstream /v1/models 502 for gemini still falls back to curated gemini models.
-    let gem = find("gemini/gemini-2.5-pro").expect("gemini fallback discovered");
+    let gem = find("gemini/gemini-4-argon").expect("gemini fallback discovered");
     assert_eq!(gem["source"], "discovered");
     assert_eq!(gem["provider_name"], "Gemini");
 

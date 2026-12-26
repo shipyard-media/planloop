@@ -42,6 +42,8 @@ struct MockExeat {
     require_approval: Arc<Mutex<bool>>,
     stop_delay_ms: Arc<Mutex<u64>>,
     stop_called: Arc<Mutex<Vec<String>>>,
+    /// Every ask to remove a log; the first is answered 409, as for a sandbox still ending.
+    log_removals: Arc<Mutex<Vec<String>>>,
     hold_until_cancel: Arc<Mutex<bool>>,
     close_sse: broadcast::Sender<()>,
 }
@@ -58,6 +60,7 @@ impl MockExeat {
             require_approval: Arc::new(Mutex::new(true)),
             stop_delay_ms: Arc::new(Mutex::new(0)),
             stop_called: Default::default(),
+            log_removals: Default::default(),
             hold_until_cancel: Arc::new(Mutex::new(false)),
             close_sse: broadcast::channel(8).0,
         }
@@ -417,6 +420,17 @@ async fn session_log(State(st): State<MockExeat>, AxPath(id): AxPath<String>) ->
     (StatusCode::OK, text).into_response()
 }
 
+async fn remove_log(State(st): State<MockExeat>, AxPath(id): AxPath<String>) -> Response {
+    let mut asked = st.log_removals.lock().unwrap();
+    asked.push(id);
+    let status = if asked.len() == 1 {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::OK
+    };
+    (status, axum::Json(json!({}))).into_response()
+}
+
 async fn stop_session(State(st): State<MockExeat>, AxPath(id): AxPath<String>) -> Response {
     let delay = *st.stop_delay_ms.lock().unwrap();
     if delay > 0 {
@@ -457,7 +471,7 @@ async fn start_mock_exeat(sock: &Path) -> MockExeat {
         .route("/v1/events", get(events_sse))
         .route("/v1/runs", post(start_run))
         .route("/v1/sessions", get(list_sessions).post(start_run))
-        .route("/v1/sessions/{id}/log", get(session_log))
+        .route("/v1/sessions/{id}/log", get(session_log).delete(remove_log))
         .route("/v1/sessions/{id}/stop", post(stop_session))
         .route("/v1/approvals/{id}/approve", post(approve_exeat))
         .with_state(st.clone());
@@ -809,6 +823,20 @@ async fn mcp_bridge_detected_from_health_capability_only() {
     assert_eq!(fin["state"], "success", "{fin}");
     let reqs = ex.run_requests.lock().unwrap().clone();
     assert_eq!(reqs[0]["mcp_bridge_name"], "planloop", "{reqs:?}");
+    // The turn had Kip's tools, so its log could hold what they read: planloopd has it removed,
+    // asking again while the sandbox is still ending (exeat#77).
+    for _ in 0..50 {
+        if ex.log_removals.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let first = ex.sessions.lock().unwrap()[0].id.clone();
+    assert_eq!(
+        *ex.log_removals.lock().unwrap(),
+        vec![first.clone(), first],
+        "the log goes once the answer is read"
+    );
 
     // Neither endpoint advertises the bridge: no bridge fields are sent.
     HEALTH_CAPS.lock().unwrap().clear();
@@ -817,6 +845,12 @@ async fn mcp_bridge_detected_from_health_capability_only() {
     let reqs = ex.run_requests.lock().unwrap().clone();
     assert!(reqs[1].get("mcp_bridge_socket").is_none(), "{reqs:?}");
     assert_eq!(reqs[1]["auth"], "subscription", "{reqs:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        ex.log_removals.lock().unwrap().len(),
+        2,
+        "a turn without tools keeps its log"
+    );
     d.stop().await;
 }
 

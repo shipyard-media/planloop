@@ -63,6 +63,7 @@ pub const CAPABILITIES: &[&str] = &[
     "ticks",
     "made",
     "looked",
+    "seen",
     "skills",
     "context_compaction",
     "transcript_search",
@@ -242,6 +243,9 @@ struct Pending {
 }
 
 fn approval_label(tool: &str, args: &Value) -> String {
+    if tool == crate::apple::SEND_TEXT {
+        return crate::apple::text_label(args);
+    }
     if let Some(label) = crate::google::approval_label(tool, args) {
         return label;
     }
@@ -652,6 +656,8 @@ struct ExeatProbeCache {
     sub_agents: Option<CachedSubAgents>,
     sub_refreshing: bool,
     model_lists: HashMap<String, CachedModelList>,
+    /// The last list each service sent, however old, for when it doesn't answer.
+    last_lists: HashMap<String, (Option<PathBuf>, Vec<String>)>,
     model_lists_refreshing: HashSet<String>,
     /// Agents whose outdated image this planloopd already asked exeat to rebuild.
     updates_started: HashSet<String>,
@@ -745,6 +751,8 @@ pub struct Engine {
     /// pending until its own timeout, but answering one can no longer help, so the apps stop
     /// showing them (`GET /v1/approvals` leaves them out). The newest few hundred are kept.
     ended_approvals: Mutex<std::collections::VecDeque<String>>,
+    /// `(run, site)` of website asks nobody answered in time.
+    unanswered_sites: Mutex<std::collections::VecDeque<(String, String)>>,
     /// exeat approvals the person answered through planloopd, with "approved" or "denied". An
     /// exeat that sends no event for a decision would otherwise leave them open until the call
     /// ends, and they would be reported as expired. The newest few hundred are kept.
@@ -839,10 +847,10 @@ struct SubscriptionModel {
     agent_default: bool,
 }
 
-/// Curated models per subscription CLI, checked against the CLIs installed on Dec 19 2026:
-/// Claude Code 2.1.337 (`--model` takes `opus`/`sonnet`/`fable`/`haiku` or a full name such as
-/// `claude-opus-5-5`), Codex 0.172.0 (`codex exec -m`, its model cache), Antigravity CLI 1.6.1
-/// (`agy models`) and Grok Build 1.0.97 (`grok models`). `(id, name, cli default)`.
+/// What a subscription CLI is taken to run until it has said so itself: exeat asks each one and
+/// lists the answer (exeat#82), so nothing is added here for a new model. Every one of these ran
+/// on the CLIs installed on Dec 19 2026: Claude Code 2.1.337, Codex 0.172.0, Antigravity CLI
+/// 1.6.1 and Grok Build 1.0.97. `(id, name, cli default)`.
 fn curated_subscription_models(agent: &str) -> &'static [(&'static str, &'static str, bool)] {
     match agent {
         "claude" => &[
@@ -933,7 +941,13 @@ fn subscription_model_name(agent: &str, id: &str, given: Option<&str>) -> String
 fn subscription_models_for(sa: &exeat::SubscriptionAgentInfo) -> Vec<SubscriptionModel> {
     if !sa.models.is_empty() {
         let any_default = sa.models.iter().any(|m| m.default);
-        return sa
+        // Antigravity doesn't say which one it runs by default.
+        let first = sa
+            .models
+            .iter()
+            .position(|m| sa.id == "agy" && m.id == "gemini-4-neon-high")
+            .unwrap_or(0);
+        let mut out: Vec<SubscriptionModel> = sa
             .models
             .iter()
             .filter(|m| !model::is_non_chat_variant(&m.id))
@@ -944,12 +958,26 @@ fn subscription_models_for(sa: &exeat::SubscriptionAgentInfo) -> Vec<Subscriptio
             })
             .enumerate()
             .map(|(i, mut m)| {
-                if !any_default && i == 0 {
+                if !any_default && i == first {
                     m.agent_default = true;
                 }
                 m
             })
             .collect();
+        // Claude Code lists only the newest of each line and still runs the ones before by
+        // their full names, so what someone picked keeps its place.
+        if sa.id == "claude" {
+            for (id, name, _) in curated_subscription_models(&sa.id) {
+                if !out.iter().any(|m| m.id == *id) {
+                    out.push(SubscriptionModel {
+                        id: (*id).to_string(),
+                        name: (*name).to_string(),
+                        agent_default: false,
+                    });
+                }
+            }
+        }
+        return out;
     }
     curated_subscription_models(&sa.id)
         .iter()
@@ -996,11 +1024,12 @@ impl Drop for PendingWaitGuard<'_> {
                 self.conv,
                 self.run,
                 "approval.resolved",
-                json!({"approval": self.tc, "state": "expired", "by": by}),
+                json!({"approval": self.tc, "state": "expired", "ended": true, "by": by}),
             );
         }
         let mut done = self.view.clone();
         done["state"] = json!("expired");
+        done["ended"] = json!(true);
         if !self.question {
             done["by"] = json!(by);
         }
@@ -1087,6 +1116,7 @@ impl Engine {
             macs,
             approvals: Mutex::new(HashMap::new()),
             ended_approvals: Mutex::new(std::collections::VecDeque::new()),
+            unanswered_sites: Mutex::new(std::collections::VecDeque::new()),
             answered_approvals: Mutex::new(std::collections::VecDeque::new()),
             exeat_lock: tokio::sync::Mutex::new(()),
             lists: Mutex::new(()),
@@ -1112,9 +1142,11 @@ impl Engine {
         let mut cache = lock(&self.exeat_cache);
         let generation = cache.generation.wrapping_add(1);
         let updates_started = std::mem::take(&mut cache.updates_started);
+        let last_lists = std::mem::take(&mut cache.last_lists);
         *cache = ExeatProbeCache {
             generation,
             updates_started,
+            last_lists,
             ..Default::default()
         };
     }
@@ -1489,6 +1521,15 @@ impl Engine {
         Ok(json!({"run": run, "item": item, "done": done}))
     }
 
+    /// `PUT /v1/conversations/{id}/seen`: an app has this conversation on screen, with someone
+    /// looking at it. Every app of theirs gets a `seen` event, so one that would notify them
+    /// about the conversation doesn't, and takes back what it already sent. Nothing is kept.
+    pub fn seen(&self, conv: &str) -> Result<Value, ApiError> {
+        self.known_conversation(conv)?;
+        self.emit(conv, "", json!({"type": "seen", "conv": conv}));
+        Ok(json!({"conv": conv}))
+    }
+
     /// `GET /v1/looked`: when the person last looked at an app, on any device; null before the
     /// first time. `PUT` says it was just now.
     pub fn looked(&self) -> Value {
@@ -1665,6 +1706,7 @@ impl Engine {
                     let names: Vec<String> = tools
                         .iter()
                         .filter_map(|t| t["name"].as_str().map(|n| format!("{name}.{n}")))
+                        .filter(|n| !crate::apple::is_internal(n))
                         .collect();
                     if memory.is_none()
                         && !srv.is_remote()
@@ -2195,17 +2237,12 @@ impl Engine {
         let generation = lock(&self.exeat_cache).generation;
         let sock = exeat::socket_path();
         let futs = providers.iter().map(|p| async move {
-            let res = model::egress_models(p).await.map(|list| {
-                list["data"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-                    .collect::<Vec<_>>()
-            });
+            let res = model::egress_models(p)
+                .await
+                .map(|list| model::newest_first(&list));
             (p.clone(), res)
         });
-        let fetched = futures_util::future::join_all(futs).await;
+        let mut fetched = futures_util::future::join_all(futs).await;
         let mut cache = lock(&self.exeat_cache);
         let now = Instant::now();
         if cache.generation == generation {
@@ -2223,6 +2260,22 @@ impl Engine {
                         fetched_at: now,
                     },
                 );
+            }
+        }
+        // A service that doesn't answer now still has the models it listed before.
+        for (p, res) in &mut fetched {
+            match res {
+                Ok(ids) => {
+                    cache
+                        .last_lists
+                        .insert(p.clone(), (sock.clone(), ids.clone()));
+                }
+                Err(e) if e.is_denied() => {}
+                Err(_) => {
+                    if let Some((_, ids)) = cache.last_lists.get(p).filter(|l| l.0 == sock) {
+                        *res = Ok(ids.clone());
+                    }
+                }
             }
         }
         fetched
@@ -2569,6 +2622,11 @@ impl Engine {
 
     /// `GET /v1/models`: every configured alias plus curated usable models auto-discovered from
     /// every active exeat egress provider (`GET /v1/egress/{provider}/v1/models`).
+    ///
+    /// `aliases` is what a picker shows by itself. `more` has every other usable model of the
+    /// same services, for its search: `{alias, model, name, provider, provider_name, kind,
+    /// source, available, legacy}`. It is a list of its own so that an app from before it doesn't
+    /// show hundreds of rows. `legacy` says that a newer model took this one's place.
     pub async fn models(&self) -> Result<Value, ApiError> {
         let cfg = self.load_config().map_err(|e| ApiError::new(400, e))?;
         let (egress, sub_agents) =
@@ -2609,7 +2667,7 @@ impl Engine {
             aliases.push(v);
         }
 
-        let mut fetched = self.fetch_egress_model_lists(&egress).await;
+        let mut fetched = self.recent_egress_model_lists(&egress).await;
         // Raw `:batch` / `:tee` variants never show in the picker, not even in the raw lists.
         for (_, res) in &mut fetched {
             if let Ok(ids) = res {
@@ -2617,6 +2675,9 @@ impl Engine {
             }
         }
         let mut providers = serde_json::Map::new();
+        let mut usable: Vec<(String, Vec<String>)> = Vec::new();
+        let mut older: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         for (p, res) in fetched {
             let upstream_ids = match &res {
                 Ok(ids) => {
@@ -2635,6 +2696,17 @@ impl Engine {
                     None
                 }
             };
+            let mut all = model::usable_models(&p, upstream_ids.unwrap_or_default());
+            // Only the owner's pick can allow a model the sandbox settings leave out.
+            if crate::spaces::is_member() {
+                all.retain(|id| crate::access::families_cover(&p, id));
+            }
+            for (id, old) in all.iter().zip(crate::model_lines::older(&all)) {
+                if old {
+                    older.insert((p.clone(), id.clone()));
+                }
+            }
+            usable.push((p.clone(), all));
             for model_id in model::curated_provider_models(&p, upstream_ids) {
                 let id = format!("{p}/{model_id}");
                 if seen_aliases.contains(&id)
@@ -2685,8 +2757,9 @@ impl Engine {
                 }));
                 seen_aliases.insert(id.clone());
             }
+            let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
             let mut models_json = Vec::new();
-            for m in &models {
+            for (m, old) in models.iter().zip(crate::model_lines::older(&ids)) {
                 let mid = config::subscription_model_alias(&sa.id, &m.id);
                 models_json.push(json!({
                     "alias": mid,
@@ -2697,7 +2770,7 @@ impl Engine {
                 if seen_aliases.contains(&mid) || cfg.models.aliases.contains_key(&mid) {
                     continue;
                 }
-                let mut row = json!({
+                aliases.push(json!({
                     "alias": mid,
                     "model": m.id,
                     "default": mid == default,
@@ -2712,11 +2785,8 @@ impl Engine {
                     "source": "subscription",
                     "kind": "subscription",
                     "agent_default": m.agent_default,
-                });
-                if model::is_legacy_model(&m.id) {
-                    row["legacy"] = json!(true);
-                }
-                aliases.push(row);
+                    "legacy": old,
+                }));
                 seen_aliases.insert(mid);
             }
             subscription_agents_json.push(json!({
@@ -2850,16 +2920,39 @@ impl Engine {
                 row["provider"] = json!("local");
             }
             if row["kind"] == "api" {
-                if let Some(m) = row["model"].as_str() {
-                    if model::is_legacy_model(m) {
-                        row["legacy"] = json!(true);
-                    }
+                let field = |k: &str| row[k].as_str().unwrap_or_default().to_string();
+                let old = older.contains(&(field("provider"), field("model")));
+                row["legacy"] = json!(old);
+            }
+        }
+
+        seen_aliases.insert(default.clone());
+        let mut more = Vec::new();
+        for (p, ids) in &usable {
+            for model_id in ids {
+                let id = format!("{p}/{model_id}");
+                let pair = (p.clone(), model_id.clone());
+                if seen_aliases.contains(&id) || configured_pairs.contains(&pair) {
+                    continue;
                 }
+                let synth = config::Alias::discovered(p, model_id);
+                more.push(json!({
+                    "alias": id,
+                    "model": model_id,
+                    "name": settings::display_name(&synth),
+                    "provider": p,
+                    "provider_name": settings::provider_label(&synth),
+                    "kind": "api",
+                    "source": "discovered",
+                    "available": true,
+                    "legacy": older.contains(&pair),
+                }));
             }
         }
 
         Ok(json!({
             "aliases": aliases,
+            "more": more,
             "default": default,
             "config_default": cfg.models.default,
             "egress": {"providers": egress, "models": providers},
@@ -2947,6 +3040,52 @@ impl Engine {
         out
     }
 
+    /// A model by alias, id or name among everything the services offer, for one a person asks
+    /// for that isn't on the short list.
+    pub(crate) async fn find_model(&self, asked: &str) -> Option<crate::tools::ModelChoice> {
+        let cfg = self.load_config().ok()?;
+        let egress = self.egress_providers(&cfg).await;
+        let all: Vec<crate::tools::ModelChoice> = self
+            .recent_egress_model_lists(&egress)
+            .await
+            .into_iter()
+            .filter_map(|(p, list)| Some((model::usable_models(&p, &list.ok()?), p)))
+            .flat_map(|(ids, p)| {
+                ids.into_iter().map(move |id| {
+                    let synth = config::Alias::discovered(&p, &id);
+                    crate::tools::ModelChoice {
+                        alias: format!("{p}/{id}"),
+                        name: settings::display_name(&synth),
+                        provider: settings::provider_label(&synth),
+                    }
+                })
+            })
+            .collect();
+        crate::tools::Toolbox::kip_model(&all, asked).cloned()
+    }
+
+    /// Picking a model is the person's word that the agent may use it. The sandbox settings name
+    /// families of models, and a service such as OpenRouter has makers that none of them covers.
+    /// Only for a model the service lists; the choice stands if this can't be done, and the
+    /// first message then says why it was refused.
+    async fn allow_picked(&self, provider: &str, model_id: &str) {
+        if crate::spaces::is_member() {
+            return;
+        }
+        let service = [provider.to_string()];
+        let listed = self
+            .recent_egress_model_lists(&service)
+            .await
+            .into_iter()
+            .any(|(_, list)| list.is_ok_and(|ids| ids.iter().any(|id| id == model_id)));
+        if !listed {
+            return;
+        }
+        if let Some(client) = exeat::Client::from_env() {
+            crate::access::allow_model(&client, provider, model_id).await;
+        }
+    }
+
     /// The model choices a person may make in an app: a known config alias or an
     /// auto-discovered `{provider}/{model}` from an active exeat egress provider.
     /// Returns the selection's source (`"config"` or `"discovered"`).
@@ -2980,6 +3119,7 @@ impl Engine {
                     ));
                 }
                 if active {
+                    self.allow_picked(provider, model_id).await;
                     return Ok("discovered");
                 }
                 let synth = config::Alias::discovered(provider, model_id);
@@ -3279,7 +3419,7 @@ impl Engine {
         ))
     }
 
-    /// `GET /v1/connections/apple`: Apple Contacts, Notes and Reminders on this Mac: whether
+    /// `GET /v1/connections/apple`: Apple Contacts, Notes, Reminders and Messages on this Mac: whether
     /// Kip's helper is here, and each one's on/off and what macOS allows (`apple::view`).
     pub async fn apple_connections(&self) -> Result<Value, ApiError> {
         refuse_in_member_space("use the Apple connections on this Mac")?;
@@ -4304,6 +4444,10 @@ impl Engine {
         }
         if !previews.is_empty() {
             out["previews"] = json!(previews);
+        }
+        let carts = crate::shop::history(&trace);
+        if !carts.is_empty() {
+            out["carts"] = json!(carts);
         }
         if let Some(a) = settings::stored_conv_alias(&self.paths, conv) {
             out["alias"] = json!(a);
@@ -8285,7 +8429,9 @@ impl Engine {
                     "Model error"
                 };
                 let mut note = json!({"role": "system", "content": format!("{label}: {msg}")});
-                let mut end = json!({"status": "error", "totals": totals.json(ms)});
+                // Kept with the run's end, so a device that opens the conversation later can
+                // say why there's no answer (shipyard-media/kip#218), also after a restart.
+                let mut end = json!({"status": "error", "error": msg, "totals": totals.json(ms)});
                 if let Some(r) = e.reason() {
                     note["reason"] = json!(r);
                     end["reason"] = json!(r);
@@ -8865,7 +9011,8 @@ impl Engine {
                     toolbox.specs.clone(),
                 )
             };
-            let mut system = system + &crate::preview::prompt_note(&tools);
+            let mut system =
+                system + &crate::preview::prompt_note(&tools) + &crate::shop::prompt_note(&tools);
             if let Some(summary) = compaction_summary.map(str::trim).filter(|s| !s.is_empty()) {
                 system.push_str("\n\n");
                 system.push_str(summary);
@@ -10372,6 +10519,18 @@ impl Engine {
         let policy = cfg
             .map(|c| toolbox.policy(c, &tool))
             .unwrap_or(config::Policy::Deny);
+        // A text: work out who it goes to before anyone is asked, so the card has the exact
+        // words, name and number, and only what the card showed is ever sent.
+        let sends_text = tool == crate::apple::SEND_TEXT;
+        if sends_text && policy != config::Policy::Deny {
+            match self.prepare_text(toolbox, server, &args, cancel).await {
+                Ok(prepared) => args = prepared,
+                Err(why) => {
+                    finish(false, "not sent", json!({}));
+                    return (why, false);
+                }
+            }
+        }
         // Asks in its own way: the card shows exactly what the person's Mac then checks.
         if let (true, Some(c)) = (
             tool == crate::macs::MAC_RUN && policy != config::Policy::Deny,
@@ -10413,6 +10572,11 @@ impl Engine {
                     return (format!("The user did not approve this call ({by}). It was not run. Do not retry it unless they ask."), false);
                 }
             }
+            // Unreachable for a text (`apple::always_asks`), and it stays unsent if that changes.
+            config::Policy::Allow if sends_text => {
+                finish(false, "not sent", json!({}));
+                return ("Error: a text needs the user's OK first.".into(), false);
+            }
             config::Policy::Allow => {}
         }
 
@@ -10442,6 +10606,11 @@ impl Engine {
             finish(ok, &summary, json!({}));
             return (text, ok);
         }
+        if tool == crate::shop::USER_SHOW_CART {
+            let (ok, text) = self.show_cart(conv, run, tc, &args, toolbox).await;
+            finish(ok, if ok { "shown" } else { "not shown" }, json!({}));
+            return (text, ok);
+        }
         if tool == KIP_GUIDE {
             let topic = args["topic"]
                 .as_str()
@@ -10464,7 +10633,11 @@ impl Engine {
         }
         if tool == KIP_SWITCH_MODEL {
             let asked = args["alias"].as_str().unwrap_or("");
-            let Some(m) = Toolbox::kip_model(&toolbox.kip_models, asked).cloned() else {
+            let found = match Toolbox::kip_model(&toolbox.kip_models, asked) {
+                Some(m) => Some(m.clone()),
+                None => self.find_model(asked).await,
+            };
+            let Some(m) = found else {
                 let names: Vec<String> =
                     toolbox.kip_models.iter().map(|m| m.name.clone()).collect();
                 finish(false, "not a model Kip can offer", json!({}));
@@ -10494,7 +10667,12 @@ impl Engine {
             || tool == crate::app_settings::KIP_CHANGE_SETTINGS
         {
             // The redacted arguments: anything that looks like a key never reaches a setting.
-            let models = toolbox.kip_models.clone();
+            let mut models = toolbox.kip_models.clone();
+            for asked in crate::app_settings::models_asked(&args) {
+                if Toolbox::kip_model(&models, asked).is_none() {
+                    models.extend(self.find_model(asked).await);
+                }
+            }
             let (ok, summary, text) = self
                 .kip_settings_tool(conv, run, tc, &tool, &args, &models)
                 .await;
@@ -10632,8 +10810,13 @@ impl Engine {
             self.exeat_tool_call(conv, run, tc, &tool, session, short, &args, tools, cancel)
                 .await
         } else {
+            let step = if sends_text {
+                crate::apple::DELIVER_TEXT
+            } else {
+                short
+            };
             tokio::select! {
-                r = session.call(short, args.clone()) => r,
+                r = session.call(step, args.clone()) => r,
                 _ = cancel.cancelled() => Err("cancelled".to_string()),
             }
         };
@@ -10654,10 +10837,10 @@ impl Engine {
                 let wrote = !is_error && exeat_write && !toolbox.is_read_only(&call.name);
                 finish(
                     !is_error,
-                    if text.is_empty() {
-                        "(empty result)"
-                    } else {
-                        &text
+                    match crate::apple::private_summary(&tool, !is_error) {
+                        Some(plain) => plain,
+                        None if text.is_empty() => "(empty result)",
+                        None => &text,
                     },
                     json!({}),
                 );
@@ -10685,6 +10868,35 @@ impl Engine {
                 (format!("Error calling {tool}: {e}"), false)
             }
         }
+    }
+
+    /// Has Kip's helper work out who a text goes to (`messages.prepare`), without sending
+    /// anything. The answer is what the person is asked about; an error is for the model, such
+    /// as two people the name could mean.
+    async fn prepare_text(
+        &self,
+        toolbox: &mut Toolbox,
+        server: &str,
+        args: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
+        let Some(session) = toolbox.session(server) else {
+            return Err("Error: Messages can't be reached right now. Nothing was sent.".into());
+        };
+        let answer = tokio::select! {
+            r = session.call(crate::apple::PREPARE_TEXT, args.clone()) => r,
+            _ = cancel.cancelled() => Err("cancelled".to_string()),
+        }
+        .map_err(|e| {
+            format!(
+                "Error: Messages can't be reached right now ({}). Nothing was sent.",
+                redact_secrets(&e)
+            )
+        })?;
+        if answer["isError"].as_bool().unwrap_or(false) {
+            return Err(redact_secrets(&mcp::result_text(&answer)));
+        }
+        crate::apple::text_to_send(args, &mcp::result_json(&answer).unwrap_or(Value::Null))
     }
 
     /// After a tool that may write answered without an error: when its arguments name a plain
@@ -10847,6 +11059,159 @@ impl Engine {
     /// time, or the run being cancelled, leaves it unanswered.
     /// `user.send_file`: keeps a copy of a file from the project folder with the
     /// conversation and shows it to the person, as a message of its own from the agent.
+    /// `user.show_cart`: the card for a cart the model filled in its browser. The store's site
+    /// and the cart's address come from the browser (`browser_handoff`), never from the model.
+    /// `user.show_cart` for a cart filled through the store's own cart service: the card is read
+    /// from the store (`shop_cart_details`), and Kip finishes it at the store's checkout link,
+    /// with no cookies.
+    async fn show_store_cart(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        handle: &str,
+        session: &mut mcp::Session,
+    ) -> (bool, String) {
+        let reply = match session
+            .call(crate::shop::SHOP_CART_DETAILS, json!({"cart": handle}))
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    false,
+                    format!(
+                        "Error: the cart could not be read: {}",
+                        crate::voice::plain(&e)
+                    ),
+                )
+            }
+        };
+        if reply["isError"] == true {
+            return (
+                false,
+                format!("Error: {}", crate::voice::plain(&mcp::result_text(&reply))),
+            );
+        }
+        let Some((mut fields, handoff)) =
+            mcp::result_json(&reply).and_then(|v| crate::shop::store_card(&v))
+        else {
+            return (
+                false,
+                "Error: the store didn't give the cart back. Show it from your browser instead."
+                    .into(),
+            );
+        };
+        let id = crate::shop::cart_id(tc);
+        if let Some(handoff) = &handoff {
+            if let Err(e) = crate::shop::save_handoff(self, conv, &id, handoff) {
+                eprintln!("planloopd: could not keep the cart for {conv}: {e}");
+                fields["can_open"] = json!(false);
+            }
+        }
+        fields["tc"] = json!(tc);
+        fields["cart"] = json!(id);
+        let _ = self.append(conv, run, "cart", fields.clone());
+        let mut ev = json!({"type": "cart", "conv": conv, "run": run});
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            ev[k] = v.clone();
+        }
+        self.emit(conv, run, ev);
+        let count = fields["items"].as_array().map_or(0, Vec::len);
+        let mut text = format!(
+            "The user now sees a card with the cart from {}, as the store has it: {count} {}, {} {}. They check out themselves from the card, where they sign in and pay. Tell them in a sentence or two what is in it and that checking out is theirs; don't repeat the whole list.",
+            fields["store"].as_str().unwrap_or("the store"),
+            if count == 1 { "item" } else { "items" },
+            fields["total_label"].as_str().unwrap_or("Subtotal").to_lowercase(),
+            fields["total"].as_str().unwrap_or(""),
+        );
+        if handoff.is_none() {
+            text.push_str(" The store's checkout link couldn't be checked, so the card can't open this cart: fill the same cart in your browser and show that one instead.");
+        }
+        (true, text)
+    }
+
+    async fn show_cart(
+        &self,
+        conv: &str,
+        run: &str,
+        tc: &str,
+        args: &Value,
+        toolbox: &mut Toolbox,
+    ) -> (bool, String) {
+        let Some(session) = toolbox.session("exeat") else {
+            return (
+                false,
+                "Error: your browser isn't running here, so there is no cart to show.".into(),
+            );
+        };
+        if let Some(handle) = args["shop_cart"]
+            .as_str()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            return self.show_store_cart(conv, run, tc, handle, session).await;
+        }
+        let reply = match session.call(crate::shop::BROWSER_HANDOFF, json!({})).await {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    false,
+                    format!(
+                        "Error: the cart page could not be read: {}",
+                        crate::voice::plain(&e)
+                    ),
+                )
+            }
+        };
+        if reply["isError"] == true {
+            return (
+                false,
+                format!(
+                    "Error: the cart page could not be read: {}",
+                    crate::voice::plain(&mcp::result_text(&reply))
+                ),
+            );
+        }
+        let Some(handoff) = mcp::result_json(&reply).and_then(|v| crate::shop::Handoff::parse(&v))
+        else {
+            return (
+                false,
+                "Error: your browser isn't on a store's page. Open the store's cart page in your browser, then show the cart.".into(),
+            );
+        };
+        let (mut fields, notes) = match crate::shop::card(args, &handoff) {
+            Ok(c) => c,
+            Err(why) => return (false, format!("Error: {why}")),
+        };
+        let id = crate::shop::cart_id(tc);
+        if let Err(e) = crate::shop::save_handoff(self, conv, &id, &handoff) {
+            eprintln!("planloopd: could not keep the cart for {conv}: {e}");
+            fields["can_open"] = json!(false);
+        }
+        fields["tc"] = json!(tc);
+        fields["cart"] = json!(id);
+        let _ = self.append(conv, run, "cart", fields.clone());
+        let mut ev = json!({"type": "cart", "conv": conv, "run": run});
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            ev[k] = v.clone();
+        }
+        self.emit(conv, run, ev);
+        let count = fields["items"].as_array().map_or(0, Vec::len);
+        let mut text = format!(
+            "The user now sees a card with the cart from {}: {count} {}, {} {}. They check out themselves from the card, where they sign in and pay. Tell them in a sentence or two what is in it and that checking out is theirs; don't repeat the whole list.",
+            handoff.site,
+            if count == 1 { "item" } else { "items" },
+            fields["total_label"].as_str().unwrap_or("Subtotal").to_lowercase(),
+            fields["total"].as_str().unwrap_or(""),
+        );
+        for n in notes {
+            text.push(' ');
+            text.push_str(&n);
+        }
+        (true, text)
+    }
+
     async fn send_file(
         &self,
         conv: &str,
@@ -10979,6 +11344,9 @@ impl Engine {
         let _ = self.append(conv, run, "question.answered", ev);
         let mut done = view;
         done["state"] = json!(state);
+        if state == "expired" && cancel.is_cancelled() {
+            done["ended"] = json!(true);
+        }
         self.emit(
             conv,
             run,
@@ -11083,15 +11451,16 @@ impl Engine {
         guard.armed = false;
         drop(guard);
         lock(&self.approvals).remove(tc);
-        let _ = self.append(
-            conv,
-            run,
-            "approval.resolved",
-            json!({"approval": tc, "state": state, "by": by}),
-        );
+        let ended = state == "expired" && cancel.is_cancelled();
+        let mut resolved = json!({"approval": tc, "state": state, "by": by});
         let mut done = view;
         done["state"] = json!(state);
         done["by"] = json!(by);
+        if ended {
+            resolved["ended"] = json!(true);
+            done["ended"] = json!(true);
+        }
+        let _ = self.append(conv, run, "approval.resolved", resolved);
         self.emit(
             conv,
             run,
@@ -11507,6 +11876,8 @@ impl Engine {
             schedule_caps
         };
 
+        // The sandbox this turn started, for its log to be removed when the turn is over.
+        let mut started_sbx: Option<String> = None;
         let session_res: Result<String, ModelError> = async {
             // Subscribe to exeat's event stream BEFORE starting the run so no approval or output
             // event is missed, and abort immediately if cancelled while connecting.
@@ -11573,6 +11944,7 @@ impl Engine {
                 return Err(ModelError::Stream("exeat's answer had no sbx_ id".into()));
             };
 
+            started_sbx = Some(sbx.clone());
             let tc = new_id("tc_");
             let tool_label = format!("agent.{agent}");
             let max = std::time::Duration::from_secs(
@@ -11928,6 +12300,12 @@ impl Engine {
             }
         }
         .await;
+
+        // What an agent with tools printed holds what those tools read (mail, notes, texts), and
+        // this turn has taken what it needs from it, so exeat's copy goes (exeat#77).
+        if let Some(sbx) = started_sbx.filter(|_| use_mcp_bridge) {
+            tokio::spawn(exeat::forget_log(client.clone(), sbx));
+        }
 
         drop(cli_mcp_cfg);
         drop(claude_relay_cfg);
@@ -12323,9 +12701,11 @@ impl Engine {
         if short == "exec" && args.get("timeout_secs").is_none() {
             args["timeout_secs"] = json!(EXEAT_EXEC_DEFAULT_SECS);
         }
-        // Only commands, installs, fetches and screenshots reach the network, run `git push` or
+        // Only commands, installs, fetches, screenshots and the browser reach the network, run `git push` or
         // ask to install; file tools never wait.
-        let may_wait = matches!(short, "exec" | "install" | "web_fetch" | "web_screenshot");
+        let may_wait = matches!(short, "exec" | "install" | "web_fetch" | "web_screenshot")
+            || short.starts_with("browser_")
+            || short.starts_with("shop_");
         // An install names no time of its own: exeat gives it up to ten minutes once allowed.
         let own_time = if short == "install" {
             mcp::INSTALL_TIMEOUT
@@ -12362,6 +12742,8 @@ impl Engine {
         let mut theirs: Vec<String> = Vec::new();
         let mut open: Vec<String> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
+        // The website asks of this call, by approval id.
+        let mut sites: std::collections::HashMap<String, String> = Default::default();
         // Two clocks: the call's own time (its `timeout_secs` and a margin) runs only while no
         // approval of this call is open. While one is, the person's time is exeat's approval
         // window, up to `mcp::APPROVAL_WAIT_CAP` in all; exeat pauses the command the same way.
@@ -12386,6 +12768,7 @@ impl Engine {
                 ev = events.recv(), if events_open => match ev {
                     Some(ev) => {
                         if let Some(sbx) = tools_sandbox(&client, &ev, &profile, &project, &mut ours, &mut theirs).await {
+                            sites.extend(site_ask(&ev));
                             notes.extend(self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open));
                         }
                     }
@@ -12398,7 +12781,42 @@ impl Engine {
             if let Some(sbx) =
                 tools_sandbox(&client, &ev, &profile, &project, &mut ours, &mut theirs).await
             {
+                sites.extend(site_ask(&ev));
                 notes.extend(self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open));
+            }
+        }
+        // A command can give up on a site long before the person had time to answer (a short
+        // `--max-time`, a program that goes on without it). The card stays up for the time it
+        // promises, and the step with it, so an answer is never taken back (planloop#175). Once
+        // per site: one left unanswered before doesn't hold up another step.
+        while open.iter().any(|id| {
+            // An exeat that sends no event for an answer leaves it here only.
+            let answered = lock(&self.answered_approvals).iter().any(|(a, _)| a == id);
+            !answered
+                && sites
+                    .get(id)
+                    .is_some_and(|site| !self.went_unanswered(run, site))
+        }) {
+            let ev = tokio::select! {
+                ev = events.recv() => ev,
+                _ = cancel.cancelled() => None,
+                _ = tokio::time::sleep_until(clock.ceiling) => None,
+                _ = tokio::time::sleep(EXEAT_POLL) => continue,
+            };
+            let Some(ev) = ev else { break };
+            let Some(sbx) =
+                tools_sandbox(&client, &ev, &profile, &project, &mut ours, &mut theirs).await
+            else {
+                continue;
+            };
+            sites.extend(site_ask(&ev));
+            notes.extend(self.exeat_event(conv, run, tc, tool, &sbx, &ev, &mut open));
+            let id = ev["approval"]["id"].as_str().unwrap_or_default();
+            if let (Some(site), "approved") = (
+                sites.get(id),
+                ev["approval"]["state"].as_str().unwrap_or_default(),
+            ) {
+                notes.push(late_yes(site));
             }
         }
         // What `web_fetch` and `web_screenshot` answer already says why a site stayed closed.
@@ -12424,7 +12842,8 @@ impl Engine {
     }
 
     /// exeat approvals still open when their run or tool call ends: traced as expired, sent on
-    /// `/v1/events` as expired so the apps take the card down, and left out of
+    /// `/v1/events` as expired so the apps take the card down, with `ended` because nobody ran
+    /// out of time to answer (planloop#175), and left out of
     /// `GET /v1/approvals` from now on. exeat itself is not told: planloopd never answers an
     /// approval for the person, and exeat expires it on its own clock. One the person already
     /// answered through planloopd, with no event from exeat to say so, is closed with that
@@ -12458,10 +12877,17 @@ impl Engine {
                 conv,
                 run,
                 "approval.resolved",
-                json!({"approval": ap, "state": "expired", "by": by}),
+                json!({"approval": ap, "state": "expired", "ended": true, "by": by}),
             );
-            self.emit(conv, run, json!({"type": "approval", "conv": conv, "run": run, "approval": {"id": ap, "state": "expired"}}));
+            self.emit(conv, run, json!({"type": "approval", "conv": conv, "run": run, "approval": {"id": ap, "state": "expired", "ended": true}}));
         }
+    }
+
+    /// Whether an ask about `site` already ran out of time in this run.
+    fn went_unanswered(&self, run: &str, site: &str) -> bool {
+        lock(&self.unanswered_sites)
+            .iter()
+            .any(|(r, s)| r == run && s == site)
     }
 
     /// One event from exeat's stream during an exeat run or an `exeat` tool call. Approvals for
@@ -12521,7 +12947,15 @@ impl Engine {
                         json!({"approval": a.id, "state": a.state, "by": "exeat"}),
                     );
                     open.retain(|x| *x != a.id);
+                    // The browser says it itself for the files of a page (`a.sites`).
                     note = a.site.as_deref().and_then(|site| site_note(site, &a.state));
+                    if let (Some(site), "expired") = (&a.site, a.state.as_str()) {
+                        let mut unanswered = lock(&self.unanswered_sites);
+                        unanswered.push_back((run.to_string(), site.clone()));
+                        while unanswered.len() > 256 {
+                            unanswered.pop_front();
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -12826,6 +13260,20 @@ fn site_note(site: &str, state: &str) -> Option<String> {
     }
 }
 
+/// The id and site of a new "open this site?" ask.
+fn site_ask(ev: &Value) -> Option<(String, String)> {
+    let a = &ev["approval"];
+    (ev["type"] == "approval" && a["state"] == "pending")
+        .then(|| Some((a["id"].as_str()?.into(), a["site"].as_str()?.into())))?
+}
+
+/// What the model is told when the person allowed a site after the command that wanted it had
+/// already ended.
+fn late_yes(site: &str) -> String {
+    let site = one_line(site, 100);
+    format!("The user allowed {site} after this had already gone on without it. If you still need {site}, do this step again now; it will open without another question.")
+}
+
 /// How every note about a site that was refused with nobody asked starts.
 const NO_CARD: &str = "Nobody was asked about ";
 
@@ -12982,7 +13430,7 @@ pub fn recover(paths: &Paths) -> Result<usize, String> {
         }
         for run in open {
             for (_, ap) in open_ap.iter().filter(|(r, _)| *r == run) {
-                tf.append(&run, "approval.resolved", json!({"approval": ap, "state": "expired", "by": "planloopd stopped before this was answered"}))?;
+                tf.append(&run, "approval.resolved", json!({"approval": ap, "state": "expired", "ended": true, "by": "planloopd stopped before this was answered"}))?;
             }
             for (_, tc) in open_tc.iter().filter(|(r, _)| *r == run) {
                 tf.append(&run, "tool.result", json!({"tc": tc, "ok": false, "ms": 0, "summary": "planloopd stopped during this call"}))?;
@@ -13260,6 +13708,10 @@ fn shortened_message(whole: &str) -> String {
     )
 }
 
+/// Every turn starts a new session and none is resumed, so one saved to disk would only be a
+/// second copy of what was read for the person: mail, notes, texts (#160).
+pub(crate) const CLAUDE_NO_SAVED_SESSION: &str = "--no-session-persistence";
+
 /// Extra CLI arguments appended to exeat's `POST /v1/sessions` (`body.command`) for a
 /// subscription agent. `POST /v1/sessions` (the `exeat run` endpoint) is used instead of
 /// `POST /v1/runs` (the Mac app's Start button), whose `RunBody` has no `command` field and
@@ -13294,6 +13746,7 @@ pub(crate) fn subscription_agent_command_args(
             "stream-json".to_string(),
             "--verbose".to_string(),
             "--include-partial-messages".to_string(),
+            CLAUDE_NO_SAVED_SESSION.to_string(),
             "--permission-mode".to_string(),
             CLAUDE_CODING_PERMISSION_MODE.to_string(),
             "--allowedTools".to_string(),
@@ -13307,6 +13760,7 @@ pub(crate) fn subscription_agent_command_args(
             "stream-json".to_string(),
             "--verbose".to_string(),
             "--include-partial-messages".to_string(),
+            CLAUDE_NO_SAVED_SESSION.to_string(),
             "--permission-mode".to_string(),
             "acceptEdits".to_string(),
             "--allowedTools".to_string(),
@@ -13346,6 +13800,7 @@ pub(crate) fn subscription_agent_command_args(
             "stream-json".to_string(),
             "--verbose".to_string(),
             "--include-partial-messages".to_string(),
+            CLAUDE_NO_SAVED_SESSION.to_string(),
             "--disallowedTools".to_string(),
             crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
         ],
@@ -14030,6 +14485,10 @@ pub(crate) fn transcript(events: &[Value]) -> Vec<Value> {
                     continue;
                 };
                 let (tool, label) = asked.remove(id).unwrap_or((Value::Null, Value::Null));
+                // It went away with its step or its run: nobody left it unanswered.
+                if e["ended"] == true {
+                    continue;
+                }
                 let mut r = row("user", &json!(""));
                 r["kind"] = json!("approval");
                 r["id"] = json!(id);
@@ -16025,6 +16484,7 @@ mod subscription_agent_command_args_tests {
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
+                "--no-session-persistence",
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
@@ -16069,6 +16529,7 @@ mod subscription_agent_command_args_tests {
                     "stream-json".to_string(),
                     "--verbose".to_string(),
                     "--include-partial-messages".to_string(),
+                    "--no-session-persistence".to_string(),
                     "--disallowedTools".to_string(),
                     crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
                 ],
@@ -16130,6 +16591,7 @@ mod subscription_agent_command_args_tests {
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
+                "--no-session-persistence",
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
@@ -16162,6 +16624,7 @@ mod subscription_agent_command_args_tests {
                 "stream-json".to_string(),
                 "--verbose".to_string(),
                 "--include-partial-messages".to_string(),
+                "--no-session-persistence".to_string(),
                 "--disallowedTools".to_string(),
                 crate::engine::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string(),
             ]

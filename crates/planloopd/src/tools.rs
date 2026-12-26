@@ -569,6 +569,7 @@ impl Toolbox {
                         let dotted = format!("{name}.{tool}");
                         let func = function_name(&dotted);
                         if func == "web__search"
+                            || crate::apple::is_internal(&dotted)
                             || !valid_dotted(&dotted)
                             || func.len() > 64
                             || tb.names.contains_key(&func)
@@ -680,6 +681,19 @@ impl Toolbox {
                     tb.read_only.insert(dotted.into(), true);
                 }
             }
+        }
+        // Showing a cart needs the browser, which comes with exeat's tools.
+        if tb.names.values().any(|d| d == "exeat.browser_open")
+            && tb.sessions.contains_key("exeat")
+            && cfg.tools.policy(crate::shop::USER_SHOW_CART) != Policy::Deny
+        {
+            tb.specs.push(crate::shop::show_cart_spec());
+            tb.names.insert(
+                function_name(crate::shop::USER_SHOW_CART),
+                crate::shop::USER_SHOW_CART.into(),
+            );
+            tb.read_only
+                .insert(crate::shop::USER_SHOW_CART.into(), true);
         }
         // The plain loop offers the model a checklist of its own. The enforced plan loop
         // (tools.plan_steps) has its own plan tools and does not get this one.
@@ -1114,7 +1128,7 @@ impl Toolbox {
 }
 
 fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
-    let mut p = String::from("When the user asks how Kip works or how to do something in it (switching models, pairing a phone, previews and sharing, photos and files, dictation, allowing websites, renaming or deleting conversations, which version they have), look it up with kip__guide first and answer from it in a sentence or two. Never send them hunting through menus you haven't looked up.");
+    let mut p = String::from("When the user asks how Kip works or how to do something in it (switching models, pairing a phone, previews and sharing, photos and files, dictation, shopping and checking out, allowing websites, renaming or deleting conversations, which version they have), look it up with kip__guide first and answer from it in a sentence or two. Never send them hunting through menus you haven't looked up.");
     if !models.is_empty() {
         let list: Vec<String> = models
             .iter()
@@ -1133,7 +1147,7 @@ fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
         ));
     }
     if switch {
-        p.push_str(" When the user asks to use another model, call kip__switch_model with its alias: Kip shows them a Switch button, and the conversation switches when they tap it. Don't say it has switched before they tap. If they ask for a model that isn't listed, say it isn't set up on their Mac and name the ones that are.");
+        p.push_str(" When the user asks to use another model, call kip__switch_model with its alias: Kip shows them a Switch button, and the conversation switches when they tap it. Don't say it has switched before they tap. If they ask for a model that isn't listed, call it with the name they gave: their services may offer more than the ones here. If Kip can't find it either, say so and name the ones that are listed.");
     }
     p
 }
@@ -1141,7 +1155,7 @@ fn kip_notes(models: &[ModelChoice], current: &str, switch: bool) -> String {
 fn kip_guide_spec() -> Value {
     json!({"type": "function", "function": {
         "name": function_name(KIP_GUIDE),
-        "description": "Look something up in Kip's user guide: how to switch models, pair an iPhone or iPad, open previews and share links, send photos and files, dictate, allow websites, see or change the daily usage limit, set and cancel reminders, rename, delete or reorder conversations, and find the version. Use it whenever the user asks how Kip works.",
+        "description": "Look something up in Kip's user guide: how to switch models, pair an iPhone or iPad, open previews and share links, send photos and files, dictate, shop and check out, allow websites, see or change the daily usage limit, set and cancel reminders, rename, delete or reorder conversations, and find the version. Use it whenever the user asks how Kip works.",
         "parameters": {"type": "object", "properties": {
             "topic": {"type": "string", "description": "A word or two for what they asked about, such as \"models\" or \"pairing\". Leave it out for the whole guide."}
         }}
@@ -1149,12 +1163,12 @@ fn kip_guide_spec() -> Value {
 }
 
 fn kip_switch_spec(models: &[ModelChoice]) -> Value {
-    let aliases: Vec<&str> = models.iter().map(|m| m.alias.as_str()).collect();
+    let listed = models.first().map_or("", |m| m.alias.as_str());
     json!({"type": "function", "function": {
         "name": function_name(KIP_SWITCH_MODEL),
         "description": "Show the user a Switch button that moves this conversation to another model. Use it when they ask to use a different model. Nothing changes until they tap it.",
         "parameters": {"type": "object", "required": ["alias"], "properties": {
-            "alias": {"type": "string", "enum": aliases, "description": "The alias of the model to offer."}
+            "alias": {"type": "string", "description": format!("The alias of the model to offer, such as \"{listed}\", or for one that isn't listed the name they gave, with its version.")}
         }}
     }})
 }

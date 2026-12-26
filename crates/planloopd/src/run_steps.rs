@@ -301,6 +301,10 @@ impl Run {
             out.push(Change::Step(self.rows[i].clone()));
         }
         let mut end = json!({"run": id, "state": ev["status"]});
+        // Why it ended without an answer, for a device that wasn't watching (kip#218).
+        if let Some(error) = ev["error"].as_str().filter(|e| !e.trim().is_empty()) {
+            end["error"] = json!(error);
+        }
         if let Some(by) = &self.by {
             end["by"] = json!(by);
         }
@@ -572,6 +576,18 @@ mod tests {
         ]));
         assert_eq!(f.ended()[0]["ms"], 5000);
         assert_eq!(f.ended()[0]["waited_ms"], 3000);
+    }
+
+    #[test]
+    fn a_run_that_failed_says_why_in_the_history() {
+        let f = fold(&trace(vec![
+            json!({"type": "run.start"}),
+            json!({"type": "run.end", "status": "error", "error": "stopped after 25 model calls"}),
+        ]));
+        assert_eq!(f.ended()[0]["state"], "error");
+        assert_eq!(f.ended()[0]["error"], "stopped after 25 model calls");
+        let ok = fold(&trace(vec![json!({"type": "run.start"}), json!({"type": "run.end", "status": "success"})]));
+        assert!(ok.ended()[0].get("error").is_none());
     }
 
     #[test]

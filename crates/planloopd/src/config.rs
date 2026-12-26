@@ -346,7 +346,22 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ),
         (
             "web",
-            &["web.search", "exeat.web_fetch", "exeat.web_screenshot"][..],
+            &[
+                "web.search",
+                "exeat.web_fetch",
+                "exeat.web_screenshot",
+                "exeat.browser_open",
+                "exeat.browser_read",
+                "exeat.browser_click",
+                "exeat.browser_type",
+                "exeat.browser_select",
+                "exeat.browser_scroll",
+                "exeat.browser_back",
+                "exeat.browser_screenshot",
+                "exeat.shop_search",
+                "exeat.shop_cart",
+                "user.show_cart",
+            ][..],
         ),
         ("exec", &["exeat.exec", "exeat.install"][..]),
         ("delegate", &["exeat.run"][..]),
@@ -358,7 +373,10 @@ pub fn builtin_toolsets() -> BTreeMap<String, Vec<String>> {
         ("transcript", &["transcript.*", "photos.open"][..]),
         ("github", &["github.*"][..]),
         ("google", &["google.*"][..]),
-        ("apple", &["contacts.*", "notes.*", "reminders.*"][..]),
+        (
+            "apple",
+            &["contacts.*", "notes.*", "reminders.*", "messages.*"][..],
+        ),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
@@ -440,7 +458,7 @@ pub struct Tools {
 
 impl Tools {
     /// Policy for a dotted tool name. Built-in asks (memory and skill writes, Hashmark exports,
-    /// `open_in_hashmark`, and changes to Apple Contacts, Notes and Reminders) can be tightened
+    /// `open_in_hashmark`, changes to Apple Contacts, Notes and Reminders, and texts) can be tightened
     /// to `deny` but never loosened to `allow`.
     pub fn policy(&self, tool: &str) -> Policy {
         let server = tool.split('.').next().unwrap_or("");
@@ -1185,6 +1203,17 @@ mod tests {
                 "web.search",
                 "exeat.web_fetch",
                 "exeat.web_screenshot",
+                "exeat.browser_open",
+                "exeat.browser_read",
+                "exeat.browser_click",
+                "exeat.browser_type",
+                "exeat.browser_select",
+                "exeat.browser_scroll",
+                "exeat.browser_back",
+                "exeat.browser_screenshot",
+                "exeat.shop_search",
+                "exeat.shop_cart",
+                "user.show_cart",
                 "user.ask"
             ]
         );

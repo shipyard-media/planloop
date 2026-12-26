@@ -301,6 +301,8 @@ A reply can hold a list to tick off: Markdown task items (`- [ ] Headlamp`), cou
 
 `PUT /v1/looked` notes that the person just looked at an app, and `GET` gives when that last was, on any device (`{"at": "…"}`), so what they read on one isn't news on another.
 
+`PUT /v1/conversations/{id}/seen` says a conversation is on someone's screen. Their apps get a `seen` event (`{conv}`), so the one that sends notifications to closed devices leaves that conversation out, or takes back a notification it already sent. planloopd keeps nothing about it.
+
 A conversation in `GET /v1/conversations` has `last_state`, how its last run went: `success`, `error`, `cancelled` or `running`.
 
 ## Reaching planloopd from your phone
