@@ -1892,6 +1892,20 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     }
     tokio::time::sleep(Duration::from_millis(400)).await; // let the approval arrive
     let c = d.client();
+    let a = blocking(move || c.call("GET", "/v1/approvals", None).unwrap()).await;
+    let mine: Vec<&Value> = a["exeat"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["run"] == run_id.as_str())
+        .collect();
+    assert_eq!(
+        mine.len(),
+        1,
+        "an app that connects now knows its chat: {a}"
+    );
+    assert!(mine[0]["conv"].is_string());
+    let c = d.client();
     let rid = run_id.clone();
     blocking(move || {
         c.call("POST", &format!("/v1/runs/{rid}/cancel"), None)
@@ -1969,11 +1983,11 @@ async fn exeat_run_end_to_end_against_a_mock_daemon() {
     let installs = blocking(move || c.call("GET", "/v1/installs", None).unwrap()).await;
     assert_eq!(
         installs,
-        json!({"allowed": [{"kind": "npm", "what": "Node packages"}]})
+        json!({"allowed": [{"kind": "npm", "what": "Node packages"}], "kept": []})
     );
     let c = d.client();
     let left = blocking(move || c.call("DELETE", "/v1/installs/npm", None).unwrap()).await;
-    assert_eq!(left, json!({"allowed": []}));
+    assert_eq!(left, json!({"allowed": [], "kept": []}));
     let c = d.client();
     let e = blocking(move || c.call("DELETE", "/v1/installs/pip", None).unwrap_err()).await;
     assert!(e.contains("not always allowed"), "{e}");

@@ -623,6 +623,9 @@ async fn one_answer_covers_a_chats_ordinary_commands() {
     let commands = format!("/v1/conversations/{conv}/commands");
     let (_, v) = d.call(&d.mac, "GET", &commands, Value::Null).await;
     assert_eq!(v["allowed"], true);
+    let history = format!("/v1/conversations/{conv}/messages");
+    let (_, v) = d.call(&d.mac, "GET", &history, Value::Null).await;
+    assert_eq!(v["commands_allowed"], true);
 
     // The next one runs with no card, and is recorded as allowed by that answer.
     ask_in(&d, &d.mac, &conv, &run_in(site, "cat a.txt"), Some("kip")).await;

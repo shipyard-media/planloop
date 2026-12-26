@@ -20,6 +20,8 @@ added when it is tagged.
 - A card in an app conversation waits 12 hours (`tools.card_wait_secs`) with the job paused, instead
   of the job going on without it after 30 minutes. Scheduled tasks and the CLI are as before (#182).
 - An install can be kept for every sandbox: approve with `{"every":true}` (shipyard-media/exeat#85).
+- `GET /v1/approvals` says which conversation and request a website's or an install's card belongs to,
+  so an app that connects while it waits shows it in its chat (shipyard-media/kip#239).
 
 - Requests with tools ask Claude, and Alibaba's Qwen models on OpenRouter, to keep the prompt for the
   next few minutes, which makes a repeated part cost about a tenth (`prompt_cache`). OpenRouter gets a

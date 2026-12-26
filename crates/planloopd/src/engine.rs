@@ -708,6 +708,14 @@ pub(crate) struct CallNotes {
     pub failed_with_and_without_images: bool,
 }
 
+/// One of exeat's asks that waits for the person.
+struct OpenAsk {
+    conv: String,
+    run: String,
+    /// What Always Allow covers, for one that takes it: `site` or `install`.
+    always: Option<&'static str>,
+}
+
 pub struct Engine {
     pub paths: Paths,
     #[allow(dead_code)]
@@ -746,9 +754,8 @@ pub struct Engine {
     http: reqwest::Client,
     /// The Macs this person has Kip open on, and what is asked of them.
     pub(crate) macs: crate::macs::Macs,
-    /// exeat's asks that are up now and take Always Allow, by id: whose chat, and `site` or
-    /// `install`.
-    open_asks: Mutex<HashMap<String, (String, &'static str)>>,
+    /// exeat's asks that are up now, by id.
+    open_asks: Mutex<HashMap<String, OpenAsk>>,
     approvals: Mutex<HashMap<String, Pending>>,
     /// exeat approvals whose tool call or run ended before anyone answered. exeat keeps them
     /// pending until its own timeout, but answering one can no longer help, so the apps stop
@@ -3318,6 +3325,7 @@ impl Engine {
             match c.request("GET", "/v1/approvals", None).await {
                 Ok(r) if r.ok() => {
                     let ended = lock(&self.ended_approvals);
+                    let open = lock(&self.open_asks);
                     let me = crate::spaces::this_person();
                     let list: Vec<Value> = r.json()["approvals"]
                         .as_array()
@@ -3331,6 +3339,15 @@ impl Engine {
                             !a["id"]
                                 .as_str()
                                 .is_some_and(|id| ended.contains(&id.to_string()))
+                        })
+                        // exeat doesn't know the conversation. An app that connects now has
+                        // to: without it the card has no chat, which then only says it works.
+                        .map(|mut a| {
+                            if let Some(ask) = a["id"].as_str().and_then(|id| open.get(id)) {
+                                a["conv"] = json!(ask.conv);
+                                a["run"] = json!(ask.run);
+                            }
+                            a
                         })
                         .collect();
                     out["exeat"] = json!(list);
@@ -4514,6 +4531,10 @@ impl Engine {
         if let Some(active) = self.running_active(conv) {
             out["active_run"] = json!(active);
         }
+        // Allow All in This Chat, so its menu can offer to ask again.
+        if self.commands_allowed(conv)["allowed"] == true {
+            out["commands_allowed"] = json!(true);
+        }
         // The checklist the apps show above the conversation (see `emit_plan`).
         if let Some(plan) = self.latest_plan(conv) {
             out["plan"] = plan;
@@ -5304,8 +5325,8 @@ impl Engine {
         }
         let asks: Vec<(String, &'static str)> = lock(&self.open_asks)
             .iter()
-            .filter(|(_, (c, _))| c == conv)
-            .map(|(id, (_, what))| (id.clone(), *what))
+            .filter(|(_, ask)| ask.conv == conv)
+            .filter_map(|(id, ask)| Some((id.clone(), ask.always?)))
             .collect();
         for (id, what) in asks {
             allowed.push(what);
@@ -13123,9 +13144,12 @@ impl Engine {
                         (_, Value::Object(_)) => Some("install"),
                         _ => None,
                     };
-                    if let Some(what) = what {
-                        lock(&self.open_asks).insert(a.id.clone(), (conv.to_string(), what));
-                    }
+                    let ask = OpenAsk {
+                        conv: conv.to_string(),
+                        run: run.to_string(),
+                        always: what,
+                    };
+                    lock(&self.open_asks).insert(a.id.clone(), ask);
                 }
                 "approved" | "denied" | "expired" if open.contains(&a.id) => {
                     let _ = self.append(

@@ -1009,7 +1009,7 @@ impl Engine {
     }
 
     /// `GET /v1/conversations/{id}/commands`.
-    fn commands_allowed(&self, conv: &str) -> Value {
+    pub(crate) fn commands_allowed(&self, conv: &str) -> Value {
         json!({"allowed": !self.chats_kept(conv).is_empty()})
     }
 
