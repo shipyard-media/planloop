@@ -31,6 +31,10 @@ added when it is tagged.
   two to five. After that the model's own short note stands in for it, written at the end of an answer
   and never shown, and `photos.open` lets the model look at the photo again. Coding agents on a plan
   get files, as before (#180).
+- The first plan signed in to, or key saved, on a new Mac becomes the Default Model
+  (shipyard-media/kip#184). The `config.yaml` Kip writes names a local model that most Macs don't
+  run, so the first message failed even after signing in. It happens once, only while nobody has
+  picked a model or changed `config.yaml`'s, and never once that local model has answered.
 - A conversation's `symbol` comes from 132 SF Symbols in 11 groups, picked from its name and first
   message, and the answer when the message doesn't say what it's about: the group first, then the
   symbol. Work is confirmed with a second question. One the person named gets one too, and older
@@ -162,6 +166,8 @@ added when it is tagged.
   leaves a second copy of what it read (mail, notes, texts) in Claude Code's own folder (#160).
 - After a turn that ran in exeat with Kip's tools, planloopd has exeat remove that run's log, which
   held what the tools read (shipyard-media/exeat#77). An older exeat keeps it, as before.
+- `GET /v1/models` lists a local model as `available` only when something answers at its address
+  (shipyard-media/kip#184). It was always available, whether or not anything ran it.
 - Long jobs have no fixed number of model calls (shipyard-media/kip#219). A run goes on until its
   work is done. When the model can hold no more, or says a request is too long, the older work of
   the run is summed up into notes and it goes on. It ends early at the daily limit, at the amount
